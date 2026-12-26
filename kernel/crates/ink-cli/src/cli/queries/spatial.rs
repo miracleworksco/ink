@@ -1,10 +1,53 @@
 use super::left_out;
 use super::mesh_output::regions_json;
 use super::target::{bound_all, whole_placed_field};
+use rayon::prelude::*;
+
 use crate::{
     Arc, Args, CliView, InkError, J, Names, Reach, Records, Session, Tape, V3, Value, inexact_fields, json, json_arg, json_v3, max_extent, n, param_names, parse_points,
     proof_json, query, union_bounds, v3,
 };
+
+/// Points read together where there are many.
+const READ_TOGETHER: usize = 64;
+
+/// At each of `pts`, the value and its rates (`eval_dual_params`), and the value's rounding band
+/// where that spans 0. Many points are read neighbours together, on the tape cut to the box they
+/// lie in: the choices it drops are never taken there, so each reads what the whole tape gives.
+pub(super) fn point_reads(tape: &Tape, ctx: &ink::eval::Ctx, pts: &[V3], params: &[u32]) -> Vec<(Vec<f64>, Option<ink::interval::I>)> {
+    use ink::interval::I;
+    let read = |tape: &Tape, p: V3| {
+        let d = ink::eval::eval_dual_params(tape, ctx, p, params);
+        let band = (d[0] != 0.0).then(|| ink::eval::eval_interval(tape, ctx, p.map(I::point), None));
+        (d, band.filter(|b| b.lo <= 0.0 && b.hi >= 0.0 && b.lo < b.hi))
+    };
+    if pts.len() < 4 * READ_TOGETHER {
+        return pts.par_iter().map(|&p| read(tape, p)).collect();
+    }
+    let span = |of: &mut dyn Iterator<Item = V3>| {
+        of.fold(([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]), |(lo, hi), p| (std::array::from_fn(|k| lo[k].min(p[k])), std::array::from_fn(|k| hi[k].max(p[k]))))
+    };
+    let (lo, hi) = span(&mut pts.iter().copied());
+    // Along a curve that keeps neighbours near: the bits of each axis' place, taken in turn.
+    let place = |p: V3| {
+        let at: [u64; 3] = std::array::from_fn(|k| (1023.0 * (p[k] - lo[k]) / (hi[k] - lo[k]).max(f64::MIN_POSITIVE)) as u64);
+        (0..30).fold(0u64, |key, bit| key | ((at[bit % 3] >> (bit / 3)) & 1) << bit)
+    };
+    let mut order: Vec<(u64, usize)> = pts.par_iter().enumerate().map(|(i, &p)| (place(p), i)).collect();
+    order.par_sort_unstable();
+    let mut found: Vec<(usize, _)> = order
+        .par_chunks(READ_TOGETHER)
+        .flat_map_iter(|near| {
+            let (lo, hi) = span(&mut near.iter().map(|&(_, i)| pts[i]));
+            let mut choices = vec![ink::tape::BOTH; tape.len()];
+            let _ = ink::eval::eval_interval(tape, ctx, std::array::from_fn(|k| I::new(lo[k], hi[k])), Some(&mut choices));
+            let cut = tape.simplify(&choices);
+            near.iter().map(|&(_, i)| (i, read(&cut, pts[i]))).collect::<Vec<_>>()
+        })
+        .collect();
+    found.par_sort_unstable_by_key(|f| f.0);
+    found.into_iter().map(|f| f.1).collect()
+}
 
 /// Each target's tape, points and table on a thread of its own (a robot's
 /// 1,155 at once), after what of its attributes reads the session, on this one.
@@ -17,7 +60,6 @@ use crate::{
 /// robot's 1,155 targets each read a few of its 2,492 params: every rate was
 /// 115 MB at one point.)
 pub(crate) fn cmd_eval(s: &mut Session, a: &Args) -> Result<J, InkError> {
-    use rayon::prelude::*;
     let pts = parse_points(a)?;
     let items = s.items(a)?;
     let shape = Records::new(a);
@@ -63,7 +105,7 @@ pub(crate) fn cmd_eval(s: &mut Session, a: &Args) -> Result<J, InkError> {
             let tape = Tape::new(g, f);
             let compiled_attrs: Option<Vec<(&String, CompiledAttr<'_>)>> = attrs.get(i).map(|a| a.iter().map(|(k, a)| (k, a.compile(g))).collect());
             let read = if params.is_some() { tape.params_read() } else { Vec::new() };
-            let duals: Vec<Vec<f64>> = pts.iter().map(|&p| ink::eval::eval_dual_params(&tape, ctx, p, &read)).collect();
+            let reads = point_reads(&tape, ctx, &pts, &read);
             // Each param answered and its rate's place in a dual, None where the tape does not read it.
             let rated: Vec<(&String, Option<usize>)> = params
                 .iter()
@@ -71,20 +113,16 @@ pub(crate) fn cmd_eval(s: &mut Session, a: &Args) -> Result<J, InkError> {
                 .enumerate()
                 .filter_map(|(k, &name)| {
                     let lane = read.binary_search(&(k as u32)).ok().map(|i| 5 + i);
-                    let moves = lane.is_some_and(|l| duals.iter().any(|d| d[l] != 0.0));
+                    let moves = lane.is_some_and(|l| reads.iter().any(|(d, _)| d[l] != 0.0));
                     (all_params || moves || named.contains(&(k as u32))).then_some((name, lane))
                 })
                 .collect();
+            // Asked of all the points at once: one by one costs each of them a batch's width.
+            let all_defined = pts.len() > 1 && ink::eval::undefined_cases(&tape, ctx, &pts).is_empty();
             let res: Vec<J> = pts
-                .iter()
-                .zip(&duals)
-                .map(|(&p, d)| {
-                    let band = if d[0] != 0.0 {
-                        let b = ink::eval::eval_interval(&tape, ctx, p.map(ink::interval::I::point), None);
-                        (b.lo <= 0.0 && b.hi >= 0.0 && b.lo < b.hi).then_some(b)
-                    } else {
-                        None
-                    };
+                .par_iter()
+                .zip(&reads)
+                .map(|(&p, (d, band))| {
                     let inside = if band.is_some() { None } else { ink::sign::at(&tape, ctx, p, d[0]) };
                     let mut r = json!({"point": v3(p), "value": n(d[0]), "inside": inside, "grad": v3([d[1], d[2], d[3]]), "d_dt": n(d[4])});
                     if let Some(b) = band {
@@ -96,7 +134,7 @@ pub(crate) fn cmd_eval(s: &mut Session, a: &Args) -> Result<J, InkError> {
                     if let Some(a) = &compiled_attrs {
                         r["attrs"] = a.iter().map(|(k, a)| ((*k).clone(), a.eval(ctx, p))).collect::<serde_json::Map<_, _>>().into();
                     }
-                    let undefined: Vec<J> = ink::eval::undefined_cases(&tape, ctx, &[p])
+                    let undefined: Vec<J> = if all_defined { Vec::new() } else { ink::eval::undefined_cases(&tape, ctx, &[p]) }
                         .iter()
                         .map(|u| {
                             json!(match u.name {
@@ -147,7 +185,7 @@ enum CompiledAttr<'a> {
 
 fn build_attr_tree(s: &Session, v: &Value) -> Attr {
     match v {
-        Value::Field(f, _) if s.doc.g.as_const(*f).is_none() && s.doc.unmeasured(&[*f]).is_empty() => Attr::Field(*f),
+        Value::Field(f, _) if s.doc.g.as_const(*f).is_none() && !crate::cli::session::none_yet(s, *f) => Attr::Field(*f),
         Value::Vec(items) => Attr::Vec(items.iter().map(|i| build_attr_tree(s, i)).collect()),
         _ => Attr::Const(s.value_at(v, [0.0; 3])),
     }
@@ -186,7 +224,7 @@ pub(crate) fn bounds_for_items(s: &mut Session, items: &[crate::Item], res: f64)
     ink::validity::refuse(&s.doc, &s.ctx, &fields, boxes, res)?;
     let mut out = Vec::new();
     let mut all = Vec::new();
-    let mut open = false;
+    let mut open = !s.refused.is_empty();
     for (it, (bounds, whole)) in items.iter().zip(enclosures) {
         open |= !whole;
         let mut r = match bounds {
@@ -212,6 +250,9 @@ pub(crate) fn bounds_for_items(s: &mut Session, items: &[crate::Item], res: f64)
 const ENVELOPE: &str = "outer: each box encloses its target with cell standoff. Not the part's dimensions; use ink ray or mesh_extents.";
 
 pub(super) fn parse_v3(a: &Args, key: &str) -> Result<V3, InkError> {
+    if let Some(p) = a.get(key).and_then(ink::lang::command::typed_v3) {
+        return Ok(p);
+    }
     let v = json_arg(a, key)?.ok_or_else(|| InkError::msg(format!("needs --{key} '[x,y,z]'")))?;
     json_v3(&v).ok_or_else(|| InkError::msg(format!("--{key} must be a JSON array of 3 numbers [x,y,z]")))
 }
@@ -224,15 +265,21 @@ fn names_at(s: &Session, tape: &Tape, p: V3) -> Vec<String> {
 /// row. A bare nearest still expands as one object, or stays null if all miss.
 fn ray_columns(a: &Args, records: &Records, rows: &mut [J]) -> Result<(), InkError> {
     const FIELDS: [&str; 8] = ["target", "t", "point", "normal", "name", "path", "starts_inside", "rounding"];
-    let keys = a.opts.get("keys").into_iter().flatten().flat_map(|k| k.split(',')).filter_map(|k| k.trim().strip_prefix("nearest."));
     let mut selected = [false; FIELDS.len()];
-    for key in keys {
-        let Some(i) = FIELDS.iter().position(|&k| k == key) else {
-            let names = FIELDS.map(|k| format!("nearest.{k}"));
-            let hint = ink::lang::closest(&format!("nearest.{key}"), names.iter().map(String::as_str)).unwrap_or_else(|| format!("hit fields: {}", names.join(", ")));
-            return Err(InkError { hint: Some(hint), ..InkError::msg(format!("--keys: no record has 'nearest.{key}'")) });
-        };
-        selected[i] = true;
+    for raw in a.opts.get("keys").into_iter().flatten().flat_map(|k| k.split(',')).map(str::trim) {
+        if let Some(key) = raw.strip_prefix("nearest.") {
+            let Some(i) = FIELDS.iter().position(|&k| k == key) else {
+                let names = FIELDS.map(|k| format!("nearest.{k}"));
+                let hint = ink::lang::closest(&format!("nearest.{key}"), names.iter().map(String::as_str)).unwrap_or_else(|| format!("hit fields: {}", names.join(", ")));
+                return Err(InkError { hint: Some(hint), ..InkError::msg(format!("--keys: no record has 'nearest.{key}'")) });
+            };
+            selected[i] = true;
+        } else if FIELDS.contains(&raw) {
+            return Err(InkError {
+                hint: Some(format!("did you mean 'nearest.{raw}'? keys here: from, dir, max, nearest, hits. A dot steps into one (KEY.SUBKEY)")),
+                ..InkError::msg(format!("--keys: no record has '{raw}'"))
+            });
+        }
     }
     if a.get("rays").is_none() {
         return Ok(());
@@ -276,6 +323,10 @@ pub(crate) fn cmd_ray(s: &mut Session, a: &Args) -> Result<J, InkError> {
         .into_iter()
         .map(|(o, d)| Ok((o, ink::v3::direction(d).ok_or_else(|| InkError::msg("ray directions must be non-zero and finite"))?)))
         .collect::<Result<_, InkError>>()?;
+    let accuracy = a.f64("accuracy")?;
+    if accuracy.is_some_and(|mm| !(mm > 0.0 && mm.is_finite())) {
+        return Err(InkError::msg("--accuracy expects a length above 0, mm"));
+    }
     let items = s.items(a)?;
     let fields: Vec<u32> = items.iter().map(|it| s.doc.placed_field(it)).collect();
     let targets: Vec<(String, Arc<Tape>, Tape)> = items.iter().zip(&fields).map(|(it, &f)| (it.label.clone(), s.clipped(f), Tape::new(&s.doc.g, f))).collect();
@@ -285,6 +336,8 @@ pub(crate) fn cmd_ray(s: &mut Session, a: &Args) -> Result<J, InkError> {
     }
     let (lo, hi) = reaches.iter().map(|r| (r.lo, r.hi)).fold(ink::v3::EMPTY_BOX, ink::v3::box_union);
     let open = reaches.iter().any(|r| !r.whole);
+    // What is not available may stand nearer.
+    let partly = !s.refused.is_empty();
     let (ctx, tag_names) = (&s.ctx, &s.doc.g.tag_names);
     let ext = max_extent(lo, hi);
     let locals: Vec<ink::octree::Local> = targets.iter().map(|(_, tape, _)| ink::octree::Local::new(tape, ctx, lo, ext / 256.0)).collect();
@@ -295,7 +348,7 @@ pub(crate) fn cmd_ray(s: &mut Session, a: &Args) -> Result<J, InkError> {
             let tmax = exit;
             let mut hits = Vec::new();
             for ((label, _, raw), local) in targets.iter().zip(&locals) {
-                if let Some(query::RayHit { t, rounding }) = query::ray_to(local, o, dir, (0.0, tmax), query::Side::Inside, 1e-9 * tmax.abs().max(1.0)) {
+                if let Some(query::RayHit { t, rounding }) = query::ray_to(local, o, dir, (0.0, tmax), query::Side::Inside, accuracy.unwrap_or(1e-9 * tmax.max(1.0))) {
                     let p = [o[0] + t * dir[0], o[1] + t * dir[1], o[2] + t * dir[2]];
                     let g = ink::eval::eval_grads(raw, ctx, &[p])[0];
                     let normal = match t == 0.0 {
@@ -316,7 +369,7 @@ pub(crate) fn cmd_ray(s: &mut Session, a: &Args) -> Result<J, InkError> {
             }
             hits.sort_by(|a, b| a.0.total_cmp(&b.0));
             let hits: Vec<J> = hits.into_iter().map(|h| h.1).collect();
-            json!({"from": v3(o), "dir": v3(dir), "max": n(tmax), "nearest": hits.first().cloned(), "hits": hits})
+            json!({"from": v3(o), "dir": v3(dir), "max": n(tmax), "nearest": hits.first().filter(|_| !partly), "hits": hits})
         })
         .collect();
     let records = Records::new(a);
@@ -351,19 +404,24 @@ fn keeps(s: &mut Session, fa: u32, fb: u32, gap: f64, opts: ink::claims::ClaimOp
 
 /// Said of an overlap that passes: that it is one, how deep, and how to ask for a stricter answer.
 pub(crate) fn within_accuracy(depth: f64, accuracy: f64) -> String {
-    let [depth, accuracy] = [depth, accuracy].map(ink::claims::sig);
+    let [depth, accuracy] = [ink::claims::sig_down(depth), ink::claims::sig(accuracy)];
     format!("They overlap, by at least {depth} mm. That passes at the accuracy asked, {accuracy} mm: a smaller --accuracy is stricter")
 }
 
 pub(crate) fn cmd_distance(s: &mut Session, a: &Args) -> Result<J, InkError> {
-    let union = |s: &mut Session, t: &str| -> Result<(u32, String), InkError> {
-        let items = s.doc.items(t)?;
+    let union = |s: &mut Session, t: &str| -> Result<_, InkError> {
+        let all = s.doc.items(t)?;
+        let items = s.readable(a, all)?;
+        // How far apart they are is one answer, of all there is of both.
+        if let Some((who, e)) = s.refused.first() {
+            return Err(ink::lang::not_available(who, e));
+        }
         let shapes: Vec<u32> = items.iter().map(|it| s.doc.placed_field(it)).collect();
-        Ok((s.doc.reduce(ink::graph::BinOp::Min, &shapes), t.to_string()))
+        Ok((s.doc.reduce(ink::graph::BinOp::Min, &shapes), t.to_string(), items))
     };
     let [ta, tb] = distance_targets(a)?;
-    let (fa, la) = union(s, ta)?;
-    let (fb, lb) = union(s, tb)?;
+    let (fa, la, left) = union(s, ta)?;
+    let (fb, lb, right) = union(s, tb)?;
     let res = a.cell("res")?;
     let accuracy = accuracy_asked(a)?;
     let gap = a.f64("min-clearance")?;
@@ -382,11 +440,14 @@ pub(crate) fn cmd_distance(s: &mut Session, a: &Args) -> Result<J, InkError> {
     let both = s.doc.g.max(fa, fb);
     let inexact = s.inexact(&[fa, fb], &s.certified());
     let (meet, all) = s.prove_with(both, &s.proof_options(res, 0.0));
+    let mut labels = left.iter().chain(&right).map(|i| i.label.as_str());
+    let spring = s.doc.spring_motion_for(labels.clone()).is_some_and(|s| labels.next().is_some_and(|first| labels.any(|p| s.between(first, p))));
     if meet.disproven() && !inexact.any() {
         let mut r = json!({"a": la, "b": lb, "overlapping": true, "distance": 0, "overlap": proof_json(&meet, &Names { all: &param_names(s), read: &[] }, None)});
         let found = if let ink::query::Verdict::Disproven { value, .. } = &meet.verdict { *value } else { 0.0 };
         let depth = -meet.deepest.map_or(found, |d| d.1);
         r["overlap"]["depth"] = n(depth);
+        r["overlap"]["depth_is"] = json!("at least");
         if let Some((at, _)) = meet.deepest {
             r["overlap"]["depth_at"] = v3(at);
         }
@@ -394,10 +455,23 @@ pub(crate) fn cmd_distance(s: &mut Session, a: &Args) -> Result<J, InkError> {
         if let Some(gap) = gap {
             r["clearance"] = keeps(s, fa, fb, gap, opts)?;
             if r["clearance"]["status"] == "holds" {
-                r["clearance"]["note"] = json!(within_accuracy(depth, r["clearance"]["accuracy"].as_f64().unwrap_or(depth)));
+                if spring {
+                    r["clearance"] = json!({"status": "unknown", "required": gap, "note": ink::lang::SPRING_WARNING});
+                } else {
+                    r["clearance"]["note"] = json!(within_accuracy(depth, r["clearance"]["accuracy"].as_f64().unwrap_or(depth)));
+                }
             }
         }
         return Ok(r);
+    }
+    if spring {
+        let Some(gap) = gap else { return Err(InkError::msg(ink::lang::SPRING_WARNING)) };
+        let mut check = keeps(s, fa, fb, gap, opts)?;
+        if check["status"] == "holds" {
+            check = json!({"status": "unknown", "required": gap});
+        }
+        check["note"] = json!(ink::lang::SPRING_WARNING);
+        return Ok(json!({"a": la, "b": lb, "overlapping": null, "distance": null, "clearance": check}));
     }
     let (ta, tb) = (Tape::new(&s.doc.g, fa), Tape::new(&s.doc.g, fb));
     let whole = ra.whole || rb.whole;

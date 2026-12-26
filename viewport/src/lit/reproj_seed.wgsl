@@ -33,6 +33,17 @@ const NONE: u32 = 0xffffffffu;
 @group(0) @binding(2) var<storage, read> gbuf: array<vec4u>;
 @group(0) @binding(3) var seeds: texture_storage_2d<r32uint, write>;
 
+//W: // Moving web frames with fewer than 65535 instances can reuse the display hit
+//W: // (shade.wgsl src_meta) instead of reading 32 bytes per pixel. Its high half is
+//W: // the blocker + 1, or 65535 to use the original hit (glass or unfinished).
+//W: @group(0) @binding(4) var<storage, read> image: array<u32>;
+//W: fn packed_hit(i: u32) -> u32 {
+//W:   if before.right.w > 0.0 {
+//W:     return image[u32(before.right.w) + 2u * i + 1u];
+//W:   }
+//W:   return NONE;
+//W: }
+
 // A pixel of the picture before: its instance, flags and lamp's answer (`gbuf[2i + 1]`).
 struct Seen {
   inst: i32,
@@ -40,11 +51,18 @@ struct Seen {
   sun: u32,
 }
 fn seen_at(i: u32) -> Seen {
+//W:   let key = packed_hit(i);
+//W:   if (key >> 16u) != 65535u {
+//W:     return Seen(i32(key & 65535u) - 1, 0u, key & 0xffff0000u);
+//W:   }
   let b = gbuf[2u * i + 1u];
   return Seen(bitcast<i32>(b.x), b.z, b.w);
 }
 // Its depth (`gbuf[2i].x`), read only where it shows a body.
 fn depth_at(i: u32) -> f32 {
+//W:   if (packed_hit(i) >> 16u) != 65535u {
+//W:     return bitcast<f32>(image[u32(before.right.w) + 2u * i]);
+//W:   }
   return bitcast<f32>(gbuf[2u * i].x);
 }
 

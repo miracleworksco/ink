@@ -42,6 +42,14 @@ fn a_reflected_frame_cancels_only_the_shared_motion() {
     let Ranged::Decided(c) = ranged_exact_only(&mut v, &claim, span, ClaimOptions::default()).unwrap() else { panic!("missed interior collision") };
     assert_eq!(c.status, Status::Fails);
     assert!(c.accuracy.is_some());
+    // The point of deepest overlap must be on both parts at the reported pose.
+    let Evidence::Empty(p) = &c.evidence else { panic!("{c:?}") };
+    let (point, value) = p.deepest.expect("a deeper point");
+    let t = c.motion.as_ref().unwrap().motion.t.unwrap();
+    v.set_moment(t).unwrap();
+    let world = v.doc.g.max(a, b);
+    let actual = ink_core::eval::eval_point(&Tape::new(&v.doc.g, world), &v.ctx, point);
+    assert!(actual < 0. && (actual - value).abs() < 1e-9, "{point:?} at {t}: {actual} vs {value}");
 }
 
 #[test]

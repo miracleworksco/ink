@@ -11,10 +11,12 @@ mod loaded;
 mod loads;
 mod mechanism;
 mod model;
+mod motors;
 mod package;
 mod path;
 mod providers;
 mod reactions;
+mod series;
 pub mod simulate;
 mod simulation;
 mod split;
@@ -23,6 +25,7 @@ mod supports;
 mod tension;
 #[cfg(test)]
 mod tests;
+mod unstated;
 #[cfg(test)]
 mod validation;
 

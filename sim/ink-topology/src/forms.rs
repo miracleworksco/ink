@@ -61,7 +61,7 @@ fn read_topology(r: &mut Reader, form: &Sexp, args: &[Sexp]) -> R<TopologyDef> {
             "study" => {
                 let s = r.name(v)?;
                 let Some((public, st)) = r.form::<sim::Study>(&s) else { return Err(r.err(v, format!("no study named '{s}' before this topology"))) };
-                if !matches!(st.physics, sim::StudyPhysics::Elastic { .. }) || st.modes.is_some() || st.transient.is_some() {
+                if !matches!(st.physics, Ok(sim::StudyPhysics::Elastic { .. })) || st.modes.is_some() || st.transient.is_some() {
                     return Err(r.err(v, format!("study '{s}': a topology lays out a static elastic study")));
                 }
                 if st.moved {

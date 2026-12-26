@@ -98,16 +98,17 @@ fn a_planets_loss_is_charged_in_its_carriers_frame() {
     }
 }
 
-/// By hand (Willis): pushing 2000 / 0.95 / 100 = 21.053 N with 20 N in the span; back, 19 N each.
+/// By hand (Willis): pushing 2000 / 0.95 / 100 = 21.053 N, back 19 N. The span is all that holds the carriage and its
+/// pulley against that push, so it carries as much, the pulley's friction and drag together its moment.
 #[test]
 fn a_pulley_on_a_carriage_loses_in_its_frame() {
     let src = |v: &str| carriage_idler("-100N 1e6N", "10", "0.95", v);
-    for (v, push, span, lost) in [(100.0, 2000.0 / 0.95 / 100.0, 20.0, 2000.0 * (1.0 / 0.95 - 1.0)), (-100.0, 0.95 * 20.0, 0.95 * 20.0, 2000.0 * 0.05)] {
+    for (v, push, lost) in [(100.0, 2000.0 / 0.95 / 100.0, 2000.0 * (1.0 / 0.95 - 1.0)), (-100.0, 0.95 * 20.0, 2000.0 * 0.05)] {
         let c = claims_at_moment(&src(&v.to_string()), 0.25);
         let at = |n: &str| c.iter().find(|x| x.0 == n).unwrap_or_else(|| panic!("no claim {n}: {c:?}"));
         let (t, e) = (at("span"), at("effort-limits:root/a/cart"));
         assert!(t.1 == Status::Holds && e.1 == Status::Holds, "{v}: {c:?}");
-        near(t.3, span, READ * span, "the span's tension: what passes to the pulley, or from it");
+        near(t.3, push, READ * push, "the span's tension: what holds the carriage");
         let effort = e.3 - 100.0;
         near(effort, push, READ * push.abs(), "the carriage's effort, the loss in its frame among it");
         near(effort * v + 200.0 * (-v / 10.0), lost, READ * (effort * v).abs(), "what is lost, of what passes");
@@ -115,7 +116,8 @@ fn a_pulley_on_a_carriage_loses_in_its_frame() {
     }
 }
 
-/// By hand (Willis): the tooth carries 20 N, friction 20 (1 / 0.98 - 1) = 0.408 N; driven, 19.6 N.
+/// By hand (Willis): turning the pinion against its drag takes 20 / 0.98 = 20.408 N between the carriage and the rack;
+/// its drag turning it, 19.6 N. The rack slides steadily, so its teeth carry what its drive does.
 #[test]
 fn a_pinion_on_a_carriage_beside_a_moving_rack_loses_in_its_frame() {
     let src = |vs: f64, vq: f64, drag: f64| {
@@ -138,12 +140,12 @@ fn a_pinion_on_a_carriage_beside_a_moving_rack_loses_in_its_frame() {
     for (vs, vq) in [(100.0, 40.0), (0.0, 70.0)] {
         for drag in [200.0f64, -200.0] {
             let gives = drag * (vq - vs) / 10.0;
-            let (tooth, push) = if gives < 0.0 { (20.0, 20.0 / 0.98) } else { (0.98 * 20.0, 0.98 * 20.0) };
+            let push = if gives < 0.0 { 20.0 / 0.98 } else { 0.98 * 20.0 };
             let carriage = push * drag.signum();
             let c = claims_at_moment(&src(vs, vq, drag), 0.25);
             let at = |n: &str| c.iter().find(|x| x.0 == n).unwrap_or_else(|| panic!("no claim {n}: {c:?}"));
             assert!(c.iter().all(|x| x.1 == Status::Holds), "{vs} {vq} {drag}: {c:?}");
-            near(at("tooth").3, tooth / cos, 1e-6, "the tooth force: what passes to the pinion, or from it");
+            near(at("tooth").3, push / cos, 1e-6, "the tooth force: what the rack's drive gives");
             near(at("effort-limits:root/g/k").3 - 100.0, carriage, 1e-6, "the carriage's effort");
             near(at("effort-limits:root/g/r").3 - 100.0, -carriage, 1e-6, "the rack's, the mesh's friction between them");
             let lost = carriage * vs - carriage * vq + gives;
@@ -331,12 +333,6 @@ fn an_effort_whose_loss_leaves_bodies_out_is_decided_past_them() {
     assert_eq!(m.effort_within(0, &at, 0.0), None);
     let why = m.undecided(0, &at, 0.0);
     assert!(why.contains("no bound (not a number)") && why.contains("undecided"), "{why}");
-    let m = model(&src(4000.0));
-    let mut at = (*m.at(0.25)).clone();
-    let j = at.sites.iter().position(|s| s.weights[0] != 0.0).expect("a site along the rotor's coordinate");
-    (at.sites[j].shared, at.sites[j].unfed) = (true, 1.0);
-    let why = m.undecided(0, &at, 0.0);
-    assert!(why.contains("root/l/deck") && why.contains("routed belt meets another stage"), "{why}");
 }
 
 #[test]

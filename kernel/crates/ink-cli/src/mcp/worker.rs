@@ -229,11 +229,11 @@ pub struct Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
+        // Handed back (`idle`), the worker may be another call's by now.
+        let Some(mut w) = self.worker.take() else { return };
         let mut p = pool();
         p.busy = false;
-        if let Some(mut w) = self.worker.take()
-            && let Some(c) = w.child.as_mut()
-        {
+        if let Some(c) = w.child.as_mut() {
             super::process::kill(c);
         }
     }
@@ -380,4 +380,17 @@ pub fn nonce() -> String {
     static N: AtomicU64 = AtomicU64::new(0);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
     format!("{:x}-{:x}-{:x}", std::process::id(), now, N.fetch_add(1, Ordering::Relaxed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Once it is handed back, the worker is another call's to take before the lease that had it is dropped.
+    #[test]
+    fn a_lease_that_handed_its_worker_back_leaves_the_next_call_busy() {
+        pool().busy = true;
+        drop(Lease { worker: None });
+        assert!(std::mem::take(&mut pool().busy), "the drop freed the worker another call has");
+    }
 }

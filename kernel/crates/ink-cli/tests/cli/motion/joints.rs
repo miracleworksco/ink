@@ -33,7 +33,7 @@ fn a_d_shaft_turning_in_its_bore_holds_and_one_too_fat_fails() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to joints, placements or interfere's t-ranged proof"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to joints, placements or interfere's t-ranged proof")]
 fn a_d_shaft_placed_off_its_joints_axis_as_cad_places_one_holds() {
     let s = Scratch::new("motion-dshaft-cad");
     let cad = SHAFT
@@ -202,7 +202,7 @@ fn a_long_lever_meets_a_post_where_its_turn_carries_it_however_placed() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to interfere over a motion, or to how an unknown says where"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to interfere over a motion, or to how an unknown says where")]
 fn a_bore_cut_short_by_twice_the_accuracy_is_unknown_at_once_saying_where() {
     let s = Scratch::new("motion-press");
     let two = "(body block (shape (box 4 4 4)))\n(assembly arms (instance l lever (at) (turn z (* 120deg/s t))) (instance k block (at (rot-z (* -90 (/ t 1s))) (move 0 -40 0))))\n\

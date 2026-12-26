@@ -1,0 +1,4 @@
+{"ratings": {
+  "motor-torque": {"ordered": [{"read": "torque"}, {"number": 1000, "unit": "N*mm"}], "sizes": true, "from": "a motor of 1 N m"},
+  "motor-speed": {"ordered": [{"read": "speed"}, {"number": 100000, "unit": "deg/s"}], "sizes": true, "from": "a motor of 100,000 deg/s"}
+}}

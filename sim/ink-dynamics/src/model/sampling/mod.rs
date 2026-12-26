@@ -12,16 +12,53 @@ use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-pub(super) struct Tracked {
+pub(crate) struct Tracked {
     pub(super) curvature: Vec<Tape>,
     pub(super) values: Vec<Num>,
     pub(super) rates: Vec<Num>,
     pub(super) unit: Option<f64>,
+    /// The least its own peak counts as where it has no `unit`: what is nothing but for rounding is not followed in it.
+    pub(super) least: f64,
     pub(super) group: Option<usize>,
     pub(super) serves: Vec<usize>,
+    /// The part it is of, where it is one's, as it is named where it is not followed.
+    pub(super) of: Option<String>,
+}
+
+/// What a step is cut for: values, their rates, and the size SHARE is of.
+pub(super) struct Field<'a> {
+    pub(super) values: Vec<&'a Num>,
+    pub(super) rates: Vec<&'a Num>,
+    pub(super) scale: f64,
 }
 
 impl Tracked {
+    /// A frame's nine entries, of a turn, and the point it is at, each followed over a claim's steps where it reads t.
+    pub(crate) fn frame(r: &mut ink_lang::Reader, x: &ink_lang::Xf) -> Vec<Tracked> {
+        let turn: Vec<NodeId> = x.r.iter().flatten().copied().collect();
+        let mut out = Vec::new();
+        for (values, unit) in std::iter::once((turn, Some(1.0))).chain(x.t.iter().map(|&n| (vec![n], None))) {
+            let rates: Vec<NodeId> = values.iter().map(|&n| r.derivative(n, Var::T)).collect();
+            if rates.iter().all(|&n| r.graph().as_const(n) == Some(0.0)) {
+                continue;
+            }
+            let rates = rates
+                .into_iter()
+                .map(|n| {
+                    if r.reads_solved(n) {
+                        let next = r.derivative(n, Var::T);
+                        Num::sampled(r.graph(), n, next)
+                    } else {
+                        Num::of(r.graph(), n)
+                    }
+                })
+                .collect();
+            let values = values.iter().map(|&n| Num::of(r.graph(), n)).collect();
+            out.push(Tracked { curvature: Vec::new(), values, rates, unit, least: ARM, group: None, serves: Vec::new(), of: None });
+        }
+        out
+    }
+
     /// Taylor bound on f'' about the step's centre. Every order's rate must be finite:
     /// differentiating either side of a jump can give zero.
     ///
@@ -116,6 +153,8 @@ pub struct Serve<'a> {
     pub reaction: usize,
     pub claim: usize,
     pub frame: Option<&'a (dyn Fn(f64) -> [f64; 12] + Sync)>,
+    /// What the frame, and its supports' own, turn and move by, tracked as what the model reads is.
+    pub(crate) turns: &'a [Tracked],
 }
 
 impl Serve<'_> {
@@ -131,6 +170,8 @@ impl Serve<'_> {
 pub(super) struct Chosen {
     pub(super) steps: Steps,
     pub(super) rest: Vec<bool>,
+    /// Steps something an effort rests on strays in, of the loose: not one only a limit of its may be crossed in.
+    pub(super) unfollowed: Vec<(f64, f64)>,
     pub(super) bounds: Vec<Vec<f64>>,
 }
 
@@ -148,23 +189,32 @@ impl Chosen {
     }
 }
 
-pub const STEPS: &str = "measured at the span's two ends and at the middle of each step, each moment an actuator's limit may jump (a select \
-    or floor on t) isolated by bisection to the resolution of t in a step of its own, so jumps apart in t are found apart; a step a limit may \
+pub const STEPS: &str = "measured at the span's two ends and at the middle of each step, each moment a branch of an actuator's limit, or of what the \
+    steps below follow, may flip (a select or floor on t) isolated by bisection to the resolution of t in a step of its own, so flips apart in t are found apart, and one with \
+    more of them than are followed is loose; a step a limit may \
     jump in whose range over it, by intervals, can cross the effort is loose; steps split until, inside each, no coordinate's speed or \
-    acceleration, no moving body's rotation, translation's acceleration or partial velocity, no carried body's shift's speed or acceleration, and no \
-    load's force or torque, can stray from its value at the middle by more than 1% (of its peak; of a turn, of a radian's sine): max|f''| h^2 / 8 from \
+    acceleration, no moving body's rotation, translation's acceleration or partial velocity, no carried body's shift's speed or acceleration, no \
+    load's force, torque or point, and no belt's line, pretension or efficiency, can stray from its value at the middle by more than 1% (of its peak; of a turn, of a radian's sine): max|f''| h^2 / 8 from \
     bounds of their rates over the step, the bodies spinning with one link read with the spin at rest where they are round about its axis, or where \
     their departure from round (their mass off the axis, their inertia not round about it), bounded over each step with the spin's and its frame's \
-    rates, can move no effort by more than 1% of its peak, or, their spin past the steps' budget, no actuator's effort past its claim's margin: read \
-    round, each effort then within that bound of the real one at any angle; then until each effort lies within 4% of its peak of the line through \
+    rates, can move no effort by more than 1% of its peak, or, for a spin too fast for the steps, which go first to the spins that move an effort \
+    most, where it takes no effort past its own limits (an effort that was not found is left out of that): read round, each effort then within that \
+    bound of the real one at any angle; steps an eighth as long as an even share of the budget only where they are asked for and there is room for them all; then until each effort lies within 4% of its peak of the line through \
     its neighbours; and a step of its own where an actuator's effort, or its margin to a limit, turns back near its extreme between the moments \
     measured (by bisection on the sign of its rate); a directly ranged rating that can still cross the measured effort inside its step leaves it loose: an estimate between steps";
 
-pub const REACTION_STEPS: &str = "for this claim on a reaction, besides: what only the reaction carries (a part t moves) tracked so too, and each of its \
+pub const REACTION_STEPS: &str = "for this claim on a reaction, besides: what only the reaction carries (a part t moves), and the claim's frame, tracked so too, and each of its \
     components in the claim's frame within 4% of its peak of the line through its neighbours, and what is not known of a spinning body it \
     carries moving it by no more than that over a step, with a step at each located component extreme";
 
 pub(super) const SHARE: f64 = 0.01;
+
+/// A flip that moves what it is of by less than this share of its size is not looked for. A kink's step falls under it as
+/// it is halved and a jump's never does, so it is small: an answer may be what two large loads differ by.
+const JUMP: f64 = 1e-4;
+
+/// An arm, or a point, is followed to SHARE of its own size and of no less than this, mm.
+const ARM: f64 = 0.1;
 
 pub const OFF_LINE: f64 = 4.0 * SHARE;
 
@@ -173,6 +223,10 @@ pub(super) struct Tracker {
     seen: HashMap<(Vec<NodeId>, Option<usize>, Vec<usize>), usize>,
     out: Vec<Tracked>,
     partials: Vec<[Vec<(NodeId, Option<usize>)>; 2]>,
+    arms: Vec<([NodeId; 3], usize)>,
+    alone: Vec<(NodeId, usize)>,
+    /// The part that is being told of.
+    pub(super) of: Option<String>,
 }
 
 impl Tracker {
@@ -186,6 +240,35 @@ impl Tracker {
         }
     }
 
+    /// Accelerations, each followed to its own size, or where it is nothing but rounding to what [`Tracker::finish`] says.
+    pub(super) fn rates(&mut self, d: &mut Doc, values: &[NodeId], group: Option<usize>, serves: &[usize]) {
+        for &n in values {
+            if let Some(i) = self.track(d, &[n], None, group, serves).filter(|_| !d.solves_read(&[n]).iter().any(|&i| d.solves[i].on_t)) {
+                self.alone.push((n, i));
+            }
+        }
+    }
+
+    /// The arm at which what acts at `point` turns what is about `about`: across `along` where it acts along a line.
+    pub(super) fn arm(&mut self, d: &mut Doc, about: &[NodeId], point: &[NodeId; 3], along: Option<&[NodeId; 3]>) {
+        let g = &mut d.g;
+        let r: [NodeId; 3] = std::array::from_fn(|k| g.sub(point[k], about[k]));
+        let arm = match along {
+            None => r,
+            Some(u) => std::array::from_fn(|k| {
+                let (i, j) = ((k + 1) % 3, (k + 2) % 3);
+                let (p, q) = (g.mul(r[i], u[j]), g.mul(r[j], u[i]));
+                g.sub(p, q)
+            }),
+        };
+        if let Some(i) = self.track(d, &arm, None, None, &[]) {
+            self.out[i].least = ARM;
+            if !d.solves_read(&arm).iter().any(|&i| d.solves[i].on_t) {
+                self.arms.push((arm, i));
+            }
+        }
+    }
+
     fn track(&mut self, d: &mut Doc, values: &[NodeId], unit: Option<f64>, group: Option<usize>, serves: &[usize]) -> Option<usize> {
         if !values.iter().any(|&n| d.g.depends_on(n, |x| x == Var::T) || d.solves_read(&[n]).iter().any(|&i| d.solves[i].on_t)) {
             return None;
@@ -194,7 +277,7 @@ impl Tracker {
             let rates: Vec<NodeId> = values.iter().map(|&n| d.derivative(n, Var::T)).collect();
             let values = values.iter().map(|&n| Num::of(&d.g, n)).collect();
             let rates = rates.iter().map(|&n| Num::timed(d, n)).collect();
-            self.out.push(Tracked { curvature: Vec::new(), values, rates, unit, group, serves: serves.to_vec() });
+            self.out.push(Tracked { curvature: Vec::new(), values, rates, unit, least: 0.0, group, serves: serves.to_vec(), of: self.of.clone() });
             self.out.len() - 1
         });
         Some(*index)
@@ -219,10 +302,11 @@ impl Tracker {
     /// An entry that is zero apart from rounding at any moment read, the one the model is built at and, over
     /// the file's span, the step choice's first moments (its ends and middles), takes derivative tapes for a
     /// Taylor bound: its own peak is then rounding, which no interval bound over a step reaches. Zero apart
-    /// from rounding: so by its own enclosure, or at most ROUNDING of the largest entry of its part.
+    /// from rounding: so by its own enclosure, or at most ROUNDING of the largest entry of its part. An arm that is
+    /// zero so, of a load that acts at the joint it turns about, takes them an entry at a time.
     pub(super) fn finish(mut self, d: &mut Doc, model: &Model, t: f64) -> Vec<Tracked> {
         debug_assert_eq!(model.params.len(), d.params.len(), "tracking requires the compiled document's full parameter table");
-        if self.partials.is_empty() {
+        if self.partials.is_empty() && self.arms.is_empty() && self.alone.is_empty() {
             return self.out;
         }
         let halves = 2 * START_STEPS;
@@ -243,8 +327,45 @@ impl Tracker {
                 }
             }
         }
+        for (arm, i) in std::mem::take(&mut self.arms) {
+            let tapes = arm.map(|n| Tape::new(&d.g, n));
+            if near_zero.contains_key(&i) || !points.iter().all(|at| tapes.iter().all(|tape| super::rounds_to_zero(tape, at))) {
+                continue;
+            }
+            for (k, n) in arm.into_iter().enumerate() {
+                let rate = d.derivative(n, Var::T);
+                let one = Tracked {
+                    curvature: Vec::new(),
+                    values: vec![Num::of(&d.g, n)],
+                    rates: vec![Num::timed(d, rate)],
+                    serves: self.out[i].serves.clone(),
+                    of: self.out[i].of.clone(),
+                    ..self.out[i]
+                };
+                let at = if k == 0 { i } else { self.out.len() };
+                if k == 0 {
+                    self.out[i] = one;
+                } else {
+                    self.out.push(one);
+                }
+                near_zero.insert(at, n);
+            }
+        }
+        // Zero at every one of them (a turn another joint undoes, a run that another's motion holds still): followed to no less than a
+        // millionth of the terms that cancel, by their rounding, where SHARE of its own size is a share of that rounding.
+        let least = |tape: &Tape| {
+            let off = |at: &Ctx| ink_core::interval::mag(ink_core::eval::eval_interval(tape, at, [ink_core::interval::I::point(0.0); 3], None));
+            let zero = points.iter().all(|at| super::rounds_to_zero(tape, at));
+            if zero { points.iter().map(off).fold(0.0, f64::max) * (1u64 << 32) as f64 } else { 0.0 }
+        };
+        for (n, i) in std::mem::take(&mut self.alone) {
+            if !near_zero.contains_key(&i) {
+                self.out[i].least = self.out[i].least.max(least(&Tape::new(&d.g, n)));
+            }
+        }
         for (i, n) in near_zero {
             let q = &mut self.out[i];
+            q.least = q.least.max(least(&Tape::new(&d.g, n)));
             let mut derivative = d.g.derivative(n, Var::T);
             for _ in 0..5 {
                 if d.g.reachable(&[derivative]).len() > 8192 {
@@ -278,28 +399,61 @@ impl Model {
         let reach = self.through(&m, &c.rest, step);
         let mut m = m.passing_within(&reach);
         let coupled = reach.f;
-        if c.bounds[j].iter().chain(&coupled).all(|b| *b == 0.0) {
+        let joints = !self.drives.is_empty();
+        if !joints && c.bounds[j].iter().chain(&coupled).all(|b| *b == 0.0) {
             return m;
         }
-        Arc::make_mut(&mut m).set_coordinate_band(c.bounds[j].iter().zip(&coupled).map(|(x, y)| x + y).collect());
+        let read = Arc::make_mut(&mut m);
+        read.set_coordinate_band(c.bounds[j].iter().zip(&coupled).map(|(x, y)| x + y).collect());
+        if joints {
+            let (over, at) = (self.step_ctx(step), Ctx::new(t, self.params.clone()));
+            self.shake_joints(read, |r| self.spin_shakes(r, &c.rest, &over, &at), &reach.r);
+        }
         m
     }
 
+    /// The RMS a claim is answered by: of a motion followed at every step.
     pub fn rms(&self, a: usize, span: (f64, f64)) -> Result<(f64, f64), String> {
+        if let Some(&(x, y)) = self.chosen(span, None, None).unfollowed.first() {
+            return Err(format!("its effort over [{x}, {y}] is not followed at the finest step (Steps: loose), so its RMS over the span is not found"));
+        }
+        self.rms_read(a, span)
+    }
+
+    /// The same of the moments read, however far a loose step may stray from them: what `ink effort` shows, its motion `partial`.
+    pub(crate) fn rms_read(&self, a: usize, span: (f64, f64)) -> Result<(f64, f64), String> {
         let steps = self.steps(span);
         if let Some(&(x, y)) = steps.unchecked.first() {
             return Err(format!("its effort over [{x}, {y}] is not measured (a coordinate's position or speed may jump there: an impulse), so its RMS over the span is not found"));
         }
-        let (mut sum, mut time, mut band) = (0.0, 0.0, 0.0f64);
-        for w in steps.ends.windows(2) {
-            let m = self.over(span, span_mid((w[0], w[1])));
+        let mut at = Vec::with_capacity(steps.ends.len() + 1);
+        let mut band = 0.0f64;
+        for t in std::iter::once(span.0).chain(steps.ends.windows(2).map(|w| span_mid((w[0], w[1])))).chain([span.1]) {
+            let m = self.over(span, t);
             if let Some(why) = self.refusal(a, &m) {
                 return Err(why);
             }
-            sum += (w[1] - w[0]) * m.effort[a] * m.effort[a];
-            time += w[1] - w[0];
             band = band.max(self.effort_band(a, &m));
+            at.push((t, m.effort[a]));
         }
+        // Over each step, the square of the parabola through its middle and the moments to either side; of its middle alone
+        // where it is loose, no curve through moments it is not followed at being nearer.
+        let loose: HashSet<(u64, u64)> = steps.loose.iter().map(|s| (s.0.to_bits(), s.1.to_bits())).collect();
+        let square = |(w, m): (&[f64], &[(f64, f64)])| {
+            let ((l, r), h) = ((m[0].0 - m[1].0, m[2].0 - m[1].0), w[1] - w[0]);
+            if loose.contains(&(w[0].to_bits(), w[1].to_bits())) {
+                return h * m[1].1 * m[1].1;
+            }
+            // A step at the span's end no longer than t resolves has its middle there: a line is all there is then.
+            let slope = |by: f64, k: usize| if by == 0.0 { None } else { Some((m[k].1 - m[1].1) / by) };
+            let (b, c) = match (slope(l, 0), slope(r, 2)) {
+                (Some(dl), Some(dr)) => (dl - (dr - dl) / (r - l) * l, (dr - dl) / (r - l)),
+                (one, other) => (one.or(other).unwrap_or(0.0), 0.0),
+            };
+            h * (m[1].1 * m[1].1 + (b * b + 2.0 * m[1].1 * c) * h * h / 12.0 + c * c * h.powi(4) / 80.0)
+        };
+        let sum: f64 = steps.ends.windows(2).zip(at.windows(3)).map(square).sum();
+        let time = span.1 - span.0;
         Ok(((sum / time).sqrt(), band))
     }
 
@@ -308,6 +462,21 @@ impl Model {
             Some(s) if s.0 <= t && t <= s.1 => self.over(s, t),
             _ => self.at(t),
         }
+    }
+
+    // Persist only the completed choice. Read moments anew, using the same
+    // rested rotations, loose intervals and bounds as the run that chose them.
+    pub(crate) fn kinematic_steps(&self, span: (f64, f64)) -> Steps {
+        let Some(key) = self.step_key(span) else { return self.steps(span) };
+        let (ends, unchecked, loose, strays, basis, rest, unfollowed, bounds) = ink_kernel::cache::answer(Some(key), || {
+            let c = self.chosen(span, None, None);
+            let Chosen { steps, rest, unfollowed, bounds } = &*c;
+            let Steps { ends, unchecked, loose, strays, basis } = steps.clone();
+            (ends, unchecked, loose, strays, basis, rest.clone(), unfollowed.clone(), bounds.clone())
+        });
+        let steps = Steps { ends, unchecked, loose, strays, basis };
+        self.chosen.lock().unwrap().entry((span.0.to_bits(), span.1.to_bits(), None, None)).or_insert_with(|| Arc::new(Chosen { steps: steps.clone(), rest, unfollowed, bounds }));
+        steps
     }
 
     pub fn steps(&self, span: (f64, f64)) -> Steps {
@@ -404,7 +573,10 @@ impl Model {
             })
             .collect();
         let bound = m.pm.iter().map(|p| p.iter().zip(&bound_f).map(|(p, b)| super::times(p.abs(), *b)).sum()).collect();
-        (m, bound, reach.t, shakes)
+        let mut read = (*m).clone();
+        read.bound = bound;
+        self.shake_joints(&mut read, |r| self.spin_shakes(r, &rest, &over, &at), &reach.r);
+        (m, read.bound, reach.t, shakes)
     }
 
     pub(super) fn step_ctx(&self, s: (f64, f64)) -> Ctx {
@@ -502,6 +674,102 @@ impl Model {
         out
     }
 
+    /// `rate_in` of a field followed between a claim's moments. What reads a solve on t is held to the solve's value at the
+    /// step's middle besides: a branch it takes on t itself is one there too.
+    pub(super) fn field_rate(&self, n: &Num, over: &Ctx, middle: &Ctx, s: (f64, f64)) -> Option<f64> {
+        if let Num::S(tape, _) = n {
+            crate::steps::rate(tape, middle, [I::point(0.0); 3], s)?;
+        }
+        self.rate_in(n, over, s)
+    }
+
+    /// Where a branch flips in `s`, a rate of the field having no bound there: whether its values may move by more than
+    /// JUMP of its scale all the same. A kink's, or a sign's where what it is of is nothing, do not.
+    pub(super) fn strays(&self, field: &Field, middle: &Ctx, s: (f64, f64)) -> bool {
+        let over = Ctx { t: middle.t, t_span: Some(s), ..middle.clone() };
+        field.values.iter().any(|n| match n {
+            Num::C(_) => false,
+            Num::T(t) | Num::S(t, _) => {
+                let i = ink_core::eval::eval_interval(t, &over, [I::point(0.0); 3], None);
+                !(ink_core::interval::sub_o(I::point(i.hi), I::point(i.lo)).hi <= JUMP * field.scale)
+            }
+        })
+    }
+
+    /// The ends `step` is cut at so that each piece is one no field strays in for a flip of a branch, or no longer than
+    /// `least` with a flip in it; each of those has a piece to either side of it, whose middles are what is just before the
+    /// jump and just after. One field's flips are most often all of them, so the others are searched for only between.
+    /// None past the pieces followed, or `looks` spent. Where rounding blurs a flip (a sign of what is all but nothing) it
+    /// is found to a billionth of the span instead; nowhere that nothing has a rate at all (beside a dead point).
+    /// With it, the looks spent.
+    pub(super) fn cuts(&self, step: (f64, f64), fields: &[Field], (a, b): (f64, f64), looks: usize) -> (Option<Vec<f64>>, usize) {
+        let (resolved, coarse) = (4.0 * f64::EPSILON * a.abs().max(b.abs()), 1e-9 * (b - a));
+        // An ordinary step's flips are found in hundreds.
+        let each = (2 * MAX_STEPS).min(looks);
+        let mut left = each;
+        let found = [(resolved, coarse), (coarse, 64.0 * coarse)].into_iter().find_map(|(least, near)| self.cuts_to((least, near), step, fields, (a, b), &mut left));
+        (found, each - left)
+    }
+
+    /// `cuts` to pieces no longer than `least`; None where more than eight flip within `near`.
+    fn cuts_to(&self, (least, near): (f64, f64), step: (f64, f64), fields: &[Field], (a, b): (f64, f64), looks: &mut usize) -> Option<Vec<f64>> {
+        let (mut ends, mut open, mut left) = (Vec::new(), vec![step], MAX_STEPS / 8);
+        let strays = |f: &Field, over: &Ctx, middle: &Ctx, s: (f64, f64)| f.rates.iter().any(|n| self.field_rate(n, over, middle, s).is_none()) && self.strays(f, middle, s);
+        while let Some(s) = open.pop() {
+            *looks = looks.checked_sub(fields.len())?;
+            let middle = self.ctx(span_mid(s)).ok()?;
+            let over = self.step_ctx(s);
+            let Some(field) = fields.par_iter().find_first(|f| strays(f, &over, &middle, s)) else { continue };
+            // Halved to pieces it does not stray in, each joined to the one before where it strays in neither: a bound over
+            // two pieces is not always as good as over each.
+            let (mut parts, mut kept, mut clear, mut blur) = (vec![s], Vec::new(), false, (s.0, 0));
+            while let Some(p) = parts.pop() {
+                *looks = looks.checked_sub(1)?;
+                let m = span_mid(p);
+                let middle = self.ctx(m).ok()?;
+                let over = self.step_ctx(p);
+                if field.rates.iter().all(|n| self.field_rate(n, &over, &middle, p).is_some()) {
+                    let joined = kept.last().filter(|k: &&(f64, f64)| clear && k.1 == p.0).map(|k| (k.0, p.1)).filter(|&u| {
+                        *looks = looks.saturating_sub(1);
+                        self.ctx(span_mid(u)).is_ok_and(|middle| !strays(field, &self.step_ctx(u), &middle, u))
+                    });
+                    match joined {
+                        Some(u) => *kept.last_mut().expect("a piece before") = u,
+                        None => {
+                            ends.push(p.0);
+                            kept.push(p);
+                        }
+                    }
+                    clear = true;
+                    continue;
+                }
+                let jump = self.strays(field, &middle, p);
+                if jump && p.1 - p.0 > least && p.0 < m && m < p.1 {
+                    parts.extend([(m, p.1), (p.0, m)]);
+                    continue;
+                }
+                left = left.checked_sub(1)?;
+                clear = false;
+                match jump {
+                    true => {
+                        blur = if p.0 - blur.0 <= near { (blur.0, blur.1 + 1) } else { (p.0, 1) };
+                        if blur.1 > 8 {
+                            return None;
+                        }
+                        ends.extend([p.0 - least, p.0, p.1, p.1 + least]);
+                    }
+                    false => {
+                        ends.extend([p.0, p.1]);
+                        kept.push(p);
+                    }
+                }
+            }
+            open.extend(kept);
+        }
+        ends.retain(|&x| a < x && x < b);
+        Some(ends)
+    }
+
     pub(crate) fn rating_gaps(&self, a: usize, span: (f64, f64), steps: &Steps, tol: f64) -> Vec<(f64, f64)> {
         if !(matches!(self.actuators[a].lo, Num::T(_)) || matches!(self.actuators[a].hi, Num::T(_))) {
             return Vec::new();
@@ -530,7 +798,8 @@ impl Model {
             return false;
         }
         let ctx = self.step_ctx(step);
-        (matches!(act.lo, Num::T(_)) && super::eased(act.lo.over(&ctx), tol).0 > effort) || (matches!(act.hi, Num::T(_)) && super::eased(act.hi.over(&ctx), tol).1 < effort)
+        let dips = |n: &Num, past: &dyn Fn(I) -> bool| matches!(n, Num::T(_)) && past(n.over(&ctx)) && past(n.over_sides(&ctx));
+        dips(&act.lo, &|r| super::eased(r, tol).0 > effort) || dips(&act.hi, &|r| super::eased(r, tol).1 < effort)
     }
 
     pub(crate) fn limit_undecided(&self, k: usize, s: (f64, f64), effort: f64, tol: f64) -> bool {
@@ -538,16 +807,17 @@ impl Model {
         let over = self.step_ctx(s);
         let crosses = |n: &Num, below: bool| {
             self.rate(n, s).is_none() && {
-                let r = n.over(&over);
-                if below { !(super::eased(r, tol).0 <= effort) } else { !(super::eased(r, tol).1 >= effort) }
+                let past = |r: I| if below { !(super::eased(r, tol).0 <= effort) } else { !(super::eased(r, tol).1 >= effort) };
+                past(n.over(&over)) && past(n.over_sides(&over))
             }
         };
         crosses(&act.lo, true) || crosses(&act.hi, false)
     }
 
-    pub(super) fn split(&self, steps: &[(f64, f64)], shortest: f64, wants: impl Fn(usize) -> bool) -> (Vec<(f64, f64)>, Vec<u64>, bool) {
+    /// Each step `wants` names halved, down to `shortest` and up to `most` steps.
+    pub(super) fn split(&self, steps: &[(f64, f64)], (shortest, most): (f64, usize), wants: impl Fn(usize) -> bool) -> (Vec<(f64, f64)>, Vec<u64>, bool) {
         let mut out = Vec::with_capacity(steps.len());
-        let mut room = MAX_STEPS.saturating_sub(steps.len());
+        let mut room = most.saturating_sub(steps.len());
         let mut superseded = Vec::new();
         let mut split = false;
         for (i, &s) in steps.iter().enumerate() {

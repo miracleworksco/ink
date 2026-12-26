@@ -8,6 +8,8 @@
 //!   its half-planes alone, so the region read is the region evaluated.
 //!   Offsets pass through f64 sums on the way; lines closer than `SNAP` are
 //!   one line.
+//! - Circular corners split at their tangencies. The collision check
+//!   encloses each partial cell. Support and joins use the actual circle.
 //! - Any other cutout is never traced. It is shown by interval bounds to miss
 //!   every edge of every face and zone, so it lies inside one of them, or the
 //!   blank is refused.
@@ -16,9 +18,9 @@
 //! - Each bend's zone is its mark's length by its allowance, and nothing else
 //!   bends. Faces are what is left of the blank, so they end on the zones'
 //!   tangent lines. Cutouts inside a face are filled: a face is its outer edge.
-//! - Along the whole mark there is material on both sides of both tangent
-//!   lines, one face on each side, and no material across either end of the
-//!   zone (a corner cut free, however narrow).
+//! - The bend zone is full with one face on each side, and no material
+//!   across either end (a corner cut free, however narrow). The support
+//!   checks account for rounds on either face up to the tangent lines.
 //! - The faces std's `sheet-folded` turns with a bend are exactly those on
 //!   its left here, tabs and lances included. A tab that std would fold
 //!   differently from how the flat is cut is refused.
@@ -31,7 +33,7 @@ use crate::graph::{BinOp, Node, NodeId, UnOp};
 use ink_core::interval::I;
 
 /// mm. Coordinates closer than this are the same line.
-const SNAP: f64 = 1e-9;
+pub(super) const SNAP: f64 = 1e-9;
 /// Field nodes read for one outline or cutout.
 const NODES: usize = 1 << 14;
 /// Half-plane tests spent turning one field into rectangles.
@@ -45,27 +47,206 @@ pub(super) struct Tree {
     /// By bend in report order: [right face, left face] looking from the
     /// mark's start to its end. The left one folds.
     pub sides: Vec<[usize; 2]>,
+    /// Cells where a face encloses more than the stock at a round.
+    pub rounds: Vec<(Rect, Round)>,
 }
 
 /// [x, y] by [lo, hi].
 type Rect = [[f64; 2]; 2];
 
-/// Where a field built of axis half-planes is at most a level.
+/// Distance from an axis box (possibly a point or unbounded on one side).
+/// Between consecutive grid lines the distance is monotone in each axis.
+#[derive(Clone, Copy)]
+pub(super) struct Round {
+    core: Rect,
+    radius: f64,
+    inside: bool,
+}
+
+const FULL: u8 = 0b1111;
+
+impl Round {
+    fn distances(self, cell: Rect) -> [f64; 4] {
+        let distance = |k: usize, i: usize| {
+            let p = cell[k][i];
+            let [lo, hi] = self.core[k];
+            // Use the very same tangent lines as the grid. Subtracting
+            // the centre again can put an entire flat just outside it.
+            if (p - (lo - self.radius)).abs() <= SNAP || (p - (hi + self.radius)).abs() <= SNAP { self.radius } else { (lo - p).max(p - hi).max(0.) }
+        };
+        [0, 1, 2, 3].map(|i| distance(0, i & 1).hypot(distance(1, i >> 1)))
+    }
+
+    /// Corners reached by the interior in an open cell. Tangency alone never
+    /// joins two cells. A partial cell is connected since the distance
+    /// decreases towards one corner and increases towards the opposite.
+    fn mask(self, cell: Rect) -> u8 {
+        let d = self.distances(cell);
+        if d.iter().all(|&x| x <= self.radius) {
+            return if self.inside { FULL } else { 0 };
+        }
+        if d.iter().all(|&x| x >= self.radius) {
+            return if self.inside { 0 } else { FULL };
+        }
+        d.iter().enumerate().fold(0, |m, (i, &x)| m | (u8::from(if self.inside { x < self.radius } else { x > self.radius }) << i))
+    }
+}
+
+/// A corner of the required footprint outside the real stock. The
+/// rectangles enclosing the arcs suffice for collisions but not support.
+pub(super) fn missing(rounds: &[(Rect, Round)], band: Rect) -> Option<[f64; 2]> {
+    rounds.iter().find_map(|(cell, arc)| {
+        let overlap = [0, 1].map(|k| [cell[k][0].max(band[k][0]), cell[k][1].min(band[k][1])]);
+        if overlap.iter().any(|[a, b]| a >= b) {
+            return None;
+        }
+        let i = arc.distances(overlap).iter().position(|&d| if arc.inside { d > arc.radius } else { d < arc.radius })?;
+        Some([overlap[0][i & 1], overlap[1][i >> 1]])
+    })
+}
+
+/// Where a field built of axis half-planes and rounds is at most a level.
 enum Set {
     /// On `axis`: at most `at` (`true`) or at least it.
     Half(usize, f64, bool),
+    /// Lowering a concave polygon can leave an oblique hull edge
+    /// behind a notch. Accept it only where it does not cut a cell.
+    Plane([f64; 2], f64),
+    Polygon {
+        points: Vec<[f64; 2]>,
+        patches: Vec<(Rect, Round)>,
+    },
+    Round(Round),
     All(Vec<Set>),
     Any(Vec<Set>),
     Fixed(bool),
 }
 
+enum Fill {
+    Uniform(bool),
+    Partial(Round),
+    Unresolved,
+}
+
+impl Fill {
+    fn round(arc: Round, r: Rect) -> Self {
+        match arc.mask(r) {
+            0 => Self::Uniform(false),
+            FULL => Self::Uniform(true),
+            _ => Self::Partial(arc),
+        }
+    }
+}
+
 impl Set {
-    fn has(&self, p: [f64; 2]) -> bool {
+    /// Profile lowering can split a right-angle round across two oblique
+    /// hull faces. Use the original orthogonal outline in that case. Each
+    /// corner changes just its radius square: keep the disc at an outside
+    /// turn, its complement at an inside turn.
+    fn polygon(mut vertices: &[[f64; 4]]) -> Option<Self> {
+        use crate::v2::{add, cross, dot, norm, sub};
+        // As in profile::corners, the first vertex owns the closing corner.
+        while vertices.len() > 1 && vertices[0][..2] == vertices[vertices.len() - 1][..2] {
+            vertices = &vertices[..vertices.len() - 1];
+        }
+        let n = vertices.len();
+        if !(4..=4096).contains(&n) {
+            return None;
+        }
+        let mut points: Vec<_> = vertices.iter().map(|&[x, y, ..]| [x, y]).collect();
+        let mut radii: Vec<_> = vertices.iter().map(|v| v[3]).collect();
+        // A semicircle tangent to both adjacent lines is two quarter
+        // rounds meeting at its apex. Extend the lines to that station.
+        for (i, v) in vertices.iter().enumerate() {
+            if v[2] == 0. {
+                continue;
+            }
+            let j = (i + 1) % n;
+            let incoming = sub(points[i], points[(i + n - 1) % n]);
+            let outgoing = sub(points[(j + 1) % n], points[j]);
+            let [dx, dy] = sub(points[j], points[i]);
+            let delta = [dy * v[2] * 0.5, -dx * v[2] * 0.5];
+            if radii[i] != 0. || radii[j] != 0. || dot(incoming, delta) <= 0. || dot(outgoing, delta) >= 0. || cross(incoming, delta) != 0. || cross(outgoing, delta) != 0. {
+                return None;
+            }
+            for k in [i, j] {
+                points[k] = add(points[k], delta);
+                radii[k] = norm(delta);
+            }
+        }
+        super::solid::triangulate(&points)?;
+        // Four equal rounds leave a common full-length section. The
+        // same collision witness as rounded-rect-2d applies.
+        let radius = radii[0];
+        if n == 4 && radii.iter().all(|&r| r == radius) {
+            let core = [0, 1].map(|k| [points[0][k].min(points[2][k]) + radius, points[0][k].max(points[2][k]) - radius]);
+            if core.iter().all(|[lo, hi]| lo <= hi) {
+                return Some(Self::Round(Round { core, radius, inside: true }));
+            }
+        }
+        let area = points.windows(2).map(|p| cross(sub(p[0], points[0]), sub(p[1], points[0]))).sum::<f64>();
+        let mut patches = Vec::new();
+        for (i, &b) in points.iter().enumerate() {
+            let radius = radii[i];
+            if radius == 0. {
+                continue;
+            }
+            let (a, c) = (points[(i + n - 1) % n], points[(i + 1) % n]);
+            let turn = cross(sub(b, a), sub(c, b));
+            if turn == 0. {
+                return None;
+            }
+            let center = [0, 1].map(|k| b[k] + radius * (if a[k] == b[k] { c[k] - b[k] } else { a[k] - b[k] }).signum());
+            let bounds = [0, 1].map(|k| [b[k].min(center[k]), b[k].max(center[k])]);
+            patches.push((bounds, Round { core: center.map(|v| [v, v]), radius, inside: (turn > 0.) == (area > 0.) }));
+        }
+        Some(Self::Polygon { points, patches })
+    }
+
+    /// At most one circular boundary may cut a cell. Constant operands
+    /// can still decide a union or intersection outright.
+    fn cell(&self, r: Rect) -> Fill {
+        use Fill::*;
         match self {
-            &Set::Half(axis, at, below) => (p[axis] <= at) == below,
-            Set::All(v) => v.iter().all(|s| s.has(p)),
-            Set::Any(v) => v.iter().any(|s| s.has(p)),
-            &Set::Fixed(b) => b,
+            &Set::Half(axis, at, below) => Uniform((0.5 * (r[axis][0] + r[axis][1]) <= at) == below),
+            &Set::Plane(n, at) => {
+                let extreme = |high: bool| (0..2).map(|k| n[k] * r[k][usize::from((n[k] > 0.) == high)]).sum::<f64>();
+                let tol = SNAP * n[0].hypot(n[1]);
+                if extreme(true) <= at + tol {
+                    Uniform(true)
+                } else if extreme(false) >= at - tol {
+                    Uniform(false)
+                } else {
+                    Unresolved
+                }
+            }
+            &Set::Round(a) => Fill::round(a, r),
+            Set::Polygon { points, patches } => {
+                // The grid contains every vertex and arc centre. A ray
+                // across a cell therefore hits the same vertical edges
+                // from any interior point in it.
+                let [x, y] = r.map(|[a, b]| 0.5 * (a + b));
+                let inside = points.iter().zip(points.iter().cycle().skip(1)).filter(|&(a, b)| (a[1] > y) != (b[1] > y) && a[0] > x).count() % 2 == 1;
+                let mut arcs = patches.iter().filter(|(bounds, _)| bounds[0][0] < x && x < bounds[0][1] && bounds[1][0] < y && y < bounds[1][1]);
+                match arcs.next() {
+                    None => Uniform(inside),
+                    Some(&(_, arc)) if arc.inside == inside && arcs.next().is_none() => Fill::round(arc, r),
+                    _ => Unresolved,
+                }
+            }
+            Set::All(v) | Set::Any(v) => {
+                let all = matches!(self, Set::All(_));
+                let mut result = Uniform(all);
+                for s in v {
+                    match s.cell(r) {
+                        Uniform(b) if b != all => return Uniform(b),
+                        Uniform(_) => (),
+                        other => result = if matches!(result, Uniform(_)) { other } else { Unresolved },
+                    }
+                }
+                result
+            }
+            &Set::Fixed(b) => Uniform(b),
         }
     }
 
@@ -75,42 +256,63 @@ impl Set {
                 out[axis].push(at);
                 1
             }
+            &Set::Round(a) => {
+                for (axis, [lo, hi]) in out.iter_mut().zip(a.core) {
+                    axis.extend([lo - a.radius, lo, hi, hi + a.radius].into_iter().filter(|v| v.is_finite()));
+                }
+                1
+            }
             Set::All(v) | Set::Any(v) => v.iter().map(|s| s.lines(out)).sum(),
-            Set::Fixed(_) => 1,
+            Set::Polygon { points, patches } => {
+                for k in 0..2 {
+                    out[k].extend(points.iter().map(|p| p[k]));
+                    out[k].extend(patches.iter().map(|(_, arc)| arc.core[k][0]));
+                }
+                points.len() + patches.len()
+            }
+            Set::Fixed(_) | Set::Plane(..) => 1,
         }
     }
 
-    /// The set as rectangles between its own lines. None if it is unbounded
-    /// or too large to enumerate.
-    fn rects(&self) -> Option<Vec<Rect>> {
+    /// Between successive tangencies each cell is full, empty or cut by
+    /// one arc. Coalesce runs of full cells as for straight outlines.
+    fn rects(&self) -> Option<Vec<(Rect, Option<Round>)>> {
         let mut grid = [Vec::new(), Vec::new()];
         let leaves = self.lines(&mut grid);
         let [gx, gy] = grid.map(lines);
         if gx.is_empty() || gy.is_empty() || !gx.iter().chain(&gy).all(|v| v.is_finite()) || (gx.len() + 1) * (gy.len() + 1) * leaves > TESTS {
             return None;
         }
-        // One sample inside each cell, and one beyond each end.
+        // Also check one cell beyond each end for unbounded material.
         let at = |g: &[f64], i: usize| {
             if i == 0 {
-                g[0] - 1.
+                [f64::NEG_INFINITY, g[0]]
             } else if i == g.len() {
-                g[i - 1] + 1.
+                [g[i - 1], f64::INFINITY]
             } else {
-                0.5 * (g[i - 1] + g[i])
+                [g[i - 1], g[i]]
             }
         };
         let mut out = Vec::new();
         for j in 0..=gy.len() {
             let mut run: Option<usize> = None;
             for i in 0..=gx.len() + 1 {
-                let inside = i <= gx.len() && self.has([at(&gx, i), at(&gy, j)]);
+                let mut inside = false;
+                if i <= gx.len() {
+                    let r = [at(&gx, i), at(&gy, j)];
+                    match self.cell(r) {
+                        Fill::Uniform(b) => inside = b,
+                        Fill::Partial(arc) if i > 0 && i < gx.len() && j > 0 && j < gy.len() => out.push((r, Some(arc))),
+                        _ => return None,
+                    }
+                }
                 if inside && (i == 0 || i == gx.len() || j == 0 || j == gy.len()) {
                     return None;
                 }
                 match (inside, run) {
                     (true, None) => run = Some(i),
                     (false, Some(i0)) => {
-                        out.push([[gx[i0 - 1], gx[i - 1]], [gy[j - 1], gy[j]]]);
+                        out.push(([[gx[i0 - 1], gx[i - 1]], [gy[j - 1], gy[j]]], None));
                         run = None;
                     }
                     _ => {}
@@ -133,8 +335,32 @@ fn lines(mut v: Vec<f64>) -> Vec<f64> {
     out
 }
 
-/// Where `sign * field <= limit`, for a field that is only maxima, minima,
-/// negations and shifts of x and y.
+/// A shifted coordinate, optionally reflected or made into a slab by
+/// abs. Here the distance matters, so never discard a scale as at zero.
+fn ramp(g: &Graph, ctx: &Ctx, id: NodeId, sign: f64, limit: f64, left: &mut usize) -> Option<(usize, [f64; 2])> {
+    *left = left.checked_sub(1)?;
+    let scalar = |id| crate::reach::fixed_number(g, ctx, id);
+    match g.nodes[id as usize] {
+        Node::Var(v) => Some((v.axis().filter(|&k| k < 2)?, if sign > 0. { [f64::NEG_INFINITY, limit] } else { [-limit, f64::INFINITY] })),
+        Node::Lipschitz(a, ..) | Node::Tag(_, a) => ramp(g, ctx, a, sign, limit, left),
+        Node::Un(UnOp::Neg, a) => ramp(g, ctx, a, -sign, limit, left),
+        Node::Un(UnOp::Abs, a) if sign > 0. && limit >= 0. => {
+            let (axis, bounds) = ramp(g, ctx, a, 1., 0., left)?;
+            let center = bounds.into_iter().find(|x| x.is_finite())?;
+            if bounds.iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            Some((axis, [center - limit, center + limit]))
+        }
+        Node::Bin(op @ (BinOp::Add | BinOp::Sub), a, b) => {
+            let minus = if op == BinOp::Sub { -1. } else { 1. };
+            if let Some(c) = scalar(b) { ramp(g, ctx, a, sign, limit - sign * minus * c, left) } else { ramp(g, ctx, b, sign * minus, limit - sign * scalar(a)?, left) }
+        }
+        _ => None,
+    }
+}
+
+/// Where `sign * field <= limit`.
 fn read(g: &Graph, ctx: &Ctx, id: NodeId, sign: f64, limit: f64, left: &mut usize) -> Option<Set> {
     *left = left.checked_sub(1)?;
     let scalar = |id| section::number(g, ctx, &Value::Field(id, None));
@@ -152,16 +378,59 @@ fn read(g: &Graph, ctx: &Ctx, id: NodeId, sign: f64, limit: f64, left: &mut usiz
         Node::Un(UnOp::Neg, a) => read(g, ctx, a, -sign, limit, left),
         // |a| <= L where both a and -a are; |a| >= -L where either is.
         Node::Un(UnOp::Abs, a) => both(read(g, ctx, a, 1., limit, left), read(g, ctx, a, -1., limit, left), sign > 0.),
-        Node::Bin(op @ (BinOp::Max | BinOp::Min | BinOp::Emax), a, b) => {
-            // Emax has max's sign, but not its other levels.
-            if op == BinOp::Emax && limit != 0. {
-                return None;
+        // A positive level of Euclidean max is a circular offset from
+        // the intersection of the two slabs. Nonpositive levels are max.
+        Node::Bin(BinOp::Emax, a, b) if sign * limit > 0. => {
+            let (i, x) = ramp(g, ctx, a, 1., 0., left)?;
+            let (j, y) = ramp(g, ctx, b, 1., 0., left)?;
+            (i != j).then_some(Set::Round(Round { core: if i == 0 { [x, y] } else { [y, x] }, radius: sign * limit, inside: sign > 0. }))
+        }
+        Node::Un(UnOp::Sqrt, sum) if sign * limit > 0. => {
+            let Node::Bin(BinOp::Add, a, b) = g.nodes[sum as usize] else { return None };
+            let mut core = [[f64::NAN; 2]; 2];
+            for term in [a, b] {
+                let Node::Un(UnOp::Square, v) = g.nodes[term as usize] else { return None };
+                // slot-2d measures distance to a segment. Its clamped
+                // coordinate already measures distance to the slab.
+                let clamped = match g.nodes[v as usize] {
+                    Node::Bin(BinOp::Max, a, b) if scalar(a) == Some(0.) => Some(b),
+                    Node::Bin(BinOp::Max, a, b) if scalar(b) == Some(0.) => Some(a),
+                    _ => None,
+                };
+                let (k, bounds) = ramp(g, ctx, clamped.unwrap_or(v), 1., 0., left)?;
+                if !core[k][0].is_nan() {
+                    return None;
+                }
+                core[k] = if clamped.is_some() {
+                    bounds
+                } else {
+                    if bounds.iter().all(|v| v.is_finite()) {
+                        return None;
+                    }
+                    [bounds.into_iter().find(|v| v.is_finite())?; 2]
+                };
             }
+            Some(Set::Round(Round { core, radius: sign * limit, inside: sign > 0. }))
+        }
+        Node::Bin(op @ (BinOp::Max | BinOp::Min | BinOp::Emax), a, b) => {
             both(read(g, ctx, a, sign, limit, left), read(g, ctx, b, sign, limit, left), (op == BinOp::Min) != (sign > 0.))
         }
         Node::Bin(op @ (BinOp::Add | BinOp::Sub), a, b) => {
             let minus = if op == BinOp::Sub { -1. } else { 1. };
-            if let Some(c) = scalar(b) { read(g, ctx, a, sign, limit - sign * minus * c, left) } else { read(g, ctx, b, sign * minus, limit - sign * scalar(a)?, left) }
+            if let Some(c) = scalar(b) {
+                return read(g, ctx, a, sign, limit - sign * minus * c, left);
+            }
+            if let Some(c) = scalar(a) {
+                return read(g, ctx, b, sign * minus, limit - sign * c, left);
+            }
+            let mut n = [0.; 2];
+            for (term, factor) in [(a, sign), (b, sign * minus)] {
+                let Node::Bin(BinOp::Mul, u, v) = g.nodes[term as usize] else { return None };
+                let (axis, scale) = if let Some(c) = scalar(u) { (v, c) } else { (u, scalar(v)?) };
+                let Node::Var(var) = g.nodes[axis as usize] else { return None };
+                *n.get_mut(var.axis()?)? = factor * scale;
+            }
+            (!n.contains(&0.)).then_some(Set::Plane(n, limit))
         }
         // A scale keeps where a field is 0, and nothing else exactly.
         Node::Bin(BinOp::Mul, a, b) if limit == 0. => {
@@ -172,6 +441,34 @@ fn read(g: &Graph, ctx: &Ctx, id: NodeId, sign: f64, limit: f64, left: &mut usiz
             read(g, ctx, f, sign * k.signum(), 0., left)
         }
         _ => None,
+    }
+}
+
+/// Read once for the shop rules and the stroke search. A full-width
+/// strip has a longest section for collisions and a shortest for support.
+#[derive(Default)]
+pub(super) struct Outline {
+    pub strip: Option<(Rect, f64)>,
+    pub rounds: Vec<(Rect, Round)>,
+    blank: Option<Vec<(Rect, Option<Round>)>>,
+}
+impl Outline {
+    pub fn new(g: &Graph, ctx: &Ctx, sheet: &[Value], native: Option<&crate::model::SheetOutline>) -> Self {
+        let Some(&Value::Field(id, _)) = sheet.first() else { return Self::default() };
+        let set = match native {
+            Some(crate::model::SheetOutline::Rounded(v)) => Set::polygon(v),
+            _ => read(g, ctx, id, 1., 0., &mut { NODES }),
+        };
+        let strip = match &set {
+            Some(Set::Round(Round { core, radius, inside: true })) => {
+                let bounds = core.map(|[lo, hi]| [lo - radius, hi + radius]);
+                bounds.iter().flatten().all(|x| x.is_finite()).then_some((bounds, *radius))
+            }
+            _ => crate::axis_box::<2>(g, ctx, id).map(|r| (r, 0.)),
+        };
+        let blank = set.and_then(|s| s.rects());
+        let rounds = blank.iter().flatten().filter_map(|&(r, arc)| Some((r, arc?))).collect();
+        Self { strip, rounds, blank }
     }
 }
 
@@ -191,6 +488,12 @@ struct Line {
 }
 
 impl Line {
+    fn ends_in(&self, rect: Rect) -> bool {
+        let [a, z] = rect[self.along];
+        let [lo, hi] = rect[1 - self.along];
+        lo <= self.c && self.c <= hi && [self.lo, self.hi].iter().any(|&end| a <= end && end <= z)
+    }
+
     fn zone(&self) -> Rect {
         let mut r = [[0.; 2]; 2];
         r[self.along] = [self.lo, self.hi];
@@ -211,7 +514,7 @@ const EMPTY: u32 = u32::MAX;
 struct Grid {
     x: Vec<f64>,
     y: Vec<f64>,
-    material: Vec<bool>,
+    material: Vec<u8>,
     /// The bend whose zone holds the cell.
     zone: Vec<u32>,
     face: Vec<u32>,
@@ -252,7 +555,7 @@ impl Grid {
     fn label(&self, i: isize, j: isize) -> (u32, u32) {
         let [nx, ny] = self.size();
         match (usize::try_from(i), usize::try_from(j)) {
-            (Ok(i), Ok(j)) if i < nx && j < ny && self.material[self.cell(i, j)] => (self.zone[self.cell(i, j)], self.face[self.cell(i, j)]),
+            (Ok(i), Ok(j)) if i < nx && j < ny && self.material[self.cell(i, j)] != 0 => (self.zone[self.cell(i, j)], self.face[self.cell(i, j)]),
             _ => (EMPTY, EMPTY),
         }
     }
@@ -306,10 +609,9 @@ pub(super) fn lineage(g: &Graph, ctx: &Ctx, chains: &[Value], faces: usize, side
     Ok((folds, parents))
 }
 
-pub(super) fn build(g: &Graph, ctx: &Ctx, sheet: &[Value], report: &Report) -> Result<Tree, String> {
+pub(super) fn build(g: &Graph, ctx: &Ctx, sheet: &[Value], report: &Report, outline: Outline) -> Result<Tree, String> {
     let n = report.bends.len();
-    let (Some(&Value::Field(outline, _)), Some(Value::Vec(holes)), Some(Value::Vec(rows)), Some(Value::Vec(chains))) = (sheet.first(), sheet.get(1), sheet.get(4), sheet.get(5))
-    else {
+    let (Some(Value::Vec(holes)), Some(Value::Vec(rows)), Some(Value::Vec(chains))) = (sheet.get(1), sheet.get(4), sheet.get(5)) else {
         return Err("Unverified: the sheet has no outline, cutouts or bend order to read".into());
     };
     if n == 0 || rows.len() != n || chains.len() != n || u32::try_from(n).is_err() {
@@ -341,21 +643,23 @@ pub(super) fn build(g: &Graph, ctx: &Ctx, sheet: &[Value], report: &Report) -> R
     }
 
     let rects = |id: NodeId| read(g, ctx, id, 1., 0., &mut { NODES }).and_then(|s| s.rects());
-    let Some(blank) = rects(outline) else {
-        return Err("Unverified: the outline is not a polygon with every edge along X or Y, or a union of such rectangles".into());
+    let Some(blank) = outline.blank else {
+        return Err("Unverified: the outline could not be split into straight edges along X or Y and circular corners".into());
     };
     // Cutouts that are rectangles are cut from the blank. The rest wait until its edges are known.
     let (mut cuts, mut round) = (Vec::new(), Vec::new());
     for (k, hole) in holes.iter().enumerate() {
         let &Value::Field(id, _) = hole else { return Err(format!("Unverified: cutout {} is not a field", k + 1)) };
         match rects(id) {
-            Some(r) => cuts.extend(r),
-            None => round.push((k, id)),
+            // Read a round-ended relief where it opens onto the end of a
+            // bend. Interior holes still use the bounded edge check below.
+            Some(r) if r.iter().all(|(_, arc)| arc.is_none()) || r.iter().any(|&(rect, _)| bends.iter().any(|b| b.ends_in(rect))) => cuts.extend(r),
+            _ => round.push((k, id)),
         }
     }
 
     let mut grid = [Vec::new(), Vec::new()];
-    for r in blank.iter().chain(&cuts).copied().chain(bends.iter().map(Line::zone)) {
+    for r in blank.iter().chain(&cuts).map(|(r, _)| *r).chain(bends.iter().map(Line::zone)) {
         (0..2).for_each(|k| grid[k].extend(r[k]));
     }
     for b in bends.iter().filter(|b| b.tip > 0.) {
@@ -369,14 +673,36 @@ pub(super) fn build(g: &Graph, ctx: &Ctx, sheet: &[Value], report: &Report) -> R
     if cells.saturating_mul(n) > TESTS {
         return Err("Unverified: the blank has too many edges for the face tree".into());
     }
-    let mut grid = Grid { x, y, material: vec![false; cells], zone: vec![EMPTY; cells], face: vec![EMPTY; cells] };
+    let mut grid = Grid { x, y, material: vec![0; cells], zone: vec![EMPTY; cells], face: vec![EMPTY; cells] };
+    let mut rounds = Vec::new();
     for (rects, fill) in [(&blank, true), (&cuts, false)] {
-        for r in rects {
+        for (r, arc) in rects {
             let [[i0, i1], [j0, j1]] = grid.span(r);
             for j in j0..j1 {
                 for i in i0..i1 {
                     let c = grid.cell(i, j);
-                    grid.material[c] = fill;
+                    let Some(mut arc) = *arc else {
+                        grid.material[c] = if fill { FULL } else { 0 };
+                        continue;
+                    };
+                    if !fill {
+                        if grid.material[c] == 0 {
+                            continue;
+                        }
+                        arc.inside = !arc.inside;
+                    }
+                    let cell = [[grid.x[i], grid.x[i + 1]], [grid.y[j], grid.y[j + 1]]];
+                    let mask = arc.mask(cell);
+                    if !fill && mask == FULL {
+                        continue;
+                    }
+                    if mask != 0 && mask != FULL {
+                        if !fill && grid.material[c] != FULL {
+                            return Err(near("two rounds meet", grid.centre(i, j)));
+                        }
+                        rounds.push((cell, arc));
+                    }
+                    grid.material[c] = mask;
                 }
             }
         }
@@ -386,7 +712,10 @@ pub(super) fn build(g: &Graph, ctx: &Ctx, sheet: &[Value], report: &Report) -> R
         for j in j0..j1 {
             for i in i0..i1 {
                 let c = grid.cell(i, j);
-                if grid.material[c] && grid.zone[c] != EMPTY {
+                if grid.material[c] != 0 && grid.material[c] != FULL {
+                    return Err(near("a round enters a bend zone", grid.centre(i, j)));
+                }
+                if grid.material[c] != 0 && grid.zone[c] != EMPTY {
                     return Err(near(&format!("the zones of bends {} and {} share material", grid.zone[c] + 1, k + 1), grid.centre(i, j)));
                 }
                 grid.zone[c] = k as u32;
@@ -398,7 +727,7 @@ pub(super) fn build(g: &Graph, ctx: &Ctx, sheet: &[Value], report: &Report) -> R
     let [nx, ny] = grid.size();
     let mut faces = 0u32;
     for start in 0..cells {
-        if !grid.material[start] || grid.zone[start] != EMPTY || grid.face[start] != EMPTY {
+        if grid.material[start] == 0 || grid.zone[start] != EMPTY || grid.face[start] != EMPTY {
             continue;
         }
         grid.face[start] = faces;
@@ -406,8 +735,21 @@ pub(super) fn build(g: &Graph, ctx: &Ctx, sheet: &[Value], report: &Report) -> R
         while let Some(c) = stack.pop() {
             let (i, j) = (c % nx, c / nx);
             let around = [(i > 0).then(|| c - 1), (i + 1 < nx).then(|| c + 1), (j > 0).then(|| c - nx), (j + 1 < ny).then(|| c + nx)];
-            for d in around.into_iter().flatten() {
-                if grid.material[d] && grid.zone[d] == EMPTY && grid.face[d] == EMPTY {
+            for (dir, d) in around.into_iter().enumerate() {
+                let Some(d) = d.filter(|&d| grid.material[d] != 0) else { continue };
+                // A common occupied corner on this edge proves positive
+                // contact. Never let the enclosing rectangles bridge air.
+                let (a, b) = if dir % 2 == 0 { (d, c) } else { (c, d) };
+                let shared = if dir < 2 { (grid.material[a] >> 1) & 0b0101 } else { grid.material[a] >> 2 };
+                if shared & grid.material[b] == 0 {
+                    // The two sides of a round-ended slot can meet
+                    // farther round its tip. Require that other path.
+                    if grid.zone[d] != EMPTY || (grid.face[d] != EMPTY && grid.face[d] != faces) {
+                        return Err(near("cannot establish a join beside a round", grid.centre(i, j)));
+                    }
+                    continue;
+                }
+                if grid.zone[d] == EMPTY && grid.face[d] == EMPTY {
                     grid.face[d] = faces;
                     stack.push(d);
                 }
@@ -429,12 +771,12 @@ pub(super) fn build(g: &Graph, ctx: &Ctx, sheet: &[Value], report: &Report) -> R
                 let which = if high == (b.side > 0.) { "left" } else { "right" };
                 let (i, j) = grid.at(b.along, t, inside).expect("a zone cell");
                 let lacks = || near(&format!("bend {id} lacks material along its {which} tangent line"), grid.centre(i, j));
-                if !grid.material[grid.cell(i, j)] {
+                if grid.material[grid.cell(i, j)] == 0 {
                     return Err(lacks());
                 }
                 let (i, j) = grid.at(b.along, t, outside).ok_or_else(lacks)?;
                 let c = grid.cell(i, j);
-                if !grid.material[c] {
+                if grid.material[c] == 0 {
                     return Err(lacks());
                 }
                 if grid.zone[c] != EMPTY {
@@ -447,7 +789,7 @@ pub(super) fn build(g: &Graph, ctx: &Ctx, sheet: &[Value], report: &Report) -> R
             for a in a0..a1 {
                 let (i, j) = grid.at(b.along, t, a as isize).expect("a cell beside the zone");
                 let c = grid.cell(i, j);
-                if grid.material[c] {
+                if grid.material[c] != 0 {
                     let what = if grid.zone[c] == EMPTY {
                         format!("bend {id}'s zone ends against material, not at an edge or a relief,")
                     } else {
@@ -469,7 +811,7 @@ pub(super) fn build(g: &Graph, ctx: &Ctx, sheet: &[Value], report: &Report) -> R
     for j in 0..ny {
         for i in 0..nx {
             let c = grid.cell(i, j);
-            if !grid.material[c] {
+            if grid.material[c] == 0 {
                 continue;
             }
             let (zone, p) = (grid.zone[c] as usize, grid.centre(i, j));
@@ -505,12 +847,15 @@ pub(super) fn build(g: &Graph, ctx: &Ctx, sheet: &[Value], report: &Report) -> R
         let mut left = BOUNDS;
         for (k, id) in round {
             let tape = crate::Tape::new(g, id);
-            let mut todo = edges.clone();
-            while let Some(e) = todo.pop() {
+            let mut todo: Vec<_> = edges.iter().map(|&e| (e, None)).chain(rounds.iter().map(|&(e, a)| (e, Some(a)))).collect();
+            while let Some((e, arc)) = todo.pop() {
+                if arc.is_some_and(|a| matches!(a.mask(e), 0 | FULL)) {
+                    continue;
+                }
                 if eval_interval(&tape, ctx, [I::new(e[0][0], e[0][1]), I::new(e[1][0], e[1][1]), I::point(0.)], None).lo > 0. {
                     continue;
                 }
-                let axis = usize::from(e[1][1] > e[1][0]);
+                let axis = usize::from(e[1][1] - e[1][0] > e[0][1] - e[0][0]);
                 let mid = 0.5 * (e[axis][0] + e[axis][1]);
                 left = left.saturating_sub(1);
                 if left == 0 || !(e[axis][1] - e[axis][0] > finest) {
@@ -522,7 +867,7 @@ pub(super) fn build(g: &Graph, ctx: &Ctx, sheet: &[Value], report: &Report) -> R
                 let (mut a, mut b) = (e, e);
                 a[axis][1] = mid;
                 b[axis][0] = mid;
-                todo.extend([a, b]);
+                todo.extend([(a, arc), (b, arc)]);
             }
         }
     }
@@ -544,7 +889,7 @@ pub(super) fn build(g: &Graph, ctx: &Ctx, sheet: &[Value], report: &Report) -> R
             format!("Unverified: a face touches itself at a corner, so it is not a simple polygon (beside bend {})", sides.iter().position(|pair| pair.contains(&f)).unwrap() + 1)
         })?;
     }
-    Ok(Tree { faces: polygons, sides: sides.iter().map(|s| s.map(number)).collect() })
+    Ok(Tree { faces: polygons, sides: sides.iter().map(|s| s.map(number)).collect(), rounds })
 }
 
 /// A face's outer edge, counter-clockwise, corners only.
@@ -608,7 +953,7 @@ mod tests {
         let ctx = doc.ctx(&[], 0.).unwrap();
         let Value::Vec(rows) = &s[4] else { panic!() };
         let report = Report { thickness_mm: section::number(&doc.g, &ctx, &s[2]).unwrap(), bends: section::bends(&doc.g, &ctx, rows).unwrap(), ..Report::default() };
-        build(&doc.g, &ctx, s, &report)
+        build(&doc.g, &ctx, s, &report, Outline::new(&doc.g, &ctx, s, None))
     }
 
     fn polygon(pts: &[[f64; 2]]) -> String {
@@ -765,8 +1110,11 @@ mod tests {
     #[test]
     fn what_cannot_be_read_is_unverified() {
         let bend = "(sheet-bend (vec 30 0) (vec 30 120) 90 r)";
-        refused(tree(&polygon(&[[0., 0.], [80., 0.], [80., 100.], [60., 120.], [0., 120.]]), "", bend), "the outline is not a polygon with every edge along X or Y");
-        refused(tree("(rounded-rect-2d 200 300 5)", "", bend), "the outline is not");
+        refused(
+            tree(&polygon(&[[0., 0.], [80., 0.], [80., 100.], [60., 120.], [0., 120.]]), "", bend),
+            "the outline could not be split into straight edges along X or Y and circular corners",
+        );
+        refused(tree("(rounded-rect-2d 200 300 5)", "", bend), "bend 1's zone ends against material");
         refused(tree(&rect(0., 0., 80., 120.), "", "(sheet-bend (vec 20 0) (vec 40 120) 90 r)"), "bend 1 is not parallel to X or Y");
         // Two zones back to back leave no face between them.
         let tight = format!("(sheet-bend (vec 30 0) (vec 30 120) 90 r) (sheet-bend (vec {} 0) (vec {} 120) -90 r)", 30. - 2. * H, 30. - 2. * H);

@@ -7,7 +7,7 @@ use std::time::Duration;
 use ink_viewport::viewer::watch;
 
 use crate::assembly::Assembly;
-use crate::checks::{CheckOutcome, CheckRun as InkCheckRun, CheckTarget, run_ink_check_importing, run_ink_require};
+use crate::checks::{CheckOutcome, CheckRun as InkCheckRun, CheckTarget, Checked, PendingSearch, run_ink_check_importing, run_ink_require};
 use crate::runs::{Job, Running, Runs};
 
 pub const TIMEOUT: Duration = Duration::from_secs(120);
@@ -36,14 +36,14 @@ pub struct CheckRun {
 const CHANGED: &str = "the files changed during analysis";
 const NO_FINGERPRINT: &str = "the ink CLI did not report a source fingerprint";
 
-pub type ModelChecks = Runs<PathBuf, InkCheckRun>;
+pub type ModelChecks = Runs<PathBuf, Checked>;
 
 impl ModelChecks {
     pub fn new(ink: Option<PathBuf>) -> ModelChecks {
         Runs::with_job(
             "ink-check",
-            ink.map(|ink| -> Job<PathBuf, InkCheckRun> {
-                Arc::new(move |model: PathBuf| -> Running<InkCheckRun> {
+            ink.map(|ink| -> Job<PathBuf, Checked> {
+                Arc::new(move |model: PathBuf| -> Running<Checked> {
                     let ink = ink.clone();
                     Box::pin(async move {
                         let dirs = ink_viewport::ink_open::cli_import_dirs(&model);
@@ -55,11 +55,15 @@ impl ModelChecks {
     }
 }
 
-// Publish load diagnostics first. The separate, cancellable pass never
-// requests a ratings study, plugin metric or imported requirement.
+// The check and the search have separate publication and cancellation points.
 type Request = (PathBuf, Vec<String>);
 type Answers = (InkCheckRun, Vec<watch::Entry>);
 pub type Requirements = Runs<Request, Answers>;
+
+fn answers(mut run: InkCheckRun) -> Answers {
+    let files = run.case_sources.drain(..).map(|f| watch::as_read(f, run.case_load_failed)).collect();
+    (run, files)
+}
 
 impl Requirements {
     pub fn new(ink: Option<PathBuf>) -> Self {
@@ -70,21 +74,33 @@ impl Requirements {
                     let ink = ink.clone();
                     Box::pin(async move {
                         let dirs = ink_viewport::ink_open::cli_import_dirs(&model);
-                        let mut run = run_ink_require(&ink, &model, &names, &dirs, TIMEOUT).await?;
-                        let files = run.case_sources.drain(..).map(|f| watch::as_read(f, run.case_load_failed)).collect();
-                        Ok((run, files))
+                        Ok(answers(run_ink_require(&ink, &model, &names, &dirs, TIMEOUT).await?))
                     })
                 })
             }),
         )
     }
 
-    pub fn start_for(&mut self, run: &InkCheckRun, a: &Assembly) -> bool {
+    pub(crate) fn start_for(&mut self, run: &InkCheckRun, a: &Assembly, process: Option<PendingSearch>, watched: Arc<Vec<watch::Entry>>) -> bool {
         if run.stopped || run.sources.is_none() || run.sources != a.sources {
             return false;
         }
         let names: Vec<_> = run.declared_requirements.iter().filter(|r| r.quick()).map(|r| r.name.clone()).collect();
-        !names.is_empty() && self.start((a.file.clone(), names))
+        if names.is_empty() {
+            return false;
+        }
+        let asked = (a.file.clone(), names.clone());
+        let Some(process) = process else { return self.start(asked) };
+        self.start_with(
+            asked,
+            Some(Box::pin(async move {
+                let run = process.requirements(&names).await?;
+                // The session's fingerprint cannot change. Check the inputs again
+                // in case the editor saved before the watcher noticed.
+                anyhow::ensure!(crate::load::all_unchanged(&watched), CHANGED);
+                Ok(answers(run))
+            })),
+        )
     }
 
     pub fn poll_for(&mut self, a: &Assembly) -> Option<(Result<InkCheckRun, String>, Vec<watch::Entry>)> {
@@ -95,11 +111,12 @@ impl Requirements {
                     if files.iter().any(|(_, loaded, _)| *loaded == watch::Loaded::Stale) { Err(CHANGED.into()) } else { verify_sources(run.sources, a.sources).map(|_| run) };
                 (result, files)
             }
-            // A failed second process has no answers to publish. Keep the
+            Err(error) if error == CHANGED => (Err(error), vec![]),
+            // A failed search has no answers to publish. Keep the
             // diagnostics from the matching, successful model check.
             Err(error) => {
                 eprintln!("[ink-require] {error}");
-                (Ok(crate::checks::unfinished_requirements(&done.asked.1)), vec![])
+                (Ok(crate::checks::unfinished_requirements(&done.asked.1, error.contains("timed out"))), vec![])
             }
         })
     }
@@ -136,7 +153,13 @@ pub fn results(result: &Result<InkCheckRun, String>, a: &Assembly) -> Vec<CheckR
             } else {
                 "Ink could not check this model. Check the installation and try again."
             };
-            return vec![CheckRun { name: "Model check".into(), status: CheckStatus::Warn, detail: detail.into(), ..Default::default() }];
+            return vec![CheckRun {
+                id: e.contains("timed out").then(|| "check-timeout".into()),
+                name: "Model check".into(),
+                status: CheckStatus::Warn,
+                detail: detail.into(),
+                ..Default::default()
+            }];
         }
     };
     let nothing = run.results.len() == 1 && run.results[0].id == "ink-check" && run.results[0].status == CheckOutcome::Pass;
@@ -268,10 +291,11 @@ printf 'imports from %s' "$first" >&2
         let mut c = ModelChecks::new(Some(ink));
         c.start(model.clone());
         let done = crate::runs::wait(&mut c).expect("ran");
-        let checks = results(&done.result, &test_robot());
+        let result = done.result.map(|(run, _)| run);
+        let checks = results(&result, &test_robot());
         assert_eq!(checks.iter().map(|c| (c.status, c.part.as_deref(), c.subsystem.as_deref())).collect::<Vec<_>>(), [(CheckStatus::Warn, Some("arm"), Some("arm"))]);
         let root = dir.canonicalize().unwrap();
-        assert!(done.result.unwrap().raw_output.ends_with(&format!("imports from {}", root.display())));
+        assert!(result.unwrap().raw_output.ends_with(&format!("imports from {}", root.display())));
         assert_eq!(checks[0].detail, "body 'arm' has an issue in arm.ink");
         let _ = std::fs::remove_dir_all(&dir);
     }

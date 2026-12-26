@@ -1,8 +1,12 @@
 use super::*;
 
+mod apart;
+mod chains;
 mod frames;
 mod riding;
 mod scopes;
+mod spun;
+mod stands;
 
 pub(super) fn load(src: &str) -> crate::Doc {
     static CORE: crate::Registry = crate::Registry::new(&[]);
@@ -236,6 +240,43 @@ fn a_periodic_drive_witness_is_confirmed_at_a_moment() {
     for opts in [opts, ClaimOptions::default()] {
         assert!(!matches!(ranged_whole(&mut v, &claim, None, span, opts, None).unwrap(), Ranged::Decided(c) if c.status == Status::Holds));
     }
+}
+
+/// A mesh is searched over one tooth though a flat in one gear's bore and holes in the other's web repeat by no tooth. What
+/// is drawn so is never clear for that: teeth out of phase, a boss in their way. A pin in one of those holes is, which what
+/// repeats of the gear would fill; and whether teeth reach each other is asked of the gears as they are.
+#[test]
+fn a_mesh_is_searched_over_one_tooth_whatever_its_gears_carry() {
+    let span = (0.0, 2.0);
+    let mesh = |phase: &str, boss: &str, claim: &str| {
+        let src = format!(
+            "(import \"std\")\n(t-span 0 2s)\n(def a (* 450 (/ t 2s)))\n\
+             (def bore (max (extrude-z (circle-2d 2.55) -1 11) (- y 2.05)))\n\
+             (def web (extrude-z (repeat-polar (move (circle-2d 2.25) 11.3 0 0) 4) -1 20))\n\
+             (body p (shape (subtract (min (extrude-z (involute-gear-2d 17 1 20 0.1) 0 10) {boss}) bore)))\n\
+             (body w (shape (subtract (extrude-z (involute-gear-2d 85 1 20 0.1) 1 9) web)))\n(body pin (shape (cylinder-z 2 6)))\n\
+             (assembly root (instance p p (at) (turn z a)) (instance w w (at (move 51 0 0)) (turn z (+ {phase} (mesh-turn 17 85 0 a))))\n\
+             (instance pin pin (at (move 11.3 0 5) (frame-of w))))\n(require r ({claim}))"
+        );
+        let mut v = view(&src, span);
+        let claim = v.doc.asserts[0].claim.clone();
+        let parts = stand::repeating_parts(&mut v, &claim);
+        let Ranged::Decided(c) = ranged_as_read(&mut v, &claim, None, span, ClaimOptions { accuracy: Some(1e-3), goes_on: true, ..ClaimOptions::default() }, None).unwrap() else {
+            return (parts, None);
+        };
+        (parts, Some((c.status, c.held == Some(claims::Held::Outright), c.note)))
+    };
+    let far = "(cylinder-z 4 14)";
+    let (parts, said) = mesh("0", far, "disjoint (shape-of root/p) (shape-of root/w)");
+    assert!(parts.is_some_and(|(p, both)| both && p.len() == 1), "each gear with its collar, less its cuts");
+    assert_eq!(said, Some((Status::Holds, true, Some(search::PARTS))));
+    for (phase, boss) in [("4", far), ("0", "(box-bounds 8 14 -1 1 4 6)")] {
+        let said = mesh(phase, boss, "disjoint (shape-of root/p) (shape-of root/w)").1;
+        assert!(said.is_none_or(|(s, ..)| s != Status::Holds), "{phase} {boss}: {said:?}");
+    }
+    let said = mesh("0", far, "disjoint (shape-of root/pin) (shape-of root/w)").1;
+    assert!(said.is_some_and(|(s, _, note)| s == Status::Holds && note != Some(search::PARTS)), "{said:?}");
+    assert!(mesh("0", far, "overlaps (shape-of root/p) (shape-of root/w)").0.is_none());
 }
 
 #[test]

@@ -3,6 +3,7 @@
 use super::*;
 use std::io::{Error, ErrorKind, Read};
 use std::path::Component;
+use std::time::{Duration, SystemTime};
 
 /// The most a mesh or a font may hold, and a source or record. Parsed, text can take 130 times its
 /// size (64 MiB of bare numbers took 8.5 GB): so 2 GB at most. The catalog's largest record is 2.4 MB.
@@ -37,6 +38,65 @@ pub fn read_file(path: &Path) -> std::io::Result<Vec<u8>> {
         return Err(refused(format!("it is over {} MiB, the most Ink reads of such a file", most >> 20)));
     }
     Ok(bytes)
+}
+
+/// What a file's record says of its contents without reading them: a file with the same stamp holds what it did.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct Stamp {
+    pub(crate) len: u64,
+    pub(crate) modified: SystemTime,
+    /// When it last changed by the system's own clock, whatever its date was set to since.
+    pub(crate) changed: SystemTime,
+    /// Which file it is, however its path is spelled: 0 where the system does not say.
+    pub(crate) file: (u64, u64),
+}
+
+/// The stamp of the file at `path`: none for what is no file, or where the system keeps only the date anyone may set
+/// (its bytes must tell).
+pub(crate) fn stamp(path: &Path) -> std::io::Result<Option<Stamp>> {
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    let (changed, file) = {
+        use std::os::unix::fs::MetadataExt;
+        let since = Duration::new(meta.ctime().max(0) as u64, meta.ctime_nsec().max(0) as u32);
+        (SystemTime::UNIX_EPOCH.checked_add(since), (meta.dev(), meta.ino()))
+    };
+    #[cfg(windows)]
+    let (changed, file) = (change_time(path)?, (0, 0));
+    #[cfg(not(any(unix, windows)))]
+    let (changed, file) = (None, (0, 0));
+    Ok(changed.zip(meta.modified().ok()).map(|(changed, modified)| Stamp { len: meta.len(), modified, changed, file }))
+}
+
+/// Std does not say it yet (`windows_change_time`). None on a disk that keeps none (FAT).
+#[cfg(windows)]
+fn change_time(path: &Path) -> std::io::Result<Option<SystemTime>> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    /// FILE_BASIC_INFO, its times in 100 ns since 1601.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Basic {
+        created: i64,
+        read: i64,
+        written: i64,
+        changed: i64,
+        attributes: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(file: *mut std::ffi::c_void, class: i32, info: *mut Basic, size: u32) -> i32;
+    }
+    const READ_ATTRIBUTES: u32 = 0x80;
+    const TO_1970: u64 = 116_444_736_000_000_000;
+    let file = std::fs::File::options().access_mode(READ_ATTRIBUTES).open(path)?;
+    let mut info = Basic::default();
+    // SAFETY: the handle is open while `file` lives, and `info` is the struct that class 0 fills, of the size given.
+    let known = unsafe { GetFileInformationByHandleEx(file.as_raw_handle(), 0, &mut info, size_of::<Basic>() as u32) } != 0;
+    let since = (info.changed as u64).checked_sub(TO_1970).filter(|_| known && info.changed > 0);
+    Ok(since.and_then(|t| SystemTime::UNIX_EPOCH.checked_add(Duration::new(t / 10_000_000, (t % 10_000_000) as u32 * 100))))
 }
 
 pub(crate) fn read_source(path: &Path) -> Option<String> {

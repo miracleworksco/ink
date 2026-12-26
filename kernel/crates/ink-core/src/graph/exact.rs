@@ -1,15 +1,20 @@
-use super::{BinOp, EXACT, Fingerprint, Graph, Node, NodeId, OWNED, REAL, UnOp, bin_f64, exact_bin, exact_un, un_f64};
-use crate::exact::{Exact, Ratio};
+use super::{BinOp, EXACT, Fingerprint, Graph, Node, NodeId, OWNED, REAL, UnOp, WRITTEN, bin_f64, exact_bin, exact_un, un_f64};
+use crate::exact::{Exact, Fraction, Ratio};
+use std::sync::Arc;
 
-#[derive(Clone, Copy, PartialEq)]
+crate::saved! {
+#[derive(Clone, PartialEq)]
 pub(super) struct RealConstant {
     exact: Exact,
     folded_ratio: bool,
+    decimal: Option<Arc<Fraction>>,
+}
 }
 
 impl Graph {
-    fn real_of(&self, n: NodeId) -> Option<RealConstant> {
-        if self.flagged(n, REAL) { self.reals.get(&n).copied() } else { None }
+    pub(super) fn real_of(&self, n: NodeId) -> Option<&RealConstant> {
+        let n = self.numeric(n);
+        if self.flagged(n, REAL) { self.reals.get(&n) } else { None }
     }
 
     /// Moving a constant next to a parameter can recover a fraction that was
@@ -20,7 +25,7 @@ impl Graph {
     }
 
     pub(super) fn has_folded_fraction(&self, a: NodeId) -> bool {
-        let Some(RealConstant { exact: Exact { ratio: Some(Ratio { n, d }), .. }, folded_ratio: true }) = self.real_of(a) else {
+        let Some(RealConstant { exact: Exact { ratio: Some(Ratio { n, d }), .. }, folded_ratio: true, .. }) = self.real_of(a).cloned() else {
             return false;
         };
         let whole = |x| Ratio::of_f64(x as f64).is_some_and(|r| r.n == x && r.d == 1);
@@ -31,7 +36,7 @@ impl Graph {
         if !self.has_folded_fraction(a) {
             return a;
         }
-        let Some(RealConstant { exact: Exact { ratio: Some(Ratio { n, d }), .. }, .. }) = self.real_of(a) else { return a };
+        let Some(RealConstant { exact: Exact { ratio: Some(Ratio { n, d }), .. }, .. }) = self.real_of(a).cloned() else { return a };
         let (n, d) = (self.number(n as f64), self.number(d as f64));
         let n = self.real(n);
         self.intern(Node::Bin(BinOp::Div, n, d))
@@ -48,12 +53,21 @@ impl Graph {
         if self.fixed_scalar(a) { self.intern(Node::Real(a)) } else { a }
     }
 
+    /// `a` as a node of its own: the same number, that two readers can tell apart.
+    pub fn again(&mut self, a: NodeId) -> NodeId {
+        self.intern(Node::Real(a))
+    }
+
     /// `id` hashes what defines the exact number, never its bounds (two can round
     /// alike) nor when it was made: one identity is one number, so x - x folds to 0.
+    /// Bounds hold however near 0 they come, so a finite one is never `wild`.
     pub fn within(&mut self, lo: f64, hi: f64, v: f64, id: u64) -> NodeId {
         assert!(lo <= v && v <= hi, "within: {lo} <= {v} <= {hi}");
-        let (l, h, c) = (self.constant(lo), self.constant(hi), self.constant(v));
-        if lo == hi { c } else { self.intern(Node::Within(l, h, c, id)) }
+        if lo == hi {
+            return self.constant(v);
+        }
+        let [l, h, c] = [lo, hi, v].map(|x| if x.is_finite() { self.own(x) } else { self.constant(x) });
+        self.intern(Node::Within(l, h, c, id))
     }
 
     /// Keep the real angle for identities such as sin(a)^2 + cos(a)^2, and its
@@ -150,7 +164,7 @@ impl Graph {
     fn un_real_value(&mut self, op: UnOp, a: NodeId) -> NodeId {
         if let Some(x) = self.as_const(a)
             && let Some(v) = exact_un(op, x)
-            && !(self.strict && op == UnOp::Sqrt && x < 0.0)
+            && !(self.strict && op == UnOp::Sqrt && self.negative(a))
         {
             return self.folded(v, &[a], &[x], matches!(op, UnOp::Square | UnOp::Exp));
         }
@@ -166,6 +180,8 @@ impl Graph {
     fn bin_real_value(&mut self, op: BinOp, a: NodeId, b: NodeId) -> NodeId {
         if let (Some(x), Some(y)) = (self.as_const(a), self.as_const(b))
             && let Some(v) = exact_bin(op, x, y)
+            && !self.no_float(a)
+            && !self.no_float(b)
         {
             return self.folded(v, &[a, b], &[x, y], matches!(op, BinOp::Mul | BinOp::Div | BinOp::Pow | BinOp::Emax));
         }
@@ -194,22 +210,30 @@ impl Graph {
 
     /// Two numbers whose hashes collide are kept apart: the second takes the next key.
     pub fn real_constant(&mut self, plain: NodeId, exact: Exact) -> NodeId {
-        self.intern_real_constant(plain, RealConstant { exact, folded_ratio: false })
+        self.intern_real_constant(plain, RealConstant { exact, folded_ratio: false, decimal: None })
+    }
+
+    pub fn decimal_constant(&mut self, plain: NodeId, exact: Exact, decimal: Arc<Fraction>) -> NodeId {
+        self.intern_real_constant(plain, RealConstant { exact, folded_ratio: false, decimal: Some(decimal) })
+    }
+
+    pub fn decimal(&self, n: NodeId) -> Option<&Fraction> {
+        self.real_of(n)?.decimal.as_deref()
     }
 
     fn intern_real_constant(&mut self, plain: NodeId, real: RealConstant) -> NodeId {
         use std::hash::BuildHasher;
-        let RealConstant { exact: e, folded_ratio } = real;
+        let RealConstant { exact: e, folded_ratio, ref decimal } = real;
         let v = self.constant_value(plain).expect("a constant");
         if (e.band.lo == v && e.band.hi == v) || (e.ratio.is_some() && e.ratio == Ratio::of_f64(v)) {
             return plain;
         }
         let owned = self.flagged(plain, OWNED);
         // Only the index reads the key: any hash finds the one constant.
-        let mut key = rustc_hash::FxBuildHasher.hash_one((v.to_bits(), e.ratio.map(|r| (r.n, r.d)), e.band.lo.to_bits(), e.band.hi.to_bits(), folded_ratio));
+        let mut key = rustc_hash::FxBuildHasher.hash_one((v.to_bits(), e.ratio.map(|r| (r.n, r.d)), e.band.lo.to_bits(), e.band.hi.to_bits(), folded_ratio, decimal));
         loop {
             match self.inexact_index.get(&key).copied() {
-                Some(n) if self.constant_value(n).map(f64::to_bits) == Some(v.to_bits()) && self.real_of(n) == Some(real) => return n,
+                Some(n) if self.constant_value(n).map(f64::to_bits) == Some(v.to_bits()) && self.real_of(n) == Some(&real) => return n,
                 Some(_) => key = key.wrapping_add(1),
                 None => {
                     let n = self.push_node(Node::Const(if v == 0.0 { 0.0 } else { v }));
@@ -225,6 +249,56 @@ impl Graph {
         }
     }
 
+    /// A constant that is below 0, and not by its rounding alone.
+    pub(super) fn negative(&self, n: NodeId) -> bool {
+        self.real_value(n).is_some_and(|e| e.band.hi < 0.0)
+    }
+
+    /// The float a constant known more exactly is beside x, y, z or t. In a number that reads t alone, that is the
+    /// float's own node where the float shows the number (0.3 written is 0.3), and else one kept apart from it (0.1 + 0.2,
+    /// 8.00000000000000008 beside an 8, or a root): each knows the number it is (`stands_for`).
+    pub(super) fn beside(&mut self, c: NodeId, spatial: bool) -> NodeId {
+        let (v, real) = (self.constant_value(c).expect("a constant"), self.real_value(c).expect("a constant"));
+        if spatial {
+            return self.number(v);
+        }
+        // Distinct long decimals can have identical bands as well as identical floats.
+        if self.decimal(c).is_some() {
+            return c;
+        }
+        let n = if real.ratio.is_some() && Ratio::shown(v) == real.ratio {
+            self.number(v)
+        } else {
+            let key = Self::written_as(v, real);
+            if let Some(&n) = self.written.get(&key) {
+                return n;
+            }
+            let n = self.push_node(Node::Const(v));
+            self.var_mask[n as usize] |= WRITTEN;
+            self.written.insert(key, n);
+            n
+        };
+        self.stood_for.insert(n, Exact { band: crate::interval::hull(real.band, crate::interval::I::point(v)), ..real });
+        n
+    }
+
+    /// What tells the constants of one float apart: the fraction written, or else its bounds, which no fraction is.
+    pub(super) fn written_as(v: f64, real: Exact) -> (u64, i128, i128) {
+        let (n, d) = real.ratio.map_or((real.band.lo.to_bits() as i128, -1 - real.band.hi.to_bits() as i128), |r| (r.n, r.d));
+        (v.to_bits(), n, d)
+    }
+
+    /// Whether the constant `n` is known more nearly than its float, and stays so in what is worked out of it: 0.6 times
+    /// 6, plus 0 times t.
+    pub(super) fn no_float(&self, n: NodeId) -> bool {
+        self.flagged(n, REAL) || self.stood_for.contains_key(&n)
+    }
+
+    /// `real_value`, of a constant in a number that reads t: the one written, which its float took the place of there.
+    pub fn stands_for(&self, n: NodeId) -> Option<Exact> {
+        self.stood_for.get(&self.numeric(n)).copied().or_else(|| self.real_value(n))
+    }
+
     pub fn real_value(&self, n: NodeId) -> Option<Exact> {
         let v = self.constant_value(n)?;
         Some(match self.real_of(n) {
@@ -233,15 +307,14 @@ impl Graph {
         })
     }
 
+    /// What `op` of constants is, of the numbers written that they stand for: 1.1 times 3 is 3.3 in a derivative too.
     pub(super) fn fold_real(&mut self, plain: NodeId, op: Result<UnOp, BinOp>, args: &[NodeId]) -> Option<NodeId> {
         self.constant_value(plain)?;
-        let (a, b) = (self.real_value(args[0])?, args.get(1).and_then(|&b| self.real_value(b)));
+        let (a, b) = (self.stands_for(args[0])?, args.get(1).and_then(|&b| self.stands_for(b)));
         let ratio = match (op, b) {
-            (Err(BinOp::Add), Some(b)) => a.ratio.zip(b.ratio).and_then(|(x, y)| x.plus(y)),
-            (Err(BinOp::Sub), Some(b)) => a.ratio.zip(b.ratio).and_then(|(x, y)| x.minus(y)),
-            (Err(BinOp::Mul), Some(b)) => a.ratio.zip(b.ratio).and_then(|(x, y)| x.times(y)),
-            (Err(BinOp::Div), Some(b)) => a.ratio.zip(b.ratio).and_then(|(x, y)| x.over(y)),
-            (Ok(UnOp::Neg), None) => a.ratio.and_then(|x| x.negate()),
+            // (A step is where its float stands: 0.3 / 0.1 is a hair under 3, and what is built of it is built at 2.)
+            (Ok(op), None) if op != UnOp::Floor => a.ratio.and_then(|a| a.un(op)),
+            (Err(op), Some(b)) => a.ratio.zip(b.ratio).and_then(|(a, b)| a.bin(op, b)),
             _ => None,
         };
         let e = match (ratio, op, b) {
@@ -251,7 +324,17 @@ impl Graph {
             _ => return None,
         };
         let folded_ratio = ratio.is_some() && args.iter().all(|&n| self.real_of(n).is_none_or(|real| real.folded_ratio));
-        Some(self.intern_real_constant(plain, RealConstant { exact: e, folded_ratio }))
+        let decimal = if ratio.is_none() && args.iter().any(|&n| self.decimal(n).is_some()) {
+            let read = |n| self.decimal(n).cloned().or_else(|| self.stands_for(n)?.ratio.map(Fraction::from));
+            match op {
+                Ok(u) => read(args[0]).and_then(|a| a.un(u)),
+                Err(o) => read(args[0]).zip(read(args[1])).and_then(|(a, b)| a.bin(o, &b)),
+            }
+            .map(Arc::new)
+        } else {
+            None
+        };
+        Some(self.intern_real_constant(plain, RealConstant { exact: e, folded_ratio, decimal }))
     }
 
     pub fn is_exact(&self, n: NodeId) -> bool {
@@ -273,7 +356,7 @@ impl Graph {
         id.str("exact band").word(op).f64(v);
         for n in args {
             id.f64(self.constant_value(n)?).word(self.flagged(n, EXACT) as u64);
-            if let Some(RealConstant { exact: Exact { ratio, band }, folded_ratio }) = self.real_of(n) {
+            if let Some(RealConstant { exact: Exact { ratio, band }, folded_ratio, .. }) = self.real_of(n).cloned() {
                 let (n, d) = ratio.map_or((0, 0), |r| (r.n, r.d));
                 id.key(n as u128).key(d as u128).f64(band.lo).f64(band.hi).word(folded_ratio as u64);
             }

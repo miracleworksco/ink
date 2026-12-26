@@ -244,6 +244,7 @@ impl Warning {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum Incomplete {
+    NoFreeLoad { load: usize },
     Separation(String),
     Pressure { applied: usize, at: V3, lost: f64, variation: f64, meant: f64 },
     DuplicateCut { fix: usize },
@@ -254,6 +255,7 @@ pub enum Incomplete {
 impl Incomplete {
     pub(super) fn in_bounds(&self, loads: usize, fixes: usize, applied: usize) -> bool {
         match self {
+            Self::NoFreeLoad { load } => *load < loads,
             Self::Separation(_) => true,
             Self::Pressure { applied: i, .. } => *i < applied,
             Self::DuplicateCut { fix } => *fix < fixes,
@@ -268,6 +270,12 @@ impl Incomplete {
 
     pub fn reason_with(&self, report: &Report, name: &dyn Fn(usize) -> String) -> String {
         match self {
+            Self::NoFreeLoad { load } => {
+                let name = report.load_spread.get(*load).map_or("", |l| l.0.as_str());
+                let body = report.applied.len().saturating_sub(report.load_spread.len());
+                let force = report.applied.get(body + load).map(|(_, f)| ink_core::v3::norm(*f)).filter(|&n| n > 0.).map_or_else(String::new, |n| format!(" ({n} N)"));
+                format!("load '{name}'{force} does not reach the free part. Check whether it lies entirely inside a fix. Put it on a free face or remove it from this study")
+            }
             Self::Separation(reason) => reason.clone(),
             Self::Held(held) => held.describe(&|i| report.load_spread.get(i).map_or_else(String::new, |l| l.0.clone()), name),
             Self::Pressure { applied, at, lost, variation, meant } => format!(

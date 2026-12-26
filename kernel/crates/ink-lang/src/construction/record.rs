@@ -145,6 +145,11 @@ pub(crate) enum RawNode {
 /// Per-document opt-in construction recorder.
 #[derive(Clone, Default)]
 pub(crate) struct Recorder {
+    pub(crate) harnesses: std::collections::HashSet<String>,
+    pub(crate) arguments: FxMap<String, Vec<Value>>,
+    pub(crate) imports: std::collections::BTreeMap<std::path::PathBuf, std::path::PathBuf>,
+    /// Arguments of each timing belt, kept symbolic until the requested pose is known.
+    pub(crate) belts: FxMap<String, Value>,
     pub(crate) nodes: Vec<RawNode>,
     /// Original graph `NodeId` for each `RecipeId`, when the node has a direct graph representation.
     pub(crate) graph_nodes: Vec<Option<NodeId>>,

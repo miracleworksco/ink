@@ -146,7 +146,7 @@ fn a_candidate_s_points_paired_from_their_block_s_neighbours_pair_as_each_alone(
     let mut near = Near::default();
     near.fill(edge_surface.pairs.near(edge_surface.pts[0].0).map(|j| (edge_surface.pts[j].0, edge_surface.pts[j].1)));
     let mut facing = Vec::new();
-    let got = edge_surface.corner(0, &near, &mut facing);
+    let got = edge_surface.corner(0, &near, &mut facing, crate::RESOLVED_RADIUS_CELLS);
     let (p0, n0, _) = edge_surface.pts[0];
     let scalar_facing: Vec<bool> = edge_surface
         .pairs
@@ -417,4 +417,16 @@ fn a_cell_whose_strain_is_not_a_number_carries_load_and_noise_none() {
     assert_eq!(load_share(1.6e-14, 1.0), 0.0);
     assert!(load_share(1.2e-5, 1.0) > 0.0);
     assert_eq!(load_share(0.0, 0.0), 0.0);
+}
+
+/// A round counts by its radius in cells, less the larger it is and without a step, over the worst reads known.
+#[test]
+fn a_round_counts_by_its_radius_in_cells() {
+    let times = super::round_under_read;
+    let worst = [(0.5, 2.79), (0.65, 2.97), (0.8, 2.23), (1.0, 2.62), (1.2, 2.21), (1.457, 2.03), (1.7, 1.87), (2.0, 1.64), (2.5, 1.47), (3.0, 1.19), (4.0, 1.12), (6.0, 1.03)];
+    for (cells, read) in worst {
+        assert!(times(cells) > 1.04 * read, "{cells} cells: {} for {read}", times(cells));
+    }
+    let all: Vec<f64> = (4..=120).map(|k| times(0.05 * f64::from(k))).collect();
+    assert!(all.windows(2).all(|w| w[1] < w[0] && w[1] > 0.88 * w[0]) && all[all.len() - 1] < 1.1, "{all:?}");
 }

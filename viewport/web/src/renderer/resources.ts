@@ -2,27 +2,30 @@
 // temporal guesses' texture, the quality, and what is uploaded as the scene changes. (passes.ts
 // encodes a frame's passes from it, plan.ts plans a frame, draw.ts draws one: `Renderer`.)
 
-import { NO_TREE, SceneState, type Framing, type Pose, type V3 } from '../nav';
+import { LIVE_PART_WORDS, NO_TREE, SceneState, type Framing, type Pose, type V3 } from '../nav';
 import { StudioEnv } from '../studio';
 import { GroundShade } from '../ground';
 import { DisplayTargets, type DisplaySources } from '../display';
 import { AoFilters } from '../ao_filter';
 import { ArrowOverlay } from '../arrows';
 import { SimOverlayGpu } from '../overlay_gpu';
-import { COMPILE_BATCH, FIRST_FORMULA_ROUNDS, MAX_INTERNAL_PIXELS, STAT_BANDS } from '../frame';
+import { COMPILE_BATCH, FIRST_FORMULA_ROUNDS, type FrameEncoder, MAX_INTERNAL_PIXELS, STAT_BANDS, UNDRAWN_READ_BYTES } from '../frame';
 import { writeGeoHi } from '../geometry';
 import {
   F_WALK_ARGS,
   FORMULA_ARGS_BYTES,
+  FLAY_LIVE_AT,
   FORMULA_CTL_BYTES,
   GBUF_BYTES,
   LEFT_BYTES,
   VEIL_BYTES,
   bindLimit,
   formulaScratch,
+  waitsOn,
+  ROUND_ALL_HERE,
 } from '../layout';
 import { PipelineCache } from '../pipelines';
-import { AUTO_START, AutoQuality, QUALITY, rcasOf, type QualityTier, type ResolvedQualityTier } from '../quality';
+import { AUTO_START, AutoQuality, GhostGrain, QUALITY, rcasOf, type QualityTier, type ResolvedQualityTier } from '../quality';
 import { allPasses, noPasses, type Pass, type PassJob, type Passes } from '../shader_plan';
 import { GpuTimer } from '../timer';
 import type { SlicePlane, ZoomAnchor } from './types';
@@ -90,13 +93,22 @@ export abstract class RendererResources {
   protected passes: Passes = noPasses();
   /** The formulas' groups the walk bins its boxes by (`FormulaPasses.directBin`), written at the end of `fmem`. */
   protected directLut: { groups: number; count: number; words: Uint32Array<ArrayBuffer> } | null = null;
+  /** Whether the scene's formula marches bin boxes by group (`directBin` or `fbin_*`, so `fmem` needs `fbin`). */
+  protected hasFormulaBin = false;
   /** Where in `fmem` (words) the group bytes begin: the two words after them say how many and where. */
   private fmemLutAt = 0;
+  /** `SceneState.live`: its parts in the windows shown (binding 55), how many words `fmem` has for its cells and where. */
+  protected liveBuf: GPUBuffer | null = null;
+  protected liveRoom = 0;
+  private fmemLiveAt = 0;
+  /** The moment's cells are not asked yet (`encodeLive`): another moment, another window, another `fmem`. */
+  protected liveDirty = true;
   /** The eye's passes are made with LOD proxies (common.wgsl `USE_LOD`): `setLod` away from 'auto' wants them. */
   protected eyeLod = false;
   /** The floor's ambient shade (ground.ts): its map, and whether a part has moved since it was made. */
   protected ground: GroundShade;
   protected groundDirty = true;
+  protected floorZ = 0;
   /** AO's passes and filters, made the first time AO is on for a scene (`ensureAo`): the generation they are made for. */
   private aoLoadingGen = -1;
   protected aoJobs: { ao: PassJob; aoFast: PassJob; shade: PassJob; shadePaint: PassJob | null } | null = null;
@@ -122,6 +134,7 @@ export abstract class RendererResources {
   protected resolvedQuality: ResolvedQualityTier = AUTO_START;
   protected onQualityChange: ((info: { tier: QualityTier; resolved: ResolvedQualityTier }) => void) | null = null;
   protected auto = new AutoQuality();
+  protected grain = new GhostGrain();
   protected spikeHeld = false; // the last moving frame was a spike
   protected hiResTiles: Array<{ x0: number; y0: number; w: number; h: number }> = [];
   protected hiResTileIdx = 0;
@@ -151,7 +164,11 @@ export abstract class RendererResources {
   /** A stationary hit survives changes to lighting alone. */
   protected pickEpoch = 0;
   protected lastMoveAt = -Infinity;
+  /** When the scene's first picture was drawn, or a delta last added to it (`allIn`). */
+  protected lastAddedAt = -Infinity;
   private lastNonDragAt = -Infinity;
+  /** When `setTime` last moved the picture: a page that plays a motion by its own clock does so every frame. */
+  protected lastTimedAt = -Infinity;
   protected restSample = 0;
   protected movingScale = 0.75;
   /** AO as `setAo` asked (null: as the quality draws it, `QUALITY[..].ao`). */
@@ -167,6 +184,7 @@ export abstract class RendererResources {
   protected orthographic = false;
   protected lastOrthoDistance = 0;
   protected lastRenderPose: Pose | null = null;
+  protected lastRenderSlice: SlicePlane | null = null;
   protected lastRenderAspect = 1;
   protected histIdx = 0;
   protected histValid = false;
@@ -189,6 +207,8 @@ export abstract class RendererResources {
   protected lastFrameMs = 0;
   /** Latest pipelined resting sample's measured duration (ms; GPU timestamp when available), cleared on move. */
   protected lastRestMs: number | null = null;
+  /** The resting picture's samples timed so far, and the least any took: one is slow once for a shader's first use or a busy machine. */
+  protected restPace = { timed: 0, least: Infinity };
   protected inFlight = false;
   /** Number of callers awaiting `idle()` (e.g. background shader swap); pauses new frames so swaps never starve. */
   protected idlePending = 0;
@@ -199,8 +219,24 @@ export abstract class RendererResources {
   protected afterFirstPicture: (() => void) | null = null;
   /** The `pickEpoch` the scene's last resting picture (or its first of any kind) was drawn for; -1: none yet (`step`). */
   protected previewEpoch = -1;
-  /** The interpreter's picture stays as shown while the compiled passes are made (`loadBundle`): `step` draws what `markDirty` asks alone. */
+  /** The interpreter's picture stays as shown while the compiled passes are made (`loadBundle`), for `PREVIEW_HELD_MS` at most: `step` draws what `markDirty` asks alone. */
   protected previewHeld = false;
+  /** Passes the first picture was drawn without are still being made (`lateJobs`), and whether the one that finishes the clear walls (`sheetsPaint`) is missing. */
+  protected passesLate = false;
+  protected sheetsLate = false;
+  /** Each kind put to use; refused where one could not be made. */
+  protected lates: { sheets: Promise<unknown>; lamps: Promise<unknown> } = { sheets: Promise.resolve(), lamps: Promise.resolve() };
+
+  /** `ROUND_ALL_HERE` where the clear walls are drawn (`encodeSheets`) with no pass after them to finish them yet. */
+  protected allHere(moving: boolean): number {
+    const { sheetsFast, sheetsOverride } = this.passes;
+    return this.sheetsLate && !(moving && sheetsFast) && !(sheetsOverride && this.state?.hasAppearanceOverrides()) ? ROUND_ALL_HERE : 0;
+  }
+
+  /** The lamp's passes are here to cast shadows with. */
+  protected lampMade(): boolean {
+    return this.passes.lamp !== null && this.passes.formula?.lampAgain !== null;
+  }
   private bgCompileWaiters: (() => void)[] = [];
   // Moving and fast resting frames still on the GPU, oldest first (at most MOVING_IN_FLIGHT): a
   // pipelined frame returns right after `queue.submit()`, and the next waits only when the budget
@@ -217,12 +253,25 @@ export abstract class RendererResources {
   protected rowsPerBand = 0; // the last frame's band rows, 0 when as tall as fcap allows
   protected pacedBands = false; // a band ran near BAND_MS last frame: wait for each band before the next
   protected bandPxMs = 0; // the slowest band's time per pixel, last frame (0: none yet)
+  /** How many times `bandPxMs` it had been, its ghosts traced a pixel each (`GhostGrain`): what a rest may cost is told by that. */
+  protected eachDearer = 1;
+  /** The last moving picture's time per pixel: its ghosts' as if traced a pixel each (`GhostGrain`), and all else's. */
+  protected moved = { rest: 0, ghosts: 0 };
+  /** The same two of the last resting frame, which a moving one, however light, says little of; `px` 0: none yet, -1: its parts are shown otherwise since. */
+  protected restBands = { px: 0, paced: false };
+  /** The frame drawn is wanted as it is (a capture): it does not give way to a move. */
+  protected holdFrame = false;
   protected watchdogBand = false; // a band passed WATCHDOG_BAND_MS last frame
   protected eyeRounds = FIRST_FORMULA_ROUNDS; // formula rounds a rest picture's eye (lamp) runs
   protected lampRounds = FIRST_FORMULA_ROUNDS;
+  /** The resting picture's first sample has pixels no more rounds would answer (`drawFrame`): what stands for them is what lies behind. */
+  protected restStuck = false;
   protected movingEyeRounds = FIRST_FORMULA_ROUNDS;
   // (The lamp's: start at FIRST_FORMULA_ROUNDS so formula-part shadows never drop on fresh scenes.)
   protected movingLampRounds = FIRST_FORMULA_ROUNDS;
+  /** The rounds of the last picture read back (moving or at rest) that had boxes to march: a moving one's past them are one pass each (`formulaRounds`). */
+  protected eyeBusy = FIRST_FORMULA_ROUNDS;
+  protected lampBusy = FIRST_FORMULA_ROUNDS;
   /** Moving frames' GPU time (`timestamp-query`), and each pass's when profiling. */
   protected timer: GpuTimer;
   protected lastGpuFrameMs: number | null = null;
@@ -232,6 +281,12 @@ export abstract class RendererResources {
    * counted down by clean ones. (Flying inside a belt every pixel waits on its formula.)
    */
   protected movingOverflowHold = 0;
+  /**
+   * The rounds a moving picture's eye and lamp run while the pass that asks which boxes hold any of a part in windows
+   * is being made (0: not known yet, the last resting picture's); null else. Till it is made, a ray waits on every box it
+   * passes, and cut at FORMULA_ROUNDS up to 4 pixels in 10 near a cable were guesses: slow and whole, for less than a second.
+   */
+  protected unasked: { eye: number; lamp: number } | null = null;
   /** A moving frame's counts, read back without a wait: none copied in while one is mapped. */
   protected movingStatRead: GPUBuffer;
   protected movingStatBusy = false;
@@ -258,7 +313,7 @@ export abstract class RendererResources {
     format: GPUTextureFormat,
     fused: boolean,
     studio: StudioEnv,
-    dispPipe: GPUComputePipeline,
+    composite: GPUComputePipeline | Promise<GPUComputePipeline>,
     blitPipe: GPURenderPipeline,
     seedPipe: GPUComputePipeline,
     pipes: PipelineCache | Map<string, GPUShaderModule>,
@@ -277,7 +332,7 @@ export abstract class RendererResources {
     this.layBuf = uniform('lay', 48);
     this.litBuf = uniform('lit', 96);
     this.roundBuf = uniform('round', 64);
-    this.flayBuf = uniform('flay', 32);
+    this.flayBuf = uniform('flay', 48);
     this.fargsBuf = device.createBuffer({ label: 'fargs', size: FORMULA_ARGS_BYTES, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST });
     // Match native: changing band sizes and retries must leave the ray's sampling grid fixed.
     device.queue.writeBuffer(this.fargsBuf, F_WALK_ARGS + 12, new Uint32Array([1]));
@@ -292,7 +347,7 @@ export abstract class RendererResources {
     this.ground = new GroundShade(device);
     this.aoFilters = new AoFilters(device);
     const retire = (res: { destroy(): void } | null | undefined) => this.retire(res);
-    this.display = new DisplayTargets(device, context, dispPipe, blitPipe, retire);
+    this.display = new DisplayTargets(device, context, composite, blitPipe, retire);
     this.selectedBuf = this.storageBuf('selected-bits', 16);
     this.motionBuf = this.storageBuf('rigid-motion', 48);
     this.arrows = new ArrowOverlay(device, this.pipes, retire);
@@ -395,11 +450,14 @@ export abstract class RendererResources {
 
   /** The history and the temporal guesses forgotten (another scene, or its geometry changed). */
   protected forgetHistory(): void {
+    // Keep the zoom gesture moving, but its former surface cannot anchor a new orbit.
+    if (this.zoomAt) delete this.zoomAt.surface;
     this.histValid = false;
     this.prevCam = null;
     this.prevXf = null;
     this.seedFrom = null;
     this.lastRenderPose = null;
+    this.lastRenderSlice = null;
     this.movingFrame = 0;
     this.lastRestMs = null;
   }
@@ -446,8 +504,9 @@ export abstract class RendererResources {
   }
 
   protected ensureFrameBuffers(pixels: number): void {
-    const alloc = Math.max(64, Math.min(pixels, this.maxRenderPixels()));
-    if (alloc <= this.roomPixels || !this.state) return;
+    const alloc = Math.max(64, this.roomPixels, Math.min(pixels, this.maxRenderPixels()));
+    const liveRoom = this.state?.live.room ?? 0;
+    if ((alloc <= this.roomPixels && liveRoom <= this.liveRoom) || !this.state) return;
     for (const b of [this.gbuf, this.veilBuf, this.imageBuf, this.todoBuf, this.leftBuf, this.fmemBuf, this.fatomBuf]) b?.destroy();
 
     const rw = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
@@ -461,8 +520,9 @@ export abstract class RendererResources {
     this.leftBuf = this.device.createBuffer({ label: 'left', size: LEFT_BYTES + (alloc + Math.ceil(alloc / 8)) * 4, usage: rw });
 
     if (this.hasFormulas) {
-      const lut = this.passes.formula ? this.directLut : null;
-      const scratch = formulaScratch(alloc, bindLimit(this.device), lut);
+      const lut = this.directLut;
+      const scratch = formulaScratch(alloc, bindLimit(this.device), lut, liveRoom, this.hasFormulaBin);
+      this.fmemLiveAt = scratch.layout.liveAt;
       this.fcap = scratch.cap;
       this.fmemBuf = this.device.createBuffer({ label: 'fmem', size: scratch.layout.bytes, usage: rw });
       this.fatomBuf = this.device.createBuffer({ label: 'fatom', size: scratch.fatomBytes, usage: rw });
@@ -479,7 +539,10 @@ export abstract class RendererResources {
     }
 
     this.roomPixels = alloc;
-    this.seedFrom = null;
+    this.liveRoom = liveRoom;
+    // (Nothing is drawn in them yet: a pick waits for a frame.)
+    this.gbufState = this.seedFrom = null;
+    this.tellLive();
     this.rebindAll();
   }
 
@@ -494,6 +557,30 @@ export abstract class RendererResources {
     if (!lut || !this.fmemBuf || !formula || this.fcap === 0) return;
     const at = this.fmemLutAt + lut.words.length;
     this.device.queue.writeBuffer(this.fmemBuf, at * 4, new Uint32Array([formula.directBin ? lut.count : 0, this.fmemLutAt]));
+  }
+
+  /** Another scene, another `fmem` or the pass just made: every cell is held (`flay`'s `live_at` 0) till the next frame asks. */
+  protected tellLive(): void {
+    this.liveDirty = true;
+    const n = this.state!.live.parts.length;
+    if (n > 0) this.device.queue.writeBuffer(this.flayBuf, FLAY_LIVE_AT * 4, new Uint32Array(3));
+    const bytes = Math.max(n, 1) * 4 * LIVE_PART_WORDS;
+    if (this.liveBuf?.size === bytes) return;
+    this.liveBuf?.destroy();
+    this.liveBuf = this.storageBuf('live-parts', bytes);
+  }
+
+  /** The cells of the parts in windows asked again which hold any of them, where the moment is another (lit/formula_live.wgsl). */
+  protected encodeLive(fe: FrameEncoder, enc: GPUCommandEncoder): void {
+    const live = this.passes.formula?.live;
+    const { parts, places, cells } = this.state!.live;
+    if (!this.liveDirty || !live || parts.length === 0) return;
+    this.liveDirty = false;
+    const { words, tops } = this.state!.liveNow();
+    const at = this.fmemLiveAt;
+    this.device.queue.writeBuffer(this.flayBuf, FLAY_LIVE_AT * 4, new Uint32Array([at, at + 2 * places, at + 2 * places + cells]));
+    this.device.queue.writeBuffer(this.liveBuf!, 0, words);
+    fe.live(enc, live, tops);
   }
 
   private bufferEntry(binding: number): GPUBindingResource {
@@ -522,6 +609,7 @@ export abstract class RendererResources {
       case 50: return { buffer: this.fmemBuf! };
       case 52: return { buffer: this.fatomBuf! };
       case 54: return { buffer: this.fargsBuf };
+      case 55: return { buffer: this.liveBuf! };
       default: throw new Error(`Unknown binding ${binding}`);
     }
   }
@@ -532,6 +620,39 @@ export abstract class RendererResources {
     enc.copyBufferToBuffer(this.statBuf, 0, this.statRead, 0, bands * 16);
     this.device.queue.submit([enc.finish()]);
     return this.mapWords(this.statRead, bands * 16);
+  }
+
+  /** The parts that kept a resting picture from being drawn whole: none, once one is (`WebGpuPlayer.create`'s `onUndrawn`). */
+  protected setUndrawn(_instances: number[]): void {}
+
+  /**
+   * Which parts the pixels of `bands` (a resting picture's, `w` wide, given up on) wait on, read back once per such view
+   * and not awaited by a frame; left be where the view has changed since `epoch`, as its own picture asks again.
+   */
+  protected async findUndrawn(bands: [number, number][], w: number, epoch: number): Promise<void> {
+    const found = new Set<number>();
+    const gen = this.generation;
+    const same = () => !this.stale(gen) && this.dirtyEpoch === epoch;
+    const most = Math.max(1, Math.floor(UNDRAWN_READ_BYTES / (w * GBUF_BYTES)));
+    const bytes = w * GBUF_BYTES * Math.min(most, Math.max(0, ...bands.map((b) => b[1])));
+    const read = bytes > 0 ? this.device.createBuffer({ label: 'undrawn-read', size: bytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }) : null;
+    try {
+      for (const [y0, rows] of read ? bands : []) {
+        for (let y = y0; y < y0 + rows; y += most) {
+          if (!same()) return;
+          const size = w * GBUF_BYTES * Math.min(most, y0 + rows - y);
+          const enc = this.device.createCommandEncoder({ label: 'undrawn-read' });
+          enc.copyBufferToBuffer(this.gbuf!, y * w * GBUF_BYTES, read!, 0, size);
+          this.device.queue.submit([enc.finish()]);
+          waitsOn(await this.mapWords(read!, size), found);
+        }
+      }
+      if (same()) this.setUndrawn([...found].sort((a, b) => a - b));
+    } catch {
+      // (The device lost, or the player gone: there is no picture to say it of.)
+    } finally {
+      read?.destroy();
+    }
   }
 
   /** The first `bytes` of `buf` (MAP_READ), once the GPU is done with them. */
@@ -649,6 +770,16 @@ export abstract class RendererResources {
     this.restLampFloor = 0;
   }
 
+  /**
+   * The interpreter's picture is sharpened from here, not left as it is. (All of it due again, for one that takes more than
+   * half a second counts as settled, however small: `endFrame`, of this frame too if one is being drawn.)
+   */
+  protected endPreviewHold(): void {
+    if (!this.previewHeld) return;
+    this.previewHeld = false;
+    this.invalidateShading();
+  }
+
   /** Draw moving pictures at `next` from now; false where already. */
   protected resolveQuality(next: ResolvedQualityTier): boolean {
     if (next === this.resolvedQuality) return false;
@@ -676,6 +807,7 @@ export abstract class RendererResources {
   }
 
   protected uploadMoments(moments: Uint32Array<ArrayBuffer> | null): void {
+    this.liveDirty = true;
     if (!this.state || !moments) return;
     const m = this.state.bundle.manifest;
     if (m.moment_words <= 0) return;
@@ -711,7 +843,10 @@ export abstract class RendererResources {
       if (!this.state.bundle.manifest.motion || !this.state.deformingInstances()) this.histValid = false;
     }
     // Playback itself keeps frames moving. Only scrubbing needs a grace period between events.
-    if (moved || moments) this.markDirty(!this.playing);
+    if (moved || moments) {
+      this.lastTimedAt = performance.now();
+      this.markDirty(!this.playing);
+    }
   }
 
 

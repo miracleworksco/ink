@@ -173,6 +173,9 @@ fn parsed(args: &[String]) -> Result<Option<(Req, bool)>, String> {
 
 /// `ink shop ...` on the command line.
 pub fn main(args: &[String]) -> i32 {
+    let without_spaces = crate::spelling::compact(args, true);
+    let compact = without_spaces.is_some();
+    let args = without_spaces.as_deref().unwrap_or(args);
     let answered = parsed(args).and_then(|call| match call {
         None => Ok((USAGE.to_owned(), None)),
         Some((r, as_json)) => run(&r, env::current_dir().ok().as_deref()).map(|a| (format!("{}\n", a.text), as_json.then_some(a.doc))),
@@ -182,7 +185,7 @@ pub fn main(args: &[String]) -> i32 {
         Ok((_, Some(mut doc))) => {
             let mut out = json!({"ok": true});
             out.as_object_mut().unwrap().append(doc.as_object_mut().unwrap());
-            crate::out(&format!("{out:#}\n"));
+            crate::out(&if compact { format!("{out}\n") } else { format!("{out:#}\n") });
         }
         Err(e) => {
             match args.iter().any(|a| a == "--json") {

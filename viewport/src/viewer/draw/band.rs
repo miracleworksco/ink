@@ -4,7 +4,7 @@
 use super::{Clock, Gpu, Model};
 use crate::lit::looks::NO_TREE;
 use crate::lit::shots;
-use crate::lit::{Counts, Ladder, PASS_NAMES, ROUND_DEFER_SHADE, ROUND_GBUF_READY, Set, Stage};
+use crate::lit::{Counts, Ladder, PASS_NAMES, ROUND_DEFER_SHADE, ROUND_GBUF_READY, RoundsUsed, Set, Stage};
 use crate::readback;
 use crate::viewer::view::Look;
 use std::cell::Cell;
@@ -253,8 +253,8 @@ impl PictureDraw {
 
 pub(crate) fn counts_fit(c: Counts, w: u32, h: u32) -> Result<(), String> {
     let max_pixels = w.saturating_mul(h);
-    if c.left > max_pixels || c.beyond > max_pixels {
-        return Err(format!("GPU returned invalid pixel counts (left {}, beyond {}) for a {w}x{h} frame (possible device loss)", c.left, c.beyond));
+    if c.left > max_pixels || c.beyond > max_pixels || c.sheets_left > max_pixels {
+        return Err(format!("GPU returned invalid pixel counts (left {}, beyond {}, clear {}) for a {w}x{h} frame (possible device loss)", c.left, c.beyond, c.sheets_left));
     }
     Ok(())
 }
@@ -334,10 +334,24 @@ impl Model {
         p.round(&gpu.queue, set, &ladder);
         p.first_round(true);
         p.carry(enc, 0);
+        self.ran.set(Some(self.rounds.get()).filter(|_| p.counts_rounds()));
+        p.set_rounds(self.ran.get());
         self.encode(enc, (w, h), look, clock, set, Stage::All);
+        p.set_rounds(None);
+    }
+
+    /// The next picture is of another view, or is to be right whatever came before: it runs every formula round.
+    pub(crate) fn run_all_rounds(&self) {
+        self.rounds.set(RoundsUsed::ALL);
+    }
+
+    /// The picture `encode_single` drew ran fewer formula rounds than its rays took. (The lamp's say so in no other count.)
+    pub(crate) fn cut_short(&self, c: Counts) -> bool {
+        self.ran.get().is_some_and(|ran| ran.short(c.rounds))
     }
 
     pub(crate) fn note_single_round(&self, w: u32, h: u32, c: Counts) {
+        self.rounds.set(self.ran.take().map_or(RoundsUsed::ALL, |ran| ran.after(c.rounds)));
         if c.left > c.deferred {
             self.bands.set(2.0 / (f64::from(w) * f64::from(h) / 1e6));
         }

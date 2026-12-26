@@ -4,8 +4,8 @@
 use super::solids::{No, Solid};
 use super::*;
 use ink_core::graph::Node;
-use ink_route::{Bunch, DRAWN, stands};
-use std::f64::consts::{PI, TAU};
+use ink_route::{Bunch, DRAWN, neat, stands, straight};
+use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
 
 /// The most wires in one round bundle.
 const ROUND: usize = 7;
@@ -20,13 +20,17 @@ pub(super) struct Hold {
     pub(super) axes: [V3; 3],
     /// How much of a wire it holds straight.
     pub(super) grip: f64,
+    /// Whether the model says so, and not Ink.
+    pub(super) grips: bool,
     /// How far out from its origin the wires begin, where they stand on something; else they lie about it.
     pub(super) face: Option<f64>,
     /// How wide a row may be: where no rows are said, the next one starts there.
     pub(super) wide: f64,
     /// Rows from the face out.
     pub(super) rows: Vec<Vec<Of>>,
-    pub(super) seats: Vec<(String, [f64; 2])>,
+    pub(super) seats: Vec<(String, Place)>,
+    /// Points across it that a tie round its wires goes round as well.
+    pub(super) deck: Vec<[f64; 2]>,
 }
 
 /// What stands in a row: wires as one round bundle, or room this wide, kept for what is not here.
@@ -42,13 +46,14 @@ pub(super) struct Passing<'a> {
     pub(super) radius: f64,
     pub(super) way: f64,
     pub(super) from: [f64; 2],
-    pub(super) to: [f64; 2],
+    /// Where in a row it stands: beside those that have less.
+    pub(super) aside: f64,
 }
 
 /// Where a wire is in a hold: across it, off its face, and in which row.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Place {
-    pub(super) at: [f64; 2],
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Place {
+    pub(crate) at: [f64; 2],
     pub(super) row: usize,
 }
 
@@ -97,7 +102,7 @@ pub(super) fn pack(hold: &Hold, wires: &[Passing], gap: f64, turned: &mut HashMa
     };
     for (name, at) in &hold.seats {
         let i = find(name).ok_or_else(|| format!("it has a seat for '{name}', which does not pass it"))?;
-        set(i, Place { at: *at, row: 0 })?;
+        set(i, *at)?;
     }
     let mut rows: Vec<Vec<(Vec<usize>, f64)>> = Vec::new();
     for row in &hold.rows {
@@ -111,25 +116,24 @@ pub(super) fn pack(hold: &Hold, wires: &[Passing], gap: f64, turned: &mut HashMa
     }
     let size = |i: usize| stands(wires[i].radius) + 0.5 * gap;
     let loose: Vec<usize> = (0..wires.len()).filter(|&i| !hold.seats.iter().any(|(n, _)| n == wires[i].name)).collect();
-    if hold.rows.is_empty() && hold.face.is_none() && !loose.is_empty() {
-        // About a point, as one round bundle.
-        if loose.len() > ROUND {
-            return Err(format!("{} wires pass it: more than {ROUND} lie in rows, not in one bundle, so say them: (rows ROW ...)", loose.len()));
-        }
+    // More than are one round bundle lie about a point in rows, as many as each holds.
+    let many = hold.face.is_none() && loose.len() > ROUND;
+    let square = || (loose.len() as f64).sqrt().ceil() * 2. * loose.iter().map(|&i| size(i)).fold(0., f64::max) + 1e-9;
+    let wide = if many { hold.wide.min(square()) } else { hold.wide };
+    if hold.rows.is_empty() && hold.face.is_none() && !loose.is_empty() && !many {
         rows.push(vec![(loose, 0.)]);
     } else if hold.rows.is_empty() {
         // Side by side, in rows as wide as the hold, the first written next to the face.
         let mut across = 0.;
         for i in loose {
-            if rows.is_empty() || across + 2. * size(i) > hold.wide {
+            if rows.is_empty() || across + 2. * size(i) > wide {
                 rows.push(Vec::new());
                 across = 0.;
             }
             across += 2. * size(i);
             rows.last_mut().expect("one was begun").push((vec![i], 0.));
         }
-        // Across it as they come and go, so that none crosses another to its place or from it.
-        let side = |b: &(Vec<usize>, f64)| wires[b.0[0]].from[0] + wires[b.0[0]].to[0];
+        let side = |b: &(Vec<usize>, f64)| wires[b.0[0]].aside;
         rows.iter_mut().for_each(|row| row.sort_by(|a, b| side(a).total_cmp(&side(b))));
     }
     let mut floor = hold.face.unwrap_or(0.);
@@ -207,6 +211,14 @@ impl Hold {
         add(self.at, add(scale(self.axes[0], p.at[0]), scale(self.axes[1], p.at[1])))
     }
 
+    /// How far from its place a wire that is alone in it may be, mm: anywhere across it, and down on its face, without the air Ink
+    /// leaves there.
+    pub(super) fn room(&self, wire: &Given) -> f64 {
+        let across = if self.wide.is_finite() { (0.5 * self.wide - wire.kind.radius).max(0.) } else { 0. };
+        let air = if self.face.is_some() { stands(wire.kind.radius) - wire.kind.radius + 0.5 * wire.gap } else { 0. };
+        across.hypot(air)
+    }
+
     /// A wire's end in it, that goes along its z (1) or back (-1) from here.
     pub(super) fn port(&self, p: Place, way: f64) -> Port {
         Port { point: self.on(p), exit: scale(self.axes[2], way), lead: 0.5 * self.grip, row: self.axes[0] }
@@ -215,9 +227,7 @@ impl Hold {
     /// Which way along its z a wire goes that comes from `a` and goes on to `b`; else whether it comes from the very
     /// side it goes on to, or square to it.
     pub(super) fn way(&self, a: V3, b: V3) -> Result<f64, bool> {
-        let part = |d: V3| direction(d).map_or(0., |d| dot(d, self.axes[2]));
-        let (to, on) = (part(sub(self.at, a)), part(sub(b, self.at)));
-        if (to + on).abs() > 0.05 { Ok((to + on).signum()) } else { Err(to * on < -0.01) }
+        super::wired::through_hold(self.at, self.axes[2], a, b)
     }
 
     /// A point as it is seen across it.
@@ -228,10 +238,13 @@ impl Hold {
 }
 
 /// A loose wire as a model gives it.
+#[derive(Clone)]
 pub(super) struct Given {
     /// Its name as it is said, and as it was given.
     pub(super) name: String,
     pub(super) called: String,
+    /// What of it the model fixes (`Ask::fixed`).
+    pub(super) fixed: Fixed,
     pub(super) stock: String,
     /// The terminals it is on, where they have names.
     pub(super) on: [String; 2],
@@ -241,30 +254,117 @@ pub(super) struct Given {
     pub(super) look: Option<Value>,
     pub(super) ends: [(Port, [[NodeId; 3]; 3]); 2],
     pub(super) kind: loose::Kind,
+    /// How far it is kept from all else, mm.
+    pub(super) gap: f64,
+    /// The parts it goes between: where nothing holds it, it settles with those that go there too, and goes round the others.
+    pub(super) between: [String; 2],
     /// Its stretches from hold to hold, and the holds between them.
     pub(super) legs: Vec<Leg>,
     pub(super) through: Vec<usize>,
     /// What its first and last stretch come out of (`Loose::enters`).
     pub(super) enters: Vec<(usize, f64)>,
+    /// All of the part that a bare end of it is on.
+    pub(super) part: [Vec<usize>; 2],
 }
 
 /// A stretch of a wire, between its ends and the holds that part it.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Leg {
     pub(super) stops: Vec<loose::Stop>,
     pub(super) cut: Option<loose::Cut>,
+    /// An exact cut for this leg alone, independent of the rest of the wire.
+    pub(super) stretch: Option<f64>,
+    /// From a wire's end to its first hold, or end to end, with nothing said: as little spare as it comes to rest with.
+    pub(super) eased: bool,
+    /// It has an end on nothing, a jacket's: drawn, or longer where it needs to be.
+    pub(super) bare: bool,
+    /// It is to be drawn straight.
+    pub(super) tight: bool,
+}
+
+impl Leg {
+    /// How it is cut from one end to the other, or first tried where nothing is said.
+    fn first(&self, a: Port, b: Port, bend: f64) -> loose::Cut {
+        self.cut.unwrap_or_else(|| match self.stretch {
+            _ if self.tight => straight(a, b),
+            Some(mm) => loose::Cut::To(mm),
+            None if self.eased => neat(a, b, bend),
+            None => loose::Cut::Drawn(DRAWN[0]),
+        })
+    }
 }
 
 /// All that settles: the wires, the holds and what those are drawn as, each wire's place in each, and the parts.
+#[derive(Clone)]
 pub(super) struct Loom {
     pub(super) wires: Vec<Given>,
     pub(super) holds: Vec<Hold>,
     pub(super) solids: Vec<Solid>,
     pub(super) places: Places,
     pub(super) nodes: Vec<NodeId>,
+    /// How far wires laid before, which are some of those, ask to be kept from.
+    pub(super) asked: HashMap<NodeId, f64>,
     pub(super) ctx: Ctx,
     pub(super) down: V3,
-    pub(super) gap: f64,
+    /// Whether each is laid or refused by itself (`(wiring ...)`); else the first refusal is the load's.
+    pub(super) each: bool,
+    /// Those that have no place in a hold: they are not laid.
+    pub(super) out: Vec<bool>,
+}
+
+/// A wire as it lies, end to end, and the solid it is drawn as. Where something of it was refused, why, and it is a guess.
+pub(crate) struct Lay {
+    pub(crate) clamped: Vec<loose::Clamped>,
+    pub(crate) path: Vec<Piece>,
+    pub(crate) node: NodeId,
+    pub(crate) refused: Vec<Unlaid>,
+    /// How much longer it is to be, mm, where it was tried and lies so.
+    pub(crate) lacks: Option<f64>,
+    pub(crate) faced: bool,
+}
+
+/// How far aside of the second the first of two wires stands in a hold, along its x. They go on side by side from hold to hold
+/// till they part, there and back, and in every hold on that way they stand as they do where they part. So they cross
+/// between no two holds, and where their ends say different sides, once: past the hold where they part less. It ends: no wire
+/// goes through a hold twice, so each step is one hold further along both.
+fn beside(wires: &[Given], holds: &[Hold], ways: &HashMap<(usize, usize), f64>, sides: &HashMap<(usize, usize), f64>, h: usize, two: [usize; 2]) -> f64 {
+    // The angle they part at, going out along this hold's z or against it.
+    let parts = |out: f64| {
+        let (mut at, mut along) = (h, out);
+        loop {
+            let hold = &holds[at];
+            let [a, b] = two.map(|w| {
+                let (wire, way) = (&wires[w], ways[&(at, w)] * along);
+                let k = wire.through.iter().position(|t| *t == at).expect("it goes through it");
+                let (leg, next) = if way > 0. { (&wire.legs[k + 1], wire.through.get(k + 1)) } else { (&wire.legs[k], k.checked_sub(1).map(|k| &wire.through[k])) };
+                let stop = if way > 0. { leg.stops.first() } else { leg.stops.last() };
+                let next = next.filter(|_| stop.is_none()).copied();
+                let point = stop.map(stand).or(next.map(|n| holds[n].at)).unwrap_or_else(|| {
+                    let end = wire.ends[usize::from(way > 0.)].0;
+                    add(end.point, scale(end.exit, end.lead))
+                });
+                let goes = sub(point, hold.at);
+                (dot(goes, hold.axes[0]).atan2(along * dot(goes, hold.axes[2])), next.map(|n| (n, way * ways[&(n, w)])))
+            });
+            if a.1.is_none() || a.1 != b.1 {
+                return (a.0 - b.0) * sides[&(at, two[0])] * sides[&(h, two[0])];
+            }
+            (at, along) = a.1.expect("they go on");
+        }
+    };
+    let apart = parts(1.) + parts(-1.);
+    if apart.abs() > 1e-6 { apart } else { 0. }
+}
+
+/// Whether what is right of the first hold's middle, seen along its z, is left of the next one's: where the second holds the wires
+/// from their other side, and not only a quarter turn round. The first's x is brought along as the line between them turns, without
+/// twist.
+fn turned_over(holds: [&Hold; 2], ways: [f64; 2]) -> bool {
+    let [from, to] = [0, 1].map(|i| scale(holds[i].axes[2], ways[i]));
+    let (x, axis, c) = (holds[0].axes[0], cross(from, to), dot(from, to));
+    let once = cross(axis, x);
+    let came = add(add(x, once), scale(cross(axis, once), 1. / (1. + c).max(0.01)));
+    c > -0.99 && dot(came, holds[1].axes[0]) * ways[0] * ways[1] < -FRAC_1_SQRT_2
 }
 
 /// What was put wrong before the stretches settled, and is known now.
@@ -273,6 +373,21 @@ enum Again {
     Tie(usize, usize),
     /// Looms, as `jobs` tells them apart, whose rows find no rest all at once: each row settles on those before it.
     Rows(Vec<[usize; 3]>),
+    /// A stretch that finds no rest among the others: it is laid before them, and they go round it.
+    First(usize),
+    /// Two that each stand in the other's way, whichever is laid first: they settle together.
+    Together(usize, usize),
+}
+
+/// How the stretches are put, as `Again` has said it so far.
+#[derive(Default)]
+struct Put {
+    /// Which stretch of its first wire each tie is on.
+    on: Vec<usize>,
+    by_row: Vec<[usize; 3]>,
+    /// The latest goes before the others.
+    first: Vec<usize>,
+    together: Vec<Vec<usize>>,
 }
 
 /// What an obstacle past the parts is: a stretch laid before, or a hold's or a tie's solid.
@@ -286,10 +401,18 @@ impl Loom {
     fn ends(&self, w: usize, k: usize) -> [Port; 2] {
         let wire = &self.wires[w];
         let port = |h: usize, on: f64| {
-            let (place, way) = self.places[&(h, w)];
+            // (One without a place there is drawn through its middle.)
+            let (place, way) = self.places.get(&(h, w)).copied().unwrap_or((Place { at: [0.; 2], row: 0 }, 1.));
             self.holds[h].port(place, way * on)
         };
-        [if k == 0 { wire.ends[0].0 } else { port(wire.through[k - 1], 1.0) }, wire.through.get(k).map_or(wire.ends[1].0, |&h| port(h, -1.0))]
+        let [mut a, mut b] = [if k == 0 { wire.ends[0].0 } else { port(wire.through[k - 1], 1.0) }, wire.through.get(k).map_or(wire.ends[1].0, |&h| port(h, -1.0))];
+        // Two that face each other nearer than they go straight for are straight all the way: that far, each its share.
+        let far = norm(sub(b.point, a.point));
+        if wire.legs[k].stops.is_empty() && a.lead + b.lead > far && loose::in_line(Port { lead: 0., ..a }, Port { lead: 0., ..b }) {
+            let share = far / (a.lead + b.lead);
+            (a.lead, b.lead) = (a.lead * share, b.lead * share);
+        }
+        [a, b]
     }
 
     fn way(&self, w: usize, k: usize) -> Vec<V3> {
@@ -304,7 +427,7 @@ impl Loom {
             Some(loose::Cut::Spare(mm) | loose::Cut::Drawn(mm)) => mm,
             _ => 0.,
         };
-        let mut out: Vec<f64> = (0..wire.legs.len()).map(|k| long(&self.way(w, k)) + said(k)).collect();
+        let mut out: Vec<f64> = (0..wire.legs.len()).map(|k| wire.legs[k].stretch.unwrap_or_else(|| long(&self.way(w, k)) + said(k))).collect();
         let whole = |k: usize| if let Some(loose::Cut::To(l)) = wire.legs[k].cut { Some((k, l)) } else { None };
         if let Some((k, l)) = (0..out.len()).find_map(whole) {
             out[k] += (l - out.iter().sum::<f64>()).max(0.);
@@ -338,6 +461,15 @@ impl Given {
         let to = self.through.get(k).map_or("its end", |&h| &holds[h].name);
         format!("{}, from {from} to {to},", self.name)
     }
+
+    /// What an end of its stretch `k` is, 0 the one it starts from.
+    fn its_end(&self, k: usize, end: usize, holds: &[Hold]) -> String {
+        match (k + end).checked_sub(1).and_then(|h| self.through.get(h)) {
+            Some(&h) => holds[h].name.clone(),
+            None if self.on[end].is_empty() => format!("its {} end", ["first", "last"][end]),
+            None => format!("its end at {}", self.on[end]),
+        }
+    }
 }
 
 /// Where a stop stands.
@@ -369,13 +501,12 @@ fn long(way: &[V3]) -> f64 {
 }
 
 /// The room a stretch has: as far aside as its length lets it hang, and some bends more.
-fn room(l: &loose::Loose) -> [I; 3] {
-    let through = way(l.a, &l.stops, l.b);
-    let far = long(&through);
-    let more = match l.length {
+fn room(through: &[V3], length: loose::Cut, bend: f64) -> [I; 3] {
+    let far = long(through);
+    let more = match length {
         loose::Cut::To(l) => 0.5 * (l - far).max(0.0),
         loose::Cut::Spare(mm) | loose::Cut::Drawn(mm) => 0.3 * far + mm,
-    } + 3.0 * l.kind.bend;
+    } + 3.0 * bend;
     let most = |i: usize, of: fn(f64, f64) -> f64, from: f64| through.iter().map(|p| p[i]).fold(from, of);
     std::array::from_fn(|i| I::new(most(i, f64::min, f64::INFINITY) - more, most(i, f64::max, f64::NEG_INFINITY) + more))
 }
@@ -486,11 +617,16 @@ fn guess_of(bunch: &Bunch) -> loose::Settled {
     for t in &mut ties {
         (t.at, t.radius) = (t.at.map(marked), marked(t.radius));
     }
-    loose::Settled { paths, ties }
+    loose::Settled { paths, ties, clamped: None }
+}
+
+/// What nobody has laid yet, as a body: nothing, and known for a guess.
+pub(crate) fn unlaid() -> f64 {
+    marked(1.)
 }
 
 /// A number of a guess, known as one by its last bits: which moves it by 6e-8 of itself at most.
-fn marked(x: f64) -> f64 {
+pub(super) fn marked(x: f64) -> f64 {
     const LAST: u64 = (1 << 28) - 1;
     if x == 0. { x } else { f64::from_bits(x.to_bits() & !LAST | 0x9e3_779b) }
 }
@@ -498,12 +634,17 @@ fn marked(x: f64) -> f64 {
 /// The rooms a job is tried in, the last of them everywhere.
 const TRIES: usize = 4;
 
-fn hull(a: [I; 3], b: [I; 3]) -> [I; 3] {
+pub(super) fn hull(a: [I; 3], b: [I; 3]) -> [I; 3] {
     std::array::from_fn(|k| ink_core::interval::hull(a[k], b[k]))
 }
 
 fn wider(r: [I; 3], by: f64) -> [I; 3] {
     r.map(|i| I::new(i.lo - by, i.hi + by))
+}
+
+/// From point to point.
+fn point_to_point(way: &[V3]) -> Vec<Piece> {
+    way.windows(2).map(|p| Piece { a: p[0], b: p[1], arc: None }).filter(|p| p.length() > 1e-6).collect()
 }
 
 /// How far a point is from a segment.
@@ -514,7 +655,7 @@ fn from_segment(p: V3, a: V3, b: V3) -> f64 {
 }
 
 /// Stretches that settle together, in the order they are first met: those of one key, which says the two holds they are
-/// between or the side of the one, and the row; and what a tie draws together. The rest lie on those before them.
+/// between, the side of the one, or which of those in no hold have room to meet, and the row; and what a tie draws together. The rest lie on those before them.
 pub(super) fn jobs<K: PartialEq>(keys: &[K], ties: &[Vec<usize>]) -> Vec<Vec<usize>> {
     let mut of: Vec<usize> = (0..keys.len()).map(|i| keys.iter().position(|k| *k == keys[i]).expect("its own")).collect();
     for tie in ties {
@@ -552,10 +693,12 @@ impl Doc {
             at,
             axes: [unit(x), unit(y), unit(z)],
             grip: self.route_number(e, grip)?,
+            grips: true,
             face: None,
             wide: f64::INFINITY,
             rows: Vec::new(),
             seats: Vec::new(),
+            deck: Vec::new(),
         };
         for (tag, parts) in self.route_tagged(e, options)? {
             match (tag.as_str(), parts.as_slice()) {
@@ -580,7 +723,7 @@ impl Doc {
                         hold.rows.push(row);
                     }
                 }
-                ("seat", [Value::Str(n), x, y]) => hold.seats.push((n.clone(), [self.route_number(e, x)?, self.route_number(e, y)?])),
+                ("seat", [Value::Str(n), x, y]) => hold.seats.push((n.clone(), Place { at: [self.route_number(e, x)?, self.route_number(e, y)?], row: 0 })),
                 _ => {
                     return Err(self.err_hint(
                         e,
@@ -614,11 +757,13 @@ impl Doc {
     }
 
     /// Every wire's place in every hold it goes through, and which way it goes there, by (hold, wire); and the rooms each hold keeps.
-    pub(super) fn route_places(&mut self, e: &Sexp, wires: &[Given], holds: &[Hold], gap: f64) -> R<(Places, Vec<Vec<(Place, f64)>>)> {
-        let (mut out, mut rooms, mut turned) = (Places::new(), Vec::new(), HashMap::new());
+    /// Those that are `out` pass no hold. Else a wire that has no place in one, and why.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn route_places(&self, e: &Sexp, wires: &[Given], holds: &[Hold], out_of: &[bool]) -> Result<(Places, Vec<Vec<(Place, f64)>>), (usize, InkError)> {
+        let mut through: Vec<Vec<(usize, f64, [f64; 2])>> = Vec::new();
         for (h, hold) in holds.iter().enumerate() {
-            let mut passing = Vec::new();
-            for (w, wire) in wires.iter().enumerate() {
+            let mut here = Vec::new();
+            for (w, wire) in wires.iter().enumerate().filter(|(w, _)| !out_of[*w]) {
                 let Some(k) = wire.through.iter().position(|t| *t == h) else { continue };
                 let end = |i: usize| add(wire.ends[i].0.point, scale(wire.ends[i].0.exit, wire.ends[i].0.lead));
                 let before = wire.legs[k].stops.last().map(stand).unwrap_or_else(|| if k == 0 { end(0) } else { holds[wire.through[k - 1]].at });
@@ -635,46 +780,84 @@ impl Doc {
                             "turn the hold so that its z runs along the wire, or lay the wire in or out of it with (via X Y Z)",
                         )
                     };
-                    self.err_hint(e, format!("loose wire {} comes to {} {what}", wire.name, hold.name), Some(hint.into()))
+                    (w, self.err_hint(e, format!("loose wire {} comes to {} {what}", wire.name, hold.name), Some(hint.into())))
                 })?;
-                passing.push((w, Passing { name: &wire.called, radius: wire.kind.radius, way, from: hold.seen(before), to: hold.seen(after) }));
+                here.push((w, way, hold.seen(before)));
             }
-            let (on, passing): (Vec<usize>, Vec<_>) = passing.into_iter().unzip();
-            let (places, kept) = pack(hold, &passing, gap, &mut turned).map_err(|m| self.err(e, format!("{}: {m}", hold.name)))?;
-            out.extend(on.into_iter().zip(places).zip(&passing).map(|((w, p), by)| ((h, w), (p, by.way))));
-            rooms.push(kept);
+            through.push(here);
         }
-        Ok((out, rooms))
+        let ways: HashMap<(usize, usize), f64> = through.iter().enumerate().flat_map(|(h, here)| here.iter().map(move |t| ((h, t.0), t.1))).collect();
+        // `sides`: which way a hold's x goes for each wire in it, as seen from the wire's first hold.
+        let placed = |sides: &HashMap<(usize, usize), f64>| {
+            let mut turned = HashMap::new();
+            let (mut out, mut rooms) = (Places::new(), Vec::new());
+            for (h, (hold, here)) in holds.iter().zip(&through).enumerate() {
+                // Past those it stands beside. Of as many, and where nothing tells two apart, as they are given, seen along them.
+                let written = |w: usize| w as f64 * sides[&(h, w)];
+                let past = |w: usize| {
+                    let of = |o: usize| match beside(wires, holds, &ways, sides, h, [w, o]) {
+                        0. => written(w) - written(o),
+                        apart => apart,
+                    };
+                    here.iter().filter(|o| o.0 != w).map(|o| of(o.0).signum()).sum::<f64>() + 1e-6 * written(w)
+                };
+                let (on, passing): (Vec<usize>, Vec<_>) =
+                    here.iter().map(|&(w, way, from)| (w, Passing { name: &wires[w].called, radius: wires[w].kind.radius, way, from, aside: past(w) })).unzip();
+                let gap = on.iter().map(|&w| wires[w].gap).fold(0., f64::max);
+                // (Where they are too many it is the last that has no place: the thinnest, as they are laid.)
+                let last = on.last().copied().unwrap_or(0);
+                let (places, kept) = pack(hold, &passing, gap, &mut turned).map_err(|m| (last, self.err(e, format!("{}: {m}", hold.name))))?;
+                out.extend(on.into_iter().zip(places).zip(&passing).map(|((w, p), by)| ((h, w), (p, by.way))));
+                rooms.push(kept);
+            }
+            Ok((out, rooms))
+        };
+        let first = placed(&ways)?;
+        // Those that go on in one row to a hold on their other side stay a row, laid over. More rows than one turn over as a
+        // whole on the way, for the first of them is next to what holds them there too. `pack` fills its rows in the
+        // order the wires are given and only then looks at sides, so these are the rows of the second round too: no third.
+        let row = |h: usize, w: usize| first.0[&(h, w)].0.row;
+        let mut over = ways.clone();
+        for (w, wire) in wires.iter().enumerate().filter(|(w, _)| !out_of[*w]) {
+            let mut side = 1.;
+            for on in wire.through.windows(2) {
+                let with = |o: &usize| !out_of[*o] && wires[*o].through.windows(2).any(|t| t == on || [t[1], t[0]] == *on);
+                let one_row = (0..wires.len()).filter(with).all(|o| on.iter().all(|&h| row(h, o) == row(h, w)));
+                if one_row && turned_over([&holds[on[0]], &holds[on[1]]], [ways[&(on[0], w)], ways[&(on[1], w)]]) {
+                    side = -side;
+                }
+                over.insert((on[1], w), side * ways[&(on[1], w)]);
+            }
+        }
+        if over == ways { Ok(first) } else { placed(&over) }
     }
 
-    /// Settle every wire, by its stretches: each wire's pieces end to end and the solid they are drawn as, and the ties.
-    pub(super) fn route_settled(&mut self, e: &Sexp, all: &Loom, ties: &[loose::Tie]) -> R<(Vec<(Vec<Piece>, NodeId)>, Vec<loose::Tied>)> {
+    /// Settle every wire, by its stretches, and the ties: none for one round wires that were refused.
+    pub(super) fn route_settled(&mut self, e: &Sexp, all: &Arc<Loom>, ties: &[loose::Tie]) -> R<(Vec<Lay>, Vec<Option<loose::Tied>>)> {
         // Which stretch of its first wire a tie so far along it is on is known once those before are cut: guessed, and seen to.
-        let mut on: Vec<usize> = ties.iter().map(|t| t.at.err().map_or(0, |mm| all.stretch_at(t.wires[0], mm))).collect();
-        let mut by_row: Vec<[usize; 3]> = Vec::new();
-        for _ in 0..=2 * all.wires.iter().map(|w| w.legs.len()).sum::<usize>() {
+        let on = ties.iter().map(|t| t.at.err().map_or(0, |mm| all.stretch_at(t.wires[0], mm))).collect();
+        let mut put = Put { on, ..Put::default() };
+        let _beside = self.source.as_ref().filter(|_| !self.may_guess()).and_then(|s| s.ahead.as_ref()).map(ahead::Beside::new);
+        for _ in 0..=4 * all.wires.iter().map(|w| w.legs.len()).sum::<usize>() {
             // (What settled before what was put wrong is kept.)
-            match self.route_stretches(e, all, ties, &on, &by_row)? {
+            match self.route_stretches(e, all, ties, &put)? {
                 Ok(done) => return Ok(done),
-                Err(Again::Tie(tie, stretch)) => on[tie] = stretch,
-                Err(Again::Rows(looms)) => by_row.extend(looms),
+                Err(Again::Tie(tie, stretch)) => put.on[tie] = stretch,
+                Err(Again::Rows(looms)) => put.by_row.extend(looms),
+                Err(Again::First(stretch)) => put.first.push(stretch),
+                Err(Again::Together(one, other)) => put.together.push(vec![one, other]),
             }
         }
         Err(self.err_hint(e, "a tie so far along a loose wire stands now in one stretch of it, now in the next", Some("say where it stands instead: (tied-at WIRES FRAME)".into())))
     }
 
     /// Those that belong together settle together, each such job on the wires of those before it: a loom all at once, as it
-    /// is laid in one pull, or if it is one of `by_row` row by row. Or what is to be put otherwise than `on` and `by_row` say.
-    fn route_stretches(
-        &mut self,
-        e: &Sexp,
-        all: &Loom,
-        ties: &[loose::Tie],
-        on: &[usize],
-        by_row: &[[usize; 3]],
-    ) -> R<Result<(Vec<(Vec<Piece>, NodeId)>, Vec<loose::Tied>), Again>> {
-        let Loom { wires, holds, solids, places, nodes: parts, ctx, down, gap } = all;
-        let (down, gap) = (*down, *gap);
+    /// is laid in one pull, or if it is one of `by_row` row by row, or those that are put together, and what is put
+    /// first before all else. Or what is to be put otherwise than that.
+    fn route_stretches(&mut self, e: &Sexp, all: &Arc<Loom>, ties: &[loose::Tie], put: &Put) -> R<Result<(Vec<Lay>, Vec<Option<loose::Tied>>), Again>> {
+        let Put { on, by_row, first: put_first, together } = put;
+        let Loom { wires, holds, solids, places, nodes: parts, asked, ctx, down, .. } = &**all;
+        let down = *down;
         const FREE: usize = usize::MAX;
         // Every stretch, wire by wire: which it is, between which holds, on which side of the only one, and in what row there.
         let mut legs: Vec<(usize, usize)> = Vec::new();
@@ -687,6 +870,22 @@ impl Doc {
                 legs.push((w, k));
                 looms.push([from.min(to), from.max(to), ahead as usize]);
                 rows.push(at.map_or(0, |p| p.0.row));
+            }
+        }
+        // Those that nothing holds belong together where they go between the same two parts and have room to meet as they are
+        // first cut. Another may come near, and one cut longer too: jobs are laid one after another, so one goes round the other.
+        let bare: Vec<usize> = (0..legs.len()).filter(|&i| looms[i][0] == FREE).collect();
+        let roomy = |&i: &usize| {
+            let (wire, [a, b]) = (&wires[legs[i].0], all.ends(legs[i].0, 0));
+            wider(room(&all.way(legs[i].0, 0), wire.legs[0].first(a, b, wire.kind.bend), wire.kind.bend), wire.kind.radius + wire.gap)
+        };
+        let rooms: Vec<[I; 3]> = bare.iter().map(roomy).collect();
+        for (n, &i) in bare.iter().enumerate() {
+            let met: Vec<usize> = (0..n).filter(|&m| wires[legs[bare[m]].0].between == wires[legs[i].0].between && meet(&rooms[m], &rooms[n])).map(|m| looms[bare[m]][2]).collect();
+            for &j in &bare[..=n] {
+                if met.contains(&looms[j][2]) || j == i {
+                    looms[j][2] = met.iter().copied().min().unwrap_or(i);
+                }
             }
         }
         let keys: Vec<([usize; 3], usize)> = looms.iter().zip(&rows).map(|(loom, row)| (*loom, if by_row.contains(loom) { *row } else { 0 })).collect();
@@ -705,18 +904,77 @@ impl Doc {
                 t.wires.iter().enumerate().map(|(i, &w)| if i == 0 && t.at.is_err() { first(w) } else { nearest(w) }).collect()
             })
             .collect();
-        let mut left = jobs(&keys, &drawn);
+        let drawn_in: Vec<Vec<usize>> = drawn.iter().chain(together).cloned().collect();
+        let mut left = jobs(&keys, &drawn_in);
+        // What is refused lies nowhere: it is in nothing's way, and what is as long as it leaves, or tied to it, waits with it.
+        let mut refused: Vec<Option<Vec<Piece>>> = (0..legs.len()).map(|i| all.out[legs[i].0].then(|| point_to_point(&by_way(legs[i])))).collect();
+        let mut told: Vec<Vec<Unlaid>> = wires.iter().map(|_| Vec::new()).collect();
+        let mut lacks: Vec<(Option<f64>, bool)> = vec![(None, false); wires.len()];
+        // How far from where Ink put it a wire may be in a hold: among others anywhere, and alone where it is wide and on its face.
+        let roams = |h: usize, w: usize| if wires.iter().enumerate().any(|(o, wire)| o != w && wire.through.contains(&h)) { f64::INFINITY } else { holds[h].room(&wires[w]) };
+        // A stretch by itself: from where to where, and what the model fixes of that.
+        let stretch = |i: usize, most: Option<f64>, exact: bool| {
+            let ((w, k), [a, b]) = (legs[i], ends(legs[i]));
+            let wire = &wires[w];
+            let holds_of = [k.checked_sub(1).map(|k| wire.through[k]), wire.through.get(k).copied()];
+            let off = [0, 1].map(|e| holds_of[e].map_or(wire.fixed.off[e], |h| roams(h, w)));
+            let leads = [0, 1].map(|e| holds_of[e].map_or(wire.fixed.leads[e], |h| if holds[h].grips { [a, b][e].lead } else { 0. }));
+            Fixed { most, exact, off, leads }.never(a, &[], b, 0., wire.kind.bend)
+        };
+        // The proof that a stretch lies nowhere, by what the model fixes: of it alone where it says how long that is, else of the whole
+        // wire, from end to end and then through its holds, those first that fix it best.
+        let never = |i: usize| {
+            let ((w, k), wire) = (legs[i], &wires[legs[i].0]);
+            let rooms: Vec<f64> = wire.through.iter().map(|&h| roams(h, w)).collect();
+            let through = |most: f64| {
+                let (mut through, mut cut, mut fixed) = (Vec::new(), 0., wire.fixed.clone());
+                for (k, leg) in wire.legs.iter().enumerate() {
+                    cut += leg.stretch.unwrap_or(0.);
+                    if let Some(room) = rooms.get(k).filter(|room| **room <= most) {
+                        let h = wire.through[k];
+                        through.push((holds[h].on(places[&(h, w)].0), std::mem::take(&mut cut)));
+                        // (Nearer to what is before it, and to what is after.)
+                        fixed.most = fixed.most.map(|mm| (mm + 2. * room).next_up());
+                    }
+                }
+                fixed.never(wire.ends[0].0, &through, wire.ends[1].0, cut, wire.kind.bend)
+            };
+            let own = wire.legs[k].stretch.and_then(|mm| stretch(i, Some(mm), true));
+            own.or_else(|| std::iter::once(-1.).chain(rooms.iter().copied().filter(|room| room.is_finite())).find_map(through))
+        };
+        let mates = |of: &mut Vec<usize>, by: &[Vec<usize>]| {
+            for _ in 0..by.len() {
+                let more: Vec<usize> = by.iter().filter(|tie| tie.iter().any(|i| of.contains(i))).flatten().copied().collect();
+                for i in more {
+                    if !of.contains(&i) {
+                        of.push(i);
+                    }
+                }
+            }
+        };
+        let with_mates = |i: usize| {
+            let mut all = vec![i];
+            mates(&mut all, &drawn_in);
+            all
+        };
+        for &i in put_first {
+            let of = with_mates(i);
+            left.iter_mut().for_each(|job| job.retain(|j| !of.contains(j)));
+            left.insert(0, of);
+        }
+        left.retain(|job| !job.is_empty());
         // What stands in the way: the holds' own solids, and each tie's once it is drawn.
         let mut solids: Vec<Solid> = solids.clone();
+        let mut starts = vec![None; legs.len()];
         let mut laid: Vec<Option<(Vec<Piece>, NodeId)>> = vec![None; legs.len()];
         let mut tied: Vec<Option<loose::Tied>> = vec![None; ties.len()];
-        while !left.is_empty() {
+        'jobs: while !left.is_empty() {
             // A stretch that takes what the others of its wire leave waits for them, and a tie so far along one for those before it.
             let waits = |i: &usize| {
                 let (w, k) = legs[*i];
                 let measured = ties.iter().zip(&drawn).any(|(t, d)| t.at.is_err() && d[0] == *i);
                 let cut = wires[w].legs.len() > 1 && matches!(wires[w].legs[k].cut, Some(loose::Cut::To(_)));
-                (0..legs.len()).any(|j| legs[j].0 == w && laid[j].is_none() && (cut && legs[j].1 != k || measured && legs[j].1 < k))
+                (0..legs.len()).any(|j| legs[j].0 == w && laid[j].is_none() && refused[j].is_none() && (cut && legs[j].1 != k || measured && legs[j].1 < k))
             };
             let Some(at) = left.iter().position(|job| !job.iter().any(waits)) else {
                 let parted: Vec<[usize; 3]> = (0..legs.len()).filter(at_once).map(|i| looms[i]).collect();
@@ -730,6 +988,39 @@ impl Doc {
                 ));
             };
             let job = left.remove(at);
+            // As clear as any of them asks, and of those laid before as clear as they ask.
+            let gap = job.iter().map(|&i| wires[legs[i].0].gap).fold(0., f64::max);
+            let hangs = |&i: &usize| {
+                let (w, k) = legs[i];
+                let without = |j: usize| legs[j].0 == w && refused[j].is_some();
+                let cut = matches!(wires[w].legs[k].cut, Some(loose::Cut::To(_))) && (0..legs.len()).any(without);
+                let tied = |(t, d): (&loose::Tie, &Vec<usize>)| {
+                    d.contains(&i)
+                        && (d.iter().any(|&j| refused[j].is_some())
+                            || t.at.is_err() && (0..legs.len()).any(|j| legs[j].0 == legs[d[0]].0 && legs[j].1 < legs[d[0]].1 && refused[j].is_some()))
+                };
+                refused[i].is_some() || cut || ties.iter().zip(&drawn).any(tied)
+            };
+            if let Some(first) = job.iter().copied().find(hangs) {
+                let mut with = vec![first];
+                mates(&mut with, &drawn);
+                for i in with {
+                    let w = legs[i].0;
+                    if refused[i].is_none() && told[w].is_empty() && !all.out[w] {
+                        told[w].push(Unlaid::NotFound(self.err_hint(
+                            e,
+                            format!("loose wire {} is tied to one that is not laid", wires[w].name),
+                            Some("it is laid once that one is".into()),
+                        )));
+                    }
+                    refused[i].get_or_insert_with(|| point_to_point(&by_way(legs[i])));
+                }
+                let rest: Vec<usize> = job.into_iter().filter(|&i| refused[i].is_none()).collect();
+                if !rest.is_empty() {
+                    left.insert(at, rest);
+                }
+                continue;
+            }
             let parted: Vec<[usize; 3]> = job.iter().copied().filter(at_once).map(|i| looms[i]).collect();
             let mut looms = Vec::new();
             for &i in &job {
@@ -740,18 +1031,29 @@ impl Doc {
                         let rest =
                             whole - (0..legs.len()).filter(|&j| legs[j].0 == w && j != i).filter_map(|j| laid[j].as_ref()).map(|l| ink_route::path_length(&l.0)).sum::<f64>();
                         if !(rest > 0.0) {
-                            return Err(self.err(e, format!("loose wire {} is {} long, and its other stretches take {} of that", wire.name, mm(whole), mm(whole - rest))));
+                            let no = self.err_hint(
+                                e,
+                                format!("loose wire {} is {} long, and its other stretches take {} of that", wire.name, mm(whole), mm(whole - rest)),
+                                Some(format!("make its (length MM) over {}", mm(whole - rest))),
+                            );
+                            if !all.each {
+                                return Err(no);
+                            }
+                            told[w].push(never(i).map_or(Unlaid::NotFound(no.clone()), |proof| Unlaid::Never(no.clone(), proof)));
+                            refused[i] = Some(point_to_point(&by_way(legs[i])));
+                            left.insert(at, job);
+                            continue 'jobs;
                         }
                         loose::Cut::To(rest)
                     }
-                    cut => cut.unwrap_or(loose::Cut::Drawn(DRAWN[0])),
+                    _ => wire.legs[k].first(a, b, wire.kind.bend),
                 };
                 let enters: Vec<(usize, f64)> = wire.enters.iter().copied().filter(|&(_, mm)| if mm > 0.0 { k == 0 } else { k + 1 == wire.legs.len() }).collect();
                 looms.push(loose::Loose { a, b, kind: wire.kind, length, stops: wire.legs[k].stops.clone(), enters });
             }
             // It settles among what could come near the room it has, and on that alone. Where it comes to rest is then shown
             // to lie in that room, so what was left out touches none of it; or it settles again in one that goes as far as it did.
-            let mut room: Vec<[I; 3]> = looms.iter().map(room).collect();
+            let mut room: Vec<[I; 3]> = looms.iter().map(|l| room(&way(l.a, &l.stops, l.b), l.length, l.kind.bend)).collect();
             // The ties on this job, by their own number, and as it counts its wires.
             let (tied_here, pulled): (Vec<usize>, Vec<loose::Tie>) = ties
                 .iter()
@@ -775,7 +1077,7 @@ impl Doc {
             let mut tries = 0;
             let settled = loop {
                 let mut looms = looms.clone();
-                let reach: Vec<[I; 3]> = room.iter().zip(&looms).map(|(r, l)| wider(*r, l.kind.radius + gap)).collect();
+                let reach: Vec<[I; 3]> = room.iter().zip(&looms).map(|(r, l)| wider(*r, l.kind.radius + asked.values().copied().fold(gap, f64::max))).collect();
                 let entered = |k: usize| looms.iter().any(|l| l.enters.iter().any(|&(e, _)| e == k));
                 let near = self.route_near(parts, &reach, ctx);
                 let mut near: Vec<usize> = (0..parts.len()).filter(|&k| near[k] || entered(k)).collect();
@@ -783,14 +1085,23 @@ impl Doc {
                 for (k, _) in looms.iter_mut().flat_map(|l| &mut l.enters) {
                     *k = near.iter().position(|n| n == k).expect("what a wire comes out of is near it");
                 }
-                let nodes: Vec<NodeId> = near.iter().map(|&k| parts[k]).collect();
+                let mut nodes: Vec<NodeId> = near.iter().map(|&k| parts[k]).collect();
+                for n in &mut nodes {
+                    let more = asked.get(n).map_or(0., |theirs| theirs - gap);
+                    if more > 0. {
+                        let (name, more) = (self.placed_labels.get(n).cloned(), self.g.constant(more));
+                        *n = self.g.sub(*n, more);
+                        name.map(|name| self.placed_labels.entry(*n).or_insert(name));
+                    }
+                }
                 let mut around = nodes.clone();
                 let mut out = nodes.len() < parts.len();
                 // What each of them past the parts is.
                 let mut whose: Vec<Whose> = Vec::new();
                 for (j, l) in laid.iter().enumerate() {
                     let Some((path, node)) = l else { continue };
-                    let near = |r: &[I; 3]| path.iter().any(|p| meet(&p.bounds(wires[legs[j].0].kind.radius), r));
+                    let (radius, more) = (wires[legs[j].0].kind.radius, (wires[legs[j].0].gap - gap).max(0.));
+                    let near = |r: &[I; 3]| path.iter().any(|p| meet(&p.bounds(radius + more), r));
                     if !reach.iter().any(near) {
                         out = true;
                         continue;
@@ -803,7 +1114,7 @@ impl Doc {
                             _ => {}
                         }
                     }
-                    around.push(*node);
+                    around.push(if more > 0. { self.route_drawn(e, path, radius + more)? } else { *node });
                     whose.push(Whose::Stretch(j));
                 }
                 let held = around.len();
@@ -815,49 +1126,52 @@ impl Doc {
                     // What a wire is held by is as near as it is; that it is not in it is shown of the wire once it lies.
                     for (l, &i) in looms.iter_mut().zip(&job) {
                         let (w, k) = legs[i];
-                        if k > 0 && solid.hold == Some(wires[w].through[k - 1]) {
-                            l.enters.push((around.len(), l.a.lead + 1.5 * l.kind.radius));
+                        if k > 0 && solid.holds.contains(&wires[w].through[k - 1]) {
+                            l.enters.push((around.len(), l.a.lead + ink_route::rim(l.kind.radius)));
                         }
-                        if solid.hold.is_some() && solid.hold == wires[w].through.get(k).copied() {
-                            l.enters.push((around.len(), -l.b.lead - 1.5 * l.kind.radius));
+                        if wires[w].through.get(k).is_some_and(|h| solid.holds.contains(h)) {
+                            l.enters.push((around.len(), -l.b.lead - ink_route::rim(l.kind.radius)));
                         }
                     }
                     around.push(solid.node);
                     whose.push(Whose::Solid(n));
                 }
                 // A stretch that says no spare is drawn as tight as it comes to rest, and a loom all at once in the tightest way or not at all.
-                let unsaid: Vec<usize> = (0..job.len()).filter(|&k| parted.is_empty() && wires[legs[job[k]].0].legs[legs[job[k]].1].cut.is_none()).collect();
+                let said = |k: usize| &wires[legs[job[k]].0].legs[legs[job[k]].1];
+                let unsaid: Vec<usize> = (0..job.len()).filter(|&k| parted.is_empty() && said(k).cut.is_none() && said(k).stretch.is_none() && !said(k).eased).collect();
+                let eased: Vec<usize> =
+                    (0..job.len()).filter(|&k| parted.is_empty() && said(k).cut.is_none() && said(k).stretch.is_none() && (said(k).eased || said(k).bare)).collect();
                 let first: Vec<[bool; 2]> = job.iter().map(|&i| [legs[i].1 == 0, legs[i].1 + 1 == wires[legs[i].0].legs.len()]).collect();
-                let bunch = Bunch { wires: looms, ends: first, unsaid, ties: pulled.clone(), parts: nodes.len(), down, gap };
-                let key = self.route_key(if parted.is_empty() { "loose wires" } else { "a loom at once" }, &bunch, &around, ctx);
+                let bunch = Bunch { wires: looms, ends: first, unsaid, eased, ties: pulled.clone(), down, gap };
+                // (Where nothing it lies among moves, it is asked and kept as if nothing moved anywhere.)
+                let scope = &self.route_scope(&around, ctx);
+                let mut fixed = around.clone();
+                self.hold_route(scope, fixed.iter_mut());
+                let key = self.route_key(if parted.is_empty() { "loose wires" } else { "a loom at once" }, &bunch, &fixed, scope);
                 let guess = self.may_guess();
                 let ahead = self.source.as_ref().and_then(|s| s.ahead.clone());
                 let settle = || {
-                    let asked = |doc: &mut Self| ahead::Asked { bunch: bunch.clone(), fields: doc.route_fields(&around), ctx: ctx.clone(), at_once: !parted.is_empty() };
+                    let asked = |doc: &mut Self| ahead::Asked { bunch: bunch.clone(), fields: doc.route_fields(&fixed), ctx: scope.clone() };
                     let stop = self.nobody_waits();
                     match (ahead, key) {
                         (Some(ahead), Some(key)) if guess => {
                             let known = !measured && !around.iter().any(|&n| self.is_guess(n));
-                            known.then(|| ahead.offer(key, || asked(self))).flatten().ok_or(No::Unsettled)?
+                            known.then(|| ahead.offer(key, || asked(self))).flatten().ok_or(No::Unsettled)
                         }
-                        _ if guess => return Err(No::Unsettled),
+                        _ if guess => Err(No::Unsettled),
                         (Some(ahead), Some(key)) => {
-                            ahead.pass(self);
-                            ahead.take(key, || asked(self), &stop)
+                            ahead.pass(self, e, all, ties);
+                            Ok(ahead.take(key, || asked(self), &stop))
                         }
-                        _ => asked(self).settle(&stop),
+                        _ => Ok(asked(self).settle(&stop)),
                     }
-                    .map_err(No::Trouble)
                 };
                 let mut guessed = false;
-                let settled = kept_route(ink_route::code(), key, settle);
-                if matches!(&settled, Ok(none) if none.paths.is_empty()) {
-                    return Ok(Err(Again::Rows(parted)));
-                }
+                let settled = ahead::kept_rest(key, settle).and_then(|settled| settled.map_err(No::Trouble));
                 let settled = settled.and_then(|mut settled| {
                     // By std's own words for what a tie is made of, so by this crate's code.
-                    let key = self.route_key("beside loose wires", &(&bunch, held, self.finest()), &around, ctx);
-                    let beside = || if guess && !self.passes() { Err(No::Unsettled) } else { self.route_beside(e, &bunch.wires, &around, held, ctx, &settled) };
+                    let key = self.route_key("beside loose wires", &(&bunch, held, self.finest()), &fixed, scope);
+                    let beside = || if guess && !self.passes() { Err(No::Unsettled) } else { self.beside_in_time(e, &bunch.wires, &fixed, held, scope, &settled) };
                     match kept_route(crate::code(), key, beside) {
                         Ok(ties) => settled.ties = ties,
                         // (Which way a tie's lock is turned is all that is not known. Where it has no room any way, the load says so.)
@@ -873,41 +1187,113 @@ impl Doc {
                     settled
                 };
                 if guessed {
-                    self.drawing.as_mut().expect("a guess is a drawing").guessed += job.len();
-                    self.source.as_ref().and_then(|s| s.guessing.as_ref()).inspect(|told| told());
+                    self.guessed_wires(job.len());
                 }
+                // Whether something this was not asked among reaches into a box.
+                let left_out = |me: &mut Self, b: [I; 3]| {
+                    let far = |bounds: &[I; 3]| !reach.iter().any(|r| meet(bounds, r)) && meet(bounds, &b);
+                    let rest: Vec<NodeId> = parts.iter().copied().filter(|n| !nodes.contains(n)).collect();
+                    let wire = |(j, l): (usize, &Option<(Vec<Piece>, NodeId)>)| {
+                        let bounds: Vec<[I; 3]> = l.iter().flat_map(|l| &l.0).map(|p| p.bounds(wires[legs[j].0].kind.radius)).collect();
+                        !bounds.iter().any(|p| reach.iter().any(|r| meet(p, r))) && bounds.iter().any(|p| meet(p, &b))
+                    };
+                    solids.iter().any(|s| far(&s.bounds)) || laid.iter().enumerate().any(wire) || me.route_near(&rest, &[b], ctx).contains(&true)
+                };
                 let settled = match settled {
-                    Err(No::Trouble(loose::Trouble::Stopped)) => return Err(self.unwaited(e)),
+                    Err(No::Trouble(loose::Refusal { trouble: loose::Trouble::Stopped, .. })) => return Err(self.unwaited(e)),
                     // It is longer than the tie is far along it, where it goes on: the tie is on its next stretch.
-                    Err(No::Trouble(loose::Trouble::Beyond(t, _))) if on[tied_here[t]] + 1 < wires[ties[tied_here[t]].wires[0]].legs.len() => {
+                    Err(No::Trouble(loose::Refusal { trouble: loose::Trouble::Beyond(t, _), .. })) if on[tied_here[t]] + 1 < wires[ties[tied_here[t]].wires[0]].legs.len() => {
                         return Ok(Err(Again::Tie(tied_here[t], on[tied_here[t]] + 1)));
                     }
                     Err(No::Own(no)) => return Err(no),
                     Err(No::Unsettled) => unreachable!("they were laid"),
                     Err(No::Trouble(_)) if !parted.is_empty() => return Ok(Err(Again::Rows(parted))),
-                    // What is refused among some is asked among all: that may lead it another way.
-                    Err(No::Trouble(_)) if out && tries < TRIES => {
-                        tries = TRIES;
-                        room.fill([I::ENTIRE; 3]);
+                    // What is refused among some is asked again among all that is anywhere the search looked, where one of those was
+                    // left out: that may lead it another way. One that is nowhere there changes no step of it.
+                    Err(No::Trouble(no))
+                        if out
+                            && tries < TRIES
+                            && let Some(b) = no.looked.map(|b| std::array::from_fn(|k| I::new(b[0][k], b[1][k])))
+                            && left_out(self, b) =>
+                    {
+                        tries += 1;
+                        room.iter_mut().for_each(|r| *r = if tries < TRIES { hull(*r, b) } else { [I::ENTIRE; 3] });
                         continue;
                     }
-                    Err(No::Trouble(t)) => {
+                    // Only one that finds no rest before any other lies is refused: else those are to go round it.
+                    Err(No::Trouble(no))
+                        if all.each
+                            && let Some(i) = Self::wire_at_fault(&no.trouble).map(|i| job[i])
+                            && !put_first.contains(&i)
+                            && (with_mates(i).len() < job.len() || whose.iter().any(|w| matches!(w, Whose::Stretch(_)))) =>
+                    {
+                        return Ok(Err(Again::First(i)));
+                    }
+                    // Nor one that lay there until another was put before it: those two settle together.
+                    Err(No::Trouble(no))
+                        if all.each
+                            && let Some(i) = Self::wire_at_fault(&no.trouble).map(|i| job[i])
+                            && let by = if let loose::Trouble::Faced { part, .. } = no.trouble { Some(part) } else { no.against.and_then(|(by, _)| by.ok()) }
+                            && let Some(Whose::Stretch(j)) = by.and_then(|k| whose.get(k.checked_sub(nodes.len())?))
+                            && [i, *j].iter().all(|&i| wires[legs[i].0].through.is_empty()) =>
+                    {
+                        return Ok(Err(Again::Together(i, *j)));
+                    }
+                    Err(No::Trouble(loose::Refusal { trouble: t, against, lay, .. })) => {
                         let name = |i: usize| wires[legs[i].0].stretch(legs[i].1, holds);
                         let names: Vec<String> = job.iter().map(|&i| name(i)).collect();
+                        let its_end = |i: usize, end: usize| wires[legs[job[i]].0].its_end(legs[job[i]].1, end, holds);
                         let laid = |k: usize| {
                             whose.get(k.checked_sub(nodes.len())?).map(|w| match w {
-                                Whose::Stretch(j) => format!("wire {}", name(*j)),
+                                Whose::Stretch(j) => format!("wire {}", name(*j).trim_end_matches(',')),
                                 Whose::Solid(n) => solids[*n].name.clone(),
                             })
                         };
-                        let mut no = self.route_tangled(e, t, &names, gap, &around, &laid, &bunch.wires, &pulled);
+                        // Between two holds with a part in its way, those may be raised over it.
+                        let stopped = match t {
+                            loose::Trouble::Shape(i, _) | loose::Trouble::Bend(i, ..) | loose::Trouble::Short(i, ..) => against.map(|_| i),
+                            loose::Trouble::Faced { wire, .. } => Some(wire),
+                            _ => None,
+                        };
+                        let up = stopped.filter(|&i| bunch.ends[i] == [false; 2]).map(|i| holds[wires[legs[job[i]].0].through[legs[job[i]].1]].axes[1]);
+                        let mut clear = |me: &mut Self, l: &loose::Loose| {
+                            let bore = [Piece { a: l.a.point, b: l.b.point, arc: None }];
+                            let reach = l.kind.radius + gap;
+                            let wire = me.route_drawn(e, &bore, reach).map(|node| (node, bore[0].bounds(reach)));
+                            wire.is_ok_and(|wire| nodes.iter().all(|&n| me.route_within(wire, n, ctx).is_none()))
+                        };
+                        let mend = self.route_mended(&bunch, t, up, &around, scope, &mut clear);
+                        // (What would mend it was not all tried.)
+                        if self.nobody_waits()() {
+                            return Err(self.unwaited(e));
+                        }
+                        let own = |i: usize, end: usize, part: usize| near.get(part).is_some_and(|k| wires[legs[job[i]].0].part[end].contains(k));
+
+                        let mut no = self.route_tangled(e, (t, against, &mend), (&names, &its_end, &own), gap, &around, &laid, &bunch, &pulled);
+                        if let loose::Trouble::Faced { wire, end, part, .. } = t
+                            && all.each
+                            && bunch.ends[wire][end]
+                            && part < nodes.len()
+                            && let Some(obstacle) = self.route_named(nodes[part])
+                            && let Some(hint) = self.header_hint(&wires[legs[job[wire]].0].on[end], &obstacle, end, no.hint.as_deref().unwrap_or_default())
+                        {
+                            no.hint = Some(hint);
+                        }
+                        // (With what it settles with, it may not lie so changed.)
+                        if mend.tried() && bunch.wires.len() > 1 {
+                            let tied = Self::wire_at_fault(&t).is_some_and(|i| pulled.iter().any(|t| t.wires.contains(&i)));
+                            let without = if tied { "its ties" } else { "those it settles with" };
+                            no.message.push_str(&format!(". Each change was tried on this wire alone, without {without}"));
+                        }
                         let lies = |k: usize| match whose.get(k.checked_sub(nodes.len())?)? {
                             Whose::Stretch(j) => Some(*j),
                             Whose::Solid(_) => None,
                         };
-                        // Two wires that cross on their way out of a hold: that is what is wrong, and which places would do. The
-                        // one in the way is known, or it is any that settles with this one or lies there.
-                        let (at, by) = match t {
+                        let on_a_part = against.is_some_and(|(by, _)| by.is_ok_and(|k| lies(k).is_none()));
+                        // Two wires that cross on their way out of a hold: that is what is wrong, and which places would do, unless
+                        // it lies as it is once it is longer. The one in the way is known, or it is any that settles with this one
+                        // or lies there.
+                        let (one, by) = match t {
                             loose::Trouble::Wires(i, j, _) if i != j => (Some(job[i]), vec![job[j]]),
                             loose::Trouble::Part(i, _, k, _) => (Some(job[i]), lies(k).into_iter().collect()),
                             loose::Trouble::Shape(i, _) | loose::Trouble::Bend(i, ..) | loose::Trouble::Short(i, ..) => {
@@ -927,21 +1313,57 @@ impl Doc {
                                 .map(|(h, p, next)| (h, dot(p.exit, holds[h].axes[2]) > 0.0, places[&(h, w)].0.at[0], holds[h].seen(next)[0]))
                                 .collect::<Vec<_>>()
                         };
-                        let crossed = at.into_iter().flat_map(|i| by.iter().map(move |&j| (i, j))).filter(|(i, j)| legs[*i].0 != legs[*j].0).find_map(|(i, j)| {
+                        let crossed = one.into_iter().flat_map(|i| by.iter().map(move |&j| (i, j))).filter(|(i, j)| legs[*i].0 != legs[*j].0).find_map(|(i, j)| {
                             let same = across(i).into_iter().flat_map(|p| across(j).into_iter().map(move |q| (p, q))).find(|(p, q)| p.0 == q.0 && p.1 == q.1);
                             same.filter(|(p, q)| (p.2 - q.2) * (p.3 - q.3) < -1e-6).map(|(p, q)| (i, j, p, q))
                         });
-                        if let Some((i, j, p, q)) = crossed {
+                        if let Some((i, j, p, q)) = crossed.filter(|_| !on_a_part && mend.more.is_none()) {
                             let (one, other) = (&wires[legs[i].0].name, &wires[legs[j].0].name);
                             let side = if p.2 < q.2 { "left" } else { "right" };
                             no.message.push_str(&format!(". In {} wire {one} stands {side} of wire {other}, and it goes on across it", holds[p.0].name));
-                            no.hint = Some(format!("let them change places in that hold's (rows ROW ...), so that neither crosses the other, or lay {one} before {other}"));
+                            no.hint = Some(if all.each {
+                                format!("swap where the two start, or where they end, so that neither crosses the other, or give one of {one} and {other} a hold of its own")
+                            } else {
+                                format!("let them change places in that hold's (rows ROW ...), so that neither crosses the other, or lay {one} before {other}")
+                            });
                         }
-                        return Err(no);
+                        if !all.each {
+                            return Err(no);
+                        }
+                        // The one at fault, and those a tie draws in with it.
+                        let mut at_fault = match (Self::wire_at_fault(&t), &t) {
+                            (Some(i), _) => vec![job[i]],
+                            (_, loose::Trouble::Tie(t, ..) | loose::Trouble::Beyond(t, _)) => pulled[*t].wires.iter().map(|&i| job[i]).collect(),
+                            _ => job.clone(),
+                        };
+                        let named = at_fault.len();
+                        mates(&mut at_fault, &drawn);
+                        let guess = guess_of(&bunch).paths;
+                        for (n, &i) in at_fault.iter().enumerate() {
+                            let (k, w) = (job.iter().position(|j| *j == i).expect("a tie's stretches are one job"), legs[i].0);
+                            if n < named {
+                                lacks[w] = (mend.more, matches!(t, loose::Trouble::Faced { .. }));
+                            }
+                            told[w].push(if n >= named {
+                                let no = self.err_hint(e, format!("loose wire {} is tied to one that is not laid", wires[w].name), Some("it is laid once that one is".into()));
+                                Unlaid::NotFound(no)
+                            } else if let Some(proof) = never(i) {
+                                Unlaid::Never(no.clone(), proof)
+                            } else {
+                                Unlaid::NotFound(no.clone())
+                            });
+                            let lies = lay.get(k).filter(|l| l.len() > 1 && l.iter().flatten().all(|x| x.is_finite()));
+                            refused[i] = Some(lies.map_or_else(|| guess[k].clone(), |l| point_to_point(l)));
+                        }
+                        let rest: Vec<usize> = job.iter().copied().filter(|i| !at_fault.contains(i)).collect();
+                        if !rest.is_empty() {
+                            left.insert(at, rest);
+                        }
+                        continue 'jobs;
                     }
                     Ok(settled) => settled,
                 };
-                let loose::Settled { paths, ties: on_it } = settled;
+                let loose::Settled { paths, ties: on_it, clamped } = settled;
                 let mut went: Vec<[I; 3]> = paths.iter().map(|path| path.iter().map(|p| p.bounds(0.0)).reduce(hull).expect("a wire has a piece")).collect();
                 let mut drawn = Vec::new();
                 for (t, tie) in on_it.iter().zip(&pulled) {
@@ -951,6 +1373,7 @@ impl Doc {
                     }
                 }
                 if guessed || !out || went.iter().zip(&room).all(|(w, r)| hull(*w, *r) == *r) {
+                    starts[job[0]] = clamped;
                     break (paths, on_it, drawn);
                 }
                 tries += 1;
@@ -964,20 +1387,45 @@ impl Doc {
             solids.extend(settled.2);
             for (&i, path) in job.iter().zip(settled.0) {
                 let node = self.route_drawn(e, &path, wires[legs[i].0].kind.radius)?;
+                // What lies is proof against any bound that says it cannot, by how long it came out.
+                debug_assert!(
+                    self.may_guess() || stretch(i, Some(ink_route::path_length(&path) + 1e-3), false).is_none(),
+                    "{} lies, {} mm of it, and is said to be too short by {:?} {:?}",
+                    wires[legs[i].0].name,
+                    ink_route::path_length(&path),
+                    ends(legs[i]),
+                    wires[legs[i].0].fixed
+                );
                 laid[i] = Some((path, node));
             }
         }
-        let mut paths: Vec<(Vec<Piece>, NodeId)> = Vec::new();
-        let mut laid = laid.into_iter().map(|l| l.expect("every stretch is laid"));
-        for wire in wires {
-            let (mut path, mut node) = laid.next().expect("a wire has a stretch");
-            if wire.legs.len() > 1 {
-                path.extend(laid.by_ref().take(wire.legs.len() - 1).flat_map(|l| l.0));
-                node = self.route_drawn(e, &path, wire.kind.radius)?;
+        // And against any by what the model says of it, once all of the wire lies.
+        let whole = |w: usize| (0..legs.len()).filter(|&i| legs[i].0 == w).all(|i| laid[i].is_some());
+        debug_assert!(self.may_guess() || (0..legs.len()).all(|i| !whole(legs[i].0) || never(i).is_none()), "a wire that lies is said to be too short");
+        let mut out: Vec<Lay> = Vec::new();
+        let mut starts = starts.into_iter();
+        let mut each = laid.into_iter().zip(refused);
+        for ((wire, told), (lacks, faced)) in wires.iter().zip(told).zip(lacks) {
+            let mut lay: Option<(Vec<Piece>, Option<NodeId>)> = None;
+            for (laid, refused) in each.by_ref().take(wire.legs.len()) {
+                let (path, node) = laid.map(|(path, node)| (path, Some(node))).or(refused.map(|path| (path, None))).expect("every stretch is laid or refused");
+                lay = Some(match lay {
+                    None => (path, node),
+                    Some((mut whole, _)) => {
+                        whole.extend(path);
+                        (whole, None)
+                    }
+                });
             }
-            paths.push((path, node));
+            let (path, node) = lay.expect("a wire has a stretch");
+            let node = match node {
+                Some(node) => node,
+                None => self.route_drawn(e, &path, wire.kind.radius)?,
+            };
+            let clamped = starts.by_ref().take(wire.legs.len()).flatten().collect();
+            out.push(Lay { clamped, path, node, refused: told, lacks, faced });
         }
-        Ok(Ok((paths, tied.into_iter().map(|t| t.expect("every tie is on a job")).collect())))
+        Ok(Ok((out, tied)))
     }
 
     /// Puts parts in an order by where they are: how far from where a wire starts, from where it ends, and from a place
@@ -995,7 +1443,7 @@ impl Doc {
     }
 
     /// A laid wire as the solid std draws, for the next to lie on.
-    pub(super) fn route_drawn(&mut self, e: &Sexp, path: &[Piece], radius: f64) -> R<NodeId> {
+    pub(crate) fn route_drawn(&mut self, e: &Sexp, path: &[Piece], radius: f64) -> R<NodeId> {
         let pieces = self.route_path(path);
         let wide = Value::Field(self.g.constant(radius), None);
         let node = self.std_field("routed-wire", vec![Value::list(vec![pieces]), wide], e)?;
@@ -1006,7 +1454,7 @@ impl Doc {
     }
 
     /// Whether a guess is in what this draws, moved or drawn otherwise since: a number of one is (`marked`).
-    fn is_guess(&mut self, n: NodeId) -> bool {
+    pub(crate) fn is_guess(&mut self, n: NodeId) -> bool {
         let Some(drawing) = &mut self.drawing else { return false };
         for node in &self.g.nodes[drawing.guesses.len()..] {
             let (of, count) = node.children();
@@ -1029,15 +1477,17 @@ mod tests {
             at: [0.; 3],
             axes: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
             grip: 9.2,
+            grips: true,
             face: Some(4.6),
             wide: 9.2,
             rows,
             seats: Vec::new(),
+            deck: Vec::new(),
         }
     }
 
     fn wires<'a>(names: &[&'a str], radius: f64) -> Vec<Passing<'a>> {
-        names.iter().enumerate().map(|(i, name)| Passing { name, radius, way: 1., from: [i as f64, 0.], to: [i as f64, 0.] }).collect()
+        names.iter().enumerate().map(|(i, name)| Passing { name, radius, way: 1., from: [i as f64, 0.], aside: i as f64 }).collect()
     }
 
     fn least(at: &[Place], radii: &[f64]) -> f64 {
@@ -1064,8 +1514,7 @@ mod tests {
         assert!(on.iter().all(|p| p.at[1] >= 4.6 + 1.5) && least(&on, &[1.5; 4]) > 1.02);
         // As they come, whichever is written first.
         let mut crossed = wires(&["a", "b"], 1.5);
-        crossed[0].from[0] = 9.;
-        crossed[0].to[0] = 0.5;
+        crossed[0].aside = 9.;
         let on = pack(&hold(&[]), &crossed, 0., &mut HashMap::new()).unwrap().0;
         assert!(on[0].at[0] > on[1].at[0], "{on:?}");
         // As said: a pair on the face, a bundle over it.
@@ -1096,7 +1545,7 @@ mod tests {
         assert!(says(hold(&[&[&["a"], &["b"]]])).contains("leave out wire 'c'"));
         assert!(says(hold(&[&[&["a"], &["x"]]])).contains("name 'x', which does not pass it"));
         assert!(says(hold(&[&[&["a"], &["a"]]])).contains("'a' has two places"));
-        let seats = [("a", [0., 0.]), ("b", [2., 0.]), ("c", [9., 0.]), ("d", [0., 9.])].map(|(n, p)| (n.to_string(), p)).to_vec();
+        let seats = [("a", [0., 0.]), ("b", [2., 0.]), ("c", [9., 0.]), ("d", [0., 9.])].map(|(n, at)| (n.to_string(), Place { at, row: 0 })).to_vec();
         assert!(says(Hold { seats, ..hold(&[]) }).contains("'a' and 'b' are 2.00 mm apart in it and need 3.00"));
     }
 }

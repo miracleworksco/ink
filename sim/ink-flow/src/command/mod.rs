@@ -3,7 +3,7 @@
 use crate::{FlowDef, Progress, Regime, Spread};
 use ink_lang::InkError;
 use ink_lang::claims::progress;
-use ink_lang::command::{Args, Command, Opt, Records, form_named, inexact_reads, measured, n, parse_points, solved, v3};
+use ink_lang::command::{Args, Command, Opt, Records, form_named, inexact_reads, measured, n, parse_points, v3};
 use ink_lang::view::ModelView;
 use serde_json::{Value as J, json};
 
@@ -39,7 +39,6 @@ pub(crate) static COMMANDS: [Command; 1] = [Command {
 const PROGRESS_S: f64 = 2.0;
 
 fn cmd_flow(s: &mut ModelView, a: &Args) -> Result<J, InkError> {
-    solved(s)?;
     let name = form_named::<FlowDef>(s, "flow", a, "name")?;
     let placements = match a.f64("placements")? {
         None => PLACEMENTS,

@@ -110,7 +110,7 @@ impl Doc {
     }
 
     pub(super) fn field_of(&mut self, e: &Sexp, q: Quantity, what: &str, env: &mut Env) -> R<NodeId> {
-        let mut v = self.eval(e, env)?;
+        let mut v = self.eval_read(e, env)?;
         self.fits(&mut v, e, q, what)?;
         self.as_field(v, e)
     }

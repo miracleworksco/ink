@@ -9,10 +9,12 @@
 //! stand the lists being made, the names of the calls running, and the text outside any list (`beside`):
 //! what a form read is gone once it is worked out (`back`), all but the text it gives.
 
+use crate::load_reads::{Read, ReadSet};
 use crate::sexp::{self, SK, Sexp};
-use crate::value::Callable;
+use crate::value::{Callable, Closure, RelationValue};
 use crate::{Doc, InkError, R, Value};
 use ink_core::hash::MixHash;
+use ink_core::save::{Loader, Save, Saver};
 use std::any::Any;
 use std::collections::HashMap;
 use std::fmt;
@@ -42,18 +44,22 @@ pub(crate) struct Lists {
     count_at: usize,
 }
 
+ink_core::saved! {
 #[derive(Clone, Copy, Default)]
 pub(super) struct Size {
     values: usize,
     bytes: usize,
 }
+}
 
+ink_core::saved! {
 /// What stands outside the lists made.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Beside {
     size: Size,
     /// Of its text, what `for` and `let` wrote into the forms they make: gone with those (`expanded_gone`).
     expanded: usize,
+}
 }
 
 #[derive(Clone)]
@@ -63,6 +69,35 @@ struct Made {
     holds: Size,
     written: usize,
     depth: usize,
+}
+
+/// Written after all that holds a list: each by where it stands among what was written (`Saver::place`),
+/// and known, read again, by where it stands now.
+impl Save for Lists {
+    fn save(&self, w: &mut Saver) {
+        let Lists { made, held, beside, count_at } = self;
+        let of = |it: Arc<dyn Any + Send + Sync>| [it.is::<Vec<Value>>(), it.is::<Closure>(), it.is::<RelationValue>()].iter().position(|&is| is).unwrap_or(3);
+        let still: Vec<_> = made.iter().filter_map(|(&at, m)| Some(((of(m.it.upgrade()?), w.place(at)?), m.holds, m.written, m.depth))).collect();
+        ink_core::saved!(to w; still, held, beside, count_at);
+    }
+    fn load(r: &mut Loader) -> Option<Lists> {
+        let still = Vec::<((usize, u32), Size, usize, usize)>::load(r)?;
+        let made = still.into_iter().map(|((of, place), holds, written, depth)| {
+            let (key, it) = match of {
+                0 => kept_at::<Vec<Value>>(r, place),
+                1 => kept_at::<Closure>(r, place),
+                2 => kept_at::<RelationValue>(r, place),
+                _ => kept_at::<serde_json::Value>(r, place),
+            }?;
+            Some((key, Made { it, holds, written, depth }))
+        });
+        let made = made.collect::<Option<_>>()?;
+        Some(Lists { made, held: Save::load(r)?, beside: Save::load(r)?, count_at: Save::load(r)? })
+    }
+}
+
+fn kept_at<T: Any + Send + Sync>(r: &Loader, place: u32) -> Option<(usize, Weak<dyn Any + Send + Sync>)> {
+    r.shared::<T>(place).map(|v| (Arc::as_ptr(v) as usize, Arc::downgrade(v) as _))
 }
 
 /// What a value holds: a list's, or a function's or a relation's by name.
@@ -127,6 +162,14 @@ impl fmt::Write for Bounded<'_> {
 }
 
 impl Lists {
+    /// How many values and bytes stand, counted anew.
+    #[cfg(test)]
+    pub(super) fn held(&self) -> (usize, usize) {
+        let mut l = self.clone();
+        let n = l.with(Size::default());
+        (n.values, n.bytes)
+    }
+
     /// Whether there is room for `more` with nothing counted again: as good as always.
     #[inline]
     fn has_room(&self, more: Size) -> bool {
@@ -245,9 +288,24 @@ impl Doc {
         Ok(out)
     }
 
-    /// What a build with these arguments is known by: the same for the same values.
-    pub(super) fn env_key(&self, env: &crate::Env, at: &Sexp) -> R<u128> {
+    /// Equal values can carry different stated masses into the attributes of a cached part.
+    pub(super) fn env_key(&self, env: &crate::Env, reads: &[ReadSet], at: &Sexp) -> R<u128> {
         let mut key = crate::graph::Fingerprint::default();
+        for (i, read) in reads.iter().enumerate() {
+            for source in read.as_deref().unwrap_or_default() {
+                let (kind, index) = match source {
+                    Read::Mass(k) => (0, *k as u64),
+                    Read::ByBody(k) => (1, *k as u64),
+                    Read::ProductMass(bits) => (2, *bits),
+                    Read::Density => (3, 0),
+                    Read::Material => (4, 0),
+                    Read::Shape(k) => (5, *k as u64),
+                    Read::SwapInput => (6, 0),
+                    _ => continue,
+                };
+                key.word(i as u64).word(kind).word(index);
+            }
+        }
         if !self.write_out(MOST_BYTES, at, &mut |s| _ = key.raw(s.as_bytes()), |w| write!(w, "{env:?}"))? {
             return Err(self.too_long(at));
         }

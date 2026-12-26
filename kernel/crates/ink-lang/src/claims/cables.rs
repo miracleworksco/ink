@@ -105,7 +105,7 @@ fn tunnel(v: &mut ModelView, it: &Item, dims: &Value) -> Result<u32, InkError> {
     Ok(v.doc.place(bore, it))
 }
 
-fn routed(g: &Graph, f: u32) -> bool {
+pub(crate) fn routed(g: &Graph, f: u32) -> bool {
     // cable-shape is the union of the tagged jackets. A tool that cuts
     // a wire's shape out of a guide must not turn the guide into a cable.
     let mut pending = vec![f];
@@ -224,6 +224,7 @@ pub fn cable_clearance(v: &mut ModelView, items: &[Item], margin: f64) -> Result
     // farther than the margin: a part running past the guide's wall stays exempt from what the wall encloses.
     let tol = v.accuracy();
     let outside: Vec<Vec<usize>> = hazards.iter().map(|&h| (0..bores.len()).filter(|&k| shape::apart(v, bores[k], h, 0.0, None, tol).status == Status::Holds).collect()).collect();
+    let springs = v.doc.spring_motion_for(items.iter().map(|i| i.label.as_str()));
     let mut cut: HashMap<(usize, Vec<usize>), u32> = HashMap::new();
     for (((i, &whole), cable), plug) in cables.iter().enumerate().zip(&report.cables).zip(plugs) {
         for (((j, &b), hazard), seat) in hazards.iter().enumerate().zip(&report.moving_parts).zip(&seats) {
@@ -238,7 +239,12 @@ pub fn cable_clearance(v: &mut ModelView, items: &[Item], margin: f64) -> Result
                 _ => a,
             };
             let dist = shape::distance_below(v, a, b, margin);
-            let Some((lower, upper)) = dist else { continue };
+            let open = springs.as_ref().is_some_and(|s| !s.fixed(cable) || !s.fixed(hazard));
+            let (lower, upper) = match dist {
+                Some(d) => d,
+                None if open => (0., None),
+                None => continue,
+            };
             let violation = upper.is_some_and(|u| u.0 < margin);
             report.findings.push(CableFinding {
                 cable: cable.clone(),
@@ -251,6 +257,8 @@ pub fn cable_clearance(v: &mut ModelView, items: &[Item], margin: f64) -> Result
                 hazard_point_mm: upper.map(|u| u.2),
                 guidance: if violation {
                     "Add a fixed cable guide around the exposed span or reroute outside the moving part's clearance envelope."
+                } else if open {
+                    crate::SPRING_WARNING
                 } else {
                     "Clearance unproved. Check the pair with ink distance and inspect the search bounds."
                 },

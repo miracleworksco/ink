@@ -34,7 +34,7 @@ struct G {
   ny: f32,
   nz: f32,
   inst: i32,   // -1: nothing
-  look: u32,   // which of `looks`
+  look: u32,   // which of `looks` (UNFINISHED: `F_WAITS`)
   flags: u32,  // 1: the ray crossed a clear or ghosted body's bounds; UNFINISHED; UNSURE
   sun: u32,    // bits 0..7: lamp visibility, 8..15: short-range AO, 16..31: blocker inst + 1
 }
@@ -90,11 +90,6 @@ fn look_at(i: u32) -> Look {
   return Look(bitcast<vec3f>(p.xyz), bitcast<f32>(p.w), bitcast<f32>(q.x), bitcast<f32>(q.y), bitcast<vec2f>(q.zw));
 }
 
-// Where a ray starts (`ray_from`, from the eye) and whether a box come into
-// already in material answers with the way in (`seam`: near-real's rule;
-// not for a ray inside a clear wall, which would get a face at every box)
-// are shader.wgsl's own.
-
 // Which pixels a submission draws, and the work each may do (README,
 // "Bounded submissions"): a band of rows (`listed` 0: rows y0 to y0 + rows),
 // or `listed` pixels of `todo` from y0 (pixels the round before left).
@@ -129,6 +124,14 @@ struct Round {
 // crossings closed coarser (cross_sampling.wgsl `cross_fast`), and, moving
 // and at rest alike, the clear walls in one layer (sheets.wgsl `one_layer`).
 // `spare.y`: LOD.
+// (A picture's ghosts drawn without their formulas, lit/sheets.wgsl `film_box`: a browser's slow one, and the window's till
+// the shaders that march them are made.)
+// (Bits 1 to 6: a moving picture's clear walls and ghosts traced a pixel in each block of 1, 2 or 4 pixels a side, its
+// logarithm in two bits, then which pixel, two for x and two for y: sheets.wgsl `sheets_tiled`, veil_fill.wgsl.)
+// (A browser's first picture, before the passes that draw what a clear part's own paint and formulas give are made:
+// lit/sheets.wgsl `all_here`.)
+const ROUND_ALL_HERE: u32 = 0x04000000u;
+const ROUND_FILM: u32 = 0x08000000u;
 const ROUND_GBUF_READY: u32 = 0x10000000u;
 const ROUND_DEFER_SHADE: u32 = 0x20000000u;
 const ROUND_FAST_CROSS: u32 = 0x40000000u;

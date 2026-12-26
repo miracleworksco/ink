@@ -220,9 +220,11 @@ fn a_carriages_share_says_where_its_slides_drive_pulls_unless_a_belt_is_coupled(
     let (pitch, pull) = (claim(&d, "pitch"), claim(&d, "pull"));
     let e = w.ink(["effort", &b, "--t", "0.25"]).ok();
     let (drum, joint) = (by(&e["actuators"], "path", "root/a/d"), by(&e["reactions"], "path", "root/a/d"));
+    // Sliding steadily under 100 N, the carriage is held by its belt alone: 100 N, 20 mm up. The drum's 5% of friction is
+    // in its own bearing, and no moment on the carriage's guide.
     assert!(
-        close(n(&pitch["value"]), 2050.0, 1e-9)
-            && close(n(&pull["value"]), 95.0, 1e-9)
+        close(n(&pitch["value"]), 2000.0, 1e-9)
+            && close(n(&pull["value"]), 100.0, 1e-9)
             && !notes_have(pitch, &["slide's drive"])
             && close(n(&drum["effort"]), n(&joint["moment"][2]), 1e-6)
             && n(&drum["effort"]).abs() > 900.0,

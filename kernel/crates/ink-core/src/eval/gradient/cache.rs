@@ -39,23 +39,22 @@ impl<'a> GradTimeCache<'a> {
         let n = tape.ssa.len();
         let form_t: Vec<bool> = tape.forms.iter().map(|f| tape_reads_t(f)).collect();
         let mut t_dep = vec![false; n];
-        for (i, ins) in tape.ssa.iter().enumerate() {
-            let dep = match ins.op {
-                Op::Var(Var::T) => true,
-                Op::CornerReach(fa, fb) => {
-                    let (args, na) = Tape::reads_of(&tape.ssa, ins);
-                    form_t[fa as usize] || form_t[fb as usize] || args[..na].iter().any(|&a| t_dep[a as usize])
-                }
-                _ => {
-                    let (args, na) = Tape::reads_of(&tape.ssa, ins);
-                    args[..na].iter().any(|&a| t_dep[a as usize])
-                }
-            };
-            t_dep[i] = dep;
-        }
-        // Any jump whose fork window [j..=rejoin(j)] touches a t-dependent op runs in the t-pass,
-        // guaranteeing static forks are 100% independent of t and t-forks never clobber static slots.
+        // A fork runs as a unit. Moving its window into the time pass can move a
+        // spatial value with it. Propagate that change to later readers before
+        // checking the windows again, or a cached reader sees an unfilled slot.
         loop {
+            for (i, ins) in tape.ssa.iter().enumerate() {
+                if t_dep[i] {
+                    continue;
+                }
+                let reads_time = match ins.op {
+                    Op::Var(Var::T) => true,
+                    Op::CornerReach(fa, fb) => form_t[fa as usize] || form_t[fb as usize],
+                    _ => false,
+                };
+                let (args, na) = Tape::reads_of(&tape.ssa, ins);
+                t_dep[i] = reads_time || args[..na].iter().any(|&a| t_dep[a as usize]);
+            }
             let mut changed = false;
             for &j in &tape.jumps {
                 let j = j as usize;

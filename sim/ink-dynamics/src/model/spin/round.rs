@@ -19,7 +19,7 @@ pub(in crate::model) fn own_round_in(
     shape: NodeId,
     rho: Option<NodeId>,
     m: &ink_kernel::query::Measured,
-    (_, u): (V3, V3),
+    (o, u): (V3, V3),
     preweighed: &std::collections::HashMap<(NodeId, Option<NodeId>, bool), Result<Option<ink_kernel::query::Measured>, Stopped>>,
 ) -> Result<Option<RoundInertia>, Stopped> {
     use ink_core::symmetry::{Order, nearly_about};
@@ -27,7 +27,7 @@ pub(in crate::model) fn own_round_in(
     if rho.is_some_and(|r| v.doc.g.depends_on(r, |x| matches!(x, Var::X | Var::Y | Var::Z))) {
         return Ok(None);
     }
-    let Some(near) = nearly_about(&mut v.doc.g, shape, k).filter(|n| n.symmetry.slack == 0.0 || n.added.is_some() || n.cut.is_some()) else { return Ok(None) };
+    let Some(near) = nearly_about(&mut v.doc.g, shape, k, o).filter(|n| n.symmetry.slack == 0.0 || n.added.is_some() || n.cut.is_some()) else { return Ok(None) };
     let every = match near.symmetry.order {
         Order::Every | Order::Of(3..) => true,
         Order::Of(2) => false,
@@ -83,6 +83,24 @@ pub(in crate::model) fn own_round_in(
         let pivot: V3 = std::array::from_fn(|j| near.at[j] + whole_along * line[j]);
         (p.center, p.inertia, first, second + 2.0 * norm(std::array::from_fn(|k| p.center[k] - near.at[k])) * first, every, exact_sym, line, pivot)
     }))
+}
+
+/// What a body's own mass error leaves unknown of its departure from round about `(o, u)`, of the first and second moments
+/// about its centre `c`: its core, round about the line through `n`, is what the measure leaves of the body less its
+/// parts, which are weighed for themselves. `dm`: how far the body's mass may be off; `share`: how far one mass its
+/// parts and core have between them may be spread otherwise, of itself; `along`: how far its first moment along the line
+/// may be. What a core off the axis gains is an imbalance there, and what the parts gain of a given mass is one anywhere.
+pub(in crate::model) fn core_error(mass: f64, c: V3, inertia: &M3, n: V3, (o, u): (V3, V3), [dm, share, along]: [f64; 3]) -> [f64; 2] {
+    let across = |a: V3, b: V3| -> f64 {
+        let d: V3 = std::array::from_fn(|k| a[k] - b[k]);
+        let z = dot(d, u);
+        norm(std::array::from_fn(|k| d[k] - z * u[k]))
+    };
+    let (s, d) = (across(n, o), across(c, n));
+    let round = round_part(inertia, u);
+    let unround = (0..3).flat_map(|a| (0..3).map(move |b| (a, b))).map(|(a, b)| (inertia[a][b] - round[a][b]).powi(2)).sum::<f64>().sqrt();
+    let times = |a: f64, b: f64| if a == 0.0 || b == 0.0 { 0.0 } else { mul_up(a, b) };
+    [add_up(times(s, dm), times(d, share * mass)), add_up(times(s, add_up(times(s, dm), along)), times(share, unround + 3.0 * mass * d * d))]
 }
 
 pub(in crate::model) fn round_part(inertia: &M3, u: V3) -> M3 {

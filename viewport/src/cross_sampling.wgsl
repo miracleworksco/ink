@@ -17,6 +17,13 @@ var<private> cross_any: bool = false;
 // grazing ray never holds its wavefront. Unset (a resting picture's ray, a
 // pick's, the lamp's, the window's, shapes.rs's), it is as before.
 var<private> cross_fast: bool = false;
+// A ghost's film (lit/sheets.wgsl `sheets_left`) sets this, a tenth of a pixel
+// where it is: no step is shorter, nor a crossing closed finer. 0: as before.
+// And its ray runs `cross_film_most` steps of formulas in all, then finds no more
+// (`cross_spent`: past it once it has).
+var<private> cross_film: f32 = 0.0;
+var<private> cross_film_most: u32 = 0u;
+var<private> cross_spent: u32 = 0u;
 const CROSS_SAMPLE: u32 = 0u;
 const CROSS_OVER_TRY: u32 = 1u;
 const CROSS_PROBE_TRY: u32 = 2u;
@@ -32,7 +39,8 @@ fn changing_cross(rec: u32, p: vec3f, md: vec3f, span: f32, entered: bool, far: 
   let bounded = lip > 0.0 && lip < 3.0e38;
   let reach = lip * md_len;
   let sphere_ok = bounded && reach > 0.0 && span > 0.0;
-  let stop = max(select(select(CROSS_THIN, 2e-3, cross_fast), 1e-3, cross_any), span * CROSS_GRAIN);
+  let stop = max(max(select(select(CROSS_THIN, 2e-3, cross_fast), 1e-3, cross_any), span * CROSS_GRAIN), cross_film);
+  let probe = max(CROSS_PROBE, stop);
   let over_from = select(CROSS_OVER, 1.75, cross_fast);
   let max_runs = select(2048u, 512u, cross_fast);
   let limit = min(span, max(far, 0.0));
@@ -70,6 +78,12 @@ fn changing_cross(rec: u32, p: vec3f, md: vec3f, span: f32, entered: bool, far: 
   for (var runs = 0u; runs < max_runs; runs++) {
     if runs % each == 0u && !changing_pay(changing_units(cost, each)) {
       return -1.0;
+    }
+    if cross_film > 0.0 {
+      cross_spent += steps;
+      if cross_spent > cross_film_most {
+        return 2.0;
+      }
     }
     // (From the piece's start, `cross_a` along the box's ray from p: the
     // formula pass cuts a box's stretch in pieces, `cross_from`.)
@@ -159,9 +173,9 @@ fn changing_cross(rec: u32, p: vec3f, md: vec3f, span: f32, entered: bool, far: 
           return 2.0;
         }
         q = 1u;
-        if r0 < CROSS_PROBE && tp >= ahead_after && tp + CROSS_PROBE <= step_end {
+        if r0 < probe && tp >= ahead_after && tp + probe <= step_end {
           mode = CROSS_PROBE_TRY;
-          x = tp + CROSS_PROBE;
+          x = tp + probe;
         } else if over > 1.0 && r0 >= 4.0 * stop {
           mode = CROSS_OVER_TRY;
           x = min(tp + over * r0, step_end);

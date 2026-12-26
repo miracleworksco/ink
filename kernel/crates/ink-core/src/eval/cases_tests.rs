@@ -1,4 +1,4 @@
-use super::{Ctx, ParamSpans, eval_interval_cases, eval_interval_cases_none_inside, eval_interval_scope, span_mid};
+use super::{Ctx, ParamSpans, eval_interval_cases, eval_interval_cases_none_inside, eval_interval_scope, eval_interval_switches_none_inside, span_mid};
 use crate::graph::{BinOp, Graph, NodeId, Var};
 use crate::interval::I;
 use crate::tape::Tape;
@@ -233,4 +233,33 @@ fn bounds_by_case_hold_fields_switching_together() {
     eprintln!("{checked} values checked; the bound by cases narrower than the scope's in {narrower} of 1500 fields");
     assert!(narrower > 300, "{narrower}");
     assert!(nonneg > 300 && nonneg < 4200, "{nonneg} of 4500 shifted fields proven at least 0");
+}
+
+/// Which of two faces is nearer picks a direction, and four rounds each switch on the direction picked: five switches open at
+/// once, and one settles them all.
+#[test]
+fn switches_that_follow_from_one_are_bounded_by_it_alone() {
+    let clear = |less: f64, dip: f64| {
+        let mut g = Graph::new();
+        let (x, y) = (g.var(Var::X), g.var(Var::Y));
+        let (one, no, three, none) = (g.constant(1.0), g.constant(-1.0), g.constant(3.0), g.constant(0.0));
+        let nearer = g.sub(x, y);
+        let way = g.select(nearer, no, one);
+        let mut f = g.constant(-less);
+        for k in 1..=4 {
+            let (steep, tilt) = (g.bin(BinOp::Mul, three, way), g.constant(0.1 * k as f64));
+            let tilted = g.bin(BinOp::Mul, tilt, x);
+            let on = g.add(steep, tilted);
+            let side = g.select(on, no, one);
+            let round = g.bin(BinOp::Mul, way, side);
+            f = g.add(f, round);
+        }
+        let dip = g.constant(-dip);
+        let dips = g.select(nearer, none, dip);
+        let f = g.add(f, dips);
+        eval_interval_switches_none_inside(&Tape::new(&g, f), &Ctx::new(0.0, vec![]), [I::new(-1.0, 1.0); 3])
+    };
+    assert!(clear(3.5, 0.0), "4 - 3.5 everywhere");
+    assert!(!clear(4.5, 0.0), "4 - 4.5 everywhere");
+    assert!(!clear(3.5, 1.0), "0.5 where x < y, and -0.5 elsewhere");
 }

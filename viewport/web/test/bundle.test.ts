@@ -6,6 +6,8 @@ import { describe, expect, test } from 'bun:test';
 import { deflateRawSync, constants, crc32 } from 'node:zlib';
 import {
   GUNZIP_MOST,
+  gunzipMost,
+  withoutGeometry,
   gunzip,
   parseBundle,
   parseBundleAsync,
@@ -13,6 +15,7 @@ import {
   parseDelta,
   parseDeltaAsync,
   readBundleAsync,
+  receiveBundle,
   type SceneBundle,
 } from '../src/bundle';
 
@@ -153,6 +156,96 @@ describe('plain and gzipped bundles', () => {
   });
 });
 
+describe('a bundle still being sent', () => {
+  const plain = () => framed('INKB', 2, bundleManifest, payload(), false);
+  /** `bytes` sent `size` at a time, each piece once `next` is called. */
+  const sending = (bytes: ArrayBuffer, size: number, whole = bytes.byteLength) => {
+    let to!: ReadableStreamDefaultController<Uint8Array>;
+    const body = new ReadableStream<Uint8Array>({ start: (c) => void (to = c) });
+    let at = 0;
+    const next = () => {
+      if (at < whole) to.enqueue(new Uint8Array(bytes, at, Math.min(size, whole - at)).slice());
+      at += size;
+      if (at >= whole) to.close();
+    };
+    return { body, next, fail: (why: Error) => to.error(why), rest: () => { while (at < whole) next(); } };
+  };
+
+  test('is read once its manifest is here, each of its bytes once it is sent', async () => {
+    const bytes = plain();
+    for (const size of [1, 7, 16, bytes.byteLength]) {
+      const s = sending(bytes, size);
+      const got = receiveBundle(s.body);
+      s.rest();
+      const read = await got;
+      if (read instanceof ArrayBuffer) throw new Error('a bundle');
+      expect(seen(await read.bundle)).toEqual(seen(parseBundle(bytes)));
+    }
+    const payloadAt = bytes.byteLength - payload().length;
+    const s = sending(bytes, payloadAt);
+    const got = receiveBundle(s.body);
+    s.next();
+    const read = await got;
+    if (read instanceof ArrayBuffer) throw new Error('a bundle');
+    expect(read.manifest.prg_len).toBe(12);
+    let here = 0;
+    const { arriving } = read;
+    const some = arriving!.upTo!(payloadAt + 8).then(() => here++);
+    await arriving!.upTo!(payloadAt);
+    await Bun.sleep(0);
+    expect(here).toBe(0);
+    s.next();
+    await some;
+    expect(Array.from(new Uint8Array(arriving!.buffer, payloadAt, 8))).toEqual(Array.from(payload().subarray(0, 8)));
+  });
+
+  test('a delta, a gzipped bundle and what is neither come whole', async () => {
+    for (const bytes of [
+      framed('INKD', 1, deltaManifest, new Uint8Array(32), false),
+      framed('INKB', 3, bundleManifest, payload(), true),
+      new TextEncoder().encode('no such model, and why').buffer as ArrayBuffer,
+      new TextEncoder().encode('INKB').buffer as ArrayBuffer,
+    ]) {
+      const s = sending(bytes, 5);
+      const got = receiveBundle(s.body);
+      s.rest();
+      expect(new Uint8Array((await got) as ArrayBuffer)).toEqual(new Uint8Array(bytes));
+    }
+  });
+
+  test('one cut short, or whose sending fails, is refused: what waits for its bytes too', async () => {
+    const bytes = plain();
+    const end = bytes.byteLength;
+    const early = sending(bytes, 16, 40);
+    const none = receiveBundle(early.body);
+    early.rest();
+    await expect(none).rejects.toThrow(/Truncated/);
+    for (const [why, stop] of [
+      [/Truncated/, (s: ReturnType<typeof sending>) => s.rest()],
+      [/gone/, (s: ReturnType<typeof sending>) => s.fail(new Error('gone'))],
+    ] as const) {
+      const s = sending(bytes, end - 100, end - 1);
+      const got = receiveBundle(s.body);
+      s.next();
+      const read = await got;
+      if (read instanceof ArrayBuffer) throw new Error('a bundle');
+      const waits = read.arriving!.upTo!(end);
+      stop(s);
+      await expect(waits).rejects.toThrow(why);
+      await expect(read.bundle).rejects.toThrow(why);
+      await expect(read.arriving!.upTo!(end)).rejects.toThrow(why);
+      await read.arriving!.upTo!(end - 100);
+    }
+    // One whose header's lengths no page could hold: refused, and no more of it is taken.
+    const vast = plain();
+    new Uint32Array(vast, 8, 2).fill(0xffffffff);
+    let stopped = false;
+    const body = new ReadableStream<Uint8Array>({ start: (c) => c.enqueue(new Uint8Array(vast)), cancel: () => void (stopped = true) });
+    await expect(receiveBundle(body)).rejects.toThrow();
+    expect(stopped).toBe(true);
+  });
+});
+
 describe('a hostile or torn file', () => {
   test("a gzip trailer's size is a hint: never a buffer larger than its bytes could inflate to", async () => {
     const gz = Bun.gzipSync(new Uint8Array([1, 2, 3]));
@@ -175,6 +268,25 @@ describe('a hostile or torn file', () => {
     }
     await expect(inflating).rejects.toThrow();
     expect(largest).toBeLessThanOrEqual(gz.length * 1032);
+  });
+
+  test('a bundle without its geometry keeps its motion, in buffers of its own', () => {
+    const bundle = parseBundle(framed('INKB', 2, bundleManifest, payload(), false));
+    const bare = withoutGeometry(bundle);
+    expect(bare.manifest).toBe(bundle.manifest);
+    expect(bare.buffer.byteLength).toBe(0);
+    for (const k of ['motionXf', 'motionGroupXf', 'motionMemberRel', 'motionMoments'] as const) {
+      expect(bare[k]).toEqual(bundle[k]);
+      if (bare[k]) expect(bare[k]!.buffer.byteLength).toBe(bare[k]!.byteLength);
+    }
+    // (Its own already: not copied again.)
+    expect(withoutGeometry(bare).motionXf).toBe(bare.motionXf);
+  });
+
+  test('a gzip as large as a real model may inflate past GUNZIP_MOST', () => {
+    expect([0, 1 << 20, 32 << 20].map(gunzipMost)).toEqual([GUNZIP_MOST, GUNZIP_MOST, GUNZIP_MOST]);
+    expect(gunzipMost(182e6)).toBeGreaterThan(334e6);
+    expect(gunzipMost(4e9)).toBe(1 << 30);
   });
 
   test('a gzip inflating past GUNZIP_MOST is refused as it streams, never buffered past it', async () => {

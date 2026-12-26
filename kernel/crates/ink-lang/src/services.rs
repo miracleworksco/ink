@@ -2,6 +2,7 @@ use super::*;
 use ink_core::interval::{self, I};
 
 mod cache;
+mod ends;
 pub(crate) mod route;
 mod z_slab;
 
@@ -14,7 +15,7 @@ const SIGNED: &str = "the distance to the mesh's triangles, negative inside the 
 
 pub(super) struct LoadBounds {
     tape: Arc<Tape>,
-    found: Option<(V3, V3, f64)>,
+    pub(crate) found: Option<(V3, V3, f64)>,
 }
 
 pub(super) fn profile_slab(g: &mut Graph, f: NodeId) -> NodeId {
@@ -497,13 +498,12 @@ impl Doc {
         Ok(())
     }
 
-    fn load_scope(&mut self, e: &Sexp, f: NodeId, what: &str) -> R<Ctx> {
+    pub(crate) fn load_scope(&mut self, e: &Sexp, f: NodeId, what: &str) -> R<Ctx> {
         self.check_materialized_speed(e, f)?;
         let mut ctx = self.load_ctx_for(&[f]);
         // (Its bounds say at once what never reads t: its value is walked, all of what is in a route's way.)
         if self.g.depends_on_t(f) && self.g.value_depends_on(f, |v| v == Var::T) {
-            let file = crate::Scope { file: self.running.last().copied().unwrap_or(self.scope.file) };
-            let Some((a, b)) = self.span_of(file) else {
+            let Some((a, b)) = self.span_here() else {
                 return Err(self.err_hint(
                     e,
                     format!("{what}: found at load, it holds over the file's motion, and none is stated before it"),
@@ -514,7 +514,17 @@ impl Doc {
             ctx.t_span = Some(span);
             self.load_t.push((span, self.form_at.clone()));
         }
-        let ks = self.params_read(&[f]);
+        let ranged = self.found_of(self.params_read(&[f]), &ctx);
+        for &(k, band) in &ranged {
+            ctx.params[k] = ink_core::eval::span_mid(band);
+        }
+        ctx.p_spans = ink_core::eval::ParamSpans::new(ranged.iter().map(|&(k, b)| (k as u32, b)));
+        Ok(ctx)
+    }
+
+    /// What is found at load by reading the params `ks` holds at their values, and over the bands of those that have one:
+    /// these.
+    pub(crate) fn found_of(&mut self, ks: Vec<usize>, ctx: &Ctx) -> Vec<(usize, (f64, f64))> {
         let ranged: Vec<(usize, (f64, f64))> = ks
             .iter()
             .filter_map(|&k| {
@@ -526,36 +536,70 @@ impl Doc {
         self.pin(&ks.iter().copied().filter(|k| !ranged.iter().any(|r| r.0 == *k)).collect::<Vec<_>>());
         for &(k, band) in &ranged {
             self.covered.push((k, band, self.form_at.clone()));
-            ctx.params[k] = ink_core::eval::span_mid(band);
         }
         self.baked.borrow_mut().extend(ranged.iter().map(|r| r.0));
-        ctx.p_spans = ink_core::eval::ParamSpans::new(ranged.iter().map(|&(k, b)| (k as u32, b)));
-        Ok(ctx)
+        ranged
     }
 
     pub(super) fn eval_services(&mut self, name: &str, e: &Sexp, args: &[Sexp], env: &mut Env) -> R<Value> {
         match name {
             "grid-bake" | "import-stl" | "redistance" => self.sampled_grid(name, e, args, env),
             "bounds" => {
-                let usage = "usage: (bounds field [default]) gives (vec (vec x0 y0 z0) (vec x1 y1 z1)); default (evaluated only then) where field is empty";
-                let (f, default) = match args {
-                    [f] => (f, None),
-                    [f, d] => (f, Some(d)),
+                let usage = "usage: (bounds field [default [(ends x|y|z res)]]) gives (vec (vec x0 y0 z0) (vec x1 y1 z1)); (runs x|y|z res) instead gives axial intervals; default where empty";
+                let (f, default, ends) = match args {
+                    [f] => (f, None, None),
+                    [f, d] => (f, Some(d), None),
+                    [f, d, option] => {
+                        let Some((kind @ ("ends" | "runs"), [axis, res])) = option.head_args() else { return Err(self.err(e, usage)) };
+                        let Some(i) = ["x", "y", "z"].iter().position(|a| Some(*a) == axis.sym()) else { return Err(self.err(axis, format!("{kind} expects x, y or z"))) };
+                        (f, Some(d), Some((i, self.cell_size(res, env)?, kind == "runs")))
+                    }
                     _ => return Err(self.err(e, usage)),
                 };
                 let fe = f;
                 let f = self.field(f, env)?;
-                let sampled = self.inexact_inputs(&[f], &[]);
+                let mut sampled = self.inexact_inputs(&[f], &[]);
+                if self.measures(&sampled.estimated) {
+                    sampled.estimated.clear();
+                }
                 if !sampled.solved.is_empty() {
                     self.exact_at_load(fe, f)?;
                 }
                 let ctx = self.load_scope(fe, f, "bounds of a field that reads t")?;
-                let found = self.bounded_at_load(e, "bounds", f, &ctx)?.found;
-                let v3 = |d: &mut Doc, p: V3| Value::list(p.iter().map(|c| Value::Field(d.g.constant(*c), None)).collect());
+                let load = self.bounded_at_load(e, "bounds", f, &ctx)?;
+                let mut found = load.found;
+                let bounds = found.map(|(lo, hi, _)| std::array::from_fn(|k| I::new(lo[k], hi[k])));
+                let field = |d: &mut Doc, c| Value::Field(sampled.estimated.iter().fold(c, |c, why| d.estimated(why, c)), None);
+                if let (Some((axis, res, true)), Some(b)) = (ends, bounds) {
+                    if !sampled.samples.is_empty() {
+                        return Err(self.err(e, "cannot certify runs of a sampled field"));
+                    }
+                    let bands = ends::runs(&mut self.g, f, &load.tape, &ctx, b, axis, res);
+                    if !bands.is_empty() {
+                        return Ok(Value::list(bands.into_iter().map(|[a, b]| Value::list(vec![field(self, a), field(self, b)])).collect()));
+                    }
+                    found = None;
+                }
+                // The box of an estimate is one.
+                let v3 = |d: &mut Doc, p: V3, high| {
+                    let number = |(i, c): (usize, &f64)| {
+                        let c = if let Some((_, res, _)) = ends.filter(|(axis, _, _)| *axis == i) {
+                            ends::end(&mut d.g, f, &load.tape, &ctx, bounds.unwrap(), i, high, res)
+                        } else {
+                            d.g.constant(*c)
+                        };
+                        field(d, c)
+                    };
+                    Value::list(p.iter().enumerate().map(number).collect())
+                };
                 match (found, sampled.samples.is_empty(), default) {
-                    (Some((lo, hi, _)), true, _) => Ok(Value::list(vec![v3(self, lo), v3(self, hi)])),
+                    (Some((lo, hi, _)), true, _) => Ok(Value::list(vec![v3(self, lo, false), v3(self, hi, true)])),
                     (Some((lo, hi, _)), false, _) => Ok(self.measured_box(e, fe, lo, hi, &sampled.samples)),
-                    (None, true, Some(d)) => self.eval(d, env),
+                    (None, true, Some(d)) if sampled.estimated.is_empty() => self.eval(d, env),
+                    (None, true, Some(_)) => Err(self.err(
+                        e,
+                        format!("bounds found nothing in an estimate ({}): whether it is empty is not known, so no default stands in for it", sampled.estimated.join("; ")),
+                    )),
                     (None, true, None) => Err(self.err(e, "bounds of an empty shape")),
                     (None, false, _) => Err(self.err_hint(
                         e,
@@ -585,7 +629,13 @@ impl Doc {
                     (lo[2], hi[2]) = (0.0, 0.0);
                 }
                 let size = (hi[0] - lo[0]).max(hi[1] - lo[1]);
-                let r = crate::query::radial_extent_with_limit(&tape, &ctx, (lo, hi), reads_z, 1e-3 * size, 1 << 16, ink_kernel::stop::Limit::NEVER).map_or(0.0, |e| e.1);
+                // A drive's wheels ask it of the same few tooth profiles, one after another.
+                let key = crate::cache::region_key(crate::code(), "profile reach", &[&tape], &ctx, (lo, hi), |fp| _ = fp.word(reads_z as u64)).0;
+                let r = key.and_then(|k| self.load_reaches.get(&k).copied()).unwrap_or_else(|| {
+                    let found = crate::query::radial_extent_with_limit(&tape, &ctx, (lo, hi), reads_z, 1e-3 * size, 1 << 16, ink_kernel::stop::Limit::NEVER);
+                    found.map_or(0.0, |e| e.1)
+                });
+                self.load_reaches.extend(key.map(|k| (k, r)));
                 Ok(Value::Field(self.g.constant(r), None))
             }
             _ => unreachable!(),

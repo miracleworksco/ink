@@ -87,6 +87,11 @@ impl BuiltBody {
         Ok(packed)
     }
 
+    /// `get`, of what is kept alone: of a fit by its `digest`, and with none of it read.
+    pub(super) fn kept(dir: &Path, d: &Dump, body: &Body, anchor: Anchor, digest: Key) -> Option<Self> {
+        Blob::new(dir, key(d, body, anchor, true, Some(digest))).read(|raw| Self::decode(raw, body))
+    }
+
     fn encode(&self) -> Vec<u8> {
         let p = &self.placing;
         let head = Header {

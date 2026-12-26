@@ -14,7 +14,7 @@ mod tests;
 pub use self::budget::{Budget, SEEN};
 pub(crate) use self::check::cmd_check;
 pub(crate) use self::mass::cmd_mass;
-pub use self::mesh::{MeshHow, Meshed, Plan, Playback, Quality, REPORTED, drawn, looks, make_meshes, motion, paint_tapes, plan_meshes, reported, tape_of};
+pub use self::mesh::{MeshHow, Meshed, Plan, Playback, Quality, REPORTED, drawn, looks, make_meshes, paint_tapes, plan_meshes, reported, tape_of};
 pub(crate) use self::mesh_output::cmd_mesh;
 pub use self::mesh_output::{glb_attrs, left_out, left_out_json};
 pub(crate) use self::print::cmd_print_check;

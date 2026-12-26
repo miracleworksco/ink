@@ -197,7 +197,7 @@ async fn serve(args: CliArgs, started: Instant) -> anyhow::Result<()> {
 
 async fn serve_http(args: CliArgs, started: Instant, engine: &Engine) -> anyhow::Result<()> {
     // Local loopback daemon: default prewarm to plain frames (matching local browser viewers)
-    // and defer background `ink check`/`ink mass` subprocesses until after the first 3D frame.
+    // and defer background `ink check`/`ink mass` subprocesses to give the viewer time to draw.
     {
         let mut g = engine.inner.lock().unwrap();
         g.reads = crate::load::Reads { plain: true, keeps_motion: true };
@@ -231,6 +231,7 @@ async fn serve_http(args: CliArgs, started: Instant, engine: &Engine) -> anyhow:
 
     // Event-driven OS file watcher + burst-save coalescer (with adaptive fallback polling).
     tokio::spawn(crate::engine::watcher::run_watch_loop(engine.clone()));
+    tokio::spawn(engine.clone().run_evidence());
 
     let expected_auth = format!("Bearer {}", args.token);
     let api = Router::new()

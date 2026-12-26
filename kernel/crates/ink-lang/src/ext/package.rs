@@ -1,4 +1,5 @@
 use super::*;
+use ink_core::save::{Loader, Save, Saver};
 use std::any::Any;
 use std::sync::Arc;
 
@@ -11,6 +12,11 @@ pub trait Package: Sync {
     /// whole program.
     fn code(&self) -> Option<u128> {
         None
+    }
+    /// Distinct placed parts with estimates beyond cosmetic and standard defaults.
+    /// Informational only. Evidence for a particular claim comes from the field.
+    fn parts_with_estimates(&self, _doc: &Doc, _items: &[crate::Item]) -> Vec<String> {
+        Vec::new()
     }
     fn metrics(&self) -> &'static [(&'static str, &'static str)] {
         &[]
@@ -42,9 +48,17 @@ pub trait Package: Sync {
     fn metric_grid_error(&self, _metric: &str, _grids: [&Measured; 3]) -> Option<(f64, &'static str)> {
         None
     }
+    /// How far under its value the metric may lie, where that is not how far over it (`metric_grid_error`).
+    fn metric_grid_error_under(&self, _metric: &str, _grids: [&Measured; 3]) -> Option<f64> {
+        None
+    }
     fn read(&self, r: &mut Reader, form: &Sexp, head: &str, args: &[Sexp]) -> R<Arc<dyn Form>>;
     fn finish(&self, _r: &mut Reader) -> R<()> {
         Ok(())
+    }
+    /// Which way things fall in the design, where a form of this package says it.
+    fn down(&self, _doc: &Doc) -> Option<[f64; 3]> {
+        None
     }
     fn values(&self) -> &'static [&'static str] {
         &[]
@@ -64,11 +78,20 @@ pub trait Package: Sync {
     fn clause(&self, r: &mut Reader, c: &Sexp, head: &str, _args: &[Sexp]) -> R<Arc<dyn Any + Send + Sync>> {
         Err(r.err(c, format!("'{head}' is no clause of {}", self.name())))
     }
+    /// Its forms and clauses that can be written, for a later process to start from what this one's load made
+    /// (`warm`). A document with one it does not list is loaded from the start by each process.
+    fn kept(&self) -> &'static [Kept] {
+        &[]
+    }
     fn commands(&self) -> &'static [crate::command::Command] {
         &[]
     }
     fn check_command(&self, _cmd: &str, _a: &crate::command::Args) -> R<()> {
         Ok(())
+    }
+    /// Motion of parts that is missing from their placed fields.
+    fn spring_motion(&self, _doc: &mut Doc, _target: &str) -> Option<SpringMotion> {
+        None
     }
     fn unchecked_claims(&self, _doc: &mut Doc) -> R<Vec<UncheckedClaim>> {
         Ok(Vec::new())
@@ -76,17 +99,86 @@ pub trait Package: Sync {
     fn check(&self, _s: &mut crate::view::ModelView) -> serde_json::Map<String, serde_json::Value> {
         serde_json::Map::new()
     }
+    /// Each motor placed under `target`, for a proof to name those no requirement holds to their torque over speed: its `path`,
+    /// the parts its ratings are answered `on`, the `claim` its joint makes of it, if any, and `why` it is not checked where
+    /// none of these is answered.
+    fn motors(&self, _s: &mut crate::view::ModelView, _target: &str) -> Vec<serde_json::Value> {
+        Vec::new()
+    }
+    /// What the joints under `target` do not state and a proof cannot check for that, a row for each question left open: its
+    /// `ask`, its `why_not`, and how many `joints`.
+    fn unstated(&self, _s: &mut crate::view::ModelView, _target: &str) -> Vec<serde_json::Value> {
+        Vec::new()
+    }
+    /// What a proof asks of the motors under `target` that no requirement does: that each turns no faster than its torque is
+    /// known (`motor-speed:PATH`), and has the torque it needs (its joint's `effort-limits:PATH`).
+    fn motor_claims(&self, _s: &mut crate::view::ModelView, _target: &str) -> Vec<crate::AssertDef> {
+        Vec::new()
+    }
+}
+
+/// A type of what a package keeps in a document, written and read again.
+pub struct Kept {
+    is: fn(&dyn Any) -> bool,
+    write: fn(&dyn Any, &mut Saver),
+    read: fn(&mut Loader) -> Option<KeptAs>,
+}
+
+pub(crate) enum KeptAs {
+    Form(Arc<dyn Form>),
+    Clause(Arc<dyn Any + Send + Sync>),
+}
+
+impl Kept {
+    pub const fn form<T: Form + Save>() -> Kept {
+        Kept { is: |v| v.is::<T>(), write: write_as::<T>, read: |r| Some(KeptAs::Form(Arc::new(T::load(r)?))) }
+    }
+
+    pub const fn clause<T: Any + Send + Sync + Save>() -> Kept {
+        Kept { is: |v| v.is::<T>(), write: write_as::<T>, read: |r| Some(KeptAs::Clause(Arc::new(T::load(r)?))) }
+    }
+
+    /// Those of the language itself, then of each package of the document's registry.
+    fn all(with: &'static (dyn Any + Sync)) -> impl Iterator<Item = &'static Kept> {
+        let packages = (with as &dyn Any).downcast_ref::<Registry>().map_or(&[][..], |r| r.packages);
+        crate::materials::KEPT.iter().chain(crate::estimate::KEPT).chain(packages.iter().flat_map(|p| p.kept()))
+    }
+
+    pub(crate) fn save(v: &dyn Any, w: &mut Saver) {
+        match Kept::all(w.with).enumerate().find(|(_, k)| (k.is)(v)) {
+            Some((i, k)) => (i.save(w), (k.write)(v, w)).1,
+            None => w.refuse("a plugin's own form or clause"),
+        }
+    }
+
+    pub(crate) fn load(r: &mut Loader) -> Option<KeptAs> {
+        let i = usize::load(r)?;
+        (Kept::all(r.with).nth(i)?.read)(r)
+    }
+}
+
+fn write_as<T: Any + Save>(v: &dyn Any, w: &mut Saver) {
+    v.downcast_ref::<T>().expect("asked what it is").save(w);
 }
 
 pub type Runs = Vec<Box<dyn Outcome>>;
 
 pub trait Form: Any + Send + Sync {
+    /// A smaller case which can still disprove the claim when the full result is unavailable.
+    fn remainder(&self, _out: &dyn Outcome) -> Option<Arc<dyn Form>> {
+        None
+    }
+
     fn name(&self) -> &str;
     fn results(&self) -> Vec<ResultSpec> {
         Vec::new()
     }
     fn metrics(&self) -> Vec<&'static str> {
         Vec::new()
+    }
+    /// The setup behind a metric. Without a result, say only what the form declares.
+    fn metric_setup(&self, _metric: &str, _result: Option<&dyn Outcome>) -> Option<String> {
+        None
     }
     fn metric_parts(&self, _metric: &str) -> Vec<String> {
         Vec::new()

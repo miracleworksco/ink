@@ -520,3 +520,464 @@ fn cable_routing_tracks_moved_cards_and_proves_every_pair_clear() {
     }
     assert_eq!(cuts.first(), cuts.last());
 }
+
+/// `run` where loads write what they keep to disk and read it, as other processes do (`warm::stored`).
+fn on_disk<T>(run: impl FnOnce() -> T) -> T {
+    crate::warm::stored::ON.set(true);
+    let r = run();
+    crate::warm::stored::ON.set(false);
+    r
+}
+
+/// `m` loaded as another process would: with nothing kept in this one.
+fn elsewhere(m: &Path) -> R<Doc> {
+    crate::warm::forget_warm(Some(m));
+    let d = on_disk(|| load(m, &[], &[]));
+    assert_eq!(made(&d), made(&cold(m, &[], &[])));
+    d
+}
+
+/// A proof reads a machine's joints from a load without its wires. Kept as the load every check starts from, it hid a
+/// short circuit in an imported cabinet from all of them.
+#[test]
+fn a_load_without_wires_is_kept_apart_from_one_with_them() {
+    let dir = Scratch::new("warm-unwired");
+    write(
+        &dir,
+        "box.ink",
+        r#"(import "std")
+(body term (shape (box 20 20 20)) (port out (at (move 0 0 10)) (pins + -) (pitch 8)))
+(assembly cabinet (instance a term) (instance b term (at (move 80 0 0)))
+  (wiring wires (wire short a/out/+ b/out/- (pvc-wire 20 "red"))))
+"#,
+    );
+    write(&dir, "model.ink", "(import \"std\")\n(import \"box.ink\" as c)\n(param h 2)\n(assembly root (instance m c.cabinet (at (move 0 0 h))))\n");
+    let m = dir.join("model.ink");
+    let wires = |d: &Doc| d.assemblies.iter().map(|a| a.wirings.len()).sum::<usize>();
+    let first = load(&m, &[], &[]).unwrap();
+    let wired = wires(&first);
+    assert!(wired > 0);
+    // In one process, and from what another wrote.
+    for disk in [false, true] {
+        crate::warm::forget_warm(Some(&m));
+        let joints = || first.reloader().unwrap().unwired().with_coordinates("root").unwrap();
+        let joints = if disk { on_disk(joints) } else { joints() };
+        assert!(wires(&joints) < wired, "the load for the joints leaves the wires out");
+        if disk {
+            crate::warm::forget_warm(Some(&m));
+        }
+        let read = || load(&m, &[], &[]);
+        let after = if disk { on_disk(read) } else { read() };
+        assert_eq!(wires(after.as_ref().unwrap()), wired, "on disk: {disk}");
+        assert_eq!(made(&after), made(&cold(&m, &[], &[])));
+    }
+}
+
+/// What a document holds of nearly every kind: functions and closures, records read whole and in part, a family's
+/// member, text, frames, a published mass, a relation, a sheet, claims, a list held twice.
+const HOLDS: &str = r#"(import "std")
+(import "v/m1.ink" as m)
+(param w 12 (tol -0.1 0.1) (limits 2 40))
+(def half (/ w 2))
+(param label "Ada" (len 1 9))
+(def table (read-json "table.json"))
+(def row (get (get table "rows") "r7"))
+(def small (read-json "small.json"))
+(fn grow (x ...) (map (lambda (i) (+ i w)) x))
+(def adder (let ((k 3mm)) (lambda (v) (+ v k (get small "a")))))
+(def many (vec 1 2.5in (grow 1 2) (grow 1 2)))
+(def twice (vec many many))
+(def sheet-a (sheet (polygon (vec (vec 0 0) (vec 40 0) (vec 40 30) (vec 0 30))) (vec) 2 0.4 (vec (sheet-bend (vec 20 30) (vec 20 0) 90 2))))
+(body plate (shape (box w (adder 4) 3)) (attr mass 20g) (frame top (at (move 0 0 1.5) (rot-z 30))))
+(body bent (shape (sheet-folded sheet-a)))
+(body (peg (d 4)) (shape (cylinder-z (/ d 2) m.size)) (attr density 0.00785g/mm3))
+(assembly root (instance a plate) (instance b (peg 6) (frame-of a top) (turn z (* 10deg/s t)) (limits -90 90)) (instance c bent (at (move 60 0 0))))
+(require wide (value w > 1))
+"#;
+
+fn holds(dir: &Path) -> PathBuf {
+    std::fs::create_dir_all(dir.join("v")).unwrap();
+    write(&dir.join("v"), family::INDEX, r#"{"fam": {"members": {"m1": {"size": 3}, "m2": {"size": 4}}}}"#);
+    write(&dir.join("v"), "fam.ink", "(members spec name)\n(def size (get spec \"size\"))\n(def called name)\n");
+    let rows: Vec<String> = (0..60).map(|i| format!(r#""r{i}": {{"n": {i}.25, "s": "{}"}}"#, "x".repeat(150))).collect();
+    write(dir, "table.json", &format!(r#"{{"rows": {{{}}}}}"#, rows.join(", ")));
+    write(dir, "small.json", r#"{"a": 0.1, "b": [1, 2]}"#);
+    write(dir, "holds.ink", HOLDS);
+    write(dir, "model.ink", MODEL);
+    dir.join("model.ink")
+}
+
+/// Reads of the import what a load after it may.
+const MODEL: &str = r#"(import "std")
+(import "holds.ink" as h)
+(def n (get h.row "n"))
+(def again (get (get h.table "rows") "r8"))
+(def grown (nth (h.grow 5) 0))
+(def added (h.adder n))
+(def listed (len h.twice))
+(body peg2 (shape (min (shape-of h.plate) (move (shape-of h.bent) 20 0 0))))
+(assembly root (instance all h.root) (instance p peg2 (frame-of all/b)) (instance q (h.peg 2) (at (move 0 0 40))))
+(require wide (value h.w > 1))
+"#;
+
+#[test]
+fn a_single_command_keeps_only_the_imports_for_its_coordinate_reload() {
+    let dir = Scratch::new("warm-single");
+    let m = holds(&dir);
+    elsewhere(&m).unwrap();
+    let copies = || crate::warm::kept().iter().filter(|k| k.path() == m).count();
+    crate::single_command(false);
+    assert_eq!(elsewhere(&m).unwrap().resumed, 2);
+    assert_eq!(copies(), 0);
+
+    crate::single_command(true);
+    let d = elsewhere(&m).unwrap();
+    assert_eq!(copies(), 1);
+    // Disk reads are off now. The reload takes the saved imports.
+    let (warm, cold) = coordinates(&d, "root", false);
+    assert_eq!(warm.as_ref().unwrap().resumed, 2);
+    assert_eq!(made_with_coordinates(&warm), made_with_coordinates(&cold));
+    assert_eq!(copies(), 0);
+}
+
+#[test]
+fn another_process_starts_from_what_this_one_kept_on_disk() {
+    let dir = Scratch::new("warm-disk");
+    let m = holds(&dir);
+    let first = elsewhere(&m).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(first.resumed, 0);
+    let d = elsewhere(&m).unwrap();
+    assert_eq!(d.resumed, 2, "starts after the imports");
+    // What the rest of the file reads of them is there, and what they hold is counted.
+    for name in ["n", "grown", "added", "listed"] {
+        assert_eq!(value(&d, name), value(&first, name), "{name}");
+    }
+    let said = |d: &Doc| {
+        let defs: Vec<_> = d.defs.iter().map(|(n, v)| (n.clone(), format!("{v:?}"))).collect();
+        let params: Vec<_> =
+            d.params.iter().enumerate().map(|(i, p)| (p.name.clone(), p.tol, d.param_limits.get(&i).copied(), d.param_said.get(&i).map(|s| s.unit.name))).collect();
+        let checks = format!("{:?} {:?} {:?}", d.checks, d.texts, d.solves);
+        (defs, params, checks, d.lists.held(), d.asserts.iter().map(|a| (a.name.clone(), a.text.clone())).collect::<Vec<_>>())
+    };
+    let whole = said(&cold(&m, &[], &[]).unwrap());
+    assert_eq!(said(&d), whole);
+    assert_eq!(said(&first), whole);
+    // A list standing twice is still one, held once.
+    let Some(Value::Vec(twice)) = d.def("h.twice") else { panic!("no list") };
+    assert!(matches!(&twice[..], [Value::Vec(a), Value::Vec(b)] if Arc::ptr_eq(a, b)));
+    // The file edited after its imports starts there; before them, or what they read, it does not.
+    write(&dir, "model.ink", &format!("{MODEL}(def more (* 2 h.w))\n"));
+    let d = elsewhere(&m).unwrap();
+    assert_eq!((d.resumed, value(&d, "more")), (2, 24.0));
+    for (file, text) in [("small.json", r#"{"a": 0.2, "b": [1, 2]}"#), ("holds.ink", &*HOLDS.replace("(param w 12 ", "(param w 13 "))] {
+        same_time(&dir.join(file), || write(&dir, file, text));
+        assert_eq!(elsewhere(&m).unwrap().resumed, 0, "{file} edited");
+        assert_eq!(elsewhere(&m).unwrap().resumed, 2, "and kept again");
+    }
+    write(&dir, "model.ink", &format!("; first\n{MODEL}"));
+    assert_eq!(elsewhere(&m).unwrap().resumed, 0);
+    // Coordinates of an assembly its imports built are another load's.
+    let d = elsewhere(&m).unwrap();
+    for (target, resumed) in [("root", 2), ("h.root", 0)] {
+        crate::warm::forget_warm(Some(&m));
+        let (warm, cold) = on_disk(|| coordinates(&d, target, false));
+        assert_eq!(warm.as_ref().unwrap().resumed, resumed, "{target}");
+        assert_eq!(made_with_coordinates(&warm), made_with_coordinates(&cold), "{target}");
+    }
+}
+
+/// What a parts list reads of its bodies' own files: a load from disk has parsed only the file it was asked for.
+#[test]
+fn a_load_from_disk_has_the_forms_of_every_file_it_read() {
+    let dir = Scratch::new("warm-disk-forms");
+    let m = holds(&dir);
+    // Text no other test's load parses meanwhile.
+    write(&dir, "holds.ink", &format!("{HOLDS}; {}\n", dir.display()));
+    elsewhere(&m).unwrap();
+    crate::load::forget_parsed();
+    crate::warm::forget_warm(Some(&m));
+    let d = on_disk(|| load(&m, &[], &[])).unwrap();
+    assert_eq!(d.resumed, 2);
+    crate::load::forget_parsed();
+    let files: Vec<PathBuf> = d.files_read().iter().filter(|(p, k)| k.is_some() && p.extension().is_some_and(|x| x == "ink")).map(|f| f.0.clone()).collect();
+    assert_eq!(files.len(), 3, "{files:?}");
+    for f in &files {
+        assert_eq!(format!("{:?}", d.parsed_forms(f)), format!("{:?}", parse(&std::fs::read_to_string(f).unwrap()).ok()), "{}", f.display());
+    }
+    // One changed since is not what was read.
+    crate::load::forget_parsed();
+    write(&dir, "holds.ink", "(def w 1)\n");
+    assert!(d.parsed_forms(&dir.join("holds.ink")).is_none());
+}
+
+/// Every worker loading at once leaves none for another to wait on.
+#[test]
+fn loads_from_disk_on_every_worker_at_once_end() {
+    let dir = Scratch::new("warm-disk-workers");
+    let m = holds(&dir);
+    elsewhere(&m).unwrap();
+    // (Rayon's own pool: the one a load's threads would ask.)
+    let resumed = rayon::broadcast(|_| {
+        crate::warm::forget_warm(Some(&m));
+        on_disk(|| load(&m, &[], &[])).unwrap().resumed
+    });
+    assert!(resumed.iter().all(|&n| n >= 2), "{resumed:?}");
+}
+
+/// What a file's loads ask first is told whole, never by a load that started past most of it.
+#[test]
+fn a_load_from_disk_and_those_after_it_leave_the_hints_as_they_were() {
+    let dir = Scratch::new("warm-disk-hints");
+    write(&dir, "a.ink", "(import \"std\")\n(body part (shape (extrude-z (polygon (vec (vec 0 0) (vec 9 0) (vec 9 7) (vec 0 7))) 0 1)))\n");
+    write(&dir, "m.ink", "(import \"std\")\n(import \"a.ink\" as a)\n(def k 1)\n");
+    let m = dir.join("m.ink");
+    elsewhere(&m).unwrap();
+    let partial = |d: &Doc| d.source.as_ref().unwrap().polygons.partial.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(!partial(&load(&m, &[], &[]).unwrap()));
+    crate::warm::forget_warm(Some(&m));
+    for resumed in [2, 3] {
+        let d = on_disk(|| load(&m, &[], &[])).unwrap();
+        assert_eq!((d.resumed, partial(&d)), (resumed, true));
+    }
+}
+
+/// A param given a value starts from the load without it where only the file itself declares it.
+#[test]
+fn a_param_of_the_file_itself_given_a_value_starts_after_the_imports() {
+    let dir = Scratch::new("warm-given");
+    write(&dir, "a.ink", "(param k 2)\n(param word \"a\")\n(body part (shape (box k k k)))\n");
+    write(&dir, "m.ink", "(import \"std\")\n(import \"a.ink\")\n(import \"a.ink\" as a)\n(param w 5 (cases 6 7))\n(param say \"yes\" (len 1 4))\n(def out (* w k a.k))\n");
+    let m = dir.join("m.ink");
+    let number = |n: &str, v: f64| (n.to_string(), Given::from(v));
+    let given: Vec<(Vec<(String, Given)>, f64, usize)> = vec![
+        (vec![number("w", 6.0)], 24.0, 3),
+        (vec![number("w", 7.0), ("say".into(), Given::text("no"))], 28.0, 3),
+        // An import's own, by its name or its namespace's, or one no file has there.
+        (vec![number("k", 3.0)], 30.0, 0),
+        (vec![number("a.k", 3.0)], 30.0, 0),
+        (vec![("word".into(), Given::text("b"))], 20.0, 0),
+        (vec![("w".into(), Given::case(1))], 28.0, 0),
+    ];
+    let try_all = |fresh: bool| {
+        for (o, out, resumed) in &given {
+            if fresh {
+                crate::warm::forget_warm(Some(&m));
+            }
+            let d = load(&m, o, &[]);
+            assert_eq!((d.as_ref().unwrap().resumed, value(d.as_ref().unwrap(), "out")), (*resumed, *out), "{o:?}, fresh {fresh}");
+            assert_eq!(made(&d), made(&cold(&m, o, &[])), "{o:?}");
+            assert_eq!(format!("{:?}", d.unwrap().overrides), format!("{:?}", cold(&m, o, &[]).unwrap().overrides));
+        }
+    };
+    load(&m, &[], &[]).unwrap();
+    try_all(false);
+    on_disk(|| {
+        crate::warm::forget_warm(Some(&m));
+        load(&m, &[], &[]).unwrap();
+        try_all(true);
+        // And the other way: what a load given one kept is a start for a load given none.
+        crate::warm::forget_warm(Some(&m));
+        write(&dir, "a.ink", "(param k 4)\n(param word \"a\")\n(body part (shape (box k k k)))\n");
+        assert_eq!(load(&m, &[number("w", 6.0)], &[]).unwrap().resumed, 0);
+        crate::warm::forget_warm(Some(&m));
+        let d = load(&m, &[], &[]);
+        assert_eq!((d.as_ref().unwrap().resumed, value(d.as_ref().unwrap(), "out")), (3, 80.0));
+        assert_eq!(made(&d), made(&cold(&m, &[], &[])));
+    });
+}
+
+/// A param's case is worked out where it is declared: a load that starts after that has it from the copy.
+#[test]
+fn a_case_of_an_imports_param_is_what_it_was_when_the_file_is_edited() {
+    let dir = Scratch::new("warm-case");
+    write(&dir, "a.ink", "(param k 2 (cases 3 4))\n(param word \"a\" (cases \"bb\" \"ccc\"))\n(def long (if (== word \"bb\") 2 1))\n");
+    let text = "(import \"std\")\n(import \"a.ink\")\n(def out (+ k (* 10 long)))\n";
+    let m = dir.join("m.ink");
+    for (o, out) in [(vec![("k".to_string(), Given::case(1))], 14.0), (vec![("word".to_string(), Given::case(0))], 22.0)] {
+        for (edit, resumed) in [("", 0), ("(def more 1)\n", 2), ("(def more 2)\n", 2)] {
+            write(&dir, "m.ink", &format!("{text}{edit}"));
+            let d = load(&m, &o, &[]);
+            assert_eq!((d.as_ref().unwrap().resumed, value(d.as_ref().unwrap(), "out")), (resumed, out), "{o:?} {edit}");
+            assert_eq!(made(&d), made(&cold(&m, &o, &[])));
+        }
+    }
+}
+
+/// A file changed while it was being loaded has the stamp it has now and the content it had: it is compared by its bytes.
+#[test]
+fn a_file_changed_as_it_was_loaded_is_not_taken_for_what_it_was() {
+    let dir = Scratch::new("warm-changed-midway");
+    let m = model(&dir);
+    let c = dir.join("c.ink");
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    std::fs::File::options().write(true).open(&c).unwrap().set_modified(old).unwrap();
+    load(&m, &[], &[]).unwrap();
+    let k = crate::warm::kept().iter().rev().find(|k| k.path() == m).cloned().unwrap();
+    // Changed (its ctime) as the load began, whatever its times say it was modified.
+    assert!(k.stamps().all(|s| s.is_none()));
+}
+
+#[test]
+fn a_kept_file_cut_short_or_changed_is_no_start() {
+    let dir = Scratch::new("warm-disk-torn");
+    let m = holds(&dir);
+    elsewhere(&m).unwrap();
+    let kept = on_disk(|| crate::warm::stored::kept_file(&m).unwrap());
+    let whole = std::fs::read(&kept).unwrap();
+    for torn in [&whole[..whole.len() - 1], &whole[..whole.len() / 2], &whole[..5], &[]] {
+        std::fs::write(&kept, torn).unwrap();
+        assert_eq!(elsewhere(&m).unwrap().resumed, 0);
+    }
+    assert_eq!(elsewhere(&m).unwrap().resumed, 2);
+    for at in (0..whole.len()).step_by(whole.len() / 40) {
+        let mut bytes = std::fs::read(&kept).unwrap();
+        bytes[at] ^= 0x10;
+        std::fs::write(&kept, &bytes).unwrap();
+        assert_eq!(elsewhere(&m).unwrap().resumed, 0, "byte {at}");
+    }
+}
+
+/// A form no one said how to write: its document is loaded from the start by each process.
+#[test]
+fn a_document_holding_what_cannot_be_written_is_not_kept() {
+    struct Dial;
+    impl Form for Dial {
+        fn name(&self) -> &str {
+            "dial"
+        }
+    }
+    struct Dials;
+    impl Package for Dials {
+        fn name(&self) -> &'static str {
+            "dials"
+        }
+        fn forms(&self) -> &'static [&'static str] {
+            &["dial"]
+        }
+        fn code(&self) -> Option<u128> {
+            Some(1)
+        }
+        fn read(&self, _: &mut Reader, _: &Sexp, _: &str, _: &[Sexp]) -> R<Arc<dyn Form>> {
+            Ok(Arc::new(Dial))
+        }
+    }
+    static WITH: Registry = Registry::new(&[&Dials]);
+    let dir = Scratch::new("warm-disk-dial");
+    let m = dir.join("m.ink");
+    for (name, form, resumed) in [("plain", "", 2), ("dialled", "(dial)", 0)] {
+        write(&dir, "a.ink", &format!("(def k 2)\n{form}\n"));
+        write(&dir, "m.ink", &format!("(import \"std\")\n(import \"a.ink\" as a)\n(def {name} a.k)\n"));
+        for resumed in [0, resumed] {
+            crate::warm::forget_warm(Some(&m));
+            assert_eq!(on_disk(|| Doc::load_file_importing(&WITH, &m, &[], &[])).unwrap().resumed, resumed, "{name}");
+        }
+    }
+}
+
+/// An import states a mass for another size of a body a count built, and reads its density as it loads: that is found in
+/// the whole file, so not even an error further down it may stay in what is kept after the imports.
+#[test]
+fn a_mass_published_for_another_size_is_found_again_from_a_kept_copy() {
+    let dir = Scratch::new("warm-published");
+    write(&dir, "size.json", "{\"n\": 4}");
+    write(
+        &dir,
+        "part.ink",
+        "(import \"std\")\n(param n 2)\n(body rail (shape (box (* 10 (len (range n))) 10 10)) (attr mass 8g) (attr mass-params (read-json \"size.json\")))\n\
+         (def rho (attr-of rail density))\n(def seen (by-body rail density))\n",
+    );
+    let model = |rest: &str| format!("(import \"std\")\n(import \"part.ink\" as p)\n{rest}(def rho p.rho)\n(assembly root (instance a p.rail))\n");
+    let (good, bad) = (model(""), model("(def wrong (nothing 1))\n"));
+    write(&dir, "model.ink", &good);
+    let m = dir.join("model.ink");
+    // 8 g is published for 40 mm of it.
+    let weighs = |d: Doc| assert!((value(&d, "rho") - 0.002).abs() < 1e-9, "{}", value(&d, "rho"));
+    weighs(cold(&m, &[], &[]).unwrap());
+    on_disk(|| load(&m, &[], &[]).map(weighs)).unwrap();
+    weighs(on_disk(|| elsewhere(&m)).unwrap());
+    write(&dir, "model.ink", &bad);
+    fails_with(&on_disk(|| elsewhere(&m)), "unknown");
+    fails_with(&load(&m, &[], &[]), "unknown");
+    write(&dir, "model.ink", &good);
+    weighs(load(&m, &[], &[]).unwrap());
+    weighs(on_disk(|| elsewhere(&m)).unwrap());
+    write(&dir, "size.json", "{\"n\": 8}");
+    assert!((value(&on_disk(|| elsewhere(&m)).unwrap(), "rho") - 0.001).abs() < 1e-9);
+}
+
+/// A part gone from the first catalog is still in an older one behind it. The table that says so may change while the process lives, and a load
+/// already made does not outlast it. A project's own part of that name is its own.
+#[test]
+fn a_part_gone_from_the_catalog_is_refused_from_an_older_one_as_soon_as_its_table_says_so() {
+    let dir = Scratch::new("gone-part");
+    let dirs = [dir.join("new"), dir.join("old")];
+    for d in dirs.iter().chain([&dir.join("own")]) {
+        std::fs::create_dir_all(d.join("parts/m")).unwrap();
+    }
+    let part = "(import \"std\") (body part (shape (sphere 1)))";
+    write(&dirs[1], "parts/m/part.ink", part);
+    dirs.iter().for_each(|d| write(&d.join("parts"), "LICENSE.txt", "a catalog"));
+    let design = "(import \"parts/m/part.ink\" as p) (assembly root (instance cell p.part))";
+    write(&dir, "main.ink", design);
+    let main = dir.join("main.ink");
+    let (says, none) = (r#"{"paths":{"m/part.ink":{"gone":"nobody makes it"}},"frames":[]}"#, r#"{"paths":{},"frames":[]}"#);
+    for table in [None, Some(says), Some(none), Some(says)] {
+        if let Some(t) = table {
+            write(&dirs[0].join("parts"), "old-names.json", t);
+        }
+        for _ in 0..2 {
+            let d = load(&main, &[], &dirs);
+            if table == Some(says) {
+                assert!(d.err().expect("the old copy is refused").message.ends_with("m/part.ink no more. nobody makes it"));
+            } else {
+                let d = d.unwrap_or_else(|e| panic!("{e:?}"));
+                assert!(d.files_to_watch().any(|(f, _)| *f == dirs[0].join("parts").join("old-names.json")), "the load rests on the table");
+            }
+        }
+    }
+    write(&dir.join("own"), "parts/m/part.ink", part);
+    write(&dir.join("own"), "main.ink", design);
+    load(&dir.join("own/main.ink"), &[], &dirs).unwrap_or_else(|e| panic!("{e:?}"));
+}
+
+/// A design that counts, chooses and draws an outline by what it measures of a part that is an estimate loads as it did where the part was
+/// not marked, from the start or from a copy, and every answer about it is an estimate. One that only places by it is one where it reads it.
+#[test]
+fn a_design_built_by_a_number_measured_on_an_estimate_loads_and_is_an_estimate() {
+    let dir = Scratch::new("measured");
+    let write = |name: &str, text: &str| write(&dir, name, text);
+    let part = |shape: &str| write("part.ink", &format!("(body box1 (shape {shape}) (frame top (at (move 0 0 (tag \"estimated: how thick\" 6)))))"));
+    let head = "(import \"std\")\n(import \"part.ink\" as p)\n(def hi (nth (bounds (shape-of p.box1)) 1))\n(def w (nth hi 0))\n(body far (shape (box 1 1 1)))\n";
+    let main = dir.join("main.ink");
+    let whys = |d: &Doc| d.inexact(&[d.body("far").unwrap().shape], &[], &d.load_ctx()).estimated;
+    let marked = "(tag \"estimated: feature guessed\" (box 20 20 20))";
+    for uses in [
+        "(def n (len (range (floor (/ w 3)))))",
+        "(def n (if (> w 5) 3 1))",
+        "(def q (polygon (vec (vec 0 0) (vec w 0) (vec w w))))",
+        "(param n 3 (limits 0 w))",
+        "(def n (if (> (nth (get (frame-of p.box1 top) \"origin\") 2) 5) 3 1))",
+        "(def none (bounds (max (shape-of p.box1) (slab-x 50 60)) (vec)))",
+        "(def n (profile-reach (tag \"estimated: feature guessed\" (circle-2d 5))))",
+    ] {
+        part(marked);
+        write("main.ink", &format!("{head}{uses}\n(assembly root (instance a far))\n"));
+        for d in [cold(&main, &[], &[]), load(&main, &[], &[]), load(&main, &[], &[])] {
+            let d = d.unwrap_or_else(|e| panic!("{uses}: {}", e.message));
+            assert!(whys(&d).iter().any(|w| w.starts_with("the design is built by a number measured on an estimate: ")), "{uses}: {:?}", whys(&d));
+            assert!(d.load_warnings.iter().any(|w| w.contains("Every answer about it is an estimate")), "{uses}: {:?}", d.load_warnings);
+        }
+    }
+    // Known for sure, the same design is sure again.
+    let counts = format!("{head}(def n (len (range (floor (/ w 3)))))\n(assembly root (instance a far))\n");
+    write("main.ink", &counts);
+    part("(box 20 20 20)");
+    let d = load(&main, &[], &[]).unwrap();
+    assert!(whys(&d).is_empty() && d.load_warnings.is_empty(), "{:?} {:?}", whys(&d), d.load_warnings);
+    part(marked);
+    write("main.ink", &format!("{head}(assembly root (instance a far) (instance b far (at (move (* 2 w) 0 0))))\n"));
+    let d = load(&main, &[], &[]).unwrap();
+    assert!(whys(&d).is_empty() && d.load_warnings.is_empty(), "it is placed by it: {:?} {:?}", whys(&d), d.load_warnings);
+    write("main.ink", &format!("{counts}(def wrong (nth hi 9))\n"));
+    assert!(!load(&main, &[], &[]).err().expect("it has another fault").message.contains("estimate"));
+}

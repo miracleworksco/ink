@@ -82,11 +82,13 @@ fn unfold(p: vec2f) -> vec3f {
 
 //NX: @compute @workgroup_size(8, 8)
 //NX: fn sheets(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) wg: vec3u) {
+//Y:   forget_left(lane);
 //NX:   begin_group(lane, wg.x + 65536u * wg.y);
 //NX:   let px = pixel_of(id);
 //NX:   if px.x != 0xffffffffu {
 //NX:     sheets_pixel(px);
 //NX:   }
+//Y:   leave_pixels(lane);
 //NX:   end_group();
 //NX: }
 //X: // Marching clear walls run 16 threads a group so `changing_slope`'s registers fit in
@@ -121,28 +123,27 @@ fn unfold(p: vec2f) -> vec3f {
 //X:   }
 //X:   end_group();
 //X: }
-//Y: // A group's pixels whose ray crossed a painted clear body (`sheets_trace`):
-//Y: // how many, each's place among them, its pixel index, and where they are put
-//Y: // in `left`, all together (as shade.wgsl's `//Y:` does for `shade_paint`).
+// Where the pixels a `sheets_tiled` leaves to `sheets_left` or `sheets_paint` are put in `left`: past the ones left for a
+// later round, where there are such (a browser's has none).
+fn left_at() -> u32 {
+  return LEFT_AT + select(0u, cam.width * cam.height, BOUNDED);
+}
+//Y: // A group's pixels whose ray crossed a painted clear body, or met a box drawn
+//Y: // from its formula (`sheets_trace`): how many, each's place among them, its
+//Y: // pixel index, and where they are put in `left`, all together (as
+//Y: // shade.wgsl's `//Y:` does for `shade_paint`).
 //Y: var<workgroup> wg_sheet_n: atomic<u32>;
 //Y: var<workgroup> wg_sheet_base: u32;
 //Y: var<private> sheet_k: u32 = 0xffffffffu;
 //Y: var<private> sheet_px: u32 = 0u;
-// A set of rows' (`round.listed` 0): group k draws the k-th tile the eye's
-// pass listed, 65535 groups a row of the dispatch (plan_sheets.wgsl).
-//NX: @compute @workgroup_size(8, 8)
-//NX: fn sheets_tiled(@builtin(local_invocation_id) at: vec3u, @builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) wg: vec3u) {
-//NX:   begin_group(lane, wg.x + 65536u * wg.y);
-//NX:   let k = wg.x + 65535u * wg.y;
-//NX:   // (As eye.wgsl put it: down from the end of `left`, clear of the pixels left.)
-//NX:   if k < atomicLoad(&left[9]) && LEFT_AT + cam.width * cam.height + k < arrayLength(&left) {
-//NX:     let tile = atomicLoad(&left[arrayLength(&left) - 1u - k]);
-//NX:     let row = (tile >> 16u) * 8u + at.y;
-//NX:     let px = vec2u((tile & 0xffffu) * 8u + at.x, round.y0 + row);
-//NX:     if px.x < cam.width && row < round.rows && px.y < cam.height {
-//NX:       sheets_pixel(px);
-//NX:     }
-//NX:   }
+//Y: // (The window's groups' memory begins as whatever was in it: frame.rs `zero_initialize_workgroup_memory`. `begin_group`
+//Y: // waits for this.)
+//Y: fn forget_left(lane: u32) {
+//Y:   if BOUNDED && lane == 0u {
+//Y:     atomicStore(&wg_sheet_n, 0u);
+//Y:   }
+//Y: }
+//Y: fn leave_pixels(lane: u32) {
 //Y:   workgroupBarrier();
 //Y:   if lane == 0u {
 //Y:     let n = atomicLoad(&wg_sheet_n);
@@ -152,8 +153,74 @@ fn unfold(p: vec2f) -> vec3f {
 //Y:   }
 //Y:   workgroupBarrier();
 //Y:   if sheet_k != 0xffffffffu {
-//Y:     atomicStore(&left[LEFT_AT + wg_sheet_base + sheet_k], sheet_px);
+//Y:     atomicStore(&left[left_at() + wg_sheet_base + sheet_k], sheet_px);
 //Y:   }
+//Y: }
+//L: // The walk met a box of a part drawn from its formula, and ended there (`sheet_box`).
+//L: var<private> sheet_marches: bool = false;
+//L: var<private> sheet_marches_from: f32 = 0.0;
+//L: fn leave_box(t: f32) -> bool {
+//L:   sheet_marches = true;
+//L:   sheet_marches_from = t;
+//L:   return true;
+//L: }
+//L: // A ghost's boxes of a formula as they stand, the formula not run: one face where
+//L: // the ray comes into the first of them, that covers what a way in and a way out
+//L: // do on the whole. A moving picture's ghosts, and a resting one's past what a ray
+//L: // may run (`cross_spent`).
+//L: var<private> sheet_film: bool = false;
+//L: // Past this many pixels left to the march a picture's ghosts are all drawn so: by the
+//L: // pass that leaves them from then on, and those it had left by the march's. Or from
+//L: // the first, where the picture is drawn in bands (ROUND_FILM), alike in each.
+//L: // (The window's, whose rays are given their work a round at a time, never: at rest it marches every one.
+//L: // Till the shaders that do are made, ROUND_FILM: nothing is left to them, and what is clear but no ghost is drawn as fitted.)
+//L: fn film_alone() -> bool {
+//L:   return BOUNDED && (round.spare.x & ROUND_FILM) != 0u;
+//L: }
+//L: // Nothing left to a pass still being made (a browser's first picture: ROUND_ALL_HERE). A clear part is in its shape and
+//L: // place meanwhile: in its look's own colour where a field paints it, one face where the ray comes into a formula's boxes.
+//L: fn all_here() -> bool {
+//L:   return !BOUNDED && (round.spare.x & ROUND_ALL_HERE) != 0u;
+//L: }
+//L: fn left_most() -> u32 {
+//L:   if BOUNDED {
+//L:     return 0xffffffffu;
+//L:   }
+//L:   return select(300000u, 0u, (round.spare.x & ROUND_FILM) != 0u);
+//L: }
+//L: fn film_box(f: ptr<function, Faces>, ii: u32, t: f32, d: vec3f) -> bool {
+//L:   if s_way == -1 {
+//L:     return false;
+//L:   }
+//L:   s_way = -1;
+//L:   let across = normalize(cross(d, select(vec3f(0.0, 0.0, 1.0), vec3f(1.0, 0.0, 0.0), abs(d.z) > 0.9)));
+//L:   keep_face(f, t, 0.968 * across - 0.25 * d, ii, -1, d);
+//L:   s_along = max(s_along, t);
+//L:   s_faces++;
+//L:   return s_faces >= select(SHEETS_FACES, 1u, one_layer());
+//L: }
+// A set of rows' (`round.listed` 0): group k draws the k-th tile the eye's
+// pass listed, 65535 groups a row of the dispatch (plan_sheets.wgsl).
+//NX: @compute @workgroup_size(8, 8)
+//NX: fn sheets_tiled(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) wg: vec3u) {
+//Y:   forget_left(lane);
+//NX:   begin_group(lane, wg.x + 65536u * wg.y);
+//NX:   // (Of each block of 2 x 2 pixels, or 4 x 4, one alone where `spare.x` has it so (common.wgsl): a group is 4 or 16 tiles.)
+//NX:   let coarse = select(0u, (round.spare.x >> 1u) & 3u, FAST_F32);
+//NX:   let side = 3u - coarse;
+//NX:   let block = lane & ((1u << (2u * side)) - 1u);
+//NX:   let in_tile = vec2u(((block & ((1u << side) - 1u)) << coarse) + ((round.spare.x >> 3u) & 3u), ((block >> side) << coarse) + ((round.spare.x >> 5u) & 3u));
+//NX:   let k = ((wg.x + 65535u * wg.y) << (2u * coarse)) + (lane >> (2u * side));
+//NX:   // (As eye.wgsl put it: down from the end of `left`, clear of the pixels left.)
+//NX:   if k < atomicLoad(&left[9]) && LEFT_AT + cam.width * cam.height + k < arrayLength(&left) {
+//NX:     let tile = atomicLoad(&left[arrayLength(&left) - 1u - k]);
+//NX:     let row = (tile >> 16u) * 8u + in_tile.y;
+//NX:     let px = vec2u((tile & 0xffffu) * 8u + in_tile.x, round.y0 + row);
+//NX:     if px.x < cam.width && row < round.rows && px.y < cam.height {
+//NX:       sheets_pixel(px);
+//NX:     }
+//NX:   }
+//Y:   leave_pixels(lane);
 //NX:   end_group();
 //NX: }
 //X: @compute @workgroup_size(4, 4)
@@ -190,11 +257,46 @@ fn unfold(p: vec2f) -> vec3f {
 //K:   begin_group(lane, group);
 //K:   let k = group * 32u + lane;
 //K:   if k < atomicLoad(&left[PAINTED]) {
-//K:     let i = atomicLoad(&left[LEFT_AT + k]);
+//K:     let i = atomicLoad(&left[left_at() + k]);
 //K:     sheets_pixel(vec2u(i % cam.width, i / cam.width));
 //K:   }
 //K:   end_group();
 //K: }
+//XL: // The pixels a `sheets_tiled` without the formulas left (`//Y:`), 32 a group,
+//XL: // two a thread, each body swept as those are till a box is marched and from
+//XL: // there a face a walk (`//L:`). Where a box is marched here and there among a
+//XL: // model's ghosts, every pixel of all of them would otherwise be walked face
+//XL: // by face through `instance`, with the march's registers (an M4, a robot of 899
+//XL: // parts: 316 ms a moving frame). Its groups are planned by `plan_paint`.
+//XL: @compute @workgroup_size(4, 4)
+//XL: fn sheets_left(@builtin(local_invocation_index) lane: u32,
+//XL: //XS:   @builtin(num_workgroups) nw: vec3u,
+//XL:   @builtin(workgroup_id) wg: vec3u) {
+//XL:   let group = wg.x + 65535u * wg.y;
+//XL:   begin_group(lane, group);
+//XL:   f_spill_tid = group * 16u + lane;
+//XL:   // What the ghosts' formulas may run is the picture's, shared among its pixels (a
+//XL:   // row alone, a pick's, may run it all), and nothing where they are most of a
+//XL:   // close-up (a printer's belts and wires took an M4 5.6 s): their boxes' film then.
+//XL:   let n = max(atomicLoad(&left[PAINTED]), 1u);
+//XL:   cross_film_most = select(select(min(1000000000u / n, 20000u), 20000u, round.rows <= 1u), 0u, n > left_most());
+//XL:   if BOUNDED {
+//XL:     cross_film_most = 0xffffffffu;
+//XL:   }
+//XL:   // (To the list's end, not to 2: a loop a driver could unroll is two copies of the march.)
+//XL:   var end = min(atomicLoad(&left[PAINTED]), group * 32u + 32u);
+//XL:   var k = group * 32u + lane;
+//XL: //XS:   // (As few groups as the spill buffer has room for, each in turn: on by as many again.)
+//XL: //XS:   end = atomicLoad(&left[PAINTED]);
+//XL: //XS:   let on = group_stride(32u, nw) - 16u;
+//XL:   while k < end {
+//XL:     let i = atomicLoad(&left[left_at() + k]);
+//XL:     sheets_pixel(vec2u(i % cam.width, i / cam.width));
+//XL: //XS:     k += select(0u, on - 16u, (k & 31u) >= 16u);
+//XL:     k += 16u;
+//XL:   }
+//XL:   end_group();
+//XL: }
 fn sheets_pixel(px: vec2u) {
   let i = px.y * cam.width + px.x;
   let g = gbuf[i];
@@ -211,7 +313,8 @@ fn sheets_pixel(px: vec2u) {
     gbuf[i].flags = g.flags | UNFINISHED;
     return;
   }
-  if out.front_inst < 0 {
+  // (Not where it stands for the pixels about it, which `fill` in veil_fill.wgsl asks.)
+  if out.front_inst < 0 && !(FAST_F32 && ((round.spare.x >> 1u) & 3u) != 0u) {
     // (No face on the way: the pixel is as if its ray had crossed no clear
     // body's bounds, and its veil is left unwritten and unread.)
     gbuf[i].flags = g.flags & ~1u;
@@ -384,6 +487,18 @@ fn sheet_box(ii: u32, word: u32, bmin: vec3i, o1: vec3f, t0: f32, came_in: f32, 
   let prog = word & 0xfffffffu;
   let w0 = geo_word(prog);
   if (w0 & 0xffffu) == 512u {
+//L:     // (One a formula marches: shader.wgsl `try_box`. The rest nothing draws.)
+//L:     if (geo_word(prog + 1u) & 0x80000000u) != 0u {
+//L:       if all_here() || ((FAST_F32 || sheet_film) && (irec_at(ii).x & GHOSTED) != 0u) {
+//L:         return film_box(f, ii, max(t0 + te, clip), d);
+//L:       }
+//L:       if film_alone() {
+//L:         return false;
+//L:       }
+//L:       if leave_box(t0 + te) {
+//L:         return true;
+//L:       }
+//L:     }
     return false; // (a refused box where none marches it: passed)
   }
   // A box come into in material is a face into it while the ray is out of
@@ -782,6 +897,8 @@ fn sheets_trace(i: u32, d: vec3f, behind: f32) -> Veil {
     return out;
   }
   begin_work();
+//XL:   cross_spent = u32(cross_film_most == 0u);
+//Y:   sheet_film = film_alone() || atomicLoad(&left[PAINTED]) > left_most();
   var faces: Faces;
   seam_walls = true;
   ray_from = pixel_origin;
@@ -811,7 +928,7 @@ fn sheets_trace(i: u32, d: vec3f, behind: f32) -> Veil {
       }
 //Y:       // Painted clear body: leave this pixel to `sheets_paint` (preserving gbuf[i].flags).
 //Y:       let ir = irec_at(u32(ii));
-//Y:       if (ir.x & GHOSTED) == 0u && bitcast<u32>(look_at(ir.y).spare.y) != 0u {
+//Y:       if !film_alone() && !all_here() && (ir.x & GHOSTED) == 0u && bitcast<u32>(look_at(ir.y).spare.y) != 0u {
 //Y:         sheet_k = atomicAdd(&wg_sheet_n, 1u);
 //Y:         sheet_px = i;
 //Y:         return out;
@@ -822,6 +939,24 @@ fn sheets_trace(i: u32, d: vec3f, behind: f32) -> Veil {
       s_kept = -3e38;
     }
 //NX:     sheet_walk(u32(ii), d, kept.x, &faces);
+//Y:     if sheet_marches {
+//Y:       sheet_k = atomicAdd(&wg_sheet_n, 1u);
+//Y:       sheet_px = i;
+//Y:       return out;
+//Y:     }
+//XL:     sheet_marches = false;
+//XL:     sheet_film = cross_spent > cross_film_most;
+//XL:     sheet_walk(u32(ii), d, kept.x, &faces);
+//XL:     if !sheet_marches {
+//XL:       if halt != 0u {
+//XL:         redo = ii;
+//XL:       }
+//XL:       continue;
+//XL:     }
+//XL:     // (A ghost is a faint film: its crossings are wanted to a part of a pixel, not to 0.1 µm.
+//XL:     // Never 0, the eye in its first box: that is a body whose march has no bound. The window's
+//XL:     // are marched as a clear wall's are: only a picture at rest marches them.)
+//XL:     cross_film = select(0.0, max(0.2 * cam.scale / f32(cam.height) * select(sheet_marches_from, cam.eye.w, cam.eye.w > 0.0), 1e-3), !BOUNDED && (irec_at(u32(ii)).x & GHOSTED) != 0u);
 //X:     // Formula-marching clear walls walk every face through `instance` alone (fitted and
 //X:     // formula boxes alike), avoiding compiling both `sheet_walk` and `instance` in one shader.
 //X:     for (; s_faces < select(SHEETS_FACES, 1u, one_layer()); s_faces++) {
@@ -853,6 +988,9 @@ fn sheets_trace(i: u32, d: vec3f, behind: f32) -> Veil {
 //X:       }
 //X:       s_along = t + 1e-3 + held(t);
 //X:     }
+//XL:     if cross_film > 0.0 && cross_spent > cross_film_most && s_faces < select(SHEETS_FACES, 1u, one_layer()) {
+//XL:       _ = film_box(&faces, u32(ii), max(sheet_marches_from, s_along), d);
+//XL:     }
     if halt != 0u {
       redo = ii;
     }

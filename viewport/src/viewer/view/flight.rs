@@ -153,7 +153,7 @@ impl Viewer {
             return Ok(());
         }
         let Some(pending) = &mut self.pending_frame else { return Ok(()) };
-        let late = self.playing && pending.owner == Owner::Live && pending.start.elapsed().as_secs_f64() * 1e3 > (self.moving_ms - BESIDE_MS).max(1.0);
+        let late = (self.playing || self.sliding) && pending.owner == Owner::Live && pending.start.elapsed().as_secs_f64() * 1e3 > (self.moving_ms - BESIDE_MS).max(1.0);
         let ready = if wait { Some(pending.read.wait(&self.gpu.device)) } else { pending.read.poll(&self.gpu.device) };
         let Some(ready) = ready else {
             // A late poll alone says nothing about completion. A still-pending read does.
@@ -175,8 +175,9 @@ impl Viewer {
 
     fn read_pending(&mut self, pending: &PendingFrame, ready: Result<(Vec<u8>, Instant), String>) -> Result<Frame, String> {
         let (bytes, at) = ready?;
-        let (f, counts) = self.single_frame(pending, &bytes, at)?;
+        let (mut f, counts) = self.single_frame(pending, &bytes, at)?;
         if let Some(model) = self.model.as_ref().filter(|_| self.drawn.is_some()) {
+            f.unfinished += u32::from(model.cut_short(counts));
             model.note_single_round(f.w, f.h, counts);
             model.note_band_time(f.w.saturating_mul(f.h), f.ms());
             self.remember_single(f, pending);

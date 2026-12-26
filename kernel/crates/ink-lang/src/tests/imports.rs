@@ -207,7 +207,8 @@ fn drawing_shares_matching_imports_but_checking_keeps_independent_parameters_and
         (param size 2)
         (param label "part")
         (def radius (+ size offset))
-        (body ball (shape (- x radius)) (attr label label))
+        (body plug (shape (- x 1)))
+        (body ball (shape (- x radius)) (attr label label) (port socket (at) (mates plug)))
         (assembly pair (instance a ball) (instance b ball))
         (require limit (within-ratings pair))
     "#,
@@ -232,6 +233,7 @@ fn drawing_shares_matching_imports_but_checking_keeps_independent_parameters_and
     assert_ne!(shape("a"), shape("c"));
     assert_ne!(shape("a"), shape("d"));
     assert_eq!(doc.assembly("b.pair").unwrap().instances[0].child, "b.ball");
+    assert_eq!(doc.body("b.ball").unwrap().ports.ports[0].mates.as_ref().unwrap().part, "b.plug");
     assert_eq!(doc.def_index_of("a.radius"), doc.def_index_of("b.radius"));
     let mut checked = Doc::load_file_in(&CORE, &path, &[]).unwrap();
     assert_eq!(doc.sources(), checked.sources());
@@ -370,6 +372,18 @@ fn swap_builds_keep_distinct_children_even_with_dotted_instance_names() {
 }
 
 #[test]
+fn a_part_whose_argument_a_param_chose_is_its_own_only_where_that_param_is_overridden() {
+    let source = "(param n 3) (body (part (r 1)) (shape (- x r)))
+        (assembly root (instance a part) (instance b (part (if (> n 2) 1 2))) (instance c (part 1)))";
+    let children = |overrides: &[(String, Given)]| {
+        let d = Doc::load_str_in(&CORE, source, "main", Path::new("."), overrides).unwrap();
+        d.assembly("root").unwrap().instances.iter().map(|i| i.child.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(children(&[]), ["part"; 3]);
+    assert_eq!(children(&[("n".into(), Given::from(4.0))]), ["part", "root/b", "part"]);
+}
+
+#[test]
 fn drawing_imports_keep_swaps_separate_from_the_default_build() {
     let dir = Scratch::new("swap-imports");
     std::fs::write(dir.join("other.ink"), "(body other (shape x))").unwrap();
@@ -389,6 +403,25 @@ fn drawing_imports_keep_swaps_separate_from_the_default_build() {
         children.sort();
         assert_eq!(children, ["a", "b", "c"].map(|s| format!("{ns}.{s}")));
     }
+}
+
+#[test]
+fn a_file_that_places_by_a_catalog_parts_frame_is_still_evaluated_once() {
+    let dir = Scratch::new("once-frame");
+    std::fs::create_dir(dir.join("parts")).unwrap();
+    std::fs::write(dir.join("parts/part.ink"), "(import \"std\")\n(body part (shape (box 5 6 7)) (frame top (at (move 0 0 3.5))))\n").unwrap();
+    std::fs::write(
+        dir.join("sub.ink"),
+        "(import \"std\")\n(import \"parts/part.ink\" as p)\n(def size 5.25)\n(assembly root (instance a p.part) (instance b p.part (at (frame-of a top))))\n",
+    )
+    .unwrap();
+    for name in ["left", "right"] {
+        std::fs::write(dir.join(format!("{name}.ink")), format!("(import \"std\")\n(import \"sub.ink\" as s)\n(assembly root (instance {name} s.root))\n")).unwrap();
+    }
+    let main = "(import \"std\")\n(import \"left.ink\" as l)\n(import \"right.ink\" as r)\n(assembly root (instance a l.root) (instance b r.root (at (move 20 0 0))))\n";
+    std::fs::write(dir.join("main.ink"), main).unwrap();
+    let d = Doc::load_drawing(&CORE, &dir.join("main.ink"), &[]).unwrap();
+    assert_eq!(d.defs.iter().filter(|(n, _)| n.ends_with(".size")).count(), 1, "its forms ran more than once");
 }
 
 /// A file imported by several is evaluated once for a drawing, however deep its importers: its bodies are each
@@ -452,4 +485,35 @@ fn where_imports_are_found_is_told_apart_by_its_folders_and_its_project() {
     std::fs::create_dir(dir.join("design/.ink")).unwrap();
     std::fs::write(dir.join("design/.ink/origin.json"), "{}").unwrap();
     assert_ne!(crate::imports_rest_on(&file), with_parts);
+}
+
+/// A direct family import (`(members ...)`) reads `families.json` on every import, even when an
+/// earlier `read-json` already cached `families.json` in `self.json`.
+#[test]
+fn direct_family_imports_after_reading_families_json_match_full_reads() {
+    let dir = Scratch::new("direct-family-after-read-json");
+    std::fs::create_dir_all(dir.join("fam")).unwrap();
+    for (rel, body) in [
+        ("fam/families.json", r#"{"bolt":{"members":{"M3":{"r":1.5}}}}"#),
+        ("fam/peek.ink", r#"(def raw (read-json "families.json"))"#),
+        ("fam/bolt.ink", r#"(members spec) (def r (get spec "r"))"#),
+        ("main.ink", "(import \"fam/peek.ink\" as pk)\n(import \"fam/bolt.ink\" as b1)\n(import \"fam/bolt.ink\" as b2)\n"),
+    ] {
+        std::fs::write(dir.join(rel), body).unwrap();
+    }
+    let expected: Vec<_> = ["main.ink", "fam/peek.ink", "fam/families.json", "fam/bolt.ink", "fam/families.json", "fam/bolt.ink", "fam/families.json"]
+        .into_iter()
+        .map(|rel| {
+            let p = dir.join(rel);
+            let h = Doc::content_key(&std::fs::read(&p).unwrap());
+            (p, Some(h))
+        })
+        .collect();
+    let main = dir.join("main.ink");
+    let draw = Doc::load_drawing(&CORE, &main, &[]).unwrap();
+    let full = Doc::load_file_in(&CORE, &main, &[]).unwrap();
+    assert!(draw.drawing.is_some());
+    assert_eq!(full.files_read(), expected.as_slice());
+    assert_eq!(draw.files_read(), expected.as_slice());
+    assert_eq!(draw.sources(), full.sources());
 }

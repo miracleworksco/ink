@@ -1,5 +1,5 @@
 use crate::worked;
-use ink_lang::loose::{GAP, at_start, loose};
+use ink_lang::loose::{GAP, Tied, at_start, loose};
 use ink_lang::view::ModelView;
 use ink_lang::{Doc, Registry};
 use std::path::Path;
@@ -18,8 +18,7 @@ fn row(n: usize, more: &str) -> String {
 
 fn view(src: &str) -> ModelView {
     let doc = Doc::load_str_in(&CORE, src, "row", Path::new("."), &[]).unwrap_or_else(|e| panic!("{e:?}"));
-    let (ctx, _) = doc.ctx_at(&[], 0.5).unwrap();
-    let mut v = ModelView::new(doc, ctx);
+    let mut v = doc.pose(&[], 0.5).unwrap().view(doc);
     v.set_motion(v.doc.t_span).unwrap();
     v
 }
@@ -49,9 +48,9 @@ fn a_loose_check_cut_short_by_the_deadline_is_no_answer_and_leaves_the_view_as_i
     let (cut, own) = ink_kernel::stop::within(0.0, || at_start(&mut v, &items, &[], GAP));
     assert!(matches!(cut, Ok(None)) && own && !ink_kernel::stop::reached(), "{:?}", cut.map_err(|e| e.message));
     assert_eq!(state(&v), before, "the view's motion, moment and solved params are put back as they were");
-    assert_eq!(at_start(&mut v, &items, &[], GAP).unwrap(), Some(vec![vec!["root/f".to_string()]]));
+    assert_eq!(at_start(&mut v, &items, &[], GAP).unwrap().unwrap().loose, [["root/f"]]);
     assert_eq!(state(&v), before);
-    assert_eq!(at_start(&mut v, &items, &[("root/f".into(), "root/c0".into())], GAP).unwrap(), Some(vec![]));
+    assert!(at_start(&mut v, &items, &[Tied { a: "root/f".into(), b: "root/c0".into(), said: true }], GAP).unwrap().unwrap().loose.is_empty());
 
     // What each takes when nothing stops it, in work done (`worked`): stopped, it is to do little of that.
     let work = |f: &mut dyn FnMut()| {
@@ -85,7 +84,7 @@ fn a_loose_check_cut_short_by_the_deadline_is_no_answer_and_leaves_the_view_as_i
     let whole = work(&mut || assert!(loose(&mut free, &items, &[], GAP).unwrap().is_some()));
     let done = work(&mut || {
         let (cut, own) = ink_kernel::stop::within(0.1 * whole / (4e9 - now()), || loose(&mut v, &items, &[], GAP).unwrap());
-        assert!(cut.is_none() && own, "{:?}", cut.map(|c| c.len()));
+        assert!(cut.is_none() && own, "{:?}", cut.map(|c| c.loose.len()));
     });
     assert!(done < 0.5 * whole, "{done} s of {whole} s of work");
 

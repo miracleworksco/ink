@@ -17,6 +17,7 @@ const USAGE: &str = "(couple LINES T0 [E [EB]]): what A and B exert on each othe
                      that would stretch a line by its length, makes each line a spring of EA / L, and std's (share W), a positive weight declaring \
                      how parallel couplings divide load";
 
+ink_core::saved! {
 #[derive(Clone, Debug)]
 pub struct Couple {
     pub lines: Vec<CoupleLine>,
@@ -26,7 +27,9 @@ pub struct Couple {
     pub share: Option<NodeId>,
     pub site: String,
 }
+}
 
+ink_core::saved! {
 #[derive(Clone, Copy, Debug)]
 pub struct CoupleLine {
     pub at: [NodeId; 3],
@@ -38,6 +41,7 @@ pub struct CoupleLine {
     pub torque: bool,
     /// A link's line: it pushes as it pulls, its tension the force along U on B, either sign.
     pub link: bool,
+}
 }
 
 impl Couple {

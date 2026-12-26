@@ -11,11 +11,12 @@ pub(crate) fn tensions(basis: &Basis, eqs: &[Balance], lines: &[Line], line: &dy
     tensions_in(basis, eqs, lines, line, &mut false)
 }
 
-/// Whether tightening every one-way line alike moves no balance (each balance's one-way coefficients cancel, as a mesh's
-/// two flanks or a belt's two spans do about every axis), links held: then tensions meeting the balances can be lifted
-/// until every one-way line pulls, however lines in parallel share them. Cords in parallel asked to push have no such lift.
-fn pull_together(eqs: &[Balance], lines: &[Line]) -> bool {
-    let one_way = || (0..lines.len()).filter(|&l| !lines[l].link);
+/// Whether tightening alike every one-way line the balances leave free (`loose`) moves none of them (each balance's
+/// coefficients of those cancel, as a mesh's two flanks or a belt's two spans do about every axis), links held: then tensions
+/// meeting the balances can be lifted until every one of them pulls, however lines in parallel share them. Cords in parallel
+/// asked to push have no such lift.
+fn pull_together(eqs: &[Balance], lines: &[Line], loose: &dyn Fn(usize) -> bool) -> bool {
+    let one_way = || (0..lines.len()).filter(|&l| !lines[l].link && loose(l));
     one_way().next().is_some()
         && eqs.iter().all(|e| {
             let (sum, size, most) = one_way().fold((0.0, 0.0, 0.0f64), |(s, z, m), l| (s + e.row[l], z + e.row[l].abs(), m.max(e.row[l].abs())));
@@ -25,7 +26,8 @@ fn pull_together(eqs: &[Balance], lines: &[Line]) -> bool {
 }
 
 /// `tensions`, and in `shared` whether the only reason none are found is how lines in parallel share a tension every
-/// one-way line can take (`pull_together`): every other check has passed, and what the train carries is found all the same.
+/// one-way line can take (`pull_together`), or how drives joined to nothing but one another do: every other check has passed,
+/// and what the train carries is found all the same.
 /// Where `basis.has_spill()`, each free set's sub-millionth shares on the other sets' lines (`Basis::spill`) are always
 /// installed with it (a property of the balance matrix alone, never of the current loads), and the pretension conditions
 /// are verified after the rounds settle.
@@ -47,6 +49,8 @@ pub(super) fn tensions_in(
         return Err(format!("the pretension or the length of {} is not a finite number (a length at least 0), so no tension is found for it", line(l)));
     }
     if let Some(l) = (0..n).find(|&l| eqs.iter().all(|e| e.row[l] == 0.0)) {
+        // Lines between driven joints alone: whatever they pull, those drives' efforts take it up.
+        *shared = eqs.iter().all(|e| e.row.iter().all(|x| *x == 0.0));
         return Err(format!(
             "nothing fixes the force of {}: no part it acts on rides a passive joint (one with no effort-limits), whose balance along its motion \
              would give it",
@@ -75,7 +79,7 @@ pub(super) fn tensions_in(
     let modes = &basis.modes;
     let names = |ls: &[(usize, f64)]| ls.iter().map(|&(l, _)| line(l)).collect::<Vec<_>>().join(", ");
     if modes.len() != basis.free {
-        *shared = pull_together(eqs, lines);
+        *shared = pull_together(eqs, lines, &|l| basis.is_loose(l)) && (0..n).all(|l| lines[l].link || basis.is_loose(l) || x[l] >= -pull[l]);
         let all: Vec<String> = modes.iter().map(|ls| names(ls)).collect();
         return Err(format!(
             "the parts' balances leave the couplings' tensions undetermined beyond each one's pretension ({} free, in {} sets: {}): couplings in \
@@ -305,4 +309,44 @@ pub(crate) fn tension_move(basis: &Basis, lines: &[Line], dneed: &[f64]) -> Move
     let mut lifts = Vec::with_capacity(basis.modes.len());
     tension_move_prepped_into(basis, &prep, dneed, &mut dx, &mut off, &mut lifts);
     Moved { dx, off, lifts }
+}
+
+/// What is left of `asked` once pulls (each column's, none under 0) meet it as near as they can: Lawson and Hanson's least
+/// squares, a pull let in while it would still help and let go where the others would have it push.
+pub(crate) fn unmet_by_pulls(columns: &[Vec<f64>], asked: &[f64]) -> Vec<f64> {
+    let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+    let left = |x: &[f64]| columns.iter().zip(x).filter(|c| *c.1 != 0.0).fold(asked.to_vec(), |r, (c, x)| r.iter().zip(c).map(|(r, c)| r - c * x).collect());
+    let most = asked.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+    let (mut x, mut on, mut barred) = (vec![0.0; columns.len()], Vec::<usize>::new(), vec![false; columns.len()]);
+    for _ in 0..4 * columns.len() {
+        let r = left(&x);
+        let helps = |j: &usize| dot(&columns[*j], &r);
+        let next = (0..columns.len()).filter(|j| !barred[*j] && !on.contains(j)).max_by(|a, b| helps(a).total_cmp(&helps(b)));
+        let Some(next) = next.filter(|j| helps(j) > 1e-12 * most) else { break };
+        on.push(next);
+        loop {
+            let a = on.iter().map(|&i| on.iter().map(|&j| dot(&columns[i], &columns[j])).collect()).collect();
+            let b: Vec<f64> = on.iter().map(|&i| dot(&columns[i], asked)).collect();
+            let Some(z) = crate::simulate::linalg::Lu::of(a).map(|lu| lu.solve(&b)).filter(|z| z.iter().all(|v| v.is_finite())) else {
+                on.pop();
+                barred[next] = true;
+                break;
+            };
+            let Some(by) = on.iter().zip(&z).filter(|(_, z)| **z <= 0.0).map(|(&i, z)| x[i] / (x[i] - z)).min_by(f64::total_cmp) else {
+                on.iter().zip(&z).for_each(|(&i, z)| x[i] = *z);
+                barred.fill(false);
+                break;
+            };
+            let by = if by.is_finite() { by } else { 0.0 };
+            on.iter().zip(&z).for_each(|(&i, z)| x[i] += by * (z - x[i]));
+            let gone: Vec<usize> = on.iter().zip(&z).filter(|(i, z)| **z <= 0.0 && x[**i] <= 1e-12 * most).map(|(&i, _)| i).collect();
+            on.retain(|i| !gone.contains(i));
+            gone.iter().for_each(|&i| x[i] = 0.0);
+            barred[next] |= gone.contains(&next);
+            if gone.is_empty() || on.is_empty() {
+                break;
+            }
+        }
+    }
+    left(&x)
 }

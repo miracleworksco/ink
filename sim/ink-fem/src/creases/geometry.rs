@@ -86,6 +86,13 @@ impl Geometry {
             if coarser {
                 pts.extend(crate::surface::surface_facets(&c.shape, &projected, sol.bounds.0, sol.bounds.1, c.judge).into_iter().map(|f| (f.at, f.normal, 2.0 * f.step)));
             }
+            // Facets pair with ones two of their cells off: their images across a mirror, as near it. (What lies on the
+            // plane is the half's cut, material in the whole, dropped below.)
+            for &(axis, at) in &c.mirrors {
+                let image = |v: V3, to: f64| -> V3 { std::array::from_fn(|a| if a == axis { to - v[a] } else { v[a] }) };
+                let near: Vec<_> = pts.iter().filter(|(p, _, own)| (p[axis] - at).abs() <= 2.0 * own).map(|&(p, n, own)| (image(p, 2.0 * at), image(n, 0.0), own)).collect();
+                pts.extend(near);
+            }
             // A facet with material just beyond it is where two bodies meet, not surface.
             let beyond: Vec<V3> = pts.iter().map(|&(p, n, own)| v3::add(p, v3::scale(n, own.min(c.judge) / 16.0))).collect();
             let air = eval_points_par(&c.shape, &projected, &beyond);
@@ -172,12 +179,64 @@ impl Geometry {
     }
 
     pub(super) fn find_crease(&self, shape: &Arc<Tape>, judge: f64, c: usize) -> Option<Crease> {
-        let (i, _, x, along) = self.surface.sharpest(c)?;
+        let (_, ctr, own) = self.surface.cands[c];
+        if let Some((i, _, x, along)) = self.surface.sharpest(c)
+            && self.creased_about(shape, x, self.surface.pts[i].2.min(judge))
+        {
+            return Some(Crease::within(x, along, ctr, own));
+        }
+        // (surveyed at about its own height, and at a few sizes: points on a lattice in line with a step can all miss its
+        // foot, and at twice its height most do)
+        // (each foot once: every facet of a bump finds the same one)
+        let mut done: Vec<(V3, f64)> = Vec::new();
+        self.surface.rises(c).into_iter().find_map(|rise| {
+            let (x, along, high) = self.low_step(shape, rise, own)?;
+            if done.iter().any(|(y, h)| v3::norm(v3::sub(x, *y)) < 0.25 * own && (0.8..1.25).contains(&(high / h))) {
+                return None;
+            }
+            done.push((x, high));
+            [1.0, 0.7, 0.45].iter().any(|k| self.creased_about(shape, x, k * high.min(judge))).then(|| Crease::within(x, along, ctr, own))
+        })
+    }
+
+    /// The radius of candidate `c`'s tightest inside round, and where, if it is under `under` of its cells and no corner.
+    pub(super) fn round(&self, shape: &Arc<Tape>, judge: f64, c: usize, under: f64) -> Option<(f64, V3)> {
+        let own = self.surface.cands[c].2;
+        let (i, _, x, _) = self.surface.tightest(c, under)?;
         let seen = self.surface.pts[i].2.min(judge);
-        if !self.creased_about(shape, x, seen) {
+        if self.creased_about(shape, x, seen) {
             return None;
         }
-        Some(Crease::within(x, along, self.surface.cands[c].1, self.surface.cands[c].2))
+        let (at, r) = super::surface_radius(shape, &self.ctx, x, 1.5 * seen, seen / 8.0)?;
+        (r > 0.0 && r < under * own).then_some((r, at))
+    }
+
+    /// A step between two facets that face alike, one above the other, its own side too low for a facet: halfway up it,
+    /// along it, and how high it is. Its foot is as sharp a corner as a high one's.
+    fn low_step(&self, shape: &Arc<Tape>, (p, q): (V3, V3), own: f64) -> Option<(V3, Option<V3>, f64)> {
+        // Read again on the surface itself: beside an edge the facets of one flat face lie some off it, each its own way.
+        let on = |x: V3, g: [f64; 4]| {
+            let g2 = g[1] * g[1] + g[2] * g[2] + g[3] * g[3];
+            Some((v3::sub(x, v3::scale([g[1], g[2], g[3]], g[0] / g2)), v3::direction([g[1], g[2], g[3]])?))
+        };
+        let g = crate::eval::eval_grads(shape, &self.ctx, &[p, q]);
+        let ((p, n), (q, m)) = (on(p, g[0])?, on(q, g[1])?);
+        let high = rise(p, n, q, m, own).filter(|high| *high > 0.0)?;
+        let holds = |x: V3| ink_core::eval::eval_point(shape, &self.ctx, x) < 0.0;
+        // Level with the middle of the rise it is air over the low facet and material under the high one.
+        let across = v3::sub(v3::sub(q, p), v3::scale(n, high));
+        let (mut air, mut solid) = (v3::add(p, v3::scale(n, 0.5 * high)), v3::add(p, v3::add(across, v3::scale(n, 0.5 * high))));
+        if holds(air) || !holds(solid) {
+            return None;
+        }
+        for _ in 0..40 {
+            let m = v3::scale(v3::add(air, solid), 0.5);
+            if holds(m) { solid = m } else { air = m }
+        }
+        let g = crate::eval::eval_grads(shape, &self.ctx, &[air])[0];
+        let side = v3::direction([g[1], g[2], g[3]])?;
+        // (a slope this gentle is a bend, or a taper a facet lies on)
+        (v3::dot(side, n) < STEEP).then(|| (air, v3::direction(v3::cross(n, side)), high))
     }
 
     fn creased_about(&self, shape: &Arc<Tape>, x: V3, seen: f64) -> bool {
@@ -219,10 +278,60 @@ impl Near {
     }
 }
 
+/// The cosine of the least slope a low step's side rises at, about 15 degrees.
+const STEEP: f64 = 0.966;
+/// The least step told, in cells: under it two faces are flush.
+const FLUSH: f64 = 1e-3;
+
+/// How far the surface at `q`, facing `m`, stands over that at `p`, facing `n`, where they face alike and it is a step's
+/// rise: under a cell, and the one over the other from either. Of a bend's two facets each lies over the other's plane, or
+/// each under.
+fn rise(p: V3, n: V3, q: V3, m: V3, own: f64) -> Option<f64> {
+    if v3::dot(n, m) <= 0.98 {
+        return None;
+    }
+    let d = v3::sub(q, p);
+    let (over, under) = (v3::dot(d, n), v3::dot(d, m));
+    let high = 0.5 * (over + under);
+    (high.abs() < own && high.abs() > FLUSH * own && over * under > 0.0).then_some(high)
+}
+
 impl Surface {
+    /// From each facet of candidate `c`, the highest `rise` to one near it: the lower's point and the higher's.
+    fn rises(&self, c: usize) -> Vec<(V3, V3)> {
+        let (range, _, own) = self.cands[c].clone();
+        if !(own > 0.0 && own.is_finite()) {
+            return Vec::new();
+        }
+        let blocks = self.pairs_by_scale.iter().find(|&&(bits, _)| bits == own.to_bits()).map_or(&self.pairs, |(_, b)| b);
+        let far = 4.0 * own * own * (1.0 + 1e-9);
+        // The facets near any of them, gathered once.
+        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for i in range.clone() {
+            (lo, hi) = (std::array::from_fn(|a| lo[a].min(self.pts[i].0[a])), std::array::from_fn(|a| hi[a].max(self.pts[i].0[a])));
+        }
+        let pad = far.sqrt().next_up();
+        let (lo, hi) = (lo.map(|v| v - pad), hi.map(|v| v + pad));
+        let mut near: Vec<usize> = blocks.near_box(lo, hi).filter(|&j| (0..3).all(|a| (lo[a]..=hi[a]).contains(&self.pts[j].0[a]))).collect();
+        near.sort_unstable();
+        let near: Vec<(V3, V3)> = near.into_iter().map(|j| (self.pts[j].0, self.pts[j].1)).collect();
+        let highest = |i: usize| {
+            let (p, n, _) = self.pts[i];
+            let beside = near.iter().filter(|(q, _)| v3::dot(v3::sub(*q, p), v3::sub(*q, p)) <= far);
+            let (high, q) = beside.filter_map(|&(q, m)| Some((rise(p, n, q, m, own)?, q))).max_by(|a, b| a.0.abs().total_cmp(&b.0.abs()))?;
+            Some(if high > 0.0 { (p, q) } else { (q, p) })
+        };
+        range.filter_map(highest).collect()
+    }
+
     /// The candidate's point turning most to a neighbour as a corner's do, the last of
     /// equals. Consecutive points in one block share their neighbours, read once into one place.
     pub(super) fn sharpest(&self, c: usize) -> Option<(usize, f64, V3, Option<V3>)> {
+        self.tightest(c, crate::RESOLVED_RADIUS_CELLS)
+    }
+
+    /// `sharpest`, of the points turning tighter than a round of `under` cells does.
+    pub(super) fn tightest(&self, c: usize, under: f64) -> Option<(usize, f64, V3, Option<V3>)> {
         let range = self.cands[c].0.clone();
         if range.is_empty() {
             return None;
@@ -232,12 +341,12 @@ impl Surface {
             && own > 0.0
             && own.is_finite()
         {
-            return self.sharpest_bounded(range, own, blocks);
+            return self.sharpest_bounded(range, own, blocks, under);
         }
         // When `pairs_by_scale` is populated (real solves) and `own` is the coarsest scale,
         // still clip neighbours tightly to `[p_lo - rad, p_hi + rad]` once for the whole candidate.
         if !self.pairs_by_scale.is_empty() && own > 0.0 && own.is_finite() {
-            return self.sharpest_bounded(range, own, &self.pairs);
+            return self.sharpest_bounded(range, own, &self.pairs, under);
         }
         let (mut near, mut block, mut facing) = (Near::default(), None, Vec::new());
         let mut best: Option<(usize, f64, V3, Option<V3>)> = None;
@@ -248,7 +357,7 @@ impl Surface {
                 near.fill(self.pairs.near(p).map(|j| (self.pts[j].0, self.pts[j].1)));
                 block = Some(k);
             }
-            if let Some((turn, x, along)) = self.corner(i, &near, &mut facing)
+            if let Some((turn, x, along)) = self.corner(i, &near, &mut facing, under)
                 && best.as_ref().is_none_or(|b| turn.total_cmp(&b.1).is_ge())
             {
                 best = Some((i, turn, x, along));
@@ -259,7 +368,7 @@ impl Surface {
 
     /// Gathers all neighbours within `[p_lo - rad, p_hi + rad]` once for candidate `range`
     /// using the scale-matched spatial grid `blocks`, then evaluates corners with tight short-circuiting.
-    fn sharpest_bounded(&self, range: std::ops::Range<usize>, own: f64, blocks: &Blocks) -> Option<(usize, f64, V3, Option<V3>)> {
+    fn sharpest_bounded(&self, range: std::ops::Range<usize>, own: f64, blocks: &Blocks, under: f64) -> Option<(usize, f64, V3, Option<V3>)> {
         let far = 4.0 * own * own * (1.0 + 1e-9);
         let rad = far.sqrt().next_up();
         let (mut p_lo, mut p_hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
@@ -315,7 +424,7 @@ impl Surface {
                 }
                 let s = d2.sqrt();
                 let turn = cos.acos();
-                if !(up + down >= 0.5 * turn.min(std::f64::consts::FRAC_PI_2).sin() * s && turn > 2.0 * (0.5 * s / (crate::RESOLVED_RADIUS_CELLS * own_i)).min(1.0).asin()) {
+                if !(up + down >= 0.5 * turn.min(std::f64::consts::FRAC_PI_2).sin() * s && turn > 2.0 * (0.5 * s / (under * own_i)).min(1.0).asin()) {
                     continue;
                 }
                 if best_i.as_ref().is_some_and(|b| turn.total_cmp(&b.0).is_lt()) {
@@ -337,7 +446,7 @@ impl Surface {
     }
 
     /// `near`: the facets of point `i`'s block's neighbourhood, in its order.
-    pub(super) fn corner(&self, i: usize, near: &Near, facing: &mut Vec<bool>) -> Option<(f64, V3, Option<V3>)> {
+    pub(super) fn corner(&self, i: usize, near: &Near, facing: &mut Vec<bool>, under: f64) -> Option<(f64, V3, Option<V3>)> {
         let (p, n, own) = self.pts[i];
         let far = 4.0 * own * own * (1.0 + 1e-9);
         let len = near.q[0].len();
@@ -362,7 +471,7 @@ impl Surface {
                 }
                 let s = v3::norm(d);
                 let turn = cos.acos();
-                if !(up + down >= 0.5 * turn.min(std::f64::consts::FRAC_PI_2).sin() * s && turn > 2.0 * (0.5 * s / (crate::RESOLVED_RADIUS_CELLS * own)).min(1.0).asin()) {
+                if !(up + down >= 0.5 * turn.min(std::f64::consts::FRAC_PI_2).sin() * s && turn > 2.0 * (0.5 * s / (under * own)).min(1.0).asin()) {
                     return None;
                 }
                 let mid = v3::scale(v3::add(p, q), 0.5);

@@ -427,18 +427,13 @@ fn materials_come_from_the_ir_library() {
     }
     assert!(ink::materials::lookup("glass").unwrap().get("tensile").is_none());
     assert_eq!(ink::materials::lookup("glass").unwrap()["bending"].as_f64(), Some(45.0));
-    for (spelling, name) in [
-        ("PETG", "petg"),
-        ("al6061", "aluminum-6061"),
-        ("stainless_304", "stainless-304"),
-        ("aluminium", "aluminum-6061"),
-        ("Stainless Steel", "stainless-304"),
-        ("PP", "polypropylene"),
-    ] {
-        assert!(ink::materials::lookup(spelling).is_none(), "{spelling}");
+    for (spelling, name) in [("PETG", "petg"), ("al6061", "aluminum-6061"), ("stainless_304", "stainless-304"), ("PP", "polypropylene")] {
         assert_eq!(ink::materials::instead(spelling), Some(name), "{spelling}");
     }
-    assert_eq!(ink::materials::instead("unobtainium"), None);
+    // A family's name chooses no grade.
+    for none in ["unobtainium", "aluminium", "Stainless Steel"] {
+        assert_eq!(ink::materials::instead(none), None, "{none}");
+    }
     // An accepted alias is the material itself, not a spelling to correct.
     assert_eq!(ink::materials::lookup("acetal").unwrap()["canonical-name"].as_str(), Some("pom-c-tecaform-ah-stock"));
     assert_eq!(ink::materials::names().len(), 45);
@@ -690,4 +685,228 @@ fn a_study_metric_it_does_not_give_or_of_no_study_is_an_error() {
     assert!(e.hint.as_deref().is_some_and(|h| h.contains("(modes n)") && h.contains("max-stress")), "{e:?}");
     let e = ink::load_str(&format!("{bar}\n(require stiff (compliance push < 1))"), "test", Path::new(ROOT)).err().unwrap();
     assert!(words(&e.message).contains(&"push"), "{e:?}");
+}
+
+#[test]
+fn a_vibration_study_answers_only_for_frequency_even_with_a_load() {
+    for load in ["", "(load tip (force 0 0 -1N) (region (- 5 x)))"] {
+        let bar = format!(
+            r#"(import "std")
+            (study press (shape (box 12 4 4)) (elastic (material aluminum-6061)) (fix wall (+ x 5)) {load} (modes 2) (res 1))"#
+        );
+        let ask = |claim: &str| ink::load_str(&format!("{bar}\n(require r ({claim}))"), "test", Path::new(ROOT));
+        ask("min-frequency press > 1Hz").unwrap();
+        for claim in ["min-safety-factor press > 1.5", "max-displacement press < 2", "max-stress press < 20MPa", "max-temperature press < 30degC", "compliance press < 1"] {
+            let e = ask(claim).err().unwrap();
+            assert!(e.message.contains("study 'press' does not give") && e.hint.as_deref().unwrap().ends_with("gives min-frequency"), "{claim}: {e:?}");
+        }
+    }
+}
+
+#[test]
+fn a_field_cannot_settle_a_claim_without_a_physical_response() {
+    let elastic = "(elastic (material aluminum-6061)) (fix wall (+ x 5))";
+    let modes = format!("{elastic} (modes 2)");
+    for (physics, field) in [
+        (elastic, "displacement"),
+        ("(heat (k 167W/m/K)) (convection air (+ x 5) (coefficient 25W/m2/K) (ambient 25degC))", "temperature"),
+        (&modes, "displacement"),
+        (&modes, "von-mises"),
+        (&modes, "displacement (mode 2)"),
+    ] {
+        let src = format!(
+            "(study s (shape (box 12 4 4)) {physics} (res 1))
+            (require small (subset (box 2 2 2) (- (study-field s {field}) 1000)))"
+        );
+        let c = &checks(&src)[0].1;
+        assert_eq!(c.status, ink::claims::Status::Unknown, "{field}: {c:?}");
+    }
+}
+
+#[test]
+fn a_force_wholly_on_the_clamp_does_not_load_the_bar() {
+    for (wall, force, res) in [(29., 10, 1.), (29., 900, 1.5), (29.5, 300, 1.), (29.5, 300, 1.25), (29.25, 300, 1.)] {
+        let bar = format!("(study press (shape (box 60 6 6)) (elastic (material aluminum-6061)) (fix wall (+ x {wall})) (res {res})");
+        let region = if wall == 29. { "(- (abs (+ x 29.5)) 0.5)" } else { "(+ x 29.5)" };
+        let load = format!("(load push (force 0 0 -{force}N) (region {region}))");
+        for tip in ["", "(load tip (force 0 0 -1N) (region (- 29 x)))"] {
+            let src = format!("{bar} {load} {tip}) (require stiff (max-displacement press < 1))");
+            let c = &checks(&src)[0].1;
+            assert_eq!(c.status, ink::claims::Status::Unknown, "{src}: {c:?}");
+            let why = measured(c).unwrap_err();
+            assert!(why.contains("push") && why.contains("inside a fix"), "{why}");
+        }
+    }
+}
+
+#[test]
+fn a_load_on_the_clamp_cannot_hide_failure_under_the_remaining_load() {
+    let src = "(study press (shape (box 60 6 6)) (elastic (material aluminum-6061))
+      (fix wall (+ x 29)) (load push (force 0 0 -900N) (region (+ x 29)))
+      (load tip (force 0 0 -1N) (region (- 29 x))) (res 1)) (require stiff (max-displacement press < 0.00001))";
+    let c = &checks(src)[0].1;
+    assert_eq!(c.status, ink::claims::Status::Fails, "{c:?}");
+    assert!(metric_evidence(c).0.warnings.iter().any(|w| w.contains("900 N") && w.contains("remaining loads")), "{c:?}");
+}
+
+#[test]
+fn the_same_curved_region_cannot_both_hold_and_load_a_part() {
+    let src = "(study press (shape (box 60 6 6)) (elastic (material aluminum-6061))
+      (fix wall (- (len3 (+ x 29) y z) 1)) (load push (force 0 0 -300N) (region (- (len3 (+ x 29) y z) 1)))
+      (res 1)) (require stiff (max-displacement press < 1))";
+    let c = &checks(src)[0].1;
+    assert_eq!(c.status, ink::claims::Status::Unknown, "{c:?}");
+    assert!(measured(c).unwrap_err().contains("push"), "{c:?}");
+}
+
+#[test]
+fn pressure_on_a_clamped_patch_is_not_a_load_on_the_free_part() {
+    for wall in ["(+ x 29 (* 0.1 y))", "(- (len3 (+ x 29.5) y z) 1)"] {
+        let src = format!(
+            "(study press (shape (box 60 6 6)) (elastic (material aluminum-6061))
+          (fix wall {wall}) (load push (pressure 1MPa) (region {wall})) (res 1)) (require stiff (max-displacement press < 1))"
+        );
+        let c = &checks(&src)[0].1;
+        assert_eq!(c.status, ink::claims::Status::Unknown, "{c:?}");
+        assert!(measured(c).unwrap_err().contains("push"), "{c:?}");
+    }
+}
+
+#[test]
+fn two_fixes_on_the_same_half_cell_leave_the_other_half_loaded() {
+    let src = "(study press (shape (box 60 6 6)) (elastic (material aluminum-6061))
+      (fix a (+ x 28.5)) (fix b (+ x 28.5)) (load push (force 0 0 -90kN) (region (- (abs (+ x 28.5)) 0.5)))
+      (load tip (force 0 0 -1N) (region (- 29 x))) (res 1)) (require r (max-displacement press < 0.02))";
+    let c = &checks(src)[0].1;
+    assert_eq!(c.status, ink::claims::Status::Fails, "{c:?}");
+    assert!(!metric_evidence(c).0.warnings.iter().any(|w| w.contains("100% of it lies inside")), "{c:?}");
+}
+
+#[test]
+fn unloaded_studies_cannot_settle_a_requirement() {
+    let bar = "(study press (shape (box 12 4 4)) (elastic (material aluminum-6061)) (fix wall (+ x 5)) (res 1)";
+    for load in ["", "(load tip (force 0 0 0N) (region (- 5 x)))", "(load up (force 0 0 1N) (region (- 5 x))) (load down (force 0 0 -1N) (region (- 5 x)))"] {
+        let src = format!(
+            "{bar} {load})
+            (require safe (min-safety-factor press > 2))
+            (require stiff (max-displacement press < 1))
+            (require stable (min-buckling-factor press > 3))
+            (require stress (max-stress press < 10MPa))"
+        );
+        for (_, c) in checks(&src) {
+            assert_eq!(c.status, ink::claims::Status::Unknown, "{c:?}");
+            assert!(measured(&c).unwrap_err().contains("study press has no load"), "{c:?}");
+        }
+    }
+}
+
+#[test]
+fn cooling_needs_heat_or_a_temperature_difference() {
+    for source in ["", "(source chip (power 0W) (region (- 5 x)))", "(source a (power 1W) (region (- 5 x))) (source b (power -1W) (region (- 5 x)))"] {
+        let src = format!(
+            "(study cooling (shape (box 12 4 4)) (heat (k 167W/m/K))
+            (convection air (+ x 5) (coefficient 25W/m2/K) (ambient 25degC)) {source} (res 1))
+            (require cool (max-temperature cooling < 60degC))"
+        );
+        let c = &checks(&src)[0].1;
+        assert_eq!(c.status, ink::claims::Status::Unknown, "{c:?}");
+        assert!(measured(c).unwrap_err().contains("study cooling has no heat source"), "{c:?}");
+    }
+}
+
+#[test]
+fn a_study_uses_the_bodys_material() {
+    let src = r#"(body bar (shape (box 12 4 4)) (attr material "pla"))
+        (study press (shape (shape-of bar)) (elastic) (fix wall (+ x 5))
+          (load tip (force 0 0 1N) (region (- 5 x))) (res 1))
+        (require stiff (max-displacement press < 1))"#;
+    let named = |m: &str| src.replace("(elastic)", &format!("(elastic (material {m}))"));
+    let error = load(&named("aluminum-6061")).err().unwrap().message;
+    assert_eq!(error, "study press says aluminum-6061, but bar says pla");
+    assert_eq!(solve(src, "press", 1.0).u, solve(&named("pla"), "press", 1.0).u);
+    let c = &checks(&src.replace(r#"(attr material "pla")"#, ""))[0].1;
+    assert_eq!(c.status, ink::claims::Status::Unknown, "{c:?}");
+    assert!(measured(c).unwrap_err().contains("study press has no material"), "{c:?}");
+}
+
+#[test]
+fn a_written_stiffness_does_not_borrow_the_bodys_strength() {
+    let src = r#"(body bar (shape (box 12 4 4)) (attr material "aluminum-6061"))
+        (study press (shape (shape-of bar)) (elastic (E 2300MPa) (nu 0.36))
+          (fix wall (+ x 5)) (load tip (force 0 0 10N) (region (- 5 x))))
+        (require safe (min-safety-factor press > 1.5))"#;
+    let error = load(src).err().expect("no yield strength");
+    assert!(error.message.contains("does not give 'min-safety-factor'"));
+    assert!(error.hint.unwrap().contains("must also state its strength"));
+}
+
+#[test]
+fn a_study_can_name_the_alloy_but_not_change_it() {
+    let src = r#"(body bar (shape (box 12 4 4)) (attr material "aluminum"))
+        (study press (shape (shape-of bar)) (elastic (material aluminum-6061))
+          (fix wall (+ x 5)) (load tip (force 0 0 10N) (region (- 5 x))))"#;
+    let sol = solve(src, "press", 1.);
+    assert!(sol.report.warnings.iter().any(|w| w.contains("without naming the alloy") && w.contains("aluminum-6061")));
+    assert!(load(&src.replace("\"aluminum\"", "\"aluminum-7075\"")).err().unwrap().message.contains("7075"));
+}
+
+#[test]
+fn study_needs_a_load_in_the_actual_case() {
+    for (setup, load) in [
+        ("(param p 0MPa)", "(load face (pressure p) (region (- 5 x)))"),
+        ("(param d 0mm)", "(fix end (- 5 x) (move 0 0 d))"),
+        ("", "(load a (pressure 1MPa) (region (- 5 x))) (load b (pressure -1MPa) (region (- 5 x)))"),
+        ("", "(load a (force 0 0 1N) (region (- 5 x))) (load b (force 0 0 -1N) (region (* 2 (- 5 x))))"),
+        (
+            r#"(gravity 0 0 0) (body joint (shape (box 4 4 4)) (attr material "steel"))
+            (assembly root (instance lever joint (at) (turn z 0))) (def r (nth (reaction root/lever) 1))"#,
+            "(load tip (force 0 r 0) (region (- 5 x)))",
+        ),
+    ] {
+        let src = format!(
+            "{setup} (study s (shape (box 12 4 4)) (elastic (material aluminum-6061))
+            (fix wall (+ x 5)) {load} (res 1)) (require stiff (max-displacement s < 1))"
+        );
+        let c = &checks(&src)[0].1;
+        assert_eq!(c.status, ink::claims::Status::Unknown, "{src} {c:?}");
+        assert!(measured(c).unwrap_err().contains("study s has no load"), "{c:?}");
+    }
+}
+
+#[test]
+fn a_heat_source_must_act_during_the_study() {
+    for heat in [
+        "(temperature cold (- 5 x) temp)",
+        "(temperature cold (- 5 x) (select (- x 100) 25degC 40degC))",
+        "(source a (power (* 1W (select (- t 5s) 1 0))) (region (- 5 x)))
+         (source b (power (* -1W (select (- t 5s) 1 0))) (region (- 5 x)))
+         (transient (duration 10s) (steps 10) (initial 25degC))",
+        "(source chip (power (select (- t 100s) 0W 10W)) (region (- 5 x))) (transient (duration 10s) (steps 5) (initial 25degC))",
+    ] {
+        let src = format!(
+            "(param temp 25degC) (study s (shape (box 12 4 4)) (heat (material aluminum-6061))
+            (convection air (+ x 5) (coefficient 25W/m2/K) (ambient 25degC)) {heat} (res 1)) (require cool (max-temperature s < 60degC))"
+        );
+        let c = &checks(&src)[0].1;
+        assert!(measured(c).unwrap_err().contains("study s has no heat source"), "{c:?}");
+    }
+}
+
+#[test]
+fn study_material_follows_the_shape() {
+    let src = r#"(body a (shape (box-bounds 0 6 -2 2 -2 2)) (attr material "aluminum-6061"))
+        (body b (shape (box-bounds 6 12 -2 2 -2 2)) (attr material "pla"))
+        (assembly root (instance a a) (instance b b))
+        (def part (shape-of b))
+        (study s (shape (shape-of root)) (elastic (material aluminum-6061))
+          (fix wall (- x 1)) (load tip (force 0 0 -10N) (region (- 11 x))) (res 1))"#;
+    for shape in ["(shape-of root)", "part"] {
+        let err = load(&src.replace("(shape-of root)", shape)).err().expect("material conflict");
+        assert!(err.message.contains("aluminum-6061") && err.message.contains("pla"), "{err:?}");
+    }
+    let implicit = src.replace("(material aluminum-6061)", "");
+    assert!(solve_err(&implicit, None).contains("by-body"));
+    assert!(solve_err(&implicit.replace("pla", "unobtainium"), None).contains("unobtainium"));
+    assert!(solve_err(&implicit.replace(r#"(attr material "pla")"#, ""), None).contains("study s has no material"));
+    solve(&implicit.replace("pla", "aluminum-6061"), "s", 1.);
 }

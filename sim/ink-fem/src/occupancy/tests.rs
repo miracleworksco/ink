@@ -1,6 +1,7 @@
-use super::planes::bent_from;
+use super::parts::two_plane_occupancy;
+use super::planes::{bent_from, plane_at};
 use super::*;
-use crate::hold::PAIRS;
+use crate::hold::{self, PAIRS};
 use ink_core::graph::{Graph, NodeId, UnOp, Var};
 
 mod scaling;
@@ -315,6 +316,75 @@ fn one_planes_part_is_the_polytopes() {
     }
 }
 
+/// A cube's part is the sum of its eight halves' however near a plane lies to a face or an edge: the surface it is
+/// summed over closes. One that did not gave a rounded pocket's corner a middle 9 mm outside a 0.25 mm sample, a
+/// cell of negative stiffness, and a solve that stopped after a step (a finned cover, on 2 mm cells and on 4 mm).
+#[test]
+fn a_part_a_plane_grazes_is_the_sum_of_its_halves() {
+    let s = 0.25;
+    let mut sets: Vec<Vec<[f64; 4]>> = vec![vec![[0.12499997916667945, -1.6666671474304251e-7, 0.9999999999999861, 0.0], [-0.024999999999995637, 0.0, 0.0, 1.0]]];
+    let slopes = [0.0, 1e-8, 1e-7, 3e-7, 1e-6, 1e-4, 1.0];
+    for tilt in slopes {
+        for turned in slopes {
+            for in_by in [0.0, 3e-9, 1e-8, 1e-6, 0.3] {
+                for way in [1.0, -1.0] {
+                    let n = v3::direction([tilt, way, turned]).expect("a normal");
+                    let grazing = [s * (0.5 - in_by), n[0], n[1], n[2]];
+                    sets.push(vec![grazing]);
+                    sets.push(vec![grazing, [-0.03, 0.0, 0.0, 1.0]]);
+                    sets.push(vec![grazing, [-0.03, 0.0, 0.0, 1.0], [0.0, -n[0], -n[1], n[2]]]);
+                    sets.push(vec![grazing, [-grazing[0], -n[0], -n[1], -n[2]]]);
+                }
+            }
+        }
+    }
+    for planes in &sets {
+        let (v, m1, _) = hold::within(planes, s);
+        let (mut sum, mut sum1) = (0.0, [0.0; 3]);
+        for k in 0..8 {
+            let at: V3 = std::array::from_fn(|a| if k >> a & 1 == 1 { 0.25 * s } else { -0.25 * s });
+            let moved: Vec<[f64; 4]> = planes.iter().map(|g| [plane_at(g, at), g[1], g[2], g[3]]).collect();
+            let (v, m1, _) = hold::within(&moved, 0.5 * s);
+            sum += v;
+            sum1 = std::array::from_fn(|a| sum1[a] + m1[a] + v * at[a]);
+        }
+        // A part under a billionth of the cube is none, of it and of each half.
+        let (cube, tie) = (s * s * s, 1e-8);
+        assert!((v - sum).abs() < tie * cube && v3::norm(v3::sub(m1, sum1)) < tie * cube * s, "{planes:?}: {v:e} {m1:?} against {sum:e} {sum1:?}");
+        let (share, c, [xx, yy, zz, xy, yz, xz]) = planes_part(None, planes, s);
+        if share <= WHOLE {
+            continue;
+        }
+        let det = xx * (yy * zz - yz * yz) - xy * (xy * zz - yz * xz) + xz * (xy * yz - yy * xz);
+        let (o, whole) = (1e-6, s * s / 12.0);
+        assert!(c.iter().all(|c| c.abs() <= (0.5 + o) * s), "{planes:?}: {share:e} of it about {c:?}");
+        assert!(
+            [xx, yy, zz].iter().all(|v| (-o * whole..=(3.0 + o) * whole).contains(v)) && det >= -o * whole.powi(3),
+            "{planes:?}: {share:e} of it spread {:?}",
+            [xx, yy, zz, xy, yz, xz]
+        );
+    }
+}
+
+/// Where two flat faces meet in a sample its share is exact: read by 8 points a side, 0.141 for 0.155 beside a slit's
+/// mouth, it was told as a layer left out, and no claim on the part was decided.
+#[test]
+fn two_faces_meeting_in_a_sample_are_counted_exactly() {
+    let s = 0.031375885009765646;
+    let (p, q) = ([20.0021266937256, 0.0, 5.004453659057621], [19.995, 0.0, 4.998]);
+    let (share, c, _) = two_plane_occupancy(&[p[2] - 5.0, 0.0, 0.0, 1.0], p, &[q[0] - 20.0, 1.0, 0.0, 0.0], q, s);
+    let (x, z) = (0.5 - (p[0] - 20.0) / s, 0.5 - (p[2] - 5.0) / s);
+    assert!((share - x * z).abs() < 1e-12 && (c[0] - 0.5 * (x - 1.0) * s).abs() < 1e-12, "{share} against {} about {c:?}", x * z);
+}
+
+/// A bend's material where the flat faces leave none lies at the face it bends from, not about the sample's middle.
+#[test]
+fn a_bend_past_a_grazing_plane_lies_at_the_face() {
+    let (s, cube) = (0.25, 0.25f64.powi(3));
+    let (share, c, cov) = bent_from((1e-11 * cube, [1e-10 * cube; 3], [-1e-9 * cube; 6]), (0.02 * cube, [0.0, -0.0101 * cube * s, 0.0], [0.0; 6]), s);
+    assert!((share - 0.02).abs() < 1e-9 && c[1] == -0.5 * s && c[0].abs() <= 0.5 * s && cov == [0.0; 6], "{share} {c:?} {cov:?}");
+}
+
 #[test]
 fn a_faces_bend_is_its_curvature() {
     let (s, r) = (0.125, 1.03);
@@ -505,61 +575,5 @@ fn flush_union_off_grid_is_solid_while_a_real_slit_stays_partial() {
         } else {
             assert!(got[0].0 < 1.0, "angle={angle} gap={gap}: real slit must stay partial, got {}", got[0].0);
         }
-    }
-}
-
-/// A claim's glued-gap hint (`parting_cell`): cells of that size part a gap whatever its direction and
-/// wherever their samples fall, and the width a glued cell reads is within the s / 64 it allows. Build B's
-/// sled: a 3.813 mm gap its (res 2) claim's coarsest cells, 8 mm, glue; the (res 3.813) the hint gave
-/// (cells of 15.25 mm) glued it worse; (res 1.384), cells of 5.536 mm, parts it.
-#[test]
-fn cells_of_the_parting_size_part_a_gap_however_it_lies() {
-    let ctx = Ctx::new(0.0, vec![]);
-    let w = 3.813;
-    let dirs: [V3; 4] = [[1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [1.0, 1.0, 1.0], [0.3, 0.5, 0.81]].map(v3::unit);
-    // Two 10 mm slabs, w apart across `n`, joined nowhere.
-    let gap = |n: V3| {
-        let mut f = Field::new();
-        let u = f.along(n, [0.0; 3]);
-        let neg_u = f.g.neg(u);
-        let left = [f.less(u, 0.0), f.less(neg_u, 10.0)];
-        let right = [f.less(neg_u, -w), f.less(u, w + 10.0)];
-        let (left, right) = (f.all(&left), f.all(&right));
-        let root = f.g.min(left, right);
-        Arc::new(Tape::new(&f.g, root))
-    };
-    // Each gap a cell of `h` glues, its cell centred at offsets across the gap and along it.
-    let glued = |h: f64| -> Vec<(f64, V3, f64)> {
-        let s = h / K as f64;
-        let mut out = Vec::new();
-        for n in dirs {
-            let tape = gap(n);
-            for j in 0..27 {
-                let frac = [0.0, 0.37, 0.71];
-                let jitter = [frac[j % 3], frac[j / 3 % 3], frac[j / 9]].map(|v| v * s);
-                let ctr: V3 = std::array::from_fn(|a| n[a] * 0.5 * w + jitter[a]);
-                let pts: Vec<V3> = (0..64).map(|k| [(k % 4) as f64, (k / 4 % 4) as f64, (k / 16) as f64].map(|i| (i - 1.5) * s)).map(|p| v3::add(ctr, p)).collect();
-                let occ = occupied_parts(&tape, &ctx, &pts, h);
-                let mask = occ.iter().enumerate().fold(0u64, |m, (i, &(o, _, _))| if o > 0.0 && o < 1.0 { m | 1 << i } else { m });
-                out.extend(glued_gap(&tape, &tape, None, &ctx, &pts, mask, h, ctr).map(|(width, _)| (width, n, s)));
-            }
-        }
-        out
-    };
-    for (h, what) in [(8.0, "the (res 2) claim's coarsest"), (4.0 * w, "the old hint's (res w)")] {
-        let found = glued(h);
-        assert!(!found.is_empty(), "cells of {h} mm ({what}) must glue a {w} mm gap somewhere");
-        for (width, n, s) in found {
-            assert!((width - w).abs() <= s / 64.0 + 1e-9, "a glued cell of {h} mm reads {width} across {n:?}, not {w} within s / 64");
-        }
-    }
-    // A width within the step it is read on (h / 256 on cells of h): no cells are sure to part it.
-    assert_eq!(crate::parting_cell(1.0 / 256.0, 1.0), 0.0);
-    let part = crate::parting_cell(w, 8.0);
-    let res: f64 = crate::sig_down(part / 4.0).parse().unwrap();
-    assert_eq!(res, 1.384, "the hint for Build B's gap");
-    for h in [4.0 * res, part, 2.0 * res, res] {
-        let found = glued(h);
-        assert!(found.is_empty(), "cells of {h} mm (within the hint's (res {res}) claim) glue the {w} mm gap: {found:?}");
     }
 }

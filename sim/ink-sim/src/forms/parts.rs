@@ -50,6 +50,15 @@ pub(super) fn read_load(r: &mut Reader, c: &Sexp, head: &str, lname: &Sexp, rest
     for item in rest {
         let l = item.list().unwrap_or(&[]);
         match (l.first().and_then(|h| h.sym()), &l.get(1..).unwrap_or(&[])) {
+            (Some("force" | "torque" | "pressure"), _) if head == "load" && vector.is_some() => {
+                return Err(r.err_hint(
+                    item,
+                    "a study load takes exactly one of force, torque or pressure",
+                    Some("write separate named loads to apply them together, even on the same region".into()),
+                ));
+            }
+            (Some("power"), _) if head == "source" && vector.is_some() => return Err(r.err(item, "one (power watts) per source")),
+            (Some("region"), _) if region.is_some() => return Err(r.err(item, format!("one (region field) per {head}"))),
             (Some("force"), [a, b, cc]) if head == "load" => match modelled(r, &[a, b, cc], Quantity::Force, "force")? {
                 Some(nodes) => (from_model, vector) = (Some(nodes), Some([0.0; 3])),
                 None => comps(r, &mut vector, &mut vector_t, &[a, b, cc], Quantity::Force, "force")?,

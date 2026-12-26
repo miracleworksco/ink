@@ -373,16 +373,15 @@ pub(crate) async fn handle_bundle_with_headers(State(engine): State<Engine>, uri
         .await;
         match outcome {
             Ok(BundleResult::Ready(Ok(bytes))) => {
-                // Once the viewer fetches the bundle, shorten the evidence grace window so
-                // checks/mass start right after browser GPU upload + first frame render.
+                // A saved picture may be fetched before the same revision is confirmed.
                 {
                     let mut g = engine.inner.lock().unwrap();
-                    if g.shown.as_ref().is_some_and(|s| s.revision == rev)
-                        && let Some((_, due, after_bundle)) = &mut g.deferred_evidence
-                    {
-                        let after_frame = std::time::Instant::now() + *after_bundle;
-                        if after_frame < *due {
-                            *due = after_frame;
+                    if g.shown.as_ref().is_some_and(|s| s.revision == rev) && g.bundle_fetched.is_none() {
+                        let fetched = std::time::Instant::now();
+                        g.bundle_fetched = Some(fetched);
+                        if let Some((_, due, after_bundle)) = &mut g.deferred_evidence {
+                            *due = (*due).min(fetched + *after_bundle);
+                            engine.evidence_notify.notify_one();
                         }
                     }
                 }
@@ -538,6 +537,9 @@ pub(crate) async fn handle_project(State(engine): State<Engine>, body: Bytes) ->
     };
     let auto_open_path = {
         let mut g = engine.inner.lock().unwrap();
+        if g.project != dir {
+            g.evidence_origin = None;
+        }
         g.project = dir.clone();
         g.catalog = fresh_catalog;
         g.sync_catalog_dto();

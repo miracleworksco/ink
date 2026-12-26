@@ -1,310 +1,29 @@
 //! The model as it was last opened, kept on disk: what the language and the bodies' bounds came to, by
-//! the files it all came from. A model opened again with every one of them unchanged is drawn from this
-//! at once, while it is loaded behind the picture (`Opened::checking`); its fits are where every fit is
-//! (`cache`), by their keys.
+//! the files it all came from. A model opened again with every one of them unchanged is this, at once, but where a load of it
+//! may come to something else (`Opened::checking`); its fits are where every fit is (`cache`), by their keys.
 //!
 //! What it rests on is what a live reload watches: each file read, by its bytes and its real path, and
 //! each looked for and absent; with what decides where imports are found (`imports_rest_on`), what the open was asked
-//! (`Options`), and this build of Ink, which also says how the file is laid out: there is none to migrate.
+//! (`Options`), and how it is written (`format`): there is no file to migrate.
+//!
+//! Each build of Ink keeps its own. Where this one has none yet, another's is shown (`Opened::older`): a picture for the
+//! while, whose answers may be others than this build's. After an update the model itself can take a minute.
 use super::cache::{self, BodyCache, Key, Keyed};
 use super::*;
-use crate::compiled::{Changing, Step};
-use crate::paint::Paint;
-use crate::shapes::Part;
-use crate::train::{At, Seg, Train, Trains};
-use cache::codec::{OPEN, Reader, decode_paint, encode_paint};
+use crate::strands::Hanging;
+use cache::codec::{OPEN, Reader};
+use format::{Fits, Kept, Pack, Rests, deflated, inflated, pack, unpack};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
-/// What is deflated at a time, so that as many threads read it as there are.
-const CHUNK: usize = 1 << 22;
-
-fn deflated(body: &[u8]) -> Vec<Bytes> {
-    use rayon::prelude::*;
-    use std::io::Write;
-    let one = |chunk: &[u8]| {
-        let mut z = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
-        Bytes(z.write_all(chunk).and_then(|()| z.finish()).expect("written to memory"))
-    };
-    body.par_chunks(CHUNK).map(one).collect()
-}
-
-fn inflated(chunks: &[Bytes]) -> Option<Vec<u8>> {
-    use rayon::prelude::*;
-    use std::io::Read;
-    let one = |chunk: &Bytes| {
-        let mut out = Vec::new();
-        flate2::read::DeflateDecoder::new(&chunk.0[..]).take(CHUNK as u64 + 1).read_to_end(&mut out).ok()?;
-        (out.len() <= CHUNK).then_some(out)
-    };
-    Some(chunks.par_iter().map(one).collect::<Option<Vec<_>>>()?.concat())
-}
+mod format;
 
 /// The models kept, and their bytes together: the oldest used goes first.
 const MOST: usize = 64;
 const BYTES: u64 = 512 << 20;
 
-/// A value as it is kept: written, and read back only whole.
-trait Pack: Sized {
-    fn put(&self, out: &mut Vec<u8>);
-    fn get(r: &mut Reader) -> Option<Self>;
-}
-
-macro_rules! plain {
-    ($($t:ty),*) => {$(impl Pack for $t {
-        fn put(&self, out: &mut Vec<u8>) {
-            out.extend_from_slice(&self.to_le_bytes());
-        }
-        fn get(r: &mut Reader) -> Option<Self> {
-            Some(<$t>::from_le_bytes(r.take(size_of::<$t>())?.try_into().ok()?))
-        }
-    })*};
-}
-plain!(u8, u32, i32, u64, u128, f32, f64);
-
-macro_rules! fields {
-    ($t:ident { $($f:ident),* $(,)? }) => {
-        impl Pack for $t {
-            fn put(&self, out: &mut Vec<u8>) {
-                let $t { $($f),* } = self;
-                $($f.put(out);)*
-            }
-            fn get(r: &mut Reader) -> Option<Self> {
-                $(let $f = Pack::get(r)?;)*
-                Some($t { $($f),* })
-            }
-        }
-    };
-}
-
-impl Pack for usize {
-    fn put(&self, out: &mut Vec<u8>) {
-        (*self as u64).put(out);
-    }
-    fn get(r: &mut Reader) -> Option<Self> {
-        usize::try_from(u64::get(r)?).ok()
-    }
-}
-
-impl Pack for bool {
-    fn put(&self, out: &mut Vec<u8>) {
-        out.push(*self as u8);
-    }
-    fn get(r: &mut Reader) -> Option<Self> {
-        Some(r.take(1)?[0] != 0)
-    }
-}
-
-impl Pack for String {
-    fn put(&self, out: &mut Vec<u8>) {
-        self.len().put(out);
-        out.extend_from_slice(self.as_bytes());
-    }
-    fn get(r: &mut Reader) -> Option<Self> {
-        let n = usize::get(r)?;
-        String::from_utf8(r.take(n)?.to_vec()).ok()
-    }
-}
-
-impl Pack for PathBuf {
-    fn put(&self, out: &mut Vec<u8>) {
-        self.as_os_str().as_encoded_bytes().to_vec().put(out);
-    }
-    fn get(r: &mut Reader) -> Option<Self> {
-        let bytes = Vec::<u8>::get(r)?;
-        #[cfg(unix)]
-        return Some(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(bytes).into());
-        #[cfg(not(unix))]
-        String::from_utf8(bytes).ok().map(PathBuf::from)
-    }
-}
-
-impl<T: Pack> Pack for Option<T> {
-    fn put(&self, out: &mut Vec<u8>) {
-        self.is_some().put(out);
-        self.iter().for_each(|v| v.put(out));
-    }
-    fn get(r: &mut Reader) -> Option<Self> {
-        if bool::get(r)? { T::get(r).map(Some) } else { Some(None) }
-    }
-}
-
-/// Bytes in one piece, not one by one.
-struct Bytes(Vec<u8>);
-
-impl Pack for Bytes {
-    fn put(&self, out: &mut Vec<u8>) {
-        self.0.len().put(out);
-        out.extend_from_slice(&self.0);
-    }
-    fn get(r: &mut Reader) -> Option<Self> {
-        let n = usize::get(r)?;
-        r.take(n).map(|b| Bytes(b.to_vec()))
-    }
-}
-
-impl<T: Pack> Pack for Vec<T> {
-    fn put(&self, out: &mut Vec<u8>) {
-        self.len().put(out);
-        self.iter().for_each(|v| v.put(out));
-    }
-    fn get(r: &mut Reader) -> Option<Self> {
-        (0..usize::get(r)?).map(|_| T::get(r)).collect()
-    }
-}
-
-impl<T: Pack + Copy + Default, const N: usize> Pack for [T; N] {
-    fn put(&self, out: &mut Vec<u8>) {
-        self.iter().for_each(|v| v.put(out));
-    }
-    fn get(r: &mut Reader) -> Option<Self> {
-        let mut out = [T::default(); N];
-        for v in &mut out {
-            *v = T::get(r)?;
-        }
-        Some(out)
-    }
-}
-
-macro_rules! tuples {
-    ($(($($t:ident $i:tt),*)),*) => {$(impl<$($t: Pack),*> Pack for ($($t,)*) {
-        fn put(&self, out: &mut Vec<u8>) {
-            $(self.$i.put(out);)*
-        }
-        fn get(r: &mut Reader) -> Option<Self> {
-            Some(($($t::get(r)?,)*))
-        }
-    })*};
-}
-tuples!((A 0, B 1), (A 0, B 1, C 2), (A 0, B 1, C 2, D 3));
-
-fields!(Part { body, name, lo, hi, formula, paint, own, named, windows, sets });
-fields!(CatalogPart { mpn, manufacturer, name, supplier });
-fields!(Product { id, placed, catalog, undrawn });
-fields!(BodyInfo { name, def_key, material, density_kg_m3, catalog, frames });
-fields!(Train { first, segs, stretch, closed, members });
-fields!(Trains { trains, frames });
-
-impl Pack for Seg {
-    fn put(&self, out: &mut Vec<u8>) {
-        match *self {
-            Seg::Line => None,
-            Seg::Arc { r, rho, way } => Some((r, rho, way)),
-        }
-        .put(out);
-    }
-    fn get(r: &mut Reader) -> Option<Self> {
-        Some(Option::get(r)?.map_or(Seg::Line, |(r, rho, way)| Seg::Arc { r, rho, way }))
-    }
-}
-
-impl Pack for At {
-    fn put(&self, out: &mut Vec<u8>) {
-        match *self {
-            At::Material { u, chord } => (true, (u, chord)).put(out),
-            At::Cover { seg, k, n, size } => (false, (seg, k, n, size)).put(out),
-        }
-    }
-    fn get(r: &mut Reader) -> Option<Self> {
-        Some(if bool::get(r)? {
-            let (u, chord) = Pack::get(r)?;
-            At::Material { u, chord }
-        } else {
-            let (seg, k, n, size) = Pack::get(r)?;
-            At::Cover { seg, k, n, size }
-        })
-    }
-}
-
-/// The table as the motion cache writes it, and what is placed along paths in it, which that cache leaves out.
-impl Pack for Table {
-    fn put(&self, out: &mut Vec<u8>) {
-        Bytes(cache::codec::encode_motion(&cache::Motion { table: self.clone(), off: Default::default() })).put(out);
-        self.trains.put(out);
-    }
-    fn get(r: &mut Reader) -> Option<Self> {
-        let table = cache::codec::decode_motion(&Bytes::get(r)?.0)?.table;
-        Some(Table { trains: Arc::new(Pack::get(r)?), ..table })
-    }
-}
-
-/// A number in as few bytes as hold it, seven bits to each: a step mostly reads one just before it.
-fn put_small(mut n: u32, out: &mut Vec<u8>) {
-    while n > 0x7f {
-        out.push(n as u8 | 0x80);
-        n >>= 7;
-    }
-    out.push(n as u8);
-}
-
-fn get_small(r: &mut Reader) -> Option<u32> {
-    let mut n = 0u32;
-    for shift in (0..35).step_by(7) {
-        let b = r.take(1)?[0];
-        n |= u32::from(b & 0x7f).checked_shl(shift)?;
-        if b < 0x80 {
-            return Some(n);
-        }
-    }
-    None
-}
-
-/// A formula, most of what is kept of a model that has any: each step's kind, how far back each step it reads is, and
-/// its number where it has one.
-impl Pack for Changing {
-    fn put(&self, out: &mut Vec<u8>) {
-        let code = self.given();
-        code.len().put(out);
-        for (i, s) in code.iter().enumerate() {
-            let numbered = s.v.to_bits() != 0;
-            let reads = [s.a, s.b, s.c].iter().rposition(|&x| x != 0).map_or(0, |k| k + 1);
-            out.push(s.op as u8);
-            out.push(reads as u8 | (numbered as u8) << 2);
-            [s.a, s.b, s.c][..reads].iter().for_each(|&x| put_small((i as u32).wrapping_sub(x), out));
-            if numbered {
-                s.v.put(out);
-            }
-        }
-    }
-    fn get(r: &mut Reader) -> Option<Self> {
-        let n = usize::get(r)?;
-        let mut code = Vec::new();
-        for i in 0..n {
-            let [op, how] = *r.take(2)? else { return None };
-            let mut at = [0; 3];
-            for x in at.get_mut(..(how & 3) as usize)? {
-                *x = (i as u32).wrapping_sub(get_small(r)?);
-            }
-            code.push(Step { op: op.into(), a: at[0], b: at[1], c: at[2], v: if how & 4 != 0 { f64::get(r)? } else { 0.0 } });
-        }
-        Changing::read(code, Default::default()).ok()
-    }
-}
-
-impl Pack for Paint {
-    fn put(&self, out: &mut Vec<u8>) {
-        self.f.put(out);
-        self.roots.put(out);
-        encode_paint(&self.cells).unwrap_or_default().put(out);
-    }
-    fn get(r: &mut Reader) -> Option<Self> {
-        let (f, roots, cells) = <(Changing, [i32; 6], Vec<u8>)>::get(r)?;
-        Some(Paint { f, roots, cells: decode_paint(&cells)? })
-    }
-}
-
-impl Pack for DocumentStudy {
-    fn put(&self, out: &mut Vec<u8>) {
-        self.name.put(out);
-        self.kind.to_string().put(out);
-    }
-    fn get(r: &mut Reader) -> Option<Self> {
-        let (name, kind) = <(String, String)>::get(r)?;
-        Some(DocumentStudy { name, kind: STUDY_KINDS.into_iter().find(|k| *k == kind)? })
-    }
-}
-
 /// What else than its files an open of `path` with `o` rests on.
-fn place(path: &Path, o: &Options) -> Option<Key> {
+pub(super) fn place(path: &Path, o: &Options) -> Option<Key> {
     // (Every option by name: a new one is to be thought of here. Those let go say when and in what order a model
     // is fitted, which is all the same once it is.)
     let Options {
@@ -322,6 +41,8 @@ fn place(path: &Path, o: &Options) -> Option<Key> {
         fit_mm,
         fit_seconds: _,
         stand_ins: _,
+        over_whole: _,
+        unwired: _,
         fit_in_background: _,
         save_fit_seconds: _,
         pieces,
@@ -329,14 +50,15 @@ fn place(path: &Path, o: &Options) -> Option<Key> {
         params,
         sweep,
         eye: _,
+        strands: _,
     } = o;
     // (What a slider asks changes with every step of it: only a file as it is written is kept.)
     if !params.is_empty() || sweep.is_some() || !fit || *web_share || std::env::var_os("INK_NO_CACHE").is_some() {
         return None;
     }
     let real = path.canonicalize().ok()?;
-    let mut h = Keyed::new("ink-open-kept");
-    h.u64(cache::build()).bytes(path.as_os_str().as_encoded_bytes()).bytes(real.as_os_str().as_encoded_bytes());
+    let mut h = Keyed::new("ink-open");
+    h.bytes(&format::meaning()).bytes(path.as_os_str().as_encoded_bytes()).bytes(real.as_os_str().as_encoded_bytes());
     let rests = ink::lang::imports_rest_on(&real);
     h.u64(rests as u64).u64((rests >> 64) as u64);
     // (Where a relative path leads from here is asked of each file, with its real path: see `unchanged`.)
@@ -349,13 +71,24 @@ fn place(path: &Path, o: &Options) -> Option<Key> {
     Some(h.done())
 }
 
-fn file_of(dir: &Path, k: &Key) -> PathBuf {
+/// The file `build` keeps it in, one build's beside another's.
+fn file_of(dir: &Path, k: &Key, build: u64) -> PathBuf {
     let hex: String = k.iter().map(|b| format!("{b:02x}")).collect();
-    dir.join(format!("{hex}.open"))
+    dir.join(format!("{hex}-{build:016x}.open"))
 }
 
-/// Each file it came from, once, with its bytes' key and its real path (none: looked for, and absent).
-type Rests = Vec<(PathBuf, Option<(u128, PathBuf)>)>;
+/// The newest file another build kept of it (not one it left empty, as below). This build tries one once: what the numbers in it stand for may be other
+/// than here in ways `format::meaning` does not see, and a picture that brings Ink down is not to do so at every open.
+fn another_builds(dir: &Path, k: &Key) -> Option<PathBuf> {
+    let own = file_of(dir, k, cache::build());
+    let of_it = own.file_name()?.to_str()?.split('-').next()?.to_string();
+    let its = std::fs::read_dir(dir).ok()?.flatten().filter(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(".open") && n.split('-').next() == Some(&of_it)));
+    let kept = its.filter_map(|e| Some((e.metadata().ok().filter(|m| m.len() > 0)?.modified().ok()?, e.path())));
+    let (_, newest) = kept.max()?;
+    // (Nothing in it, until this build has the model.)
+    std::fs::write(own, []).ok()?;
+    Some(newest)
+}
 
 fn unchanged(rests: &Rests) -> bool {
     use rayon::prelude::*;
@@ -374,44 +107,128 @@ pub enum Keeping {
     Same,
 }
 
-/// `opened` kept for the next open of `path`, where nothing of it is still to be fitted.
+/// `opened` kept for the next open of `path`, where nothing of it is still to be fitted. One with strands is kept by who
+/// finds where they hang (`Unhung`).
 pub(super) fn keep(path: &Path, o: &Options, cache: &BodyCache, opened: &Opened) -> Keeping {
-    let done = opened.guessed == 0 && opened.fit.pending == 0 && opened.fit.rough.is_empty() && opened.fit.unfit.is_empty();
+    let whole = (opened.strands.is_none() && opened.guessed == 0).then(|| made(path, o, cache, opened)).flatten();
+    whole.map_or(Keeping::New, |(dir, key, kept)| write(&dir, &key, &kept))
+}
+
+/// What is kept of `opened`, and where: none where something of it is still to be fitted, or it is not worth it.
+fn made(path: &Path, o: &Options, cache: &BodyCache, opened: &Opened) -> Option<(PathBuf, Key, Kept)> {
+    // (A guess proves nothing: the model behind it does.)
+    let done = if opened.guessed > 0 { opened.fit.lacking.is_empty() } else { opened.fit.pending == 0 };
+    let done = done && opened.fit.rough.is_empty() && opened.fit.unfit.is_empty();
     let read = opened.load_s + opened.boxes_s;
-    let (Some(dir), true) = (cache.kept_dir(), done && read >= cache.worth && opened.shapes.grids.is_empty()) else { return Keeping::New };
-    let Some(key) = place(path, o) else { return Keeping::New };
+    let dir = cache.kept_dir().filter(|_| done && read >= cache.worth && opened.shapes.grids.is_empty())?;
+    // (Another state of the catalog, or another folder of it, may have come while it was opened.)
+    let key = place(path, o).filter(|&key| opened.settings == Some(key))?;
     let mut rests: Rests = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for (p, k) in opened.file_keys.iter().filter(|(p, _)| seen.insert(p.clone())) {
+    let mut seen = HashMap::new();
+    for (p, k) in &opened.file_keys {
+        match seen.insert(p, k) {
+            None => {}
+            Some(was) if was == k => continue,
+            // Edited as it was read: it is of neither.
+            Some(_) => return None,
+        }
         let was = match k {
-            Some(k) => match p.canonicalize() {
-                Ok(real) => Some((*k, real)),
-                Err(_) => return Keeping::New,
-            },
+            Some(k) => Some((*k, p.canonicalize().ok()?)),
             None => None,
         };
         rests.push((p.clone(), was));
     }
-    let mut body = Vec::new();
-    pack(opened, &mut body);
+    let d = &opened.dump;
+    let digests = opened.gpu_cache.as_ref().map(|(_, digests)| digests);
+    let fit = |i: usize| match (opened.fit_keys[i], opened.store(i)) {
+        (Some(key), Some(s)) => {
+            // (The cache has none of a fit another open kept first: it is what it always was.)
+            let digest = digests.and_then(|d| d[i]).unwrap_or_else(|| s.geometry_key(0..s.cells.len()));
+            Some(Some((key, digest, s.cells.len() as u32)))
+        }
+        (None, None) => Some(None),
+        _ => None,
+    };
+    let fits = (0..d.bodies.len()).map(fit).collect::<Option<Fits>>()?;
+    let mut rest = Vec::new();
+    pack(opened, &mut rest);
+    let (lo, hi, cell, bodies, instances) = (d.lo, d.hi, d.cell, d.bodies.clone(), d.instances.clone());
+    Some((dir, key, Kept { rests, lo, hi, cell, bodies, instances, fits, hangs: None, cut: opened.motion_cut, rest: deflated(&rest) }))
+}
+
+fn write(dir: &Path, key: &Key, kept: &Kept) -> Keeping {
+    // One at a time, whoever is done first: a picture for the while is not put over what the model came to.
+    static WRITING: Mutex<()> = Mutex::new(());
     let mut out = Vec::new();
-    rests.put(&mut out);
-    deflated(&body).put(&mut out);
-    let file = file_of(&dir, &key);
-    if std::fs::read(&file).is_ok_and(|was| OPEN.body(&key, &was) == Some(&out)) {
+    kept.put(&mut out);
+    let _one = WRITING.lock();
+    let file = file_of(dir, key, cache::build());
+    let whole = |k: &Kept| !k.cut && k.hangs.as_ref().is_none_or(|h| h.found);
+    if !whole(kept) {
+        let was = std::fs::read(&file).ok();
+        let was = was.as_ref().and_then(|raw| Kept::get(&mut Reader(OPEN.body(key, raw)?)));
+        if was.is_some_and(|was| whole(&was) && unchanged(&was.rests)) {
+            return Keeping::Same;
+        }
+    }
+    if std::fs::read(&file).is_ok_and(|was| OPEN.body(key, &was).is_some_and(|was| *was == out)) {
         return Keeping::Same;
     }
-    let whole = [&OPEN.magic[..], &OPEN.checksum(&key, &out), &out].concat();
+    let whole = [&OPEN.magic[..], &OPEN.checksum(key, &out), &out].concat();
     // Written whole under a name of its own, then renamed in place.
     let tmp = file.with_extension(format!("tmp.{}", std::process::id()));
-    if std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&tmp, &whole).and_then(|()| std::fs::rename(&tmp, &file)).is_err() {
+    if std::fs::create_dir_all(dir).is_ok() && std::fs::write(&tmp, &whole).and_then(|()| std::fs::rename(&tmp, &file)).is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
-    prune(&dir);
+    prune(dir);
     Keeping::New
 }
 
-/// The oldest used dropped past `MOST` models or `BYTES`; those of another build go so.
+/// Where a model's strands hang (`Opened::hung`), as its next open has them with nothing settled again.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hangs {
+    pub hung: Vec<Hanging>,
+    /// What of that is a guess, in words.
+    pub said: Vec<String>,
+    /// Whether every wire is laid, and was looked for all along the timeline; else this is a picture for the while.
+    pub found: bool,
+}
+
+impl Opened {
+    /// Its strands where these are, the rods of each where its instances are.
+    fn hang(&mut self, hangs: Hangs) -> Option<()> {
+        for i in hangs.hung.iter().flat_map(|h| h.first..h.first + crate::strands::PIECES) {
+            let xf = self.dump.instances.get(i)?.xf;
+            if let Some(m) = &mut self.motion {
+                *m.base.get_mut(i)? = xf;
+            }
+        }
+        self.hung = hangs.hung.clone().into();
+        self.notes.extend(hangs.said.iter().cloned());
+        self.hangs = Some(hangs);
+        Some(())
+    }
+}
+
+/// A model with strands, or a guess at one, whole but for where its wires are: kept once that is known, and before that
+/// with where they are so far.
+pub struct Unhung(PathBuf, Key, Kept);
+
+impl Unhung {
+    pub fn of(path: &Path, o: &Options, cache: &BodyCache, opened: &Opened) -> Option<Unhung> {
+        (opened.strands.is_some() || opened.guessed > 0).then_some(())?;
+        made(path, o, cache, opened).map(|(dir, key, kept)| Unhung(dir, key, kept))
+    }
+
+    /// `placed`: where each instance is, a strand's pieces along it.
+    pub fn keep(&mut self, hangs: Hangs, placed: &[[f32; 12]]) {
+        self.2.instances.iter_mut().zip(placed).for_each(|(i, &xf)| i.xf = xf);
+        self.2.hangs = Some(hangs);
+        write(&self.0, &self.1, &self.2);
+    }
+}
+
+/// The oldest used dropped past `MOST` models or `BYTES`; those nothing reads any more go so.
 fn prune(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let mut all: Vec<_> = entries.flatten().filter_map(|e| e.metadata().ok().map(|m| (m.modified().ok(), m.len(), e.path()))).collect();
@@ -425,25 +242,72 @@ fn prune(dir: &Path) {
     }
 }
 
-/// The model kept of `path`, if every file it came from is as it was and every fit is still kept.
+/// The model kept of `path`, if every file it came from is as it was and every body is still kept, packed for the GPU or as
+/// its fit. A printer of 3.2 million boxes: its fits took 0.22 s of the 0.4 s this was, and are not read for a picture.
 pub(super) fn open(path: &Path, o: &Options, cache: &BodyCache) -> Option<Opened> {
     let began = Instant::now();
     let key = place(path, o)?;
-    let file = file_of(&cache.kept_dir()?, &key);
+    let dir = cache.kept_dir()?;
+    let own = file_of(&dir, &key, cache::build());
+    let older = !own.exists();
+    let file = if older { another_builds(&dir, &key)? } else { own };
     let raw = std::fs::read(&file).ok()?;
     let mut r = Reader(OPEN.body(&key, &raw)?);
-    let rests = Rests::get(&mut r)?;
+    let Kept { rests, lo, hi, cell, bodies, instances, fits, hangs, cut, rest: chunks } = Kept::get(&mut r).filter(|_| r.0.is_empty())?;
     // (Their metadata before their bytes, as a load takes it.)
     let file_keys: Vec<_> = rests.iter().map(|(p, was)| (p.clone(), was.as_ref().map(|(k, _)| *k))).collect();
     let files = rests.iter().map(|(p, _)| (p.clone(), std::fs::metadata(p).ok())).collect();
-    if !unchanged(&rests) {
+    // A load of it would come to the same, but where its wires were still to settle, another build made it, or the server
+    // of its catalog parts would be asked about them again.
+    let lately = ink::lang::asks_again_of().is_none_or(|dir| rests.iter().flat_map(|(_, was)| was).all(|(_, real)| !real.starts_with(&dir)));
+    let whole = !older && lately && !cut && hangs.as_ref().is_none_or(|h| h.found);
+    let dump = Dump { lo, hi, cell, bodies, instances, ..Dump::default() };
+    if fits.len() != dump.bodies.len() || dump.instances.iter().any(|i| i.body as usize >= dump.bodies.len()) {
         return None;
     }
-    let body = inflated(&Vec::get(&mut r).filter(|_| r.0.is_empty())?)?;
-    let mut r = Reader(&body);
-    let generation = cache.begin_in(Layers::of(path));
-    let mut opened = unpack(&mut r, cache, generation).filter(|_| r.0.is_empty())?;
-    (opened.files, opened.file_keys, opened.checking) = (files, file_keys, true);
+    let fit_keys: Vec<Option<Key>> = fits.iter().map(|f| f.map(|(key, ..)| key)).collect();
+    let dir = cache.fits_dir()?;
+    // Side by side: whether it is as it was, its bodies' packed words, and the rest of it. Edited, the rest is let go of.
+    let edited = AtomicBool::new(false);
+    let (same, (ready, rest)) = rayon::join(
+        || {
+            let same = unchanged(&rests);
+            edited.store(!same, Ordering::Relaxed);
+            same
+        },
+        || {
+            rayon::join(
+                || Scene::ready(&dump, &dir, &fits, Anchor::Block(3), &edited),
+                || {
+                    let body = inflated(&chunks, &edited)?;
+                    let mut r = Reader(&body);
+                    unpack(&mut r).filter(|_| r.0.is_empty())
+                },
+            )
+        },
+    );
+    if !same {
+        return None;
+    }
+    let mut opened = rest?;
+    let placed = dump.instances.len();
+    if [opened.looks.len(), opened.finishes.len(), opened.body_info.len()] != [dump.bodies.len(); 3] || [opened.labels.len(), opened.piece_of.len()] != [placed; 2] {
+        return None;
+    }
+    opened.fitted = vec![None; fit_keys.len()];
+    if ready.is_none() {
+        // (Each key read once: a scene knows bodies that share a fit by its being one object.)
+        let generation = cache.begin_in(Layers::of(path));
+        let kept = fit_pass::kept_all(&fit_keys, |k| cache.fitted(k, generation));
+        opened.fitted = fit_keys.iter().map(|k| k.as_ref().map_or(Some(None), |k| kept[k].clone().map(Some))).collect::<Option<_>>()?;
+        opened.gpu_cache = cache.gpu_cache(&opened.fitted, &fit_keys);
+    }
+    opened.fit.cache.reused = fit_keys.iter().flatten().count();
+    (opened.dump, opened.fit_keys, opened.ready) = (dump, fit_keys, ready);
+    (opened.files, opened.file_keys, opened.older, opened.checking) = (files, file_keys, older, !whole);
+    if let Some(hangs) = hangs {
+        opened.hang(hangs)?;
+    }
     opened.load_s = began.elapsed().as_secs_f64();
     if let Ok(f) = std::fs::File::options().append(true).open(&file) {
         let _ = f.set_modified(std::time::SystemTime::now());
@@ -451,93 +315,24 @@ pub(super) fn open(path: &Path, o: &Options, cache: &BodyCache) -> Option<Opened
     Some(opened)
 }
 
-/// Everything of an open but its files, its times, and its fits, by whose keys they are found.
-fn pack(x: &Opened, out: &mut Vec<u8>) {
-    (x.dump.lo, x.dump.hi, x.dump.cell).put(out);
-    cache::codec::write_pod_vec(out, &x.dump.bodies);
-    cache::codec::write_pod_vec(out, &x.dump.instances);
-    x.fit_keys.put(out);
-    (x.shapes.t0, x.shapes.t1).put(out);
-    x.shapes.parts.put(out);
-    x.cut_variants.put(out);
-    x.looks.put(out);
-    x.finishes.iter().map(|f| (f.grain, f.axis, f.steep, f.glow)).collect::<Vec<_>>().put(out);
-    (x.labels.clone(), x.placed_on.clone(), x.products.clone(), x.undrawn.clone()).put(out);
-    x.piece_of.put(out);
-    x.body_info.put(out);
-    x.motion.put(out);
-    (x.motion_off, x.what.clone(), x.left_out.clone(), x.windowed.clone()).put(out);
-    (x.notes.clone(), x.box_mm, x.sources).put(out);
-    (x.studies.clone(), x.document_studies.clone()).put(out);
-    (x.keys.bodies.clone(), x.keys.rest).put(out);
-    (x.fit.bodies, x.fit.boxes, x.fit.refused, x.fit.mm).put(out);
-}
-
-fn unpack(r: &mut Reader, cache: &BodyCache, generation: u64) -> Option<Opened> {
-    let (lo, hi, cell) = Pack::get(r)?;
-    let dump = Dump { lo, hi, cell, bodies: r.pod_vec()?, instances: r.pod_vec()?, ..Dump::default() };
-    let fit_keys: Vec<Option<Key>> = Pack::get(r)?;
-    // (Each key read once: a scene knows bodies that share a fit by its being one object.)
-    let fits = fit_pass::kept_all(&fit_keys, |k| cache.fitted(k, generation));
-    let fitted: Vec<Option<Arc<Fitted>>> = fit_keys.iter().map(|k| k.as_ref().map_or(Some(None), |k| fits[k].clone().map(Some))).collect::<Option<_>>()?;
-    let ((t0, t1), parts) = (Pack::get(r)?, Pack::get(r)?);
-    let shapes = Shapes { t0, t1, parts, grids: Default::default() };
-    let (cut_variants, looks): (_, Vec<[f32; 6]>) = (Pack::get(r)?, Pack::get(r)?);
-    let finishes = Vec::<(u32, u32, u32, f32)>::get(r)?.into_iter().map(|(grain, axis, steep, glow)| looks::Finish { grain, axis, steep, glow }).collect();
-    let (labels, placed_on, products, undrawn): (Vec<String>, _, _, _) = Pack::get(r)?;
-    let piece_of: Vec<Option<u32>> = Pack::get(r)?;
-    let body_info: Vec<BodyInfo> = Pack::get(r)?;
-    let motion: Option<Table> = Pack::get(r)?;
-    let (motion_off, what, left_out, windowed) = Pack::get(r)?;
-    let (notes, box_mm, sources) = Pack::get(r)?;
-    let (studies, document_studies) = Pack::get(r)?;
-    let (bodies, rest) = Pack::get(r)?;
-    let (n, boxes, refused, mm) = Pack::get(r)?;
-    let reused = fitted.iter().flatten().count();
-    let fit = FitInfo { bodies: n, boxes, refused, mm, cache: cache::Counts { reused, made: 0 }, ..FitInfo::default() };
-    let sound = fitted.len() == dump.bodies.len()
-        && dump.instances.iter().all(|i| (i.body as usize) < dump.bodies.len())
-        && looks.len() == dump.bodies.len()
-        && body_info.len() == dump.bodies.len()
-        && labels.len() == dump.instances.len()
-        && piece_of.len() == dump.instances.len();
-    sound.then(|| Opened {
-        gpu_cache: cache.gpu_cache(&fitted, &fit_keys),
-        dump,
-        fitted,
-        fit_keys,
-        shapes,
-        cut_variants,
-        looks,
-        finishes,
-        labels,
-        piece_of,
-        placed_on,
-        products,
-        undrawn,
-        body_info,
-        motion_kept: motion.is_some(),
-        motion,
-        what,
-        left_out,
-        windowed,
-        motion_off,
-        notes,
-        box_mm,
-        load_s: 0.0,
-        boxes_s: 0.0,
-        motion_s: 0.0,
-        fit,
-        files: Vec::new(),
-        file_keys: Vec::new(),
-        sources,
-        studies,
-        document_studies,
-        keys: cache::BodyKeys { bodies, rest },
-        checking: true,
-        guessed: 0,
-        kept: Keeping::New,
-    })
+/// What `cache` keeps of this build's, as another whose std had another text left it.
+#[cfg(test)]
+pub(crate) fn as_another_build_left_it(cache: &BodyCache) {
+    let (dir, ours) = (cache.kept_dir().unwrap(), format!("-{:016x}.open", cache::build()));
+    for path in std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()) {
+        let Some(name) = path.file_name().unwrap().to_str().unwrap().strip_suffix(&ours) else { continue };
+        let key: Key = std::array::from_fn(|i| u8::from_str_radix(&name[2 * i..2 * i + 2], 16).unwrap());
+        let raw = std::fs::read(&path).unwrap();
+        let mut kept = Kept::get(&mut Reader(OPEN.body(&key, &raw).unwrap())).unwrap();
+        let mut opened = unpack(&mut Reader(&inflated(&kept.rest, &AtomicBool::new(false)).unwrap())).unwrap();
+        opened.sources ^= 1;
+        let (mut rest, mut out) = (Vec::new(), Vec::new());
+        pack(&opened, &mut rest);
+        kept.rest = deflated(&rest);
+        kept.put(&mut out);
+        std::fs::write(file_of(&dir, &key, !cache::build()), [&OPEN.magic[..], &OPEN.checksum(&key, &out), &out].concat()).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -599,11 +394,50 @@ mod tests {
         // Another process: nothing in memory.
         let next = BodyCache::with_disk(dir.join("cache").join("fit-v2"));
         let kept = open_kept(&path, &options(), &next).expect("nothing changed");
-        assert!(kept.checking && kept.sources == first.sources && kept.keys == first.keys && kept.file_keys.len() > 3);
+        assert!(!kept.checking && kept.sources == first.sources && kept.keys == first.keys && kept.file_keys.len() > 3);
         assert_eq!(drawn(kept), drawn(first));
         // The load behind it finds it the same, and is itself never the picture kept.
         let again = opened(&path, &next);
         assert_eq!((again.kept, again.checking), (Keeping::Same, false));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn what_another_build_kept_is_shown_and_said_to_be_its() {
+        let (path, dir, cache) = design("update");
+        let first = opened(&path, &cache);
+        as_another_build_left_it(&cache);
+        // (And one that never had the model, since.)
+        let its = std::fs::read_dir(cache.kept_dir().unwrap()).unwrap().next().unwrap().unwrap().path();
+        let unfinished = its.with_file_name(its.file_name().unwrap().to_str().unwrap().replace(&format!("{:016x}", !cache::build()), "0000000000000002"));
+        std::fs::write(&unfinished, []).unwrap();
+        let kept = open_kept(&path, &options(), &cache).expect("the files are as they were");
+        assert!(kept.older && kept.checking);
+        assert_eq!(drawn(kept), drawn(first));
+        // Shown once: had it brought this build down, it would again.
+        assert!(open_kept(&path, &options(), &cache).is_none());
+        // Then this build's own is, whatever another keeps after it.
+        let again = opened(&path, &cache);
+        assert_eq!((again.kept, again.older), (Keeping::New, false));
+        assert!(open_kept(&path, &options(), &cache).is_some_and(|x| !x.checking && !x.older));
+        assert!(its != unfinished && std::fs::read_dir(cache.kept_dir().unwrap()).unwrap().count() == 3);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn shared_paint_is_still_one_tree_when_reopened() {
+        let (path, dir, cache) = design("paint");
+        let field: String = (1..30).map(|i| format!(" (sin (* x 0.{i:02}))")).collect();
+        let block = format!("(shape (box 10 10 10)) (attr color (vec (clamp (+{field}) 0 1) 0 1))");
+        std::fs::write(&path, format!("(import \"std\") (body a {block}) (body b {block}) (assembly root (instance a a) (instance b b (at (move 12 0 0))))")).unwrap();
+        let first = opened(&path, &cache);
+        let kept = open_kept(&path, &options(), &cache).unwrap();
+        for x in [&first, &kept] {
+            let cells: Vec<_> = x.shapes.parts.iter().filter_map(|p| p.paint.as_ref()?.cells.as_ref()).collect();
+            assert_eq!(cells.len(), 2);
+            assert!(Arc::ptr_eq(cells[0], cells[1]));
+        }
+        assert_eq!(drawn(kept), drawn(first));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -616,12 +450,54 @@ mod tests {
         let (bodies, placed): (Vec<_>, Vec<_>) = copies.lines().partition(|l| l.starts_with("(body"));
         std::fs::write(&path, format!("(import \"std\")\n{}\n(assembly root {})\n", bodies.join("\n"), placed.join(" "))).unwrap();
         opened(&path, &cache);
-        let fits = |x: Opened| x.fitted.iter().flatten().map(|f| Arc::as_ptr(f) as usize).collect::<std::collections::HashSet<_>>().len();
+        let fits = |x: &Opened| x.fitted.iter().flatten().map(|f| Arc::as_ptr(f) as usize).collect::<std::collections::HashSet<_>>().len();
+        let again = || open_kept(&path, &options(), &BodyCache::with_disk(dir.join("cache").join("fit-v2"))).unwrap();
         for _ in 0..8 {
-            let next = BodyCache::with_disk(dir.join("cache").join("fit-v2"));
-            let kept = open_kept(&path, &options(), &next).unwrap();
-            assert_eq!((kept.fitted.len(), fits(kept)), (24, 1));
+            // (Its scene never built, its bodies were never packed.)
+            let kept = again();
+            assert_eq!((kept.fitted.len(), fits(&kept), kept.ready.is_none()), (24, 1, true));
         }
+        // Packed by a scene, they are drawn the same with no fit read.
+        let from_fits = drawn(again());
+        let packed = again();
+        assert_eq!((fits(&packed), packed.ready.is_some(), packed.fit.cache.reused), (0, true, 24));
+        assert_eq!(drawn(packed), from_fits);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_fit_another_open_kept_first_is_drawn_again_all_the_same() {
+        // Two opens at once fit the same body: the cache keeps the first one's, and knows no digest of the other's.
+        let (path, dir, cache) = design("twice");
+        let mut other = opened(&path, &cache);
+        let boxes = |x: &Opened| x.fitted.iter().flatten().map(|f| f.boxes).sum::<usize>();
+        assert!(boxes(&other) > 0);
+        let whole = drawn(opened(&path, &cache));
+        for f in other.fitted.iter_mut().flatten() {
+            let s = &f.store;
+            let store = Dump {
+                lo: s.lo,
+                hi: s.hi,
+                cell: s.cell,
+                compiled: s.compiled.clone(),
+                bodies: s.bodies.clone(),
+                instances: s.instances.clone(),
+                cells: s.cells.clone(),
+                programs: s.programs.clone(),
+                quads: s.quads.clone(),
+                atoms: s.atoms.clone(),
+                atom_idx: s.atom_idx.clone(),
+                ops: s.ops.clone(),
+            };
+            *f = Arc::new(Fitted { store: Box::new(store), boxes: f.boxes, refused: f.refused, formulas: None });
+        }
+        other.gpu_cache = cache.gpu_cache(&other.fitted, &other.fit_keys);
+        assert!(other.gpu_cache.as_ref().unwrap().1.iter().all(Option::is_none), "none of them is the cache's own");
+        std::fs::remove_dir_all(dir.join("cache").join("open")).unwrap();
+        assert_eq!(keep(&path, &options(), &cache, &other), Keeping::New);
+        let kept = open_kept(&path, &options(), &BodyCache::with_disk(dir.join("cache").join("fit-v2"))).unwrap();
+        assert!(kept.ready.is_some(), "drawn with no fit read");
+        assert_eq!(drawn(kept), whole);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -632,6 +508,7 @@ mod tests {
         let kept = |o: &Options| open_kept(&path, o, &cache).is_some();
         assert!(kept(&options()));
         let file = |f: &str| dir.join(f);
+        let of = std::fs::read_dir(file("cache/open")).unwrap().next().unwrap().unwrap().path();
         // A file it read, however deep, by its bytes and not its time.
         for f in ["main.ink", "lib/peg.ink", "lib/look.json"] {
             let was = std::fs::read(file(f)).unwrap();
@@ -662,13 +539,24 @@ mod tests {
         assert!(!kept(&Options { params: vec![("d".into(), Given::from(1.0))], ..options() }));
         assert!(!kept(&Options { fit_grid: 70.0, ..options() }));
         assert!(!kept(&Options { pieces: false, ..options() }));
+        // Its motion cut short is a picture for the while: a load with time has more of it.
+        let hurried = Options { motion_seconds: 1e-9, ..options() };
+        assert!(open_cached(&path, &hurried, Some(&cache)).unwrap().motion_cut);
+        assert!(open_kept(&path, &hurried, &cache).is_some_and(|x| x.checking));
+        // Its files, or what else it was opened by, another as it was opened.
+        let mut x = opened(&path, &cache);
+        assert!(made(&path, &options(), &cache, &x).is_some());
+        x.file_keys.push((x.file_keys[0].0.clone(), Some(1)));
+        assert!(made(&path, &options(), &cache, &x).is_none());
+        x.file_keys.pop();
+        x.settings = Some([0; 32]);
+        assert!(made(&path, &options(), &cache, &x).is_none());
         assert!(kept(&options()));
         // Its fits gone, or half a file of it.
         let fits = dir.join("cache").join("fit-v2");
         std::fs::rename(&fits, file("fits")).unwrap();
         assert!(open_kept(&path, &options(), &BodyCache::with_disk(fits.clone())).is_none());
         std::fs::rename(file("fits"), &fits).unwrap();
-        let of = std::fs::read_dir(dir.join("cache").join("open")).unwrap().next().unwrap().unwrap().path();
         let whole = std::fs::read(&of).unwrap();
         for n in [0, 9, whole.len() / 2, whole.len() - 1] {
             std::fs::write(&of, &whole[..n]).unwrap();
@@ -682,6 +570,39 @@ mod tests {
         }
         std::fs::write(&of, &whole).unwrap();
         assert!(kept(&options()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A mass is published for a size this model is not: the file is loaded at that size too, and reads there what it does not
+    /// here. Whether it loads there or not, and whoever weighs it, what it read is behind the picture.
+    #[test]
+    fn what_another_size_of_the_file_read_is_behind_the_picture() {
+        let (path, dir, cache) = design("other-size");
+        let four = dir.join("four.json");
+        let part = "(import \"std\")\n(param n 2)\n(def long (len (range n)))\n(def r (if (> long 3) (get (read-json \"four.json\") \"r\") 1))\n\
+             (body rail (shape (box (* 10 long) 10 (* 10 r))) (attr mass 8g) (attr mass-params (data n 4)))\n";
+        let drawn = "(body gauge (shape (box 5 5 (+ 5 (* 10000 (/ (attr-of rail density) 1g/mm3))))))\n\
+             (assembly root (instance a rail) (instance b gauge (at (move 0 20 0))))\n";
+        // Only the load that simulates it asks what it weighs.
+        let simulated = "(gravity 0 0 0)\n(t-span 0 1s)\n(def q (simulate 0))\n(assembly (axis (s 0)) (instance c rail (at) (slide x s)))\n\
+             (assembly root (instance a (axis q)))\n(load push root/a/c (force 0.002N 0 0))\n";
+        // Not there, nothing in it that is asked for, and as it should be.
+        for (rest, was) in [(drawn, None), (drawn, Some("{}")), (drawn, Some("{\"r\": 1}")), (simulated, Some("{\"r\": 1}"))] {
+            std::fs::write(&path, format!("{part}{rest}")).unwrap();
+            _ = std::fs::remove_file(&four);
+            was.into_iter().for_each(|text| std::fs::write(&four, text).unwrap());
+            let first = open_cached(&path, &options(), Some(&cache)).unwrap();
+            let read = |x: &Opened| x.file_keys.iter().find(|f| f.0.ends_with("four.json")).map(|f| f.1.is_some());
+            assert_eq!(read(&first), Some(was.is_some()), "{was:?} {rest}");
+            assert!(first.files.len() == first.file_keys.len() && first.files.iter().any(|f| f.0.ends_with("four.json") && f.1.is_some() == was.is_some()));
+            // Nothing has changed: it is the model at once, with none loaded behind it.
+            let kept = open_kept(&path, &options(), &cache).expect("the files are as they were");
+            assert!(!kept.checking && read(&kept) == read(&first), "{was:?} {rest}");
+            std::fs::write(&four, "{\"r\": 2}").unwrap();
+            assert!(open_kept(&path, &options(), &cache).is_none(), "{was:?} {rest}");
+            let now = open_cached(&path, &options(), Some(&cache)).unwrap();
+            assert!(now.dump.hi != first.dump.hi, "{was:?} {rest}: {:?}", now.dump.hi);
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

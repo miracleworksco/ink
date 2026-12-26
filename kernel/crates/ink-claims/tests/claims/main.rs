@@ -34,6 +34,9 @@ fn fact(row: &Value) -> Fact {
     }
     let pair = |v: &Value| Some((v[0].as_f64()?, v[1].as_f64()?));
     Fact {
+        lacks: vec![],
+        safety_critical: false,
+        after: vec![],
         about: about(what, on),
         value: row["value"].as_f64(),
         unit: String::new(),
@@ -309,6 +312,56 @@ fn limit(name: &str, read: &str, n: f64, unit: &str) -> Rule {
 
 fn ok(design: &Design, tools: &[&dyn Tool]) -> Fact {
     Claims::new(design, tools).answer(&about("ok", "m"))
+}
+
+#[test]
+fn a_breaking_load_rules_out_an_overload_but_never_approves_a_working_load() {
+    let load = about("pull", "s");
+    let reference =
+        Rule { about: about("break", "m"), says: Says::RejectAbove(vec![Term::Read(load.clone()), Term::Number(2250.0, "N".into())]), from: "minimum breaking load".into() };
+    let ask = about("safe", "");
+    let mut d = Design {
+        facts: vec![Fact::stated(load, 900.0, "N", "design"), Fact::stated(about("side", "s"), 0.0, "N", "design")],
+        rules: vec![Rule { about: ask.clone(), says: Says::Within("m".into()), from: "design".into() }, reference.clone(), limit("side", "side", 10.0, "N")],
+    };
+    let answer = |d: &Design| Claims::new(d, NO_TOOLS).answer(&ask).held.unwrap();
+    let open = Verdict::NotSettled(Unsettled::NoWorkingLimit);
+    let detail = Claims::new(&d, NO_TOOLS).answer(&reference.about);
+    assert_eq!(detail.held, Some(open));
+    assert!(detail.notes[0].contains("900 N, about 0.4 of the stated 2250 N"));
+    assert_eq!(answer(&d), open);
+    let side = d.facts.pop().unwrap();
+    assert_eq!(answer(&d), Verdict::NotAvailable(Unavailable::NoSource));
+    d.facts.push(side);
+    d.facts[0].value = Some(0.0);
+    assert_eq!(answer(&d), Verdict::Yes, "nothing asked is within any limit");
+    d.facts[0].value = Some(900.0);
+    d.facts[0].band = Some((2200.0, 2300.0));
+    assert_eq!(answer(&d), Verdict::NotSettled(Unsettled::Straddles));
+    d.facts[0].band = None;
+    d.facts[0].value = Some(-3600.0);
+    assert_eq!(answer(&d), Verdict::NotAvailable(Unavailable::Outside));
+    d.facts[0].value = Some(2250.0);
+    assert_eq!(answer(&d), open);
+    d.facts[0].value = Some(2251.0);
+    assert_eq!(answer(&d), Verdict::No);
+    let preload = about("preload", "s");
+    d.facts.push(Fact::stated(preload.clone(), 1050.0, "N", "design"));
+    let pull = Term::Read(about("pull", "s"));
+    d.rules.push(Rule { about: about("relationship", "m"), says: Says::Ordered(vec![pull.clone(), Term::Read(preload)]), from: "design".into() });
+    d.facts[0].value = Some(900.0);
+    assert_eq!(answer(&d), open);
+    d.rules[3] = limit("ordinary", "pull", 1000.0, "N");
+    assert_eq!(answer(&d), open);
+    d.rules[3] = Rule { about: about("working", "m"), says: Says::WorkingLimit(vec![pull, Term::Number(1000.0, "N".into())]), from: "maker".into() };
+    d.facts[0].value = Some(1001.0);
+    assert_eq!(answer(&d), Verdict::No);
+    d.facts[0].value = Some(900.0);
+    assert_eq!(answer(&d), Verdict::Yes);
+    d.rules[3].about.on = "m/other".into();
+    assert_eq!(answer(&d), open);
+    d.facts.remove(0);
+    assert_eq!(answer(&d), Verdict::NotAvailable(Unavailable::NoSource));
 }
 
 #[test]

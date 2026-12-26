@@ -1,13 +1,9 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord, clippy::nonminimal_bool)]
 mod algebra;
 mod boxes;
-mod eval;
-mod input;
+mod cut;
 mod memo;
-mod narrow;
-mod plain;
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-mod rounded;
+mod model;
 mod shorten;
 mod store;
 mod stream;
@@ -16,9 +12,8 @@ mod tests;
 mod tree;
 
 pub use boxes::Part;
-pub use input::{Late, body_until, body_until_lowered, fittable, guess_cells, lowered};
-pub use narrow::Memo;
-pub use stream::{Stored, fit_each};
+pub use cut::{Late, Source, fittable, guess_cells, lowered};
+pub use stream::{Stored, fit_body, fit_each};
 pub use tree::Built;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -48,28 +43,8 @@ impl Default for Options {
     }
 }
 
-/// A box the cut kept: its formula there (`program`), and the formula it was made from before
-/// its repeats were written out for it (`raw_program`), the slope's (`store::cell_slope`).
-#[derive(Clone, Copy, Debug)]
-pub struct InCell {
-    pub lo: [f32; 3],
-    pub hi: [f32; 3],
-    pub program: u32,
-    pub raw_program: u32,
-}
-
-#[derive(Clone, Debug)]
-pub struct BodyIn {
-    pub name: String,
-    pub lo: [f32; 3],
-    pub hi: [f32; 3],
-    pub programs: Vec<Vec<Step>>,
-    pub cells: Vec<InCell>,
-    pub full: u32,
-    pub fitted: Vec<Part>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct BodyFit {
-    pub parts: Vec<Vec<Part>>,
+/// What fits of several bodies share: their threads' scratch.
+#[derive(Default)]
+pub struct Memo {
+    tables: tree::Tables,
 }

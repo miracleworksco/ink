@@ -1,7 +1,7 @@
 // The WebGPU device a player draws with (`openDevice`), and what it can do (`probeFma`).
 
-/** A high-performance adapter's device, within the W3C baseline of 8 storage buffers a stage, and `canvas`'s context on it. */
-export async function openDevice(canvas: HTMLCanvasElement): Promise<{ device: GPUDevice; context: GPUCanvasContext; format: GPUTextureFormat }> {
+/** A high-performance adapter's device, within the W3C baseline of 8 storage buffers a stage. */
+export async function openDevice(): Promise<GPUDevice> {
   if (!navigator.gpu) {
     throw new Error('WebGPU is not available in this browser.');
   }
@@ -13,7 +13,7 @@ export async function openDevice(canvas: HTMLCanvasElement): Promise<{ device: G
   const maxBind = Math.min(adapter.limits.maxStorageBufferBindingSize, 1024 * 1024 * 1024);
   const hasTimestamp = Boolean(adapter.features?.has('timestamp-query'));
   const requiredFeatures: GPUFeatureName[] = hasTimestamp ? ['timestamp-query'] : [];
-  const device = await adapter.requestDevice({
+  return adapter.requestDevice({
     requiredFeatures,
     requiredLimits: {
       maxBufferSize: maxBuf,
@@ -22,13 +22,11 @@ export async function openDevice(canvas: HTMLCanvasElement): Promise<{ device: G
       maxComputeWorkgroupStorageSize: 16384,
     },
   });
-  const context = canvas.getContext('webgpu');
-  if (!context) {
-    throw new Error('Failed to create WebGPU canvas context.');
-  }
-  const format = navigator.gpu.getPreferredCanvasFormat();
-  context.configure({ device, format, alphaMode: 'opaque' });
-  return { device, context, format };
+}
+
+/** Whether paints' registers are the group's on `device`: private ones, dynamically indexed, spill on Radeon. */
+export function sharesPaint(device: GPUDevice): boolean {
+  return device.adapterInfo?.vendor === 'amd';
 }
 
 /** Whether `fma` on `device` is truly fused (one rounding): the shaders take its `//F:` lines where it is, else `//D:`. */

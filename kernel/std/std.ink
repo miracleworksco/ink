@@ -245,7 +245,7 @@
 ; expression, with no switch that bounds cannot show continuous.
 (fn smooth-union (a b k)
   (let ((m (min a b))
-        (w (max 0 (- 1 (/ (abs (- a b)) k)))))
+        (w (max 0 (- 1 (/ (abs (- a b)) (select (neg k) k 1))))))
     (min m (tag "blend" (- m (* 0.25 k (square w))) opaque))))
 (fn smooth-intersect (a b k) (neg (smooth-union (neg a) (neg b) k)))
 (fn smooth-subtract (a b k) (neg (smooth-union (neg a) b k)))
@@ -441,18 +441,22 @@
   (let ((i (clamp (floor (+ 0.5 (/ (+ (* dx x) (* dy y) (* dz z)) (+ (square dx) (square dy) (square dz)))))
                   0 (- n 1))))
     (warp f (- x (* i dx)) (- y (* i dy)) (- z (* i dz)))))
+; The angle (rad) from the nearest of n copies round the axis to a, the first
+; copy at 0: -pi / n to pi / n. Counted in copies (s) through degrees, pi
+; exact: across atan2's cut s moves by exactly n, so n of them fill the
+; circle for every whole n, and a turn by 360 / n degrees is exactly a copy.
+; A pitch of 2 pi / n is rounded: what (mod a pitch) draws is no copy of
+; itself a tooth on, and its mesh is searched over every tooth in turn.
+(fn from-copy (n a)
+  (let ((s (/ (* n (rad->deg a)) 360))) (deg->rad (/ (* 360 (- s (floor (+ s 0.5)))) n))))
 ; n copies about the z axis for the cost of one (a toothed rim from one
 ; tooth). Each copy is the shape in its wedge, the wedge within 180/n
 ; degrees of +x, turned by multiples of 360/n. The shape beyond its wedge
 ; is never drawn but decides distances near the wedge's edges, so a
 ; feature that reaches into its neighbours' wedges should include them.
 ; For n copies of any shape at their own places use pattern-polar.
-; The angle is counted in copies (s) through degrees, pi exact: across
-; atan2's cut s moves by exactly n, so the wedge is the same on both sides,
-; and a turn by 360 / n degrees is exactly a copy (no rounded 2 pi / n).
 (fn repeat-polar (f n)
-  (let ((s (/ (* n (rad->deg (atan2 y x))) 360))
-        (a (deg->rad (/ (* 360 (- s (floor (+ s 0.5)))) n)))
+  (let ((a (from-copy n (atan2 y x)))
         (r (len2 x y)))
     (warp f (* r (cos a)) (* r (sin a)) z)))
 
@@ -658,10 +662,10 @@
 ;
 ; A curve is a list of points: (vec u v) for profiles, (vec x y z) for paths.
 
-; Exact distance from point p to segment a-b.
+; Exact distance from point p to segment a-b, a point where they are one.
 (fn segment-distance-at (p a b)
-  (let ((pa (- p a)) (ba (- b a)))
-    (norm (- pa (* ba (clamp (/ (dot pa ba) (dot ba ba)) 0 1))))))
+  (let ((pa (- p a)) (ba (- b a)) (l2 (dot ba ba)))
+    (norm (- pa (* ba (clamp (/ (dot pa ba) (select (neg l2) l2 1)) 0 1))))))
 
 ; Exact distance to an open polyline, in 3D or in the xy plane (-2d).
 (fn polyline-distance-at (p pts) (reduce min (map (lambda (a b) (segment-distance-at p a b)) (slice pts 0 -1) (slice pts 1))))
@@ -1367,12 +1371,17 @@
 ; meets them; their frames give its path, so nothing is typed twice.
 ;   (drive belt (timing-belt gt2-2mm 6)
 ;     (pulley motor-pulley 20) (pulley driven 60) (idler tensioner 8)
-;     (teeth 140) (tension 15lbf 0.95))
+;     (teeth 140) (tension installed-tension 0.95))
+; Define installed-tension from the belt and drive requirements. Check the
+; combined pull of both runs against the motor's radial load limit at the
+; pulley's position on the shaft.
 ; MEMBER   (timing-belt PROFILE WIDTH), PROFILE a belt profile (gt2-2mm,
 ;          gt2-3mm, htd-3m, htd-5m, htd-8m, or the catalog's).
 ;          (chain STANDARD), a roller chain on sprockets, and (cable
 ;          DIAMETER ROPE), a cable or tendon on sheaves and capstans in
-;          space, are below the belt's stations and options.
+;          space, are below the belt's stations and options. (cable-chain
+;          LINK COUNT), a drag chain between two clamps, is in the
+;          reference (ink spec --section Drives).
 ; STATION  (pulley PATH TEETH)   a toothed wheel, its teeth in the belt's
 ;          (idler PATH RADIUS)   a smooth wheel of that radius on its back
 ;          (clamp PATH POINT)    the belt held on PATH at POINT, one of its
@@ -1523,8 +1532,10 @@
         (step (lambda (v k)
                 (let ((cs (moved v))
                       (in (belt-route-tangent (nth cs (mod (+ i (- n 1)) n)) (nth cs i)))
-                      (out (belt-route-tangent (nth cs i) (nth cs (mod (+ i 1) n)))))
-                  (- v (/ (- (path-length (belt-loop-path cs)) length) (- (nth in (+ 4 axis)) (nth out (+ 4 axis)))))))))
+                      (out (belt-route-tangent (nth cs i) (nth cs (mod (+ i 1) n))))
+                      (slope (- (nth in (+ 4 axis)) (nth out (+ 4 axis)))))
+                  ; Where the length does not change with v, no step closes it: v stays.
+                  (select (neg (abs slope)) (- v (/ (- (path-length (belt-loop-path cs)) length) slope)) v)))))
     (fold step (nth (nth circles i) axis) (range 6))))
 ; Run k of belt-loop-path's loop, (vec p q): p where it leaves circle k, q
 ; where it meets the next (z = 0).
@@ -1912,11 +1923,120 @@
         ; which is on -x where n is odd and half a tooth round where even
         (s (if (== (mod n 2) 0) (* 0.5 step) 0))
         (ax (+ (* (cos s) x) (* (sin s) y))) (ay (- (* (cos s) y) (* (sin s) x)))
-        (a (- (mod (+ (atan2 ay ax) s (* 0.5 step)) step) (* 0.5 step)))
+        (a (from-copy n (+ (atan2 ay ax) s)))
         (u (abs (* (len2 x y) (sin a)))) (v (* (len2 x y) (cos a)))
         (gap (min (- (len2 u (- v rp)) rs)
                   (max (- (- p rs) (len2 (- u (* rp (sin step))) (- v (* rp (cos step))))) (- rp v)))))
     (max (circle-2d (* 0.5 p (+ 0.6 (/ 1 (tan (* 0.5 step)))))) (neg gap))))
+
+;; ---------------------------------------------------------------- a cable chain between two clamps
+
+; A cable chain (drag chain, energy chain) of links links, hinged p apart,
+; its two ends leaving their clamps the same way, g apart, one m further
+; along than the other. In the chain's plane: x the way both ends leave,
+; from the first clamp's hinge; y from its run to the other's. The chain
+; goes straight, half a turn round and straight back. Its links are rigid,
+; so round a bend their hinges stand on its circle p apart in a straight
+; line: a radian of it takes (cable-chain-rho p r) mm of chain, a little
+; under r, and the bend stands where the links left over put it.
+;   (cable-chain-course p links back g m half more over)  the solved chain,
+;                               for the rest; back the least radius it bends
+;                               to, half how far it reaches out from its
+;                               hinges, more what its smooth line is longer
+;                               by than its links, over pi
+;   (cable-chain-at C s)        (vec x y) on the line of its hinges, s mm of
+;                               chain from the first
+;   (cable-chain-link C k)      link k's frame, k from 0: its origin midway
+;                               between its hinges, x along it, y inside the
+;                               bend. On its way from a straight into a
+;                               bend it is p^2 / 250 r off its hinges
+;   (cable-chain-path C h w)    the path of what lies in it, h inside the
+;                               line of its hinges and w up (z). A wire
+;                               bends round, not from link to link: the path
+;                               is lines and arcs, p links + pi (more - h)
+;                               mm of them at every m. The links are straight,
+;                               so in the bend it stands out of each by up to
+;                               its chord's sagitta, r - sqrt(r^2 - p^2 / 4)
+;   (cable-chain-runs C)        its straights: from the first clamp to the
+;                               bend, from the bend to the last, and from the
+;                               first to where it starts to climb
+; over is (vec), or (vec x y from) where the first run is lifted over
+; something: the edge at (x, y) it has to clear, and how far along (above 0)
+; it leaves what it lies on. It lies flat until the bend comes to the edge.
+; Then the bend is the largest circle under the other run that clears it by
+; 0.5 mm, its radius a parabola in the distance left, so that where it
+; stands is a square root and nothing is solved for in turns; past the edge
+; the run climbs straight, 0.5 mm over it.
+(fn cable-chain-rho (p r) (/ p (* 2 (asin (/ p (* 2 r))))))
+(fn cable-chain-course (p links back g m half more over)
+  (let ((T (+ (* links p) m)) (short (lambda (r) (- r (cable-chain-rho p r)))) (d0 (short (* 0.5 g)))
+        (climbs (len over)) (from (if climbs (nth over 2) 0))
+        ; how far its first run is tilted: by the bend, then by the edge
+        (a (if climbs
+             (let ((ex (nth over 0)) (ey (nth over 1)) (H (+ half 0.5)) (e (* 2 (+ H (- g ey))))
+                   (full (+ (atan2 ey (- ex from)) (asin (/ H (len2 ey (- ex from))))))
+                   (r1 (/ (- g ey (* H (cos full))) (+ 1 (cos full))))
+                   (first (sqrt (* 0.5 e (+ ey H))))        ; the bend's middle this far short of the edge as it meets it
+                   (q (- 1 (* (/ pi e) (- (+ (* 2 ex) (* 0.5 pi (- g ey H (* 2 d0)))) T))))
+                   (left (max (* (/ e pi) (- 1 (sqrt (max q (square (- 1 (* (/ pi e) first))))))) (* (+ H r1) (sin full))))
+                   (w (max 0 (- (+ ey H) (/ (* 2 left left) e)))) (r (* 0.5 (- g w))) (c (max p (- ex left from))))
+               (max 1e-9 (- (atan2 (- g r) c) (atan2 r (sqrt (+ (square c) (* g w)))))))
+             0))
+        ; with that tilt the length left says how long the run is, exactly
+        (ca (cos a)) (sa (sin a)) (tk (* back (tan (* 0.5 a)))) (q (/ (- pi a sa) (+ 1 ca)))
+        (knee (- (* a (cable-chain-rho p back)) (* 2 tk)))
+        (run (lambda (d) (/ (- (+ T (* d (- pi a))) (* 2 from) knee (* g q)) (- (+ 1 ca) (* sa q)))))
+        (bend (lambda (d) (/ (- g (* sa (run d))) (+ 1 ca))))
+        (d (if climbs (short (bend d0)) d0)))
+    (vec p links back g m from a (run d) (bend d) d (* links p) more)))
+; The stations where its knee starts and ends, and its bend. (Flat, the bend
+; may stand before the knee: its two straights are one.)
+(fn cable-chain-stations (C)
+  (let ((from (nth C 5)) (a (nth C 6)) (end (+ from (nth C 7))) (k (min from (- end 0.001))) (tk (* (nth C 2) (tan (* 0.5 a))))
+        (s1 (+ (- k tk) (* a (cable-chain-rho (nth C 0) (nth C 2))))))
+    (vec (- k tk) s1 (- (+ s1 (- end k)) tk))))
+(fn cable-chain-at (C s)
+  (let ((back (nth C 2)) (a (nth C 6)) (r (nth C 8)) (rho (- r (nth C 9))) (S (cable-chain-stations C)) (s1 (nth S 1)) (s2 (nth S 2))
+        (ca (cos a)) (sa (sin a)) (up (clamp (- s s1) 0 (- s2 s1))) (th (clamp (/ (- s (nth S 0)) (cable-chain-rho (nth C 0) back)) 0 a))
+        (be (+ a (clamp (/ (- s s2) rho) 0 (- pi a)))) (home (max 0 (- s s2 (* rho (- pi a))))))
+    (vec (- (+ (min s (nth S 0)) (* back (sin th)) (* up ca) (* r (- (sin be) sa))) home)
+         (+ (* back (- 1 (cos th))) (* up sa) (* r (- ca (cos be)))))))
+; The way link k points, radians from x: the mean of the line's own over it,
+; which is its chord's to a thousandth and turns at a rate that has a bound.
+(fn cable-chain-turned (u rho by) (let ((th (clamp (/ u rho) 0 by))) (+ (* 0.5 rho th th) (* by (max 0 (- u (* rho by)))))))
+(fn cable-chain-link (C k)
+  (let ((p (nth C 0)) (a (nth C 6)) (S (cable-chain-stations C)) (s (* k p)) (A (cable-chain-at C s)) (B (cable-chain-at C (+ s p)))
+        (over (lambda (at rho by) (/ (- (cable-chain-turned (- (+ s p) at) rho by) (cable-chain-turned (- s at) rho by)) p)))
+        (way (+ (over (nth S 0) (cable-chain-rho p (nth C 2)) a) (over (nth S 2) (- (nth C 8) (nth C 9)) (- pi a)))))
+    (at (rot-z (rad->deg way)) (move (* 0.5 (+ (nth A 0) (nth B 0))) (* 0.5 (+ (nth A 1) (nth B 1))) 0))))
+(fn cable-chain-path (C h w)
+  (let ((back (nth C 2)) (g (nth C 3)) (m (nth C 4)) (from (nth C 5)) (a (nth C 6)) (ca (cos a)) (sa (sin a)) (tk (* back (tan (* 0.5 a))))
+        ; as the course above, but of arcs as long as they are
+        (q (/ (- pi a sa) (+ 1 ca))) (length (+ (nth C 10) (* pi (nth C 11))))
+        (L (/ (- (+ length m) (* 2 from) (- (* a back) (* 2 tk)) (* g q)) (- (+ 1 ca) (* sa q)))) (r (/ (- g (* sa L)) (+ 1 ca)))
+        (in (vec (neg sa) ca 0)) (up (vec 0 0 1)) (S (vec (+ from (* L ca)) (* L sa) w)) (cx (- (nth S 0) (* r sa)))
+        (round (vec (path-arc (+ S (* r in)) up (- r h) (neg in) (- pi a))
+                    (path-line (vec cx (- g h) w) (vec m (- g h) w)))))
+    (path (if (> from 0)
+            (let ((k (min from (- (+ from L) 0.001))))
+              (concat (vec (path-line (vec 0 h w) (vec (- k tk) h w))
+                           (path-arc (vec (- k tk) back w) up (- back h) (vec 0 -1 0) a)
+                           (path-line (+ (vec (+ k (* tk ca)) (* tk sa) w) (* h in)) (+ S (* h in))))
+                      round))
+            (concat (vec (path-line (vec 0 h w) (+ S (* h in)))) round))
+          up)))
+(fn cable-chain-runs (C)
+  (let ((from (nth C 5)) (a (nth C 6)) (L (nth C 7)))
+    (vec (+ from L) (- (+ from (* L (cos a))) (* (nth C 8) (sin a)) (nth C 4)) (if (> from 0) (nth (cable-chain-stations C) 0) (+ from L)))))
+; A path the other way along, its left still its left.
+(fn path-reversed (P)
+  (path-of (map (lambda (i)
+             (let ((q (nth (nth P 0) i)))
+               (if (== (nth q 0) 0) (path-line (nth q 3) (nth q 2))
+                 (let ((u (nth q 3)) (f (nth q 5)) (sw (nth q 6)))
+                   (path-arc (nth q 2) (neg u) (nth q 4) (+ (* (cos sw) f) (* (sin sw) (cross u f))) sw (nth q 7))))))
+             (range (- (len (nth P 0)) 1) -1 -1))
+           (neg (nth P 1)) (nth P 2)))
 
 ;; ---------------------------------------------------------------- a cable from wheel to wheel in space
 
@@ -2009,6 +2129,9 @@
 (fn cable-along (d P)
   (lipschitz 1 (reduce min (map (lambda (p) (cable-piece p (* 0.5 d))) (nth P 0)))))
 (fn cable-carried (d P length shift) (carried (- (len2 y z) (* 0.5 d)) P length shift))
+; What it is made of (rigid-pieces): the same round all along it.
+(fn cable-rigid-pieces (d P)
+  (rigid-pieces P (map (lambda (i) 1) (range (len (nth P 0)))) 1 0 (- (len2 y z) (* 0.5 d)) (vec)))
 
 ; The station at which piece i of a cable's path starts, and the angle
 ; (radians) an arc there turns.
@@ -2214,6 +2337,16 @@
         (jacket (* modulus (/ pi 64) (- (pow od 4) (pow dc 4)))))
     (concat (wire-make (* 0.5 od) (* bends od) (+ (* 8.89 area) (* density 0.25 pi (- (* od od) (* dc dc))))
       (+ (* 110000 own) jacket) (+ (* 110000 (+ own (* area dc dc 0.0625))) jacket)) stock)))
+; What a wire SHAPE in colour A with a stripe of B is painted: B where the surface
+; faces D or away from it, D as far off as the stripe is narrow.
+(fn wire-stripe (shape d a b)
+  (select (min (move shape (nth d 0) (nth d 1) (nth d 2)) (move shape (neg (nth d 0)) (neg (nth d 1)) (neg (nth d 2)))) b a))
+; After the stock a make may say more, each as (vec WORD VALUE ...): "coloured",
+; and again for a stripe, "volts" and "insulation", the degC it stands, as UL
+; has them for the style. (vec "volts" 300V 500V): to earth, and between two cores.
+; The tables below are of a kind of wire and no one's in particular. Which you
+; buy, for the bill: (made-by (pvc-wire 18 "red") MAKER NUMBER).
+(fn made-by (make maker number) (concat make (vec (vec "part" maker number))))
 ; Hook-up wire by AWG: (vec AWG STRANDS STRAND OD) from makers' sheets, CNC
 ; Tech's for FEP (UL1332; Qifurui's for 30), Foshan Lesun's for PVC (UL1007, whose weights these
 ; come within 8% of), an "ultra soft" 0.08-strand wire's for silicone. FEP is
@@ -2222,13 +2355,37 @@
 (def FEP-WIRE (vec (vec 14 19 0.373 2.51) (vec 16 19 0.3 2.17) (vec 18 19 0.24 1.86) (vec 20 19 0.2 1.66) (vec 22 19 0.16 1.46) (vec 24 19 0.12 1.26) (vec 26 7 0.16 1.16) (vec 28 7 0.12 1.03) (vec 30 7 0.1 0.96)))
 (def PVC-WIRE (vec (vec 16 26 0.254 2.35) (vec 18 41 0.16 2.05) (vec 20 26 0.16 1.8) (vec 22 17 0.16 1.6) (vec 24 11 0.16 1.4) (vec 26 7 0.16 1.3) (vec 28 7 0.127 1.2)))
 (def SILICONE-WIRE (vec (vec 12 680 0.08 4.5) (vec 14 400 0.08 3.5) (vec 16 252 0.08 3) (vec 18 150 0.08 2.3) (vec 20 100 0.08 1.8) (vec 22 60 0.08 1.7) (vec 24 40 0.08 1.6) (vec 26 30 0.08 1.5) (vec 28 16 0.08 1.2) (vec 30 11 0.08 0.8)))
-(fn wire-of (table awg modulus density plastic)
+(fn wire-of (table awg modulus density plastic more)
   (let ((rows (fold (lambda (acc r) (if (== (nth r 0) awg) (concat acc (vec r)) acc)) (vec) table)))
-    (if (== (len rows) 1) (let ((r (nth rows 0))) (stranded-wire (nth r 1) (nth r 2) (nth r 3) modulus density 3 awg plastic))
-      (error "no such AWG here: give the wire with stranded-wire. These are" (map (lambda (r) (nth r 0)) table)))))
-(fn fep-wire (awg) (wire-of FEP-WIRE awg 586 2.15 "FEP"))
-(fn pvc-wire (awg) (wire-of PVC-WIRE awg 30 1.4 "PVC"))
-(fn silicone-wire (awg) (wire-of SILICONE-WIRE awg 3 1.2 "silicone"))
+    (if (== (len rows) 1) (let ((r (nth rows 0))) (concat (stranded-wire (nth r 1) (nth r 2) (nth r 3) modulus density 3 awg plastic) more))
+      (error "no such AWG here: give the wire with stranded-wire. These are " (map (lambda (r) (nth r 0)) table)))))
+; UL 1332: 300 V, 200 degC (cnctech.us/pdfs/1332-XX-1-0500-0XX-1-TS.pdf). UL 1007: 300 V, 80 degC (farnell.com/datasheets/2719477.pdf).
+(fn fep-wire (awg color ...) (wire-of FEP-WIRE awg 586 2.15 "FEP" (concat (vec (vec "volts" 300V) (vec "insulation" 200degC)) (map coloured color))))
+(fn pvc-wire (awg color ...) (wire-of PVC-WIRE awg 30 1.4 "PVC" (concat (vec (vec "volts" 300V) (vec "insulation" 80degC)) (map coloured color))))
+(fn silicone-wire (awg color ...) (wire-of SILICONE-WIRE awg 3 1.2 "silicone" (map coloured color)))
+; Mains and cabinet wire by its section, (h07v-k 2.5 "black"): one core of fine strands in PVC, 450 V to earth and 750 between two, its
+; conductor to 70 degC. (vec MM2 STOCK STRANDS STRAND OD BEND), OD and the least bend from NKT's sheet (Datasheet_H07V_K_EN_60001),
+; whose weights and conductors these come within 6% of; LAPP's 4 x the widest it may be (DB4520001EN) is under each.
+; Strands as Tim Kabel and Anixter list them, class 5 of IEC 60228; the PVC is pvc-wire's.
+(def H07V-K (vec (vec 1.5 "H07V-K 1.5 mm2" 30 0.25 2.9 14) (vec 2.5 "H07V-K 2.5 mm2" 50 0.25 3.5 18) (vec 4 "H07V-K 4 mm2" 56 0.3 4.1 20) (vec 6 "H07V-K 6 mm2" 84 0.3 4.6 23)))
+(fn h07v-k (mm2 color ...)
+  (let ((rows (fold (lambda (acc r) (if (== (nth r 0) mm2) (concat acc (vec r)) acc)) (vec) H07V-K)))
+    (if (== (len rows) 1)
+      (let ((r (nth rows 0)))
+        (concat (stranded-wire (nth r 2) (nth r 3) (nth r 4) 30 1.4 (/ (nth r 5) (nth r 4)) (nth r 1))
+          (concat (vec (vec "mm2" mm2) (vec "volts" 450V 750V) (vec "insulation" 70degC)) (map coloured color))))
+      (error "no such H07V-K here: give the wire with stranded-wire. These are, in mm2, " (map (lambda (r) (nth r 0)) H07V-K)))))
+; A flat cable for a (wiring ...): N cores side by side, 1 to N, WIDTH by THICK mm, bent about its width no tighter than
+; BEND, of GRAMS a metre. How stiff it is, is not said: one is laid, folded flat, and not let hang.
+(fn flat-cable (n width thick bend grams stock ...)
+  (concat (wire-make (* 0.5 (len2 width thick)) bend grams 0 0) stock (vec (vec "cores" n) (vec "flat" width thick))))
+; Grey ribbon of N wires, 28 AWG (7 x 36) at 1.27 mm, 0.89 mm thick, PVC, UL 2651: 300 V, 105 degC: 3M 3365
+; (datasheet.octopart.com/3365-16-INCHES-3M-datasheet-155274.pdf). It gives no tightest bend, so say the one you lay it
+; at. Its weight is worked out as a PVC wire's is. Its first wire is red, as they are sold, or COLOR is its colour and that of its first wire.
+(fn ribbon (n bend color ...)
+  (concat (flat-cable n (* 1.27 n) 0.89 bend (* n (nth (stranded-wire 7 0.127 0.89 30 1.4 3) 2)) 28 "PVC ribbon"
+      (vec "volts" 300V) (vec "insulation" 105degC))
+    (map coloured (if (== (len color) 0) (vec "grey" "red") color))))
 ; One wire from port a to port b, of a make: it hangs free between the ends of
 ; its leads. Options, any of them in lists so that a model can work them out:
 ;   (length MM), or (spare MM): that much over the way it is laid, to a whole mm
@@ -2345,8 +2502,7 @@
 ; NAME of cables: a body for each wire, NAME/WIRE, with its colour, its stock
 ; and its cut length, and one for each tie and mount, drawn round the wires that
 ; lie in it. A CABLE is what settle-wires, wire-bundle or ribbon-cable gives. An
-; attr is on every wire. `ink pcb harness` writes the same thing from a list of
-; pins, routed and not settled; `ink bom` reads both.
+; attr is on every wire. `ink bom` reads it.
 ; Ties are nylon, 2.5 wide and 1.1 thick, their outline tight on circles (vec X
 ; Y RADIUS ...): the furthest of 24 sides from any. The lock is on the +x side.
 (def TIE-T 1.1) (def TIE-W 2.5)
@@ -2361,6 +2517,7 @@
 ; bridge's deck and round it, so the deck's corners are in what it is tight on.
 (def tie-mount-shape
   (min (box-bounds -9.55 9.55 0 1.7 -9.55 9.55) (subtract (box-bounds -4.6 4.6 1 4.6 -4.6 4.6) (box-bounds -5 5 1.7 3.4 -1.6 1.6))))
+; As a part it says (hold NAME (at) (grip 9.2) (face 4.6) (wide 9.2) (tie 1.2)).
 (def TIE-DECK (vec (vec -4.6 3.4 0) (vec 4.6 3.4 0) (vec -4.6 4.6 0) (vec 4.6 4.6 0)))
 (fn vecs-frame (f)
   (let ((o (nth f 0)) (a (nth f 1)) (c (nth f 3)))
@@ -2457,38 +2614,52 @@
 ; it is steeper by at most hypot(1, R / rho) / sqrt 2, so it is divided by
 ; its slope at rho = rin and, inside that, held under the wall's own
 ; distance: the whole falls no faster than space, and so is never more than
-; the distance to the ribbon.
-(fn fold-strip (p hw ht)
+; the distance to the ribbon. And how far across the ribbon that is, W its row
+; before the fold.
+(fn fold-strip (p w hw ht)
   (let ((c (nth p 2)) (u (nth p 3)) (r (nth p 4)) (f (nth p 5)) (climb (nth p 7))
         (q (- here c)) (s (dot q u)) (beyond (dot q (cross u f))) (up (dot q f)) (rho (len2 beyond up))
         (rin (* 0.75 (- r ht))) (slope (* (sqrt 0.5) (len2 1 (/ r rin))))
-        (edge (* (sqrt 0.5) (- (abs (- s (* climb (atan2 (max beyond 0) up)))) (* (sqrt 2) hw))))
+        (wound (- s (* climb (atan2 (max beyond 0) up)))) (edge (* (sqrt 0.5) (- (abs wound) (* (sqrt 2) hw))))
         (mid (* 0.5 pi climb)))
-    (max (- (abs (- rho r)) ht)
-         (min (/ edge slope) (+ rho (- r ht (* 2 rin))))
-         (- (abs (- s mid)) (abs mid) (* (sqrt 2) hw))
-         (- (neg beyond) fold-lap))))
+    (vec (max (- (abs (- rho r)) ht)
+              (min (/ edge slope) (+ rho (- r ht (* 2 rin))))
+              (- (abs (- s mid)) (abs mid) (* (sqrt 2) hw))
+              (- (neg beyond) fold-lap))
+         (* wound (dot w u)))))
 ; Runs overlap this much where they meet, so no zero shows inside the ribbon:
 ; a flat leaves the bend or fold it runs into by its square over 2 R.
 (def fold-lap 1e-6)
-(fn folded-sweep (P width thickness) (tag routed-cable
+; Every piece's strip, and how far across the ribbon here is by that piece, from
+; its middle toward the end of its row.
+(fn folded-strips (P width thickness)
   (let ((pieces (nth P 0)) (last (- (len pieces) 1)) (hw (* 0.5 width)) (ht (* 0.5 thickness))
         (rows (fold (lambda (acc p) (concat acc (vec (fold-row p (nth acc -1))))) (vec (nth P 1)) pieces))
         (fold? (lambda (i) (if (< i 0) 0 (if (> i last) 0 (== (nth (nth pieces i) 0) 2))))))
-    (lipschitz 1 (reduce min (map (lambda (p i)
-      (let ((w (nth rows i)))
-        (if (== (nth p 0) 2) (fold-strip p hw ht)
+    (map (lambda (p i)
+      (let ((w (nth rows i)) (across (dot (- here (nth p 2)) w)))
+        (if (== (nth p 0) 2) (fold-strip p w hw ht)
           (if (== (nth p 0) 1)
-            (let ((q (- here (nth p 2))) (c (path-piece-coords (vec pieces (nth p 3) 1 (nth P 3)) i)))
-              (path-piece "within" p (len2 hw ht)
-                (max (- (abs (dot q w)) hw) (- (abs (nth c 1)) ht) (- (nth c 3) fold-lap))))
+            (let ((c (path-piece-coords (vec pieces (nth p 3) 1 (nth P 3)) i)))
+              (vec (path-piece "within" p (len2 hw ht)
+                     (max (- (abs across) hw) (- (abs (nth c 1)) ht) (- (nth c 3) fold-lap))) across))
             (let ((along (path-piece-tangent p 0)) (q (- here (nth p 2)))
                   (end (lambda (j k at out)
                          (if (fold? j) (let ((e (fold-crease (nth pieces j)))) (- (dot (- here (nth e 0)) (nth e 1)) fold-lap))
                            (- (dot (- here at) out) (if (== i k) 0 fold-lap))))))
-              (max (- (abs (dot q w)) hw) (- (abs (dot q (cross along w))) ht)
-                   (end (- i 1) 0 (nth p 2) (neg along)) (end (+ i 1) last (nth p 3) along)))))))
-      pieces (range (len pieces))))))))
+              (vec (max (- (abs across) hw) (- (abs (dot q (cross along w))) ht)
+                        (end (- i 1) 0 (nth p 2) (neg along)) (end (+ i 1) last (nth p 3) along)) across))))))
+      pieces (range (len pieces)))))
+(fn folded-sweep (P width thickness)
+  (tag routed-cable (lipschitz 1 (reduce min (map (lambda (s) (nth s 0)) (folded-strips P width thickness))))))
+; What such a ribbon of N wires is painted, A, and B over its first, which is
+; how one sees which way round it goes: with a darker line between two wires.
+(fn folded-paint (P width thickness n a b)
+  (let ((near (fold (lambda (acc s) (vec (min (nth acc 0) (nth s 0)) (select (- (nth s 0) (nth acc 0)) (nth s 1) (nth acc 1))))
+                    (vec 1e9 0) (folded-strips P width thickness)))
+        (k (* n (+ 0.5 (/ (nth near 1) width))))
+        (wire (select (- k 1) b a)))
+    (select (- 0.33 (abs (- (mod k 1) 0.5))) (* 0.55 wire) wire)))
 ; The half diagonal bounds all orientations, including during a twist.
 (fn ribbon-cable (a b obstacles width thickness gap bend color opts ...)
   (if (<= (min width thickness) 0) (error "ribbon width and thickness must be positive")
@@ -3886,13 +4057,7 @@
         (ra (+ rp (* mo (+ 1 shift))))
         (rf (- rp (* mo (- 1.25 shift))))
         (r (len2 x y))
-        ; Angle from the nearest tooth's centre line, in [0, pi / z],
-        ; counted in copies through degrees, pi exact: s moves by exactly
-        ; z across atan2's cut, so s - floor(s + 0.5) folds to [-0.5, 0.5]
-        ; at a pitch of 1 recognized exactly for every integer z, and
-        ; z of them fill the circle with no slack (no rounded 2 pi / z).
-        (s (/ (* z (rad->deg (atan2 y x))) 360))
-        (th (abs (deg->rad (/ (* 360 (- s (floor (+ s 0.5)))) z))))
+        (th (abs (from-copy z (atan2 y x))))              ; from the nearest tooth's centre line
         (q (/ (max 0 (- (square r) (square rb))) (square rb)))
         (psi (- (+ (/ pi (* 2 z)) (involute-of-tan (tan (deg->rad pa)))
                    (/ (* 2 shift (tan (deg->rad pa))) z))
@@ -3905,13 +4070,7 @@
         (rb (* rp (cos (deg->rad pa))))
         (r (len2 x y))
         (pitch (/ (* 2 pi) n))
-        ; Angle from the nearest tooth space's centre line, in [0, pi / n],
-        ; counted in copies through degrees, pi exact: s moves by exactly
-        ; n across atan2's cut, so s - floor(s + 0.5) folds to [-0.5, 0.5]
-        ; at a pitch of 1 recognized exactly for every integer n, and
-        ; n of them fill the circle with no slack (no rounded 2 pi / n).
-        (s (/ (* n (rad->deg (atan2 y x))) 360))
-        (th (- (* 0.5 pitch) (abs (deg->rad (/ (* 360 (- s (floor (+ s 0.5)))) n)))))
+        (th (- (* 0.5 pitch) (abs (from-copy n (atan2 y x)))))   ; from the nearest tooth space's centre line
         (q (/ (max 0 (- (square r) (square rb))) (square rb)))
         (psi (- (+ (/ pi (* 2 n)) (involute-of-tan (tan (deg->rad pa))) (/ (* 0.5 backlash) rp)) (involute-of-tan-squared q)))
         (space (max (* r (- th psi)) (- r (+ rp (* 1.25 mo))))))
@@ -4012,13 +4171,12 @@
 ; 1.37 opened a quarter module. Gears cut to another system get the same
 ; room (AGMA fine pitch, 20 DP and finer: clearance 0.2 module + 0.05 mm).
 ; The axes lie as the mesh needs, within an angle set by the room and
-; the faces' overlap (mesh-tilt). The teeth's spans along the axis
-; overlap (faces-meet). Each span is read from its shape where the mate's
-; teeth work (half a module inside the pitch circle to the tips) by
-; bounds, a box up to about a 256th of the gear's size too big. Failing,
-; the faces are apart; holding, they overlap but for that slack. Its
-; margin is the overlap (its upper bound, twice A's face, never binds).
-; Each claim is decided to 1e-6 mm (1e-9 for an angle's sine), so a pair
+; the faces' overlap (mesh-tilt). In gear-mesh, faces-meet needs strictly
+; positive overlap of the two axial spans. Bracket the ends of material
+; in the working ring between air and a point inside. If even the outer
+; ends just touch the overlap is zero. A positive overlap says nothing
+; about full engagement or how much torque the teeth can take.
+; Distance is decided to 1e-6 mm (1e-9 for an angle's sine), so a pair
 ; with no backlash placed at its numbers holds despite rounding.
 ; Its numbers may read params, but its parts' shapes are read when the
 ; model loads. If the shapes read a ranged param (one given a range of
@@ -4061,25 +4219,28 @@
   (let ((d (- p oa)) (along (cross ka (unit (- d (* (dot d ka) ka)))))
         (c (cos (deg->rad pa))) (s (sin (deg->rad pa))))
     (vec (vec p (+ (* c along) (* s n))) (vec p (- (* s n) (* c along))))))
-; The outer box (bounds) of gear s's teeth, z and mo its teeth and module:
+; The outer box of gear s's teeth, or their axial runs given a
+; resolution. Here z and mo are its teeth and module:
 ; s within the ring about its z where its mate's teeth work, from half a
 ; module inside its pitch circle (by centre teeth; a ring's outside) to
 ; its tip circle,
 ; which leaves out a shaft or hub. Nothing there is an error: no gear of
 ; these teeth.
-(fn mesh-teeth (s z mo)
+(fn mesh-teeth (s z mo ends-z ...)
   (let ((r (len2 x y)) (rp (abs (* 0.5 mo (gear-centre-teeth z))))
         ; out from an external gear's pitch circle, in from a ring's
         (v (* (if (< (gear-teeth z) 0) -1 1) (- r rp)))
-        (ring (max (- v mo) (- (* -0.5 mo) v))))
-    (bounds (max s ring)
-            (error "a gear of a mesh has no material where its mate's teeth work, from half a module inside its pitch circle to its tip circle about its z: is it a gear of that count and module, its axis its z (or read at a frame on its axis, (PATH FRAME))?"))))
+        (ring (max (- v mo) (- (* -0.5 mo) v)))
+        (teeth (max s ring))
+        (missing (lambda () (error "a gear of a mesh has no material where its mate's teeth work, from half a module inside its pitch circle to its tip circle about its z: is it a gear of that count and module, its axis its z (or read at a frame on its axis, (PATH FRAME))?"))))
+    (if (len ends-z) (bounds teeth (missing) (runs z (nth ends-z 0))) (bounds teeth (missing)))))
 ; Where two spans overlap along a gear's axis ka through oa, (vec lo hi)
 ; along ka: its own a, (vec a0 a1) along ka, and another's b, (vec b0 b1)
 ; along kb from ob.
 (fn mesh-overlap (oa ka a ob kb b)
-  (let ((t0 (dot (- ob oa) ka)) (u (dot kb ka))
-        (e0 (+ t0 (* u (nth b 0)))) (e1 (+ t0 (* u (nth b 1)))))
+  (span-overlap a (dot (- ob oa) ka) (dot kb ka) b))
+(fn span-overlap (a t0 u b)
+  (let ((e0 (+ t0 (* u (nth b 0)))) (e1 (+ t0 (* u (nth b 1)))))
     (vec (max (nth a 0) (min e0 e1)) (min (nth a 1) (max e0 e1)))))
 (fn z-span (b) (vec (nth (nth b 0) 2) (nth (nth b 1) 2)))
 ; What the body at an end of a gear relation declares under key ("gear"
@@ -4122,23 +4283,54 @@
 (fn gear-mesh (za zb mo more ...)
   (lambda (fa fb sa sb aa ab)
     (let ((m (mesh-numbers mo more)) (na (gear-teeth za)) (nb (+ (gear-teeth zb) (mesh-pair (gear-teeth za) (gear-teeth zb))))
-          (oa (get fa "origin"))
-          (axis (get fa "z"))
-          (span (z-span (mesh-teeth sa za mo)))
-          (ov (mesh-overlap oa axis span (get fb "origin") (get fb "z") (z-span (mesh-teeth sb zb mo))))
-          (face (- (nth ov 1) (nth ov 0)))
-          (d (- (get fb "origin") oa))
+          (oa (get fa "origin")) (axis (get fa "z"))
+          (ob (get fb "origin")) (kb (get fb "z"))
+          (bands (mesh-teeth sa za mo 1e-7))
+          (mates (mesh-teeth sb zb mo 1e-7))
+          (extent (lambda (runs) (vec (nth (nth runs 0) 0) (nth (nth runs (- (len runs) 1)) 1))))
+          (span (extent bands))
+          (d (- ob oa))
           (across (- d (* (dot d axis) axis)))
           (apart (norm across))
           (a0 (mesh-distance za zb mo))
           ; 1, or -1 for a ring's pair: its centres parting closes the mesh
           (s (sign-of (+ na nb)))
           (e (unit across))
-          (p (+ oa (* 0.5 (+ (nth ov 0) (nth ov 1)) axis) (* (/ (* na apart) (+ na nb)) e))))
+          ; Clip A's pitch line against both sets of end planes, reading
+          ; its coordinates along B. On parallel axes the radial step
+          ; contributes exactly zero even as the line of centres turns.
+          (tilt (norm (cross axis kb)))
+          (ra (* s 0.5 mo (gear-centre-teeth za)))
+          (t0 (- (select (neg tilt) (* ra (dot e kb)) 0) (dot d kb)))
+          (u (dot axis kb))
+          ; Compare individual runs. Never add widths across a void.
+          ; Keep the larger length even in a tie where the midpoint
+          ; could be on either ring.
+          (contact (lambda (a b)
+            (let ((ov (span-overlap b t0 u a)))
+              (vec (- (nth ov 1) (nth ov 0)) (* 0.5 (+ (nth ov 0) (nth ov 1)))))))
+          (better (lambda (a b)
+            (vec (max (nth a 0) (nth b 0)) (select (- (nth a 0) (nth b 0)) (nth b 1) (nth a 1)))))
+          (best (lambda (a) (reduce better (map (lambda (b) (contact a b)) mates))))
+          (hit (reduce better (map best bands)))
+          ; Read the length and midpoint back along A's pitch line.
+          ; At right angles the projected span is already zero.
+          (step (select (neg (abs u)) u 1))
+          (face (/ (nth hit 0) (abs step)))
+          ; A gap does not buy extra room for tilt across the two ends.
+          (reach (/ (nth (contact span (extent mates)) 0) (abs step)))
+          ; At the middle of that overlap measure B's radius to the same
+          ; point. A tilt over a long hub can move the teeth apart even
+          ; at nominal shaft spacing.
+          (mid (nth hit 1))
+          (za-mid (/ (- mid t0) step))
+          (to-b (- (+ d (* mid kb)) (+ (* ra e) (* za-mid axis))))
+          (spacing (select (neg tilt) (+ ra (* (sign (dot to-b e)) (norm to-b))) apart))
+          (p (+ oa (* za-mid axis) (* (/ (* na apart) (+ na nb)) e))))
       (relation gear-mesh
-        (claim centre-distance apart (+ a0 (if (> s 0) (mesh-close m) (neg (nth m 2)))) (+ a0 (if (> s 0) (nth m 2) (neg (mesh-close m)))) (accuracy 1e-6))
-        (claim parallel-axes (norm (cross axis (get fb "z"))) 0 (mesh-tilt m (mesh-face ov span)) (accuracy 1e-9))
-        (claim faces-meet face 0 (* 2 (- (nth span 1) (nth span 0))) (accuracy 1e-6))
+        (claim centre-distance spacing (+ a0 (if (> s 0) (mesh-close m) (neg (nth m 2)))) (+ a0 (if (> s 0) (nth m 2) (neg (mesh-close m)))) (accuracy 1e-6))
+        (claim parallel-axes tilt 0 (mesh-tilt m (mesh-face (vec 0 reach) span)) (accuracy 1e-9))
+        (claim faces-meet face 0 (* 2 (- (nth span 1) (nth span 0))) (strict))
         (for g (end-declared aa "gear" 3)
           (claim a-teeth (gear-teeth (nth g 0)) (gear-teeth za) (gear-teeth za))
           (claim a-module (nth g 1) mo mo (accuracy 1e-9))
@@ -4150,7 +4342,10 @@
           (claim b-pressure-angle (nth g 2) (nth m 0) (nth m 0) (accuracy 1e-9))
           (for c (mesh-centre g zb) (claim b-centre-teeth c (gear-centre-teeth zb) (gear-centre-teeth zb))))
         (optional (couple (mesh-lines oa axis p (* s e) (nth m 0)) 0 (nth m 3)))
-        (data teeth (vec na nb) module mo ratio (/ nb na) pressure-angle (nth m 0) backlash (nth m 1))))))
+        ; The axial extent can include a hub entering the working ring.
+        ; A rating needs to distinguish it from the maker's tooth width.
+        (data teeth (vec na nb) module mo ratio (/ nb na) pressure-angle (nth m 0) backlash (nth m 1)
+              band-a (- (nth span 1) (nth span 0)) band-b (- (nth (extent mates) 1) (nth (extent mates) 0)))))))
 ; Straight bevel gears meshing at right angles (std's straight-bevel-gear):
 ; za and zb plain tooth counts, mo the module at the heel, face (mm) the
 ; teeth's length along the pitch cone. Each gear's z is its axis, toward
@@ -4295,33 +4490,41 @@
           (claim b-pressure-angle (nth r 1) (nth m 0) (nth m 0) (accuracy 1e-9)))
         (optional (couple (mesh-lines oa axis p e (nth m 0)) 0 (nth m 3)))
         (data teeth (gear-teeth z) module mo lead (* pi mo (gear-teeth z)) pressure-angle (nth m 0) backlash (nth m 1))))))
+; Signed room at the nearer end of a track. Project both ends of each
+; local interval, since a follower can face either way along the track.
+(fn travel-room (o k ca r0 r1)
+  (let ((ends (map (lambda (i) (vec (* (nth k i) (nth (nth ca 0) i)) (* (nth k i) (nth (nth ca 1) i)))) (range (len k))))
+        (lo (+ o (reduce + (map (lambda (e) (min (nth e 0) (nth e 1))) ends))))
+        (hi (+ o (reduce + (map (lambda (e) (max (nth e 0) (nth e 1))) ends)))))
+    (min (- lo r0) (- r1 hi))))
+
 ; A carriage A on a linear rail B along B's x: (relate carriage rail
 ; (rail-guide)). Claims:
 ; on-rail: how far inside the rail's ends the carriage's own ends lie,
 ;   along the rail. A carriage run past an end fails, over the motion
 ;   that runs it there.
 ; along-rail: the sine of the angle between A's x and B's x.
-; Its lengths are read from the shapes by bounds, as a mesh's faces are,
-; a box up to about a 256th of each part's size too big: failing, the
-; carriage is off the rail; holding, it is on it but for the rail's share
-; of that slack. The carriage's ends are its whole shape's, its box placed
+; The ends along x are bracketed between air and material in the two
+; shapes. A margin smaller than the remaining uncertainty may be unsettled.
+; The carriage's ends are its whole shape's, its box placed
 ; by its frame, end seals and a grease nipple included (relate a
 ; carriage's block, at a frame of it, where only the block need stay on
 ; the rail). Each claim is decided to 1e-6 mm (1e-9 for the sine).
-(fn rail-guide ()
+; Ends given (the proof's, for a catalog pair) are the running block's
+; two along x, in place of the whole shape's with its fittings.
+(fn rail-guide (ends-x ...)
   (lambda (fa fb sa sb)
-    (let ((ra (bounds sb (error "a rail-guide's rail has no shape: (relate CARRIAGE RAIL (rail-guide)), the rail along its x")))
-          (ca (bounds sa (error "a rail-guide's carriage has no shape: (relate CARRIAGE RAIL (rail-guide))")))
+    (let ((ra (bounds sb (error "a rail-guide's rail has no shape: (relate CARRIAGE RAIL (rail-guide)), the rail along its x") (ends x 1e-6)))
+          (ca (if (== (len ends-x) 2)
+                  (vec (vec (nth ends-x 0) 0 0) (vec (nth ends-x 1) 0 0))
+                  (bounds sa (error "a rail-guide's carriage has no shape: (relate CARRIAGE RAIL (rail-guide))") (ends x 1e-6))))
           (xb (get fb "x"))
           ; the carriage's box along the rail: its frame's origin, and each of its axes' share of the box
           (k (vec (dot (get fa "x") xb) (dot (get fa "y") xb) (dot (get fa "z") xb)))
           (o (dot (- (get fa "origin") (get fb "origin")) xb))
-          (ends (map (lambda (i) (vec (* (nth k i) (nth (nth ca 0) i)) (* (nth k i) (nth (nth ca 1) i)))) (vec 0 1 2)))
-          (lo (+ o (reduce + (map (lambda (e) (min (nth e 0) (nth e 1))) ends))))
-          (hi (+ o (reduce + (map (lambda (e) (max (nth e 0) (nth e 1))) ends))))
           (r0 (nth (nth ra 0) 0)) (r1 (nth (nth ra 1) 0)))
       (relation rail-guide
-        (claim on-rail (min (- lo r0) (- r1 hi)) 0 (- r1 r0) (accuracy 1e-6))
+        (claim on-rail (travel-room o k ca r0 r1) 0 (- r1 r0) (accuracy 1e-6))
         (claim along-rail (norm (cross (get fa "x") xb)) 0 0 (accuracy 1e-9))
         (data rail-length (- r1 r0) carriage-length (- (nth (nth ca 1) 0) (nth (nth ca 0) 0)))))))
 
@@ -4446,6 +4649,7 @@
           (k (/ (abs r) (norm (- q c))))
           (p (+ c (* (abs r) (+ (* k u) (* (/ r (abs r)) (sqrt (- 1 (square k))) n))))))
       (relation cord (couple (vec (vec q (unit (- p q)) 0 (norm (- p q)))) 0 more) (data radius r)))))
+
 ; A screw A driving a nut B along A's z: the nut advances lead (mm) per
 ; turn of A, signed as the nut's slide reads A's turn (a right-hand thread
 ; turned about +z draws the nut toward -z). Thrust F comes with torque F
@@ -4460,8 +4664,25 @@
           (is-opt (lambda (v) (> (len (flatten (vec v))) 1)))
           (nums (fold (lambda (acc v) (if (is-opt v) acc (concat acc (vec v)))) (vec) more))
           (opts (fold (lambda (acc v) (if (is-opt v) (concat acc (vec v)) acc)) (vec) more))
+          (track (member-frames fa screw-start screw-end)) (nut (member-frames fb nut-start nut-end))
+          (known (== (* (len track) (len nut)) 1))
+          (room (if known
+                  (let ((shaft (nth track 0)) (ends (nth nut 0))
+                        (p (get (nth shaft 0) "origin")) (q (get (nth shaft 1) "origin"))
+                        (a (get (nth ends 0) "origin")) (b (get (nth ends 1) "origin"))
+                        (thread-axis (unit (- q p))) (run (norm (- q p)))
+                        ; Require distinct ends, but project the segment directly. Dividing
+                        ; by its length only to multiply it back loses the bound in motion.
+                        (check-nut-axis (unit (- b a))))
+                    (vec (travel-room (dot (- a p) thread-axis) (vec (dot (- b a) thread-axis)) (vec (vec 0) (vec 1)) 0 run) run
+                         (norm (cross (- b a) thread-axis))))
+                  (vec)))
           (eff (if (== (len nums) 1) (concat (vec (nth nums 0) (- 2 (/ 1 (nth nums 0)))) opts) more)))
-      (relation lead-screw (couple (vec (vec o axis h) (vec o (neg axis) h)) 0 eff) (data lead lead)))))
+      (relation lead-screw (couple (vec (vec o axis h) (vec o (neg axis) h)) 0 eff)
+        (for once (range known)
+          (claim on-thread (nth room 0) 0 (nth room 1) (accuracy 1e-6))
+          (claim nut-skew (nth room 2) 0 0 (accuracy 1e-6)))
+        (data lead lead)))))
 ; A shaft coupling (a jaw, bellows or disc coupling) from A's shaft to B's
 ; on one axis: a torque-only line each way about A's z, through its
 ; origin, so it passes torque and no force, and each part's joint carries
@@ -4472,6 +4693,10 @@
   (lambda (fa fb sa sb)
     (let ((o (get fa "origin")) (axis (get fa "z")))
       (relation shaft-coupling (couple (vec (vec "torque" o axis) (vec "torque" o (neg axis))) 0 more)))))
+; A part that hangs on a wire, a cable or a hose on purpose, as a joint
+; between two cables does: (relate PART WIRE hanging). Without it the part
+; is loose.
+(fn hanging (fa fb sa sb) (relation hanging))
 ; A pin closing a loop at a frame F on A: A and B turn about F's z through
 ; its origin, and the pin holds them together across it, its two tensions
 ; the force on B along F's x and along its y (docs/DYNAMICS.md, Loops). A
@@ -4518,3 +4743,50 @@
       (min (- r r-minor)
            (max (- r r-major)
                 (+ (* 0.5 (- r r-minor)) (* 0.8660254 (- w (* 0.375 p)))))))))
+
+; Radial blade sections on a cylinder or a plane, twist in radians.
+; Rows give radius, chord, twist, leading edge, rake, thickness and optional camber.
+; Linear interpolation at every source station; outside the tabulated span
+; clamp to the endpoint (the below-first-station root is estimated).
+(fn blade-station (rows col r)
+  (fold (lambda (acc i)
+    (let ((a (nth rows (- i 1))) (b (nth rows i))
+          (u (clamp (/ (- r (nth a 0)) (- (nth b 0) (nth a 0))) 0 1))
+          (v (+ (nth a col) (* u (- (nth b col) (nth a col))))))
+      (select (- r (nth a 0)) acc v)))
+    (nth (nth rows 0) col) (range 1 (len rows))))
+
+(fn radial-station-section (rows root-radius tip-radius hub-center transverse hand section-skew)
+  (let ((rad tip-radius)
+        (station-radius (len2 x y))
+        (ch (max 0.0001 (blade-station rows 1 station-radius)))
+        (angle (* hand (blade-station rows 2 station-radius)))
+        (c (cos angle)) (s (sin angle))
+        (le (blade-station rows 3 station-radius))
+        (rake (blade-station rows 4 station-radius))
+        (thick (max 0.0001 (blade-station rows 5 station-radius)))
+        (center (- le (* 0.5 ch c)))
+        (zz (- z (+ hub-center rake)))
+        (v (- transverse center))
+        (u (+ (* c v) (* s zz)))
+        (q (- (* c zz) (* s v)))
+        ; Cambered section. Without tabulated airfoil coordinates the
+        ; sectional shape is estimated, even where stations are published.
+        (camber-height (if (> (len (nth rows 0)) 6)
+          (blade-station rows 6 station-radius) (* 0.018 ch)))
+        (chord-u (/ (* 2 u) ch))
+        (chord-bowl (- 1 (square chord-u)))
+        (camber (* camber-height chord-bowl))
+        (section-u (- chord-u (* section-skew (max 0 chord-bowl))))
+        (section (* 0.5 (min thick ch)
+          (- (len2 section-u (/ (* 2 (- q camber)) thick)) 1)))
+        (radial (max (- root-radius x) (- (len2 x y) rad))))
+    (max section radial
+      ; Analytic enclosing slab keeps bounds/check/render independent of
+      ; the dependency loss through variable section and station selects.
+      (let ((extent (+ (* 0.5 (reduce max (map (lambda (a) (nth a 1)) rows)))
+                       (reduce max (map (lambda (a)
+                         (if (> (len a) 6) (abs (nth a 6)) (* 0.018 (nth a 1)))) rows))
+                       (* 0.5 (reduce max (map (lambda (a) (nth a 5)) rows)))
+                       (reduce max (map (lambda (a) (abs (nth a 4))) rows)))))
+        (slab-z (- hub-center extent) (+ hub-center extent))))))

@@ -233,7 +233,7 @@ fn values_alone_through_every_kind_of_instruction() {
 const TAPES: usize = 5000;
 const BOXES: usize = 4;
 
-fn random() -> impl FnMut() -> u64 {
+pub(super) fn random() -> impl FnMut() -> u64 {
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
     move || {
         seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -492,4 +492,81 @@ fn live_point_gradients_and_buffer_reuse_match_direct_eval() {
     let res = super::eval_interval_grad(&Tape::new(&g1, x1), &Ctx::new(0.0, vec![]), [I::new(-1.0, 1.0); 3]);
     assert!(res.s2.is_none());
     assert_eq!(res.m, crate::interval::NO_GRAM);
+}
+
+/// A move eased by ln cosh, or by a logistic step, slopes by next to nothing once it is over: its slopes along time are
+/// right at its ease, and bounded there and far from it, where the powers of e they are made of are past e^400.
+#[test]
+fn slopes_along_time_of_an_eased_move_are_bounded_far_from_its_ease() {
+    use crate::graph::{BinOp, UnOp};
+    use crate::interval::{I, mag};
+    const K: f64 = 57.0;
+    let mut g = Graph::new();
+    let t = g.var(Var::T);
+    let [half, one, k] = [0.5, 1.0, K].map(|c| g.constant(c));
+    let from = g.sub(t, one);
+    let z = g.mul(k, from);
+    let back = g.neg(z);
+    let (up, down) = (g.un(UnOp::Exp, z), g.un(UnOp::Exp, back));
+    let both = g.add(up, down);
+    let cosh = g.mul(half, both);
+    let eased = g.un(UnOp::Ln, cosh);
+    let under = g.add(one, down);
+    let step = g.bin(BinOp::Div, one, under);
+    let (th, p) = (|t: f64| (K * (t - 1.0)).tanh(), |t: f64| 1.0 / (1.0 + (-K * (t - 1.0)).exp()));
+    let slopes_of_eased = move |t: f64| {
+        let (th, s) = (th(t), 1.0 - th(t).powi(2));
+        [K * th, K.powi(2) * s, -2.0 * K.powi(3) * s * th, K.powi(4) * s * (4.0 * th * th - 2.0 * s)]
+    };
+    let slopes_of_step = move |t: f64| {
+        let (p, d) = (p(t), p(t) * (1.0 - p(t)));
+        [K * d, K.powi(2) * d * (1.0 - 2.0 * p), K.powi(3) * d * (1.0 - 6.0 * d), K.powi(4) * d * (1.0 - 2.0 * p) * (1.0 - 12.0 * d)]
+    };
+    let check = |g: &mut Graph, mut f: u32, slopes: &dyn Fn(f64) -> [f64; 4], moving: usize| {
+        for order in 0..4 {
+            f = g.diff(f, Var::T);
+            let tape = Tape::new(g, f);
+            let over = |s: (f64, f64)| super::eval_interval(&tape, &Ctx { t_span: Some(s), ..Ctx::new(0.5 * (s.0 + s.1), vec![]) }, [I::point(0.0); 3], None);
+            for t in [0.98, 0.995, 1.0, 1.01, 1.03] {
+                let (is, want) = (super::eval_point(&tape, &Ctx::new(t, vec![]), [0.0; 3]), slopes(t)[order]);
+                assert!((is - want).abs() <= 1e-9 * K.powi(order as i32 + 1), "order {order} at {t}: {is}, not {want}");
+                assert!(over((t - 1e-4, t + 1e-4)).contains(want), "order {order} about {t}");
+            }
+            for s in [(0.0, 0.1), (9.0, 9.1), (13.0, 14.0)] {
+                assert!(order < moving || mag(over(s)) < 1e-15, "order {order} over {s:?}: {:?}", over(s));
+            }
+        }
+    };
+    check(&mut g, eased, &slopes_of_eased, 1);
+    check(&mut g, step, &slopes_of_step, 0);
+}
+
+/// A cap a design writes on a power of e is no share's own: past it e^min(2000 t, c) stands still, and ln of it with
+/// e^(1000 t), or a share of it, slopes by the other alone.
+#[test]
+fn a_cap_written_on_a_power_of_e_is_kept_in_its_slope() {
+    use crate::graph::{BinOp, UnOp};
+    for cap in [700.0, 650.0] {
+        let mut g = Graph::new();
+        let t = g.var(Var::T);
+        let [one, fast, slow, cap_at] = [1.0, 2000.0, 1000.0, cap].map(|c| g.constant(c));
+        let (x, y) = (g.mul(fast, t), g.mul(slow, t));
+        let capped = g.min(x, cap_at);
+        let (held, other) = (g.un(UnOp::Exp, capped), g.un(UnOp::Exp, y));
+        let both = g.add(held, other);
+        let (ln, share) = (g.un(UnOp::Ln, both), g.bin(BinOp::Div, other, both));
+        let under = g.add(one, held);
+        let (alone, step) = (g.un(UnOp::Ln, under), g.bin(BinOp::Div, one, under));
+        let [ln, share, alone, step] = [ln, share, alone, step].map(|f| g.diff(f, Var::T));
+        let slope = |f: u32, t: f64| super::eval_point(&Tape::new(&g, f), &Ctx::new(t, vec![]), [0.0; 3]);
+        let near = |is: f64, want: f64| assert!((is - want).abs() <= 1e-9 * want.abs(), "{is}, not {want}");
+        let of_other = |t: f64| 1.0 / (1.0 + (cap - 1000.0 * t).exp());
+        for t in [cap / 1000.0 - 0.002, cap / 1000.0 + 0.003] {
+            let p = of_other(t);
+            near(slope(ln, t), 1000.0 * p);
+            near(slope(share, t), 1000.0 * p * (1.0 - p));
+            assert_eq!([slope(alone, t), slope(step, t)], [0.0; 2], "at {t}");
+        }
+        near(slope(alone, 0.3), 2000.0);
+    }
 }

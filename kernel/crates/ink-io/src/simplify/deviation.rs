@@ -14,13 +14,20 @@ type Boxed<'a> = &'a (dyn Fn([I; 3]) -> I + Sync);
 /// Batched finiteness check for boxes (`boxed(b).is_finite()`).
 type Finite<'a> = &'a (dyn Fn(&[[I; 3]]) -> Vec<bool> + Sync);
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Deviation {
     pub max: f64,
     pub at: V3,
     /// Samples with no sign change within `reach` (not in `max`).
     pub beyond: usize,
     pub first_beyond: Option<V3>,
+}
+
+impl Deviation {
+    /// Whether every number of it is one: only then is it kept (`seen::Viewed::deviation`), since JSON holds no other.
+    pub(crate) fn is_finite(&self) -> bool {
+        self.max.is_finite() && self.at.iter().chain(self.first_beyond.iter().flatten()).all(|x| x.is_finite())
+    }
 }
 
 /// Sampled distance (samples `spacing` apart) from a mesh to `field`'s zero

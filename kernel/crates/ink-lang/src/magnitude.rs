@@ -39,6 +39,33 @@ impl Magnitude {
     }
 }
 
+// Same numerical precision as the pitch comparison in a bolt pattern.
+pub(super) const THREAD_MISS: Magnitude = Magnitude {
+    name: "thread offset in mm",
+    range: (-1e-6, 1e-6),
+    strict: false,
+    zero: false,
+    why: |v| format!("the bolt and nut are both held. The grip misses the thread by {:.6} mm. Change the grip by {:.6} mm or let one side turn", v.abs(), -v),
+};
+
+const MAGNITUDES: &[Magnitude] = &[materials::CONDUCTIVITY, materials::CAPACITY, materials::DENSITY, THREAD_MISS];
+
+/// Why it is refused is code: found again by its name, where it is one of the language's own.
+impl Save for Magnitude {
+    fn save(&self, w: &mut Saver) {
+        let Magnitude { name, range, strict, zero, why: _ } = self;
+        ink_core::saved!(to w; name, range, strict, zero);
+        if MAGNITUDES.iter().all(|m| m.name != *name) {
+            w.refuse("a plugin's magnitude");
+        }
+    }
+    fn load(r: &mut Loader) -> Option<Magnitude> {
+        let (name, range, strict, zero) = Save::load(r)?;
+        Some(Magnitude { name, range, strict, zero, why: MAGNITUDES.iter().find(|m| m.name == name)?.why })
+    }
+}
+
+ink_core::saved! {
 #[derive(Clone)]
 pub(super) struct Guard {
     rule: Magnitude,
@@ -47,6 +74,7 @@ pub(super) struct Guard {
     material: Option<(NodeId, NodeId)>,
     density_regions: Option<(NodeId, NodeId)>,
     at: InkError,
+}
 }
 
 impl Doc {
@@ -210,6 +238,15 @@ impl Guard {
                         _ => {}
                     }
                 }
+            }
+        } else if ctx.t_span.is_none() && ctx.p_spans.is_empty() {
+            // Roundoff can widen the interval even at one setting. There
+            // is no parameter or time range for value_span to subdivide.
+            if envelope && !self.rule.zero {
+                return None;
+            }
+            if let Some(message) = self.rule.error(doc.scalar(self.field, ctx)) {
+                return Some(message);
             }
         } else {
             let status = |field: &Tape, cmp| value_span(field, ctx, [0.0; 3], cmp, &opts).status;

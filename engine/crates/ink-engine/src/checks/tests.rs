@@ -183,7 +183,7 @@ exit 1"#
         ),
     );
     let model = dir.path().join("model with spaces.ink");
-    let run = run_ink_check_importing(&bin, &model, &[], Duration::from_secs(5)).await.unwrap();
+    let (run, _) = run_ink_check_importing(&bin, &model, &[], Duration::from_secs(5)).await.unwrap();
     assert_eq!((run.passed, run.failed), (0, 1));
     assert_eq!(run.raw_output, format!("{REJECTED}\ndiagnostic {}\n", model.display()));
 }
@@ -230,12 +230,58 @@ async fn cancelling_the_runner_reaps_the_check_and_kills_its_plugin() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn queued_search_and_plugin_are_reaped_on_timeout_or_stop_without_polling() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = fake_ink(
+        dir.path(),
+        r#"sleep 60 &
+echo $$ $! > "$3"
+echo '{"ok":true,"warnings":["first"]}' > "$INK_CHECK_SESSION/writing"
+mv "$INK_CHECK_SESSION/writing" "$INK_CHECK_SESSION/checked"
+wait"#,
+    );
+    let pid_file = dir.path().join("worker.pid");
+    for stop in [true, false] {
+        let mut checks = crate::model_checks::ModelChecks::new(Some(bin.clone()));
+        let pending = if stop {
+            assert!(checks.start(pid_file.clone()));
+            assert!(checks.wait_sent(Duration::from_secs(5)));
+            None
+        } else {
+            let (run, pending) = run_ink_check_importing(&bin, &pid_file, &[], Duration::from_secs(1)).await.unwrap();
+            assert_eq!(run.results[0].detail, "first");
+            pending
+        };
+        let ids = std::fs::read_to_string(&pid_file).unwrap();
+        let (pid, plugin) = ids.trim().split_once(' ').unwrap();
+        assert!(process_state(pid).is_some());
+        assert!(plugin_alive(plugin));
+        if stop {
+            checks.stop();
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while process_state(pid).is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("check reaped without polling the first answer");
+        assert_plugin_stopped(plugin).await;
+        if let Some(pending) = pending {
+            let result = pending.requirements(&["gap".into()]).await;
+            assert!(result.unwrap_err().to_string().contains("timed out"));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn a_finished_check_kills_the_plugin_it_left_running() {
     for (exit, expected) in [("exit 0", (1, 0)), ("exit 7", (0, 1)), ("kill -TERM $$", (0, 1))] {
         let dir = tempfile::tempdir().unwrap();
         let bin = fake_ink(dir.path(), &format!("sleep 60 &\necho $$ $! > \"$3\"\necho '{{\"ok\": true, \"warnings\": []}}'\n{exit}"));
         let pid_file = dir.path().join("check.pid");
-        let run = run_ink_check_importing(&bin, &pid_file, &[], Duration::from_secs(5)).await.unwrap();
+        let (run, _) = run_ink_check_importing(&bin, &pid_file, &[], Duration::from_secs(5)).await.unwrap();
         let ids = std::fs::read_to_string(&pid_file).unwrap();
         let (pid, plugin) = ids.trim().split_once(' ').unwrap();
         assert_plugin_stopped(plugin).await;
@@ -271,7 +317,7 @@ async fn the_check_process_finds_imports_in_the_folders_given_first() {
     let seen = dir.path().join("ink_path.txt");
     let bin = fake_ink(dir.path(), &format!("printf '%s' \"$INK_PATH\" > '{}'\necho '{{\"ok\": true, \"warnings\": []}}'", seen.display()));
     let catalog = dir.path().join("catalog");
-    let run = run_ink_check_importing(&bin, &dir.path().join("m.ink"), std::slice::from_ref(&catalog), Duration::from_secs(5)).await.unwrap();
+    let (run, _) = run_ink_check_importing(&bin, &dir.path().join("m.ink"), std::slice::from_ref(&catalog), Duration::from_secs(5)).await.unwrap();
     assert_eq!(run.failed, 0);
     let got = std::fs::read_to_string(&seen).unwrap();
     let first = std::env::split_paths(&got).next().unwrap();
@@ -319,6 +365,8 @@ fn requirement_answers_preserve_uncertainty_and_only_seek_the_shown_inputs() {
     let names = ["tracking", "other", "tolerance", "absent", "gap", "rough", "fits", "unfinished", "missing", "static"].map(String::from);
     let run = parse_require(report, &names).unwrap();
     assert_eq!((run.passed, run.failed, run.stopped), (1, 5, true));
+    assert_eq!(run.unfinished_requirements, Some(2));
+    assert!(run.results.iter().all(|r| r.name != "unfinished"), "a claim the time ran out on is still to run, not a warning");
     let (stationary, others) = run.results.split_last().unwrap();
     assert_eq!(stationary.target, CheckTarget::Witness { t: None, pair: Some(["root/post".into(), "root/tip".into()]) });
     assert_eq!(run.results[0].target, CheckTarget::Witness { t: Some(0.453125), pair: None });
@@ -331,10 +379,29 @@ fn requirement_answers_preserve_uncertainty_and_only_seek_the_shown_inputs() {
 }
 
 #[test]
+fn a_failed_bend_says_which_part_and_why() {
+    let report = r#"{"ok":true,"warnings":[],"coverage_line":"failed: manufacturing","press_brake":{"parts":{
+        "cover":{"rules":"generic air bending","issues":["Bend 1 has inside radius 0.991 mm, under the 1.600 mm least for 1.6002 mm stock (1 T)"]},
+        "open":{"rules":"generic air bending","issues":["Unverified: more than 63 bends"]},
+        "flat":{"rules":"generic air bending","issues":[]}}}}"#;
+    let run = parse_ink_check_output(report, "", true);
+    let row = |r: &CheckResult| (r.part.clone().unwrap(), r.status, r.target.clone());
+    assert_eq!(run.results.iter().map(row).collect::<Vec<_>>(), [("cover".into(), CheckOutcome::Fail, CheckTarget::Body), ("open".into(), CheckOutcome::Warn, CheckTarget::Body)]);
+    assert!(run.results[0].detail.starts_with("Bend 1 has inside radius 0.991 mm"), "{}", run.results[0].detail);
+    assert_eq!((run.passed, run.failed), (0, 1));
+}
+
+#[test]
 fn the_catalog_root_comes_before_ink_paths_own() {
     let joined = |v: &[&str]| std::env::join_paths(v).unwrap();
     assert_eq!(ink_path_with(&[], Some(joined(&["/a"]))), None, "nothing added: INK_PATH as it is");
     assert_eq!(ink_path_with(&["/cat".into()], None), Some(joined(&["/cat"])));
     assert_eq!(ink_path_with(&["/cat".into()], Some(joined(&["/a", "/b"]))), Some(joined(&["/cat", "/a", "/b"])));
     assert_eq!(ink_path_with(&["/cat".into()], Some(OsString::new())), Some(joined(&["/cat"])), "an empty INK_PATH adds no folder");
+}
+
+#[test]
+fn an_empty_stop_without_sources_is_a_timeout() {
+    let raw = r#"{"ok":true,"stopped":true,"requirements":[]}"#;
+    assert!(parse_require(raw, &["gap".into()]).unwrap_err().to_string().contains("timed out"));
 }

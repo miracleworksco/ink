@@ -2,9 +2,13 @@
 // `geo_hi`, an rgba32uint 2D array texture (1024x1024 = 16 MiB/layer, up to 4 GiB, 0 storage slots).
 
 import { bindLimit } from './layout';
+import type { GeoWrite } from './ops_reg64';
 
-/** Bank 0's cap: 128 MiB (33,554,432 u32 words), clamped to the device's binding size. */
-const GEO_BANK0_MAX_WORDS = 33_554_432;
+/**
+ * Bank 0's cap: all a box's word can name (28 bits: 1 GiB), as frame.rs `GEO_BANK0_MAX_WORDS`; a device that binds less
+ * has the rest in `geo_hi`, which takes other shaders, slower ones.
+ */
+const GEO_BANK0_MAX_WORDS = 1 << 28;
 const GEO_TEX_WIDTH = 1024;
 const GEO_TEX_HEIGHT = 1024;
 const GEO_TEX_LAYER_TEXELS = GEO_TEX_WIDTH * GEO_TEX_HEIGHT;
@@ -26,9 +30,86 @@ export function geoRoom(bytes: number, limit: number): number {
   return Math.max(16, Math.min(limit, bytes + Math.min(bytes >>> 2, 8 * 1024 * 1024)) & ~3);
 }
 
-/** `geo_hi` holding `hi`, the words past Bank 0 (none: one empty texel). */
-export function makeGeoHi(device: GPUDevice, hi: Uint32Array | null): GPUTexture {
-  const usage = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST;
+/**
+ * The most of a scene written or read at once. The browser and its GPU process each hold a write till the GPU has
+ * taken it, so a whole printer's at once was 308 MB more in both.
+ */
+const GEO_PIECE = 32 << 20;
+/** The most written at a time, of one still being sent to the page too. */
+const GEO_WRITE = 8 << 20;
+
+/** `writes` made to `buf` in turn, a piece at a time, each once its bytes are `here`; false, the rest unwritten, once `stale`. */
+export async function writeGeo(
+  device: GPUDevice,
+  buf: GPUBuffer,
+  writes: readonly GeoWrite[],
+  stale: () => boolean,
+  here: (piece: Uint8Array) => Promise<void> | null = () => null,
+): Promise<boolean> {
+  let held = 0;
+  for (const { at, bytes } of writes) {
+    for (let i = 0; i < bytes.length; ) {
+      if (held === GEO_PIECE) {
+        await device.queue.onSubmittedWorkDone();
+        if (stale()) return false;
+        held = 0;
+      }
+      const piece = bytes.subarray(i, i + Math.min(GEO_WRITE, GEO_PIECE - held)) as Uint8Array<ArrayBuffer>;
+      const coming = here(piece);
+      if (coming) {
+        await coming;
+        if (stale()) return false;
+      }
+      device.queue.writeBuffer(buf, at + i, piece);
+      i += piece.length;
+      held += piece.length;
+    }
+  }
+  return true;
+}
+
+/** The first `bytes` of a scene's geometry as the GPU holds it: `split` words in Bank 0, the rest in `geo_hi`; null once `stale`, its buffers another's or gone. */
+export async function readGeo(
+  device: GPUDevice,
+  bank0: GPUBuffer,
+  hi: GPUTexture | null,
+  split: number,
+  bytes: number,
+  stale: () => boolean,
+): Promise<Uint8Array<ArrayBuffer> | null> {
+  const out = new Uint8Array(bytes);
+  // (A layer of `geo_hi`: 16 MiB.)
+  const staged = device.createBuffer({ label: 'geo-read', size: GEO_PIECE, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+  try {
+    const read = async (at: number, n: number, copy: (enc: GPUCommandEncoder) => void) => {
+      const enc = device.createCommandEncoder({ label: 'geo-read' });
+      copy(enc);
+      device.queue.submit([enc.finish()]);
+      await staged.mapAsync(GPUMapMode.READ, 0, (n + 7) & ~7);
+      out.set(new Uint8Array(staged.getMappedRange(0, (n + 7) & ~7), 0, n), at);
+      staged.unmap();
+      return !stale();
+    };
+    const low = Math.min(split * 4, bytes);
+    for (let at = 0; at < low; at += GEO_PIECE) {
+      const n = Math.min(GEO_PIECE, low - at);
+      if (!(await read(at, n, (enc) => enc.copyBufferToBuffer(bank0, at, staged, 0, n)))) return null;
+    }
+    const layer = GEO_TEX_LAYER_TEXELS * 16;
+    for (let at = low, z = 0; at < bytes; at += layer, z++) {
+      const whole = await read(at, Math.min(layer, bytes - at), (enc) =>
+        enc.copyTextureToBuffer({ texture: hi!, origin: [0, 0, z] }, { buffer: staged, bytesPerRow: GEO_TEX_WIDTH * 16, rowsPerImage: hi!.height }, [GEO_TEX_WIDTH, hi!.height, 1]));
+      if (!whole) return null;
+    }
+    return out;
+  } finally {
+    staged.destroy();
+  }
+}
+
+/** `geo_hi` holding `hi`, the words past Bank 0 (none: one empty texel); null once `stale`. */
+export async function makeGeoHi(device: GPUDevice, hi: Uint32Array | null, stale: () => boolean = () => false): Promise<GPUTexture | null> {
+  const usage = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC;
   const maxLayers = Math.max(1, device.limits.maxTextureArrayLayers ?? 256);
   if (!hi) {
     const tex = device.createTexture({ label: 'geo-hi-empty', size: [1, 1, Math.min(2, maxLayers)], format: 'rgba32uint', usage });
@@ -50,6 +131,14 @@ export function makeGeoHi(device: GPUDevice, hi: Uint32Array | null): GPUTexture
   const layerWords = GEO_TEX_WIDTH * h * 4;
   let scratch: Uint32Array | null = null;
   for (let l = 0; l < layers; l++) {
+    // (Two layers at once, as `writeGeo`'s pieces.)
+    if (l > 0 && l % (GEO_PIECE / (GEO_TEX_LAYER_TEXELS * 16)) === 0) {
+      await device.queue.onSubmittedWorkDone();
+      if (stale()) {
+        tex.destroy();
+        return null;
+      }
+    }
     const start = l * GEO_TEX_LAYER_TEXELS * 4;
     const end = Math.min(start + layerWords, hiWords);
     let src: Uint32Array;

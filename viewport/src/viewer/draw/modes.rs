@@ -38,9 +38,29 @@ pub fn shown_trees(tlas: &[TNode], irec: &[[u32; 4]], modes: &[InstanceMode]) ->
     (trees, roots)
 }
 
-pub fn shown_room(tlas: &[TNode]) -> usize {
-    let n = tlas.iter().filter(|n| is_leaf(n)).count();
+/// Room for the trees of what `tlas` holds and `more` bodies that are nowhere yet, however they are shown.
+pub fn shown_room(tlas: &[TNode], more: usize) -> usize {
+    let n = tlas.iter().filter(|n| is_leaf(n)).count() + more;
     tlas.len().max(2 * n) + 3 * n
+}
+
+/// `Model::ghosts_alone_clear`: no clear instance shown solid is over half as long as all that is shown so. (A motor's lamp
+/// is a ring about a third of it.)
+pub(super) fn ghosts_alone_clear(tlas: &[TNode], irec: &[[u32; 4]], modes: &[InstanceMode]) -> bool {
+    let long = |(lo, hi): ([f32; 3], [f32; 3])| (0..3).map(|k| (hi[k] - lo[k]).max(0.0).powi(2)).sum::<f32>().sqrt();
+    let mut all = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+    let mut clear = 0f32;
+    for n in tlas.iter().filter(|n| is_leaf(n)) {
+        let i = n.a as usize;
+        if modes.get(i).copied().unwrap_or_default() != InstanceMode::Solid {
+            continue;
+        }
+        (0..3).for_each(|k| (all.0[k], all.1[k]) = (all.0[k].min(n.lo[k]), all.1[k].max(n.hi[k])));
+        if irec[i][0] & 1 != 0 {
+            clear = clear.max(long((n.lo, n.hi)));
+        }
+    }
+    modes.contains(&InstanceMode::Ghost) && clear <= 0.5 * long(all)
 }
 
 pub(super) fn shown_irec(irec: &[[u32; 4]], modes: &[InstanceMode], colors: &[Option<[f32; 3]>], base_count: usize) -> Vec<[u32; 4]> {
@@ -113,7 +133,18 @@ mod tests {
         let held = |k: usize| held(&trees, roots[k]);
         assert_eq!([held(0), held(1), held(2), held(3)], [vec![0, 1, 2, 3, 4], vec![0, 1, 2, 4], vec![3], vec![]]);
         assert_eq!(roots[3], NO_TREE);
-        assert!(trees.len() <= shown_room(&tlas));
+        assert!(trees.len() <= shown_room(&tlas, 0));
+    }
+
+    #[test]
+    fn a_small_clear_part_is_traced_with_the_ghosts_and_one_looked_at_is_not() {
+        // (The fourth of five in a row is clear.)
+        let (tlas, irec) = scene();
+        use InstanceMode::*;
+        let alone = |modes: &[InstanceMode]| ghosts_alone_clear(&tlas, &irec, modes);
+        assert!(alone(&[Solid, Solid, Solid, Ghost, Ghost]) && alone(&[Ghost]), "a ghost itself, or one of many");
+        assert!(!alone(&[Ghost, Ghost, Ghost, Solid, Ghost]) && !alone(&[Ghost, Ghost, Solid, Solid, Ghost]), "what is looked at, or half of it");
+        assert!(!alone(&[]) && !alone(&[Solid, Hidden]), "with no ghost there is nothing to gain");
     }
 
     #[test]
@@ -124,7 +155,7 @@ mod tests {
         let (trees, roots) = shown_trees(&tlas, &irec, &modes);
         let held = |k: usize| held(&trees, roots[k]);
         assert_eq!([held(0), held(1), held(2), held(3)], [vec![1, 3], vec![1], vec![0, 3, 4], vec![0, 4]]);
-        assert!(trees.len() <= shown_room(&tlas));
+        assert!(trees.len() <= shown_room(&tlas, 0));
         let shown = shown_irec(&irec, &modes, &[], 0);
         assert_eq!(shown.iter().map(|r| r[0]).collect::<Vec<_>>(), [GHOSTED, 0, 0, 1, GHOSTED, GHOSTED]);
         let (_, roots) = shown_trees(&tlas, &irec, &[Ghost; 6]);
@@ -149,7 +180,7 @@ mod tests {
     fn the_room_made_holds_the_largest_trees_shown() {
         let (tlas, irec) = scene();
         use InstanceMode::*;
-        let room = shown_room(&tlas);
+        let room = shown_room(&tlas, 0);
         for k in 0..3usize.pow(5) {
             let modes: Vec<InstanceMode> = (0..5).map(|i| [Solid, Ghost, Hidden][k / 3usize.pow(i) % 3]).collect();
             let (trees, roots) = shown_trees(&tlas, &irec, &modes);

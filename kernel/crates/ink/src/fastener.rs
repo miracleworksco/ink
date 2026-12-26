@@ -153,6 +153,8 @@ const FAMILIES: &[&str] = &[
     "slotted-flat",
     "set-screw",
     "shoulder-screw",
+    "clinch-stud",
+    "broaching-stud",
     "source-socket-screw",
     "nylon-lock-nut",
     "thin-lock-nut",
@@ -212,6 +214,32 @@ const EXCLUDED: &[&str] = &[
     "spring-pin",
     "roll-pin",
 ];
+
+/// A catalog heat-set insert, melted into a plastic part along its own z.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeatSetInsert {
+    /// The hole its maker asks for.
+    pub hole_mm: f64,
+    /// Over its knurl.
+    pub outer_d_mm: f64,
+}
+
+impl HeatSetInsert {
+    /// The insert `rec` describes, by the fields std's `heat-set` fit reads. `None` for any other part.
+    pub fn of(rec: &Data) -> Option<HeatSetInsert> {
+        let rec = rec.value();
+        let mm = |section: &str, key: &str| rec.get(section)?.get(key)?.as_f64().filter(|d| d.is_finite() && *d > 0.0);
+        let (hole_mm, outer_d_mm) = (mm("installation", "hole-diameter")?, mm("geometry", "outer-d")?);
+        (rec.get("family")?.as_str()? == "heat-set" && hole_mm < outer_d_mm).then_some(HeatSetInsert { hole_mm, outer_d_mm })
+    }
+
+    /// Where its knurl may bite: the zone of `(relate INSERT PART (heat-set RECORD HOLE))` for the smallest hole
+    /// that fit allows, 0.1 mm under the maker's. `index` is the insert's in the pair.
+    pub fn zone(&self, index: usize) -> AutoFastenerZone {
+        let ring = AnnularCylZ { r_in: (0.5 * (self.hole_mm - 0.1) - 0.02).max(0.0), r_out: 0.5 * self.outer_d_mm + 0.05, z_lo: -100.0, z_hi: 100.0 };
+        AutoFastenerZone { anchor_part: index, pieces: vec![ring] }
+    }
+}
 
 /// A catalog fastener's spec from its record, the file it came from, its own box, whether it carries a
 /// `nylon-insert` tag and whether it has a `seat` frame; `None` for anything else.

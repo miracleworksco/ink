@@ -199,7 +199,7 @@ fn pieces_of_marks_unconfirmed_piece_unresolved_instead_of_reading_air() {
     assert_eq!(refined.len(), 1);
     assert_ne!(refined[0].thin & PROPERTY, 0, "refine/material_held must not clear PROPERTY on unconfirmed piece");
     let left = super::super::classify::left_at_floor(&st, &refined);
-    assert!(left.iter().any(|&(_, bits)| bits & PROPERTY != 0), "left_at_floor must report PROPERTY for unconfirmed piece");
+    assert!(left.iter().any(|l| l.thin & PROPERTY != 0), "left_at_floor must report PROPERTY for unconfirmed piece");
     let mut solid_cell = conf.clone();
     solid_cell.idx = [1, 1, 1];
     solid_cell.level = 0;

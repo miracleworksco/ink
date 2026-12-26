@@ -110,6 +110,12 @@ impl Coef {
         Some(Coef { q: if over { self.q.div(x)? } else { self.q.mul(x)? }, ..self })
     }
 
+    /// Of what moves by this and is the same each `pitch`: how fast it goes round, a pitch as a turn.
+    pub fn round(self, pitch: f64) -> Option<Coef> {
+        let c = Coef { pi: self.pi.checked_add(1)?, ..self.times(2)? };
+        c.by(Q::of(pitch)?, true)
+    }
+
     pub fn period(self) -> Option<Coef> {
         Some(Coef { q: Q { n: 2, d: 1 }.div(self.q)?, pi: 1i8.checked_sub(self.pi)? })
     }

@@ -253,51 +253,85 @@ pub(crate) fn clip(poly: &[V3], c: &[f64; 4], tie: f64) -> Vec<V3> {
     out
 }
 
+/// The volume of a cube of side `s` about the origin inside every plane, with its first and second moments, by
+/// the divergence theorem over its surface. The cube is cut by a plane at a time and what each face lost goes to
+/// the plane's own, point for point, so the surface closes to the bit however near a plane lies to a face or to
+/// another plane. Faces and planes clipped each on their own did not close: a plane a ten-millionth of a turn off
+/// a face left a hole a hundredth of the cube wide, and its thin part a middle many cubes away.
 pub(crate) fn within(planes: &[[f64; 4]], s: f64) -> (f64, V3, [f64; 6]) {
-    let half = 0.5 * s;
-    let corners = |g: &[f64; 4]| -> [f64; 8] { std::array::from_fn(|i| g[0] + (0..3).map(|a| g[1 + a] * if i >> a & 1 == 1 { half } else { -half }).sum::<f64>()) };
-    let tie = 1e-9 * s;
-    let mut cut: Vec<[f64; 4]> = Vec::new();
+    const NOTHING: (f64, V3, [f64; 6]) = (0.0, [0.0; 3], [0.0; 6]);
+    let (half, tie) = (0.5 * s, 1e-9 * s);
+    // Each face's corners, the way round that faces out.
+    let mut faces: Vec<Vec<V3>> = (0..3)
+        .flat_map(|a| {
+            let mut far = face(a, -1.0, half);
+            far.reverse();
+            [face(a, 1.0, half), far]
+        })
+        .collect();
+    let mut cut: Vec<(V3, V3)> = Vec::new();
     for g in planes {
         let Some((n, d)) = crate::occupancy::unit_plane(g) else {
             if !(g[0] < 0.0) {
-                return (0.0, [0.0; 3], [0.0; 6]);
+                return NOTHING;
             }
             continue;
         };
-        let u = [-d, n[0], n[1], n[2]];
-        let cs = corners(&u);
-        if cs.iter().all(|v| *v >= -tie) {
-            return (0.0, [0.0; 3], [0.0; 6]);
+        let past = |p: &V3| v3::dot(n, *p) - d;
+        let reach = half * (n[0].abs() + n[1].abs() + n[2].abs());
+        if -reach - d >= -tie {
+            return NOTHING;
         }
-        if cs.iter().any(|v| *v > tie) && !cut.iter().any(|o| o.iter().zip(u).enumerate().all(|(k, (a, b))| (a - b).abs() <= if k == 0 { 1e-9 * s } else { 1e-9 })) {
-            cut.push(u);
+        if reach - d <= tie {
+            continue;
+        }
+        cut.clear();
+        for poly in &mut faces {
+            if poly.iter().all(|p| past(p) <= 0.0) {
+                continue;
+            }
+            let mut kept = Vec::with_capacity(poly.len() + 1);
+            // Where the face is left and where it is entered again, a pair for each stretch past the plane.
+            let (mut left, mut entered) = (Vec::new(), Vec::new());
+            for (k, &p) in poly.iter().enumerate() {
+                let q = poly[(k + 1) % poly.len()];
+                let (fp, fq) = (past(&p), past(&q));
+                if fp <= 0.0 {
+                    kept.push(p);
+                }
+                if (fp <= 0.0) != (fq <= 0.0) {
+                    // From the end inside, whichever face asks: both take the same point.
+                    let (inner, outer, t) = if fp <= 0.0 { (p, q, fp / (fp - fq)) } else { (q, p, fq / (fq - fp)) };
+                    let at: V3 = std::array::from_fn(|a| inner[a] + t * (outer[a] - inner[a]));
+                    kept.push(at);
+                    if fp <= 0.0 { left.push(at) } else { entered.push(at) }
+                }
+            }
+            if !entered.is_empty() {
+                // A face entered before it is left begins past the plane: its first way in ends its last way out.
+                let begins_past = past(&poly[0]) > 0.0;
+                let n = entered.len();
+                cut.extend(left.iter().enumerate().map(|(i, &l)| (entered[(i + usize::from(begins_past)) % n], l)).filter(|(a, b)| a != b));
+            }
+            *poly = kept;
+        }
+        // The plane's own face, along what each face lost, the other way.
+        while let Some((from, mut to)) = cut.pop() {
+            let mut own = vec![from];
+            while to != from {
+                own.push(to);
+                let Some(k) = cut.iter().position(|c| c.0 == to) else { break };
+                to = cut.swap_remove(k).1;
+            }
+            faces.push(own);
         }
     }
-    let mut sums = (0.0, [0.0; 3], [0.0; 6]);
-    let mut fan = |poly: &[V3], out: V3| {
+    let mut sums = NOTHING;
+    for poly in &faces {
         for k in 1..poly.len().saturating_sub(1) {
-            let (a, mut b, mut c) = (poly[0], poly[k], poly[k + 1]);
-            if v3::dot(v3::cross(v3::sub(b, a), v3::sub(c, a)), out) < 0.0 {
-                (b, c) = (c, b);
-            }
+            let (a, b, c) = (poly[0], poly[k], poly[k + 1]);
             add_tetra(&mut sums, a, b, c, v3::dot(a, v3::cross(b, c)) / 6.0);
         }
-    };
-    for a in 0..3 {
-        for side in [1.0, -1.0] {
-            let mut poly = face(a, side, half);
-            for g in &cut {
-                poly = clip(&poly, g, 0.0);
-            }
-            let mut out = [0.0; 3];
-            out[a] = side;
-            fan(&poly, out);
-        }
-    }
-    for (i, g) in cut.iter().enumerate() {
-        let others: Vec<[f64; 4]> = cut.iter().enumerate().filter(|(q, _)| *q != i).map(|(_, o)| *o).collect();
-        fan(&plane_piece(g, s, &others, &|_, _| true), [g[1], g[2], g[3]]);
     }
     (sums.0.max(0.0), sums.1, sums.2)
 }

@@ -375,6 +375,17 @@ fn std_belt_profiles_seat_on_std_pulleys() {
 }
 
 #[test]
+fn a_generated_instance_and_a_written_one_cannot_share_a_name_in_either_order() {
+    let pattern = "(bolt-pattern j (vec (at)) (bolt pin))";
+    let written = "(instance j-bolt-0 pin)";
+    for (first, second, message) in [(pattern, written, "instance name 'j-bolt-0' is invalid or duplicated"), (written, pattern, "instance name 'j-bolt-0' is duplicated")] {
+        let src = format!("(body pin (shape x))\n(assembly root\n{first}\n{second})");
+        let err = Doc::load_str_in(&CORE, &src, "t", Path::new("."), &[]).err().unwrap();
+        assert_eq!((err.line, err.message.as_str()), (4, message));
+    }
+}
+
+#[test]
 fn bolt_pattern_reads_an_unwritten_pitch_from_its_fasteners_records() {
     let dir = Scratch::new("bolt-pattern-pitch");
     let put = |f: &str, t: &str| std::fs::write(dir.join(f), t).unwrap();
@@ -383,24 +394,55 @@ fn bolt_pattern_reads_an_unwritten_pitch_from_its_fasteners_records() {
         "screw.ink",
         "(import \"std\")\n(members spec)\n(body part (shape (cylinder-z 2 20)) (frame seat (flip-z)))\n(assembly root (instance part part) (frame seat (frame-of part seat)))",
     );
-    put("families.json", r#"{"screw": {"record": {"dimensions": {"p": 0.8}}, "members": {"M5": {}, "M6": {"dimensions": {"p": 1.0}}}}}"#);
+    put(
+        "families.json",
+        r#"{"screw": {"record": {"dimensions": {"p": 0.8}}, "members": {"M5": {}, "M6": {"dimensions": {"p": 1.0}}, "square": {"family":"carriage-bolt"}, "slot": {"family":"t-slot-bolt"}}}}"#,
+    );
     put("nut.ink", "(import \"std\")\n(def spec (read-json \"nut.json\"))\n(body part (shape (box 8 8 4)) (frame seat (flip-z)))");
+    let hexagon = |tag: &str| {
+        put(
+            "hex.ink",
+            &format!(
+                "(import \"std\")\n(def spec (read-json \"nut.json\"))\n(body part (shape (min (tag {tag} (extrude-z (hexagon-2d 8) 0 4)) (cylinder-z 2 20))) (frame seat (flip-z)))"
+            ),
+        );
+    };
+    hexagon("across-flats");
     put("nut.json", r#"{"dimensions": {"pitch": 0.8}}"#);
     let load = |clauses: &str| {
-        let src = format!("(import \"std\")\n(import \"M5.ink\" as m5)\n(import \"M6.ink\" as m6)\n(import \"nut.ink\" as n)\n(assembly root {clauses})");
+        let src = format!(
+            "(import \"std\")\n(import \"M5.ink\" as m5)\n(import \"M6.ink\" as m6)\n(param grip 6.4)\n(import \"square.ink\" as sq)\n(import \"slot.ink\" as sl)\n(import \"nut.ink\" as n)\n(import \"hex.ink\" as h)\n(assembly root {clauses})"
+        );
         Doc::load_str_in(&CORE, &src, "t", &dir, &[])
     };
-    let one = |pitch: &str| format!("(bolt-pattern j (vec (at (move 0 0 3))) (bolt m5.root) (nut n.part 7.3{pitch}))");
-    let placed = |d: &Doc| {
-        let at = d.assembly("root").unwrap().instances.iter().find(|i| i.name == "j-nut-0").unwrap().at;
+    let one = |grip: &str| format!("(bolt-pattern j (vec (at (move 0 0 3))) (bolt m5.root) (nut n.part {grip}))");
+    let placed = |d: &Doc, name: &str| {
+        let at = d.assembly("root").unwrap().instances.iter().find(|i| i.name == name).unwrap().at;
         let ctx = Ctx::new(0.0, vec![]);
         at.r.iter().flatten().chain(&at.t).map(|&n| d.scalar(n, &ctx)).collect::<Vec<_>>()
     };
-    // Unwritten, the nut turns 360 grip / pitch as if 0.8 were written: its threads in phase with the bolt's.
-    let (read, written) = (load(&one("")).unwrap_or_else(|e| panic!("{e:?}")), load(&one(" 0.8")).unwrap_or_else(|e| panic!("{e:?}")));
-    let (a, b) = (placed(&read), placed(&written));
-    assert!(a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-12), "{a:?} != {b:?}");
-    assert!(placed(&load(&one(" 1")).unwrap()).iter().zip(&a).any(|(x, y)| (x - y).abs() > 1e-3), "a written pitch is kept");
+    // Eight full turns and a quarter turn. The nut stays aligned to the frame.
+    let read = load(&one("6.6")).unwrap();
+    let written = load(&one("6.6 0.8")).unwrap();
+    let other = load(&one("6.6 1")).unwrap();
+    let bolt = |d: &Doc| placed(d, "j-bolt-0");
+    let nut = |d: &Doc| placed(d, "j-nut-0");
+    assert_eq!(bolt(&read), bolt(&written));
+    assert_eq!(nut(&read), nut(&other));
+    let b = bolt(&read);
+    assert!(bolt(&other).iter().zip(&b).any(|(x, y)| (x - y).abs() > 1e-3), "a written pitch is kept");
+    assert!(b[0].abs() < 1e-12 && (b[3] - 1.).abs() < 1e-12, "{b:?}");
+    assert_eq!(&nut(&read)[..9], &nut(&load(&one("7.6")).unwrap())[..9]);
+    // A captive head keeps the same frame instead. The nut faces
+    // the other way, so its local quarter turn is negative in world z.
+    let held = load(&one("6.6").replace("(bolt m5.root)", "(bolt m5.root) (held bolt)")).unwrap();
+    let keyed = load(&one("6.6").replace("m5.root", "sq.part")).unwrap();
+    assert_eq!(bolt(&held), bolt(&keyed));
+    assert_eq!(nut(&held), nut(&keyed));
+    let slot = load(&one("6.6").replace("m5.root", "sl.part")).unwrap();
+    assert_eq!((bolt(&held), nut(&held)), (bolt(&slot), nut(&slot)));
+    assert_eq!(bolt(&held)[0], 1.);
+    assert!((nut(&held)[3] + 1.).abs() < 1e-12);
     // A stack giving the fasteners' pitch places them; one giving another (its #10-32 default) is refused.
     load("(bolt-pattern j (fastener-stack (vec (at (move 0 0 3))) 7.3 3 0.8) (bolt m5.root) (nut n.part))").unwrap_or_else(|e| panic!("{e:?}"));
     let e = load("(bolt-pattern j (fastener-stack (vec (at (move 0 0 3))) 7.3 3) (bolt m5.root) (nut n.part))").err().unwrap();
@@ -409,6 +451,29 @@ fn bolt_pattern_reads_an_unwritten_pitch_from_its_fasteners_records() {
     let e = load("(bolt-pattern j (vec (at (move 0 0 3))) (bolt m6.root) (nut n.part 7.3))").err().unwrap();
     assert!(e.message.contains("'m6.root' has a 1 mm thread pitch and 'n.part' 0.8 mm: they do not mate"), "{e:?}");
     load("(bolt-pattern j (vec (at (move 0 0 3))) (bolt m6.root) (nut n.part 7.3 1))").unwrap_or_else(|e| panic!("{e:?}"));
+    // So does a head with corners, as a pocket may hold it, unless the nut is said to be held.
+    let hex = |grip: &str, more: &str| load(&format!("(bolt-pattern j (vec (at (move 0 0 3))) (bolt h.part) (nut n.part {grip}){more})"));
+    for tag in ["wrench-flats", "across-flats"] {
+        hexagon(tag);
+        let cornered = hex("6.6", "").unwrap();
+        assert_eq!((bolt(&cornered), nut(&cornered)), (bolt(&held), nut(&held)), "{tag}");
+    }
+    let trapped = hex("6.6", " (held nut)").unwrap();
+    assert_eq!((bolt(&trapped), nut(&trapped)), (bolt(&read), nut(&read)));
+    let both = hex("6.6", " (held bolt) (held nut)").err().unwrap();
+    assert!(both.message.contains("the bolt and nut are both held"), "{both:?}");
+    put("nut.json", r#"{"family":"extrusion-nut","geometry":{"pitch":0.8,"thread-diameter":5}}"#);
+    let slotted = hex("6.6", "").unwrap();
+    assert_eq!(nut(&slotted), nut(&read), "a nut in a slot stays, and the hex bolt turns");
+    let locked = |grip| load(&one(grip).replace("m5.root", "sq.part"));
+    let match_grip = locked("6.4").unwrap();
+    assert_eq!((bolt(&match_grip)[0], nut(&match_grip)[0]), (1., 1.));
+    let miss = locked("6.6").err().unwrap();
+    assert!(miss.message.contains("grip misses the thread by 0.200000 mm"), "{miss:?}");
+    let variable = locked("grip").unwrap();
+    let check = |g: f64| variable.ctx(&[("grip".into(), g.into())], 0.);
+    check(6.4).unwrap();
+    assert!(check(6.5).err().unwrap().contains("grip misses the thread by 0.100000 mm"));
 }
 
 #[test]
@@ -483,6 +548,15 @@ fn repeated_bounds_follow_the_field_inputs_and_body_names_stop_at_named_children
     let (big, more) = measure(40.0);
     assert_ne!(small, big);
     assert_eq!(more, count + 1);
+    let reach = parse("(profile-reach (- (len2 x y) width))").unwrap().remove(0);
+    let mut reaches = |width: f64| {
+        d.overrides = vec![("width".into(), width.into())];
+        let Ok(Value::Field(r, _)) = d.eval_services("profile-reach", &reach, &reach.list().unwrap()[1..], &mut Vec::new()) else { panic!("no reach") };
+        (d.g.as_const(r).unwrap(), d.load_reaches.len())
+    };
+    let (small, big) = (reaches(20.0), reaches(40.0));
+    assert!((20.0..20.1).contains(&small.0) && (40.0..40.2).contains(&big.0), "{small:?} {big:?}");
+    assert_eq!((reaches(20.0), reaches(40.0)), ((small.0, 2), (big.0, 2)));
     let shape = d.body("outer").unwrap().shape;
     let named = d.named_parts("outer", shape);
     assert_eq!(named.iter().map(|&t| d.g.tag_names[t as usize].as_str()).collect::<Vec<_>>(), ["child"]);

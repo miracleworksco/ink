@@ -184,6 +184,12 @@ pub fn catalog_above(dir: &Path) -> Option<PathBuf> {
     all.filter(|d| !remote::is_kept(d)).find(|d| d.join("parts").join("LICENSE.txt").is_file())
 }
 
+/// Whether this `parts` is the catalog's, a whole one with its notice or one kept from a server, and not a project's own.
+pub(crate) fn is_catalog(parts: &Path) -> bool {
+    let kept = || parts.parent().is_some_and(|d| kept_import_dirs().iter().any(|k| canonical(k) == canonical(d)));
+    parts.join(crate::old_names::NOTICE).is_file() || kept()
+}
+
 /// Whether a parts catalog is installed: a directory of the load's holds a parts/ with something in
 /// it, as `ink parts` finds one, or the model is in the checkout of one (`catalog_above`). A folder
 /// the model itself is in is no catalog otherwise.
@@ -220,7 +226,7 @@ impl ImportDirs {
     pub(crate) fn set(dirs: &[PathBuf], project: Option<&Arc<Path>>, model: &Path) -> Self {
         let kept = remote::kept_dir();
         let of_kept = |d: &Path| remote::is_kept(d) || kept.as_ref().is_some_and(|k| remote::generation(k, d).is_some());
-        let dirs = dirs.iter().filter(|d| !d.as_os_str().is_empty() && !of_kept(d)).map(|d| d.canonicalize().unwrap_or_else(|_| d.clone())).collect();
+        let dirs = dirs.iter().filter(|d| !d.as_os_str().is_empty()).map(|d| d.canonicalize().unwrap_or_else(|_| d.clone())).filter(|d| !of_kept(d)).collect();
         let given = GIVEN.with_borrow_mut(|g| std::mem::replace(g, dirs));
         let loading =
             Loading { dirs: read_import_dirs().into(), kept, model: files::here(model).to_path_buf(), canonical: HashMap::new(), real: HashMap::new(), project: project.cloned() };

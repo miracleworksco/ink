@@ -2,8 +2,14 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-pub const EVERY: Duration = Duration::from_millis(250);
-pub const STEADY: Duration = Duration::from_millis(200);
+/// How often the files are looked at: seldom, and once one has changed often, till it is as it was for `STEADY`; and never
+/// so often that looking takes more than a `SHARE`th of the time (many files, or a slow disk).
+pub const EVERY: Duration = Duration::from_millis(100);
+const SOON: Duration = Duration::from_millis(20);
+const SHARE: u32 = 50;
+/// How long a file is to be left as it is before it is read: an editor writes one in a few milliseconds. What is saved
+/// just after is read with it all the same (`Viewport`'s `SAVES`).
+pub const STEADY: Duration = Duration::from_millis(60);
 const MAX_CONTENT_CHECK_BYTES: u64 = 16 << 20;
 
 pub type FileStamp = (u64, SystemTime, u64, u64, u32, i64, i64);
@@ -186,6 +192,8 @@ pub struct Watch {
     content: Vec<Content>,
     seen: Vec<Stamp>,
     since: Instant,
+    /// To look at them all, last time.
+    took: Duration,
 }
 
 impl Watch {
@@ -204,7 +212,7 @@ impl Watch {
             content.push(c);
         }
         let seen = files.iter().map(|f| stamp(f)).collect();
-        Watch { files, loaded, content, seen, since: Instant::now() }
+        Watch { files, loaded, content, seen, since: Instant::now(), took: Duration::ZERO }
     }
 
     pub(crate) fn extend(&mut self, entries: Vec<Entry>) {
@@ -229,8 +237,15 @@ impl Watch {
         }
     }
 
+    /// How long till they are to be looked at again.
+    pub fn every(&self) -> Duration {
+        (if self.since.elapsed() < STEADY + EVERY { SOON } else { EVERY }).max(self.took * SHARE)
+    }
+
     pub fn poll(&mut self) -> bool {
+        let began = Instant::now();
         let now: Vec<Stamp> = self.files.iter().map(|f| stamp(f)).collect();
+        self.took = began.elapsed();
         if now != self.seen {
             (self.seen, self.since) = (now, Instant::now());
             return false;

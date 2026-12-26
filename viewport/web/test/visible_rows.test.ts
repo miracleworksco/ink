@@ -28,6 +28,19 @@ function picture(p: Awaited<ReturnType<typeof shown>>['p']) {
 }
 
 describe('locating a part in a resting picture', () => {
+  test('the last pixel of a small canvas is inside its pick buffers', async () => {
+    for (const [width, height] of [[64, 40], [40, 64]]) {
+      const size = { width, height };
+      const { p } = recordingPlayer(size, size);
+      await p.loadBundle(await moving());
+      await p.compileReady;
+      await settle(p);
+      expect([p.renderW, p.renderH]).toEqual([width, height]);
+      paint(p, width - 1, height - 1, { inst: 0, t: 100 });
+      expect((await p.pick(width - 0.5, height - 0.5))?.instance).toBe(0);
+    }
+  });
+
   test('pick and visible rows ignore exit and uncertainty bits but preserve the no-face sentinel', async () => {
     const { p } = await shown();
     clearFrame(p);

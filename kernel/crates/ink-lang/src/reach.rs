@@ -2,12 +2,14 @@ use super::*;
 use ink_kernel::query::Extent;
 use ink_kernel::stop::Limit;
 
+ink_core::saved! {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Reach {
     pub lo: V3,
     pub hi: V3,
     pub whole: bool,
     pub stopped: bool,
+}
 }
 
 /// Prove that the nonpositive set is a product of bounded axis intervals.
@@ -244,6 +246,11 @@ fn finest_piece_extent(tape: &std::sync::Arc<Tape>, ctx: &Ctx, window: (V3, V3),
 
 pub fn reach_of(tape: &std::sync::Arc<Tape>, window: (V3, V3), ctx: &Ctx) -> Reach {
     reach_with_limit(tape, window, ctx, Limit::current())
+}
+
+/// `reach_of`, where it is known already.
+pub fn reach_kept(tape: &std::sync::Arc<Tape>, window: (V3, V3), ctx: &Ctx) -> Option<Reach> {
+    Some(reach_with_limit(tape, window, ctx, Limit::PASSED)).filter(|r| !r.stopped)
 }
 
 pub(crate) fn reach_with_limit(tape: &std::sync::Arc<Tape>, window: (V3, V3), ctx: &Ctx, limit: Limit) -> Reach {

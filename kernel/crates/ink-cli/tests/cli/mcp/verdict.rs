@@ -38,6 +38,8 @@ fn verdict_matrix() {
         (unknown, "proof", None, "incomplete", "unknown"),
         (&estimated, "proof", None, "incomplete", "estimated"),
         (&static_many, "proof", None, "passed", ""),
+        // One part that states nothing: it loads, and there is nothing to prove of it.
+        ("(import \"std\") (body pin (shape (sphere 1))) (assembly root (instance a pin))", "proof", None, "nothing_to_check", ""),
         (&moving, "proof", None, "incomplete", "undeclared_motion"),
         (&moving, "edit", None, "passed", ""),
         (pair, "edit", Some(("dfm-process", "sheet-metal")), "incomplete", "empty"),
@@ -63,7 +65,7 @@ fn verdict_matrix() {
         assert_eq!(
             run.code,
             Some(match expected {
-                "passed" => 0,
+                "passed" | "nothing_to_check" => 0,
                 "error" => 1,
                 _ => 3,
             })
@@ -172,7 +174,8 @@ fn coverage_distinguishes_no_evidence_from_a_pass() {
     let file = s.model("solo.ink", r#"(import "std") (body pin (shape (sphere 1)))"#);
     for stage in ["edit", "proof"] {
         let out = s.ink(["check", &file, "--stage", stage]).run().json();
-        assert_eq!(out["verdict"], "passed", "{out}");
+        // It loads, which is what an edit asks. There is nothing in it to prove.
+        assert_eq!(out["verdict"], if stage == "edit" { "passed" } else { "nothing_to_check" }, "{out}");
         assert_eq!(out["coverage"].as_object().unwrap().len(), 5);
         assert_eq!(out["coverage_line"], "not run: attachments, manufacturing, sourcing | not applicable: clearance, contacts");
         for pillar in ["attachments", "manufacturing", "sourcing"] {

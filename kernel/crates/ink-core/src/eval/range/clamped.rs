@@ -132,7 +132,7 @@ pub fn eval_interval_rounded_while<E>(tape: &Tape, ctx: &Ctx, b: [I; 3], clamps:
 }
 
 #[inline(always)]
-fn rounded_step(tape: &Tape, ctx: &Ctx, ins: &crate::tape::Ins, vals: &[I], b: [I; 3]) -> I {
+pub(super) fn rounded_step(tape: &Tape, ctx: &Ctx, ins: &crate::tape::Ins, vals: &[I], b: [I; 3]) -> I {
     use crate::graph::{bin_f64, defined, un_f64};
     let abs = |a: I| {
         if a.lo >= 0.0 {
@@ -269,13 +269,13 @@ fn eval_interval_rounded_inner<const HAS_CLAMPS: bool, E>(
 /// Clamps in instruction order, read once each as the evaluation passes them: a cover
 /// can hold dozens, and each instruction looked through all of them. Sorted stably, so
 /// several at one instruction meet its value in the order they were given.
-struct Clamps<'a> {
+pub(super) struct Clamps<'a> {
     by: std::borrow::Cow<'a, [(usize, I)]>,
     next: usize,
 }
 
 impl<'a> Clamps<'a> {
-    fn of(clamps: &'a [(usize, I)]) -> Clamps<'a> {
+    pub(super) fn of(clamps: &'a [(usize, I)]) -> Clamps<'a> {
         let by = match clamps.is_sorted_by_key(|c| c.0) {
             true => std::borrow::Cow::Borrowed(clamps),
             false => {
@@ -289,7 +289,7 @@ impl<'a> Clamps<'a> {
 
     /// Instruction `i`'s clamps, the instructions asked for in increasing order.
     #[inline]
-    fn at(&mut self, i: usize) -> &[(usize, I)] {
+    pub(super) fn at(&mut self, i: usize) -> &[(usize, I)] {
         while self.by.get(self.next).is_some_and(|c| c.0 < i) {
             self.next += 1;
         }

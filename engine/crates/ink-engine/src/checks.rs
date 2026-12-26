@@ -52,7 +52,7 @@ pub struct DeclaredRequirement {
 
 impl DeclaredRequirement {
     pub fn quick(&self) -> bool {
-        self.own && matches!(self.kind.as_deref(), Some("value" | "pair"))
+        ink_cli::quick_requirement(self.own, self.kind.as_deref())
     }
 }
 
@@ -72,6 +72,7 @@ pub struct CheckRun {
     pub declared_requirements: Vec<DeclaredRequirement>,
     pub has_cases: bool,
     pub stopped: bool,
+    pub unfinished_requirements: Option<usize>,
     pub not_checked: Vec<String>,
     pub not_checked_note: Option<String>,
     pub coverage_line: Option<String>,
@@ -166,6 +167,16 @@ pub fn parse_ink_check_output(stdout: &str, stderr: &str, success: bool) -> Chec
                 None => names,
             };
             add("not-checked".into(), "Unchecked claims".into(), Warn, detail, None, CheckTarget::PathOrName);
+        }
+        // The bends of each native sheet: the only findings a plain check fails on that are no warning.
+        for (part, report) in document["press_brake"]["parts"].as_object().into_iter().flatten() {
+            let issues = report["issues"].as_array().map_or(&[][..], Vec::as_slice).iter().filter_map(Value::as_str);
+            let (findings, open): (Vec<_>, Vec<_>) = issues.partition(|i| ink_cli::is_brake_finding(i));
+            let (status, said) = if findings.is_empty() { (Warn, open) } else { (Fail, findings) };
+            if !said.is_empty() {
+                let rules = report["rules"].as_str().map_or_else(String::new, |rules| format!(".\nJudged by {rules}."));
+                add(format!("brake:{part}"), format!("Bends in {part}"), status, format!("{}{rules}", said.join(". ")), Some(part.clone()), CheckTarget::Body);
+            }
         }
         if results.is_empty() {
             results.push(CheckResult {
@@ -391,21 +402,56 @@ fn ink_path_with(dirs: &[PathBuf], existing: Option<OsString>) -> Option<OsStrin
     std::env::join_paths(all).ok()
 }
 
-pub async fn run_ink_check_importing(ink_bin: &Path, model_path: &Path, dirs: &[PathBuf], timeout: Duration) -> anyhow::Result<CheckRun> {
-    let (stdout, stderr, status) = run_ink(ink_bin, &[OsStr::new("check")], model_path, dirs, timeout).await?;
-    Ok(parse_ink_check_output(&stdout, &stderr, status.success()))
+pub(crate) type Checked = (CheckRun, Option<PendingSearch>);
+
+// The child must remain supervised while the first answer sits in the
+// engine queue. Dropping a JoinSet cancels its task, even before join_next.
+#[derive(Debug)]
+pub(crate) struct PendingSearch(tokio::task::JoinSet<anyhow::Result<(String, String, ExitStatus)>>);
+
+pub(crate) async fn run_ink_check_importing(ink_bin: &Path, model_path: &Path, dirs: &[PathBuf], timeout: Duration) -> anyhow::Result<Checked> {
+    let dir = tempfile::tempdir()?;
+    let checked = dir.path().join("checked");
+    let mut process = launch(ink_bin, &[OsStr::new("check")], model_path, dirs, Some(dir.path()))?;
+    let wait = async {
+        // A new CLI publishes the check before searching. An old one, or a
+        // model with no quick claims, just exits with the ordinary report.
+        while !process.child.exited()? && !checked.try_exists()? {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if checked.try_exists()? {
+            let report = std::fs::read_to_string(checked)?;
+            let mut search = tokio::task::JoinSet::new();
+            let output = tokio::time::timeout(timeout, process.output());
+            search.spawn(async move { output.await.context("ink require timed out")? });
+            return Ok((parse_ink_check_output(&report, "", true), Some(PendingSearch(search))));
+        }
+        let (stdout, stderr, status) = process.output().await?;
+        Ok((parse_ink_check_output(&stdout, &stderr, status.success()), None))
+    };
+    tokio::time::timeout(timeout, wait).await.with_context(|| format!("ink check timed out after {timeout:?} for {}", model_path.display()))?
+}
+
+impl PendingSearch {
+    pub(crate) async fn requirements(mut self, names: &[String]) -> anyhow::Result<CheckRun> {
+        let (stdout, stderr, status) = self.0.join_next().await.context("missing requirement search")???;
+        requirement_output(stdout, stderr, status, names)
+    }
 }
 
 // Ask only for the file's named scalar and geometric checks. The default
 // scope of require is the declaring file's own t-span, with no overrides.
 pub async fn run_ink_require(ink: &Path, model: &Path, names: &[String], dirs: &[PathBuf], timeout: Duration) -> anyhow::Result<CheckRun> {
     anyhow::ensure!(!names.is_empty(), "no requirements selected");
-    // The search gets the interactive budget. Loading the model and writing
-    // the report have the same process deadline as the initial check.
-    let mut args = vec!["require".to_owned(), "--timeout=2".to_owned()];
+    // Compatibility with a CLI that cannot continue from the first check.
+    let mut args = vec!["require".to_owned(), "--timeout=10".to_owned()];
     args.extend(names.iter().map(|name| format!("--name={name}")));
     let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
     let (stdout, stderr, status) = run_ink(ink, &args, model, dirs, timeout).await?;
+    requirement_output(stdout, stderr, status, names)
+}
+
+fn requirement_output(stdout: String, stderr: String, status: ExitStatus, names: &[String]) -> anyhow::Result<CheckRun> {
     // A case that failed to load can still identify inputs to watch. Never
     // take a verdict from an error, even if it also contains partial rows.
     let mut run = match status.code() {
@@ -413,8 +459,11 @@ pub async fn run_ink_require(ink: &Path, model: &Path, names: &[String], dirs: &
         Some(1) => {
             let doc: Value = serde_json::from_str(&stdout)?;
             let files = case_sources(&doc)?;
+            if doc["ok"] == false && doc["stopped"] == true && files.is_empty() {
+                anyhow::bail!("ink require timed out");
+            }
             anyhow::ensure!(doc["ok"] == false && !files.is_empty(), "ink require failed: {stderr}");
-            CheckRun { sources: sources_of(&doc["sources"]), case_sources: files, case_load_failed: true, ..unfinished_requirements(names) }
+            CheckRun { sources: sources_of(&doc["sources"]), case_sources: files, case_load_failed: true, ..unfinished_requirements(names, doc["stopped"] == true) }
         }
         _ => anyhow::bail!("ink require failed: {stderr}"),
     };
@@ -423,19 +472,8 @@ pub async fn run_ink_require(ink: &Path, model: &Path, names: &[String], dirs: &
     Ok(run)
 }
 
-pub fn unfinished_requirements(names: &[String]) -> CheckRun {
-    let results = names
-        .iter()
-        .map(|name| CheckResult {
-            id: format!("require:{name}"),
-            name: name.clone(),
-            status: CheckOutcome::Warn,
-            detail: "The automatic requirement check did not finish.".into(),
-            part: None,
-            target: CheckTarget::default(),
-        })
-        .collect();
-    CheckRun { results, ..Default::default() }
+pub fn unfinished_requirements(names: &[String], stopped: bool) -> CheckRun {
+    CheckRun { unfinished_requirements: Some(names.len()), stopped, ..Default::default() }
 }
 
 fn parse_require(stdout: &str, names: &[String]) -> anyhow::Result<CheckRun> {
@@ -443,11 +481,21 @@ fn parse_require(stdout: &str, names: &[String]) -> anyhow::Result<CheckRun> {
 
     let doc: Value = serde_json::from_str(stdout)?;
     let rows = doc["requirements"].as_array().filter(|_| doc["ok"] == true).context("invalid ink require report")?;
+    if doc["stopped"] == true && rows.is_empty() && sources_of(&doc["sources"]).is_none() {
+        anyhow::bail!("ink require timed out");
+    }
     let by_name: HashMap<_, _> = rows.iter().filter_map(|row| Some((row["name"].as_str()?, row))).collect();
     let mut run = CheckRun { sources: sources_of(&doc["sources"]), case_sources: case_sources(&doc)?, stopped: doc["stopped"] == true, ..Default::default() };
     for name in names {
         let row = by_name.get(name.as_str()).copied().unwrap_or(&Value::Null);
         let verdict = row["verdict"].as_str().unwrap_or("not checked");
+        // The time ran out before this one was settled. That says nothing about the design: with no row it stays
+        // among the declared requirements still to run, not a warning.
+        if verdict == "stopped" || row.is_null() {
+            run.stopped |= verdict == "stopped";
+            *run.unfinished_requirements.get_or_insert(0) += 1;
+            continue;
+        }
         let strength = row["strength"].as_str();
         let at_one = doc["yes_at_one_value"].as_array().is_some_and(|a| a.iter().any(|v| v == name));
         // A proof over the allowed cases can still omit part of the requested set.
@@ -500,11 +548,28 @@ pub(crate) fn time_arg(time: Option<f64>) -> Option<String> {
 }
 
 pub async fn run_ink(ink_bin: &Path, args: &[&OsStr], model_path: &Path, dirs: &[PathBuf], timeout: Duration) -> anyhow::Result<(String, String, ExitStatus)> {
+    let process = launch(ink_bin, args, model_path, dirs, None)?;
+    let what = process.what.clone();
+    tokio::time::timeout(timeout, process.output()).await.with_context(|| format!("ink {what} timed out after {timeout:?} for {}", model_path.display()))?
+}
+
+#[derive(Debug)]
+struct InkProcess {
+    child: KillOnDrop,
+    stdout: File,
+    stderr: File,
+    what: String,
+}
+
+fn launch(ink_bin: &Path, args: &[&OsStr], model_path: &Path, dirs: &[PathBuf], session: Option<&Path>) -> anyhow::Result<InkProcess> {
     let what = args.first().map_or_else(String::new, |a| a.to_string_lossy().into_owned());
     // Separate tempfiles avoid pipe deadlocks on stdout/stderr.
     let stdout = tempfile::tempfile().with_context(|| format!("creating a file for ink {what} stdout"))?;
     let stderr = tempfile::tempfile().with_context(|| format!("creating a file for ink {what} stderr"))?;
     let mut command = Command::new(ink_bin);
+    if let Some(dir) = session {
+        command.env("INK_CHECK_SESSION", dir);
+    }
     // Plugins inherit this group, separate from the viewer's own processes.
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
@@ -521,17 +586,21 @@ pub async fn run_ink(ink_bin: &Path, args: &[&OsStr], model_path: &Path, dirs: &
         .spawn()
         .with_context(|| format!("launching ink {what} with {}", ink_bin.display()))?;
     let child = KillOnDrop { child, reaped: false };
-    let status = tokio::time::timeout(timeout, child.wait())
+    Ok(InkProcess { child, stdout, stderr, what })
+}
+
+impl InkProcess {
+    async fn output(self) -> anyhow::Result<(String, String, ExitStatus)> {
+        let Self { child, stdout, stderr, what } = self;
+        let status = child.wait().await.with_context(|| format!("waiting for ink {what}"))?;
+        tokio::task::spawn_blocking(move || {
+            let out = read_output(stdout).with_context(|| format!("reading ink {what} stdout"))?;
+            let err = read_output(stderr).with_context(|| format!("reading ink {what} stderr"))?;
+            Ok((out, err, status))
+        })
         .await
-        .with_context(|| format!("ink {what} timed out after {timeout:?} for {}", model_path.display()))?
-        .with_context(|| format!("waiting for ink {what} on {}", model_path.display()))?;
-    tokio::task::spawn_blocking(move || {
-        let out = read_output(stdout).with_context(|| format!("reading ink {what} stdout"))?;
-        let err = read_output(stderr).with_context(|| format!("reading ink {what} stderr"))?;
-        Ok((out, err, status))
-    })
-    .await
-    .context("collecting ink's output")?
+        .context("collecting ink's output")?
+    }
 }
 
 fn read_output(mut file: File) -> io::Result<String> {
@@ -542,6 +611,7 @@ fn read_output(mut file: File) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+#[derive(Debug)]
 struct KillOnDrop {
     child: Child,
     reaped: bool,

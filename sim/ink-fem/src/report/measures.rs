@@ -1,5 +1,5 @@
 use super::{Subject, unbounded};
-use crate::cells::{K, THIN};
+use crate::cells::{K, MAX_DEPTH, THIN};
 use crate::octree::Grid;
 use crate::surface::{Facet, Patch, SPLIT_BLOCK};
 use ink_core::V3;
@@ -35,6 +35,9 @@ pub struct Footprint {
     pub volume: f64,
     pub area: f64,
     pub pressure: Option<[f64; 3]>,
+    /// Side of the coarsest cell carrying this load, including local refinement.
+    #[serde(default)]
+    pub load_cell: f64,
 }
 
 #[derive(Clone)]
@@ -97,7 +100,7 @@ impl Gather {
         let hi: V3 = std::array::from_fn(|a| self.hi[a].clamp(part_lo[a], part_hi[a]));
         let at = if self.w > 0.0 { self.wp.map(|v| v / self.w) } else { std::array::from_fn(|a| 0.5 * (lo[a] + hi[a])) };
         let pressure = self.pressure.map(|[l, h, sum]| [l, if self.area > 0.0 { sum / self.area } else { 0.0 }, h]);
-        Some(Footprint { lo, hi, at, volume: self.volume, area: self.area, pressure })
+        Some(Footprint { lo, hi, at, volume: self.volume, area: self.area, pressure, load_cell: 0.0 })
     }
 }
 
@@ -261,12 +264,35 @@ pub fn cells_of(h: f64, depth: u8) -> String {
     if depth == 0 { format!("cells of {h} mm") } else { format!("cells of {h} mm split to {} mm", h / f64::from(1u32 << depth)) }
 }
 
-pub fn thin_left_warning(cells: usize, at: V3, of: &str) -> String {
-    format!(
-        "a feature thinner than {THIN} of its cells is left: {cells} {of}, one centred at {at:?}, hold material or air thinner than {THIN} \
-         cells across beyond a taper's edge (a fin, a web or a ligament, which they hold too stiff and read only in part; a slit or a \
-         clearance, whose sides they move as one). Refine (res r) to cells under a quarter of its thickness"
-    )
+/// `gap`: how wide the narrowest is, where all that is left is air.
+pub fn thin_left_warning(cells: usize, at: V3, of: &str, gap: Option<f64>) -> String {
+    format!("a feature thinner than {THIN} of its cells is left: {}. {}", thin_left_what(cells, at, of, gap), thin_left_fix(gap))
+}
+
+pub fn thin_left_what(cells: usize, at: V3, of: &str, gap: Option<f64>) -> String {
+    match gap {
+        Some(w) => format!(
+            "a gap about {w} mm wide, near {at:?} ({cells} {of} hold air thinner than {THIN} cells across: a slit, a clearance or a small hole, \
+             whose sides move apart but whose edges they read only in part)"
+        ),
+        None => format!(
+            "{cells} {of}, one centred at {at:?}, hold material or air thinner than {THIN} cells across beyond a taper's edge (a fin, a web or a \
+             ligament, which they hold too stiff and read only in part; a slit or a clearance, whose edges they read only in part)"
+        ),
+    }
+}
+
+fn thin_left_fix(gap: Option<f64>) -> String {
+    match gap {
+        Some(w) => format!("Refine to (res {}) or finer, whose cells split to half the gap, or widen it", sig_down(settling_res(w))),
+        None => "Refine (res r) to cells under a quarter of its thickness".into(),
+    }
+}
+
+/// The cells whose eighth is half a gap `width` mm wide (told to 0.001 mm): two of the finest across it, as a claim
+/// asks of every feature.
+pub fn settling_res(width: f64) -> f64 {
+    (f64::from(1u32 << MAX_DEPTH) / THIN * (width - 0.0005)).max(0.0)
 }
 
 pub fn material_left_warning(cells: usize, at: V3, of: &str) -> String {
@@ -300,14 +326,20 @@ pub fn material_left_what(cells: usize, at: V3, of: &str) -> String {
     )
 }
 
-/// The cells that part a gap `width` mm wide however it lies, read on cells of `h` mm or finer. A cell's
-/// samples are a step s = h / K apart, and `glued_gap` glues a sample within a cube of side s of one wall
-/// (s √3 / 2 off it at most) whose step s across lands within such a cube of the other: any gap under
-/// (1 + √3) s. Nothing splits a cell for a gap between its samples, so a grid's own cells must part it.
-/// The width is read on steps of s / 64 and to 0.001 mm, so it is taken that much narrower.
+/// The cells that part a gap `width` mm wide however it lies, glued on cells of `h` mm. A gap is glued where
+/// one sample holds both its sides (`gaps`): a cube of side s reaches s √3 across at most. The cells at a gap
+/// are split to an eighth, so cells whose eighth's samples are that narrow part it; on cells already so small
+/// the splitting stopped short of it, and they must part it whole. The width is told to 0.001 mm.
 pub fn parting_cell(width: f64, h: f64) -> f64 {
-    let narrowest = width - h / (64.0 * K as f64) - 0.0005;
-    (K as f64 * narrowest / (1.0 + 3f64.sqrt())).max(0.0)
+    let whole = (K as f64 * (width - 0.0005) / 3f64.sqrt()).max(0.0);
+    let split = whole * f64::from(1u32 << MAX_DEPTH);
+    if h > split { split } else { whole }
+}
+
+/// The res of a claim's cells that settle a gap `width` mm wide, glued on cells of `h` mm: its coarsest grid, four
+/// times as coarse, parts it, and its own cells hold it two across.
+pub fn claim_res(width: f64, h: f64) -> f64 {
+    (parting_cell(width, h) / 4.0).min(settling_res(width))
 }
 
 /// `x` to 4 significant digits, rounded down: a size that stays within the bound it is read from.
@@ -321,19 +353,31 @@ pub fn sig_down(x: f64) -> String {
     if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s }
 }
 
+/// A glued gap's place and width as they are told.
+pub fn told_gap((cells, at, width): (usize, V3, f64)) -> (usize, V3, f64) {
+    (cells, crate::cells::rounded(at), rounded_width(width))
+}
+
+/// To 0.001 mm; one narrower, to a figure.
+pub(crate) fn rounded_width(w: f64) -> f64 {
+    let figure = if w > 0.0 { 10f64.powi(w.log10().floor() as i32) } else { 0.0 };
+    if w >= 1e-3 || w <= 0.0 { (w * 1000.0).round() / 1000.0 } else { (w / figure).round() * figure }
+}
+
 pub(crate) fn glued_warning_with(cells: usize, at: V3, width: f64, h: f64, of: &str, solved: bool) -> String {
     let (took, answers) = if solved { ("solved the part", "are") } else { ("sets the part up", "would be") };
     let part = parting_cell(width, h);
     let what = if part > 0.0 {
         format!(
-            "the narrowest about {width} mm wide, at {at:?}. The study {took} with the gap filled: its answers {answers} the filled part's. \
-             Cells of {} mm or finer part it (a claim's, checked on cells four times as coarse: (res {})); or close the gap in the model",
+            "the narrowest found about {width} mm wide, at {at:?}. The study {took} with the gap filled: its answers {answers} the filled part's. \
+             Cells of {} mm or finer part a gap so wide (a claim's, checked on cells four times as coarse: (res {})), and narrower ones where \
+             it narrows further; or close the gap in the model",
             sig_down(part),
-            sig_down(part / 4.0)
+            sig_down(claim_res(width, h))
         )
     } else if width > 0.0 {
         format!(
-            "the narrowest about {width} mm wide, at {at:?}, within the step its width is read on, so no cells are sure to part it. The \
+            "the narrowest found about {width} mm wide, at {at:?}, within the step its width is read on, so no cells are sure to part it. The \
              study {took} with the gap filled: its answers {answers} the filled part's. Close the gap in the model, or widen it"
         )
     } else {

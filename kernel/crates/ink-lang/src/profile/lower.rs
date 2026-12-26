@@ -79,8 +79,15 @@ impl Doc {
             let drawn = pts.iter().all(|p| p[3] == 0.0);
             let q = if drawn { Ok(pts.iter().map(|p| [p[0], p[1], p[2]]).collect()) } else { Walls::new(&pts, &vec![0.0; pts.len()]).and_then(|w| Ok(w.solve(0.0)?.0)) };
             let f = q.and_then(|q| d.flat_polygon(&q)).map_err(|m| bad(d, m))?;
-            if drawn && pts.iter().all(|p| p[2] == 0.) && pts.iter().zip(pts.iter().cycle().skip(1)).any(|(a, b)| a[0] != b[0] && a[1] != b[1]) {
-                d.sheet_polygons.entry(f).or_insert_with(|| pts.iter().map(|p| [p[0], p[1]]).collect());
+            if pts.iter().all(|p| p[2] == 0. || p[2].abs() == 1.) {
+                use crate::model::SheetOutline;
+                let oblique = pts.iter().zip(pts.iter().cycle().skip(1)).any(|(a, b)| a[0] != b[0] && a[1] != b[1]);
+                let straight = drawn && pts.iter().all(|p| p[2] == 0.);
+                if straight && oblique {
+                    d.sheet_polygons.entry(f).or_insert_with(|| SheetOutline::Oblique(pts.iter().map(|p| [p[0], p[1]]).collect()));
+                } else if !straight && !oblique {
+                    d.sheet_polygons.entry(f).or_insert_with(|| SheetOutline::Rounded(pts.as_slice().into()));
+                }
             }
             d.record_polygon(&pts, None, f);
             Ok(Value::Field(f, None))

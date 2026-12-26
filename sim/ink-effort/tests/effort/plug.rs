@@ -17,6 +17,11 @@ fn plug(example: &str) -> Effort<'static> {
     load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples").join(example))
 }
 
+/// All that these motors' answers leave out: what holds the one joint each turns.
+fn friction(joint: &str) -> String {
+    format!("it leaves out the friction of these as they turn, slide or bend, except where a load of the design stands for it: {joint}")
+}
+
 /// The plug on a design of its own, kept as long as the test runs.
 fn plugged(view: ModelView, target: &str) -> Result<Effort<'static>, String> {
     Effort::new(Box::leak(Box::new(std::cell::RefCell::new(view))), target)
@@ -78,7 +83,7 @@ fn the_motor_gets_its_peak_torque_and_its_story_from_one_run() {
     assert!(torque.notes.last().unwrap().starts_with("between the moments read nothing is bounded"), "{:?}", torque.notes);
     assert_eq!(torque.strength, Some(Strength::Estimated));
     assert_eq!(torque.covers, [("t".to_string(), Covers::These(PRINTED.2 + 2))]);
-    assert!(torque.left_out.is_empty(), "{:?}", torque.left_out);
+    assert_eq!(torque.left_out, [friction(ARM)]);
     assert!(torque.from == "ink effort on root" && torque.notes[0].starts_with("inverse dynamics of the rigid mechanism"), "{torque:?}");
     assert_eq!(effort.runs(), 1);
 
@@ -181,8 +186,12 @@ fn what_the_solver_read_loosely_is_left_out() {
     assert!(matches!(&slow.covers[..], [(t, Covers::These(_))] if t == "t"), "{:?}", slow.covers);
     // Its own steps were all read by the rule: the four loose stretches the command lists are other actuators',
     // where their ratings may cross their efforts inside a step. Each is left out of that actuator's facts alone.
-    assert!(slow.left_out.is_empty(), "{:?}", slow.left_out);
-    let mut left = |on: &str| claims.answer(&about("peak-torque", on)).left_out;
+    assert_eq!(slow.left_out, [friction("root/slow/s/output")]);
+    let mut left = |on: &str| {
+        let mut left = claims.answer(&about("peak-torque", on)).left_out;
+        assert_eq!(left.pop(), Some(friction(on)));
+        left
+    };
     let fast = left("root/fast/s/output");
     assert!(fast.len() == 1 && fast[0].starts_with("not settled between the moments read, over t 0.409") && fast[0].contains(ink_lang::motion::MODEL_GAP), "{fast:?}");
     let quick = left("root/quick/s/output");
@@ -197,11 +206,11 @@ fn a_slide_gets_a_force_and_a_turn_beside_it_a_torque_from_the_same_run() {
     let (effort, design) = (plug("slider-loads.ink"), Design::default());
     let tools: &[&dyn Tool] = &[&effort];
     let mut claims = Claims::new(&design, tools);
-    // `ink effort examples/slider-loads.ink`: 86 steps + 2 endpoints = 88 moments with round-flat
-    // mass bounds (was 86 on 2026-11-20); the belt's peak 3.424 N, the pan's 97.63 N mm.
+    // `ink effort examples/slider-loads.ink`: 84 steps + 2 endpoints = 86 moments (88 while two
+    // turns a billionth of a step apart were each a step of their own); the belt's peak 3.424 N, the pan's 97.63 N mm.
     let pull = claims.answer(&about("peak-force", "root/s/c"));
     printed(pull.value, "3.424");
-    assert_eq!((pull.unit.as_str(), &pull.covers), ("N", &vec![("t".to_string(), Covers::These(88))]));
+    assert_eq!((pull.unit.as_str(), &pull.covers), ("N", &vec![("t".to_string(), Covers::These(86))]));
     assert_eq!(claims.answer(&about("speed-at-peak-force", "root/s/c")).unit, "mm/s");
     printed(claims.answer(&about("peak-torque", "root/s/pan")).value, "97.63");
     assert_eq!(claims.answer(&about("peak-torque", "root/s/c")).held, Some(Verdict::NotAvailable(Unavailable::NoSource)));
@@ -443,6 +452,31 @@ fn a_run_is_over_the_span_asked_and_refuses_a_ranged_param_it_reads() {
             assert!(!open || (fact.value.is_none() && fact.notes[0].contains("reads ranged 'long' (150 to 250)")), "{fact:?}");
         }
     }
+}
+
+/// A range that no motion reads takes no speed away: not a motor's, nor that of a joint nothing drives. One the drive reads does.
+#[test]
+fn a_range_that_only_something_else_reads_leaves_the_speeds() {
+    let ask = |name: &str, wide: &str, turn: &str| {
+        let src = format!(
+            r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 1s) (param wide 3 (limits 1 9)) (def size {wide})
+            (body bar (shape (box 40 10 10)) (attr density 2.7g/cm3))
+            (body lamp (shape (box 9 9 9)) (attr density 1g/cm3))
+            (assembly (rig (a 0)) (instance driven bar (at) (turn z a) (effort-limits -9N*m 9N*m)) (instance free bar (at (move 0 0 40)) (turn z (* 2 a)))
+              (instance lamp lamp (at (move 90 0 0)) (fact wire-area (* 1mm2 size))))
+            (assembly root (instance r (rig {turn})))"#
+        );
+        let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}.ink"));
+        std::fs::write(&file, src).unwrap();
+        let effort = plugged(asked(file.to_str().unwrap(), &[]), "root").unwrap();
+        let moment = effort.at(3).unwrap();
+        ["root/r/driven", "root/r/free"].map(|on| Claims::new(&Design::default(), &[&moment as &dyn Tool]).answer(&about("speed", on)).value)
+    };
+    let plain = ask("still-plain", "wide", "(* 90 (/ t 1s))");
+    assert_eq!(plain, [Some(90.0), Some(180.0)]);
+    assert_eq!(ask("still-ranged", "(ranged 2 4)", "(* 90 (/ t 1s))"), plain);
+    let read = ask("read-ranged", "(ranged 2 4)", "(* 30 size (/ t 1s))");
+    assert_eq!(read, [None, None]);
 }
 
 /// tests/data/speed-crossed.ink: where the solver refuses the effort (its limits cross), the speed there is

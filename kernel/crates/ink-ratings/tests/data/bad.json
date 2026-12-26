@@ -1,4 +1,8 @@
 {
+  "preload": {"r": {"from": "design", "working-limit": [{"read": "load"}, {"read": "preload"}]}},
+  "unsourced": {"r": {"from": " ", "working-limit": [{"read": "load"}, {"number": 10, "unit": "N"}]}},
+  "two-rules": {"r": {"from": "x", "ordered": [], "reject-above": []}},
+  "no-demand": {"r": {"from": "x", "reject-above": [{"number": 10, "unit": "N"}]}},
   "no-ordered": {
     "r": {
       "from": "x"

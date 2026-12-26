@@ -17,6 +17,9 @@ impl ink_cli::Solvers for Sim<'_> {
     fn steps(&self) -> Vec<f64> {
         self.effort.steps()
     }
+    fn weighs(&self) -> bool {
+        self.effort.weighs()
+    }
     fn coverage(&self) -> ink_cli::Coverage {
         let (span, goes_on) = self.effort.span();
         // `books()` computes the balance check and populates `balanced()`.

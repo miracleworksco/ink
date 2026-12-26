@@ -63,6 +63,7 @@ fn gantry(spans: [f64; 3], ratio: &str) -> String {
 
 #[test]
 fn drives_sharing_a_coordinate_are_inside_their_bounds() {
+    let _joined = crate::model::own::joined();
     let motion = "(+ (* 70 (sin (* 270deg/s t))) (* 40 (/ t 1s) (/ t 1s)))";
     let load = "(load push root/a/c (force (* 1N (+ 2 (cos (* 400deg/s t)))) (* 0.5N (sin (* 100deg/s t))) 1N))";
     for spans in [[5.0, 5.0], [10.0, 5.0], [50.0, 5.0]] {
@@ -96,6 +97,7 @@ fn drives_sharing_a_coordinate_are_inside_their_bounds() {
 
 #[test]
 fn a_shared_or_moving_drive_s_peak_close_under_its_limit_is_proven() {
+    let _joined = crate::model::own::joined();
     let motion = "(* 45deg (sin (* 180deg/s t)))";
     let shared = |limit: f64| shaft(&[limit, limit / 2.0], None, motion);
     let ram = |limit: f64| rocker(limit, "(+ 10 (* 40 (sin (* 180deg/s t))))");
@@ -125,6 +127,7 @@ fn rocker(limit: f64, motion: &str) -> String {
 
 #[test]
 fn a_bump_between_the_moments_read_on_shared_drives_is_caught() {
+    let _joined = crate::model::own::joined();
     let src = |limit: f64| {
         format!(
             r#"(import "std") (gravity 0 0 0) (t-span 0 1s)
@@ -138,7 +141,7 @@ fn a_bump_between_the_moments_read_on_shared_drives_is_caught() {
             limit / 2.0
         )
     };
-    let even = Steps { ends: (0..=16).map(|k| k as f64 / 16.0).collect(), unchecked: Vec::new(), loose: Vec::new(), basis: String::new() };
+    let even = Steps { ends: (0..=16).map(|k| k as f64 / 16.0).collect(), unchecked: Vec::new(), loose: Vec::new(), strays: Vec::new(), basis: String::new() };
     let tight = model(&src(11.5));
     assert!(even.ends.windows(2).all(|w| tight.at(span_mid((w[0], w[1]))).margin(0) > 3.4), "every even step's middle holds");
     let plan = tight.bounded(0).unwrap();
@@ -156,6 +159,7 @@ fn a_bump_between_the_moments_read_on_shared_drives_is_caught() {
 
 #[test]
 fn drives_whose_ratio_moves_are_inside_their_bounds() {
+    let _joined = crate::model::own::joined();
     let mut m = model(&rocker(100.0, "(+ 10 (* 40 (sin (* 180deg/s t))))"));
     let width = every_moment_inside(&mut m, 0, (0.0, 2.0), 400);
     assert!(width < 0.05, "rocker: its steps' bounds reach {width} of its peak past its range");
@@ -190,6 +194,7 @@ fn stages(third: &str) -> String {
 /// The least-squares split by hand: tau2 = (r fx + e fy) / (2 r + e^2), r = 1e-4.
 #[test]
 fn nearly_parallel_strong_drives_beside_a_weak_one_are_inside_their_bounds() {
+    let _joined = crate::model::own::joined();
     for e in ["1e-6", "1e-9", "1e-12", "1e-15"] {
         let src = stage(
             &format!(
@@ -219,6 +224,7 @@ fn nearly_parallel_strong_drives_beside_a_weak_one_are_inside_their_bounds() {
 
 #[test]
 fn strong_and_weak_drives_with_high_weight_ratio_are_inside_their_bounds() {
+    let _joined = crate::model::own::joined();
     let src = stage(
         "(instance m1 rotor (at (move 0 -100 0)) (slide x (* 100 (+ x (* 0.5 y)))) (effort-limits -10000N 10000N))
           (instance m2 rotor (at (move 0 -150 0)) (slide x (* 100 (+ x (* 0.51 y)))) (effort-limits -10000N 10000N))
@@ -263,6 +269,7 @@ fn a_ram_through_its_dead_point_leaves_those_steps_to_their_moments() {
 
 #[test]
 fn a_fast_rotor_held_by_shared_motors_is_bounded() {
+    let _joined = crate::model::own::joined();
     let src = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 2s)
         (body rotor (shape (cylinder-z 20 30)) (attr density 7.8g/cm3))
         (assembly (motor (angle 0))
@@ -281,6 +288,7 @@ fn a_fast_rotor_held_by_shared_motors_is_bounded() {
 
 /// The first six draws hold every count of coordinates and drives (everyday); the slow set draws thirty.
 fn shared_and_moving(cases: usize) {
+    let _joined = crate::model::own::joined();
     let mut draw = draws(0xd1b5_4a32_d192_ed03);
     let mut shared = 0;
     for case in 0..cases {
@@ -404,6 +412,7 @@ const SWING: &str = "(+ (* 60 (sin (* 270deg/s t))) (* 40 (/ t 1s) (/ t 1s)))";
 
 #[test]
 fn a_drive_held_at_a_fixed_effort_takes_it_first_over_each_step() {
+    let _joined = crate::model::own::joined();
     let line = "(- 2N (* 0.01N (/ (+ 0mm/s (diff s t)) 1mm/s)))";
     let cases = [
         "(instance d motor (at (move 0 100 0)) (slide x s) (effort-limits 2N 2N))".to_string(),
@@ -446,6 +455,7 @@ fn a_ripple_s_crest_beside_a_held_drive_fails_a_rating_its_moments_clear() {
 
 #[test]
 fn a_shared_drive_whose_limits_meet_at_a_moment_is_bounded_through_it() {
+    let _joined = crate::model::own::joined();
     let src = |rating: f64| {
         let meet = format!("(* {}N (square (- (/ t 1s) 0.5)))", 0.8 * rating);
         block(rating, &format!("(instance d motor (at (move 0 100 0)) (slide x s) (effort-limits (- 0N {meet}) {meet}))"), SWING, "")
@@ -467,6 +477,7 @@ fn a_shared_drive_whose_limits_meet_at_a_moment_is_bounded_through_it() {
 
 #[test]
 fn a_shared_drive_whose_limits_cross_is_bounded_where_it_takes_nothing() {
+    let _joined = crate::model::own::joined();
     let src = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 1s)
         (body block (shape (box 50 50 50)) (attr density 2.7g/cm3))
         (assembly (axis (s 0))
@@ -487,6 +498,7 @@ fn a_shared_drive_whose_limits_cross_is_bounded_where_it_takes_nothing() {
 
 #[test]
 fn held_drives_needed_for_balance_leave_the_split_to_its_moments() {
+    let _joined = crate::model::own::joined();
     let src = stage(
         "(instance m1 rotor (at (move 0 -100 0)) (slide x x) (effort-limits -20N 20N))
           (instance m2 rotor (at (move 0 -150 0)) (slide x x) (effort-limits -10N 10N))
@@ -500,6 +512,7 @@ fn held_drives_needed_for_balance_leave_the_split_to_its_moments() {
 
 #[test]
 fn held_meeting_and_crossing_drives_drawn_at_random_are_inside_their_bounds() {
+    let _joined = crate::model::own::joined();
     let mut draw = draws(0x9e37_79b9_7f4a_7c15);
     let (mut bounded, mut all, mut kinds) = (0, 0, [0; 5]);
     let steps = even((0.0, 1.0), 64);

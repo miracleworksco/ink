@@ -1,6 +1,7 @@
 //! What the viewer is asked: the cursor and buttons, the wheel, a SpaceMouse, the clock; and
 //! what is under a pixel.
 
+use super::pace::REST_S;
 use super::{Look, Moving, Viewer};
 use crate::viewer::nav::{Pose, V, add, len, mul};
 
@@ -94,7 +95,7 @@ impl Viewer {
         let dir = mul(dd, 1.0 / len(dd));
         let eye = v3(c.eye);
         let on_ray = |t: f64| add(eye, mul(dir, t));
-        let finished = hit.flags & 4 == 0;
+        let finished = hit.flags & 4 == 0 && self.provisional.is_none();
         let near = hit.solid.map(|(t, inst)| (t, inst, hit.flags & 8 == 0)).or(hit.veil);
         let mut far = near.map(|(t, inst, sure)| (on_ray(t as f64), t as f64, finished && sure, Some(inst)));
         if d.look != Look::Plain {
@@ -186,7 +187,9 @@ impl Viewer {
             && self.time != t
         {
             self.time = t;
-            (self.dirty, self.sought) = (true, true);
+            self.dirty = true;
+            self.come_to();
+            self.sought |= self.playing;
         }
         if let Input::March(to) = input
             && let Some(m) = self.model.as_mut()
@@ -196,6 +199,7 @@ impl Viewer {
             let asked = m.passes.wanted().unwrap_or(now);
             let next = to.unwrap_or(if asked == March::Sampling { March::Proving } else { March::Sampling });
             if m.passes.set_march(&self.gpu.device, next) {
+                m.make_moving(&self.gpu);
                 if next != now {
                     (self.dirty, self.leapt) = (true, true);
                 }
@@ -296,6 +300,11 @@ impl Viewer {
             self.dirty = true;
         }
         let dt = dt.min(0.1);
+        self.asked = self.asked.map(|s| s + dt);
+        // (Where no time passes there is no hand.)
+        if dt == 0.0 || self.asked.is_some_and(|s| s >= REST_S) {
+            self.stop_sliding();
+        }
         if let Some(n) = &mut self.nav {
             self.dirty |= n.tick(dt);
             if self.rested == Some(n.pose) {

@@ -70,13 +70,17 @@ pub(crate) struct Bounded {
 
 impl Model {
     fn rigid_over(&self, over: &Ctx, at: &Ctx) -> Option<Vec<Rigid>> {
-        self.balances
-            .iter()
-            .map(|b| {
-                let f: [Over; 12] = read_all(&self.reactions[b.reaction].frame, over, at)?;
-                Some(Rigid { a: [f[b.axis], f[3 + b.axis], f[6 + b.axis]], o: [f[9], f[10], f[11]], turn: b.turn })
+        self.joint_rows()
+            .map(|(r, axis, turn)| {
+                let f: [Over; 12] = read_all(&self.reactions[r].frame, over, at)?;
+                Some(Rigid { a: [f[axis], f[3 + axis], f[6 + axis]], o: [f[9], f[10], f[11]], turn })
             })
             .collect()
+    }
+
+    /// The joints whose loads a sweep bounds, after its coordinates' needs: each balance's, then each motor's read at its own.
+    fn joint_rows(&self) -> impl Iterator<Item = (usize, usize, bool)> + '_ {
+        self.balances.iter().map(|b| (b.reaction, b.axis, b.turn)).chain(self.own_rows())
     }
 
     fn swept(&self, step: (f64, f64)) -> Option<Arc<Swept>> {
@@ -107,7 +111,8 @@ impl Model {
         let base_ctx = Ctx::new(0.0, self.params.clone());
         let gv: [I; 3] = self.gravity.map(|g| mul_o(I::point(1000.0), I::point(g)));
         let smooth = |n: &Num| smooth(n, &over, &base_ctx, step);
-        let held = |of: &[usize]| -> Vec<usize> { (0..rigid.len()).filter(|&b| of.contains(&self.balances[b].reaction)).collect() };
+        let on: Vec<usize> = self.joint_rows().map(|j| j.0).collect();
+        let held = |of: &[usize]| -> Vec<usize> { (0..on.len()).filter(|&b| of.contains(&on[b])).collect() };
         let moves = |dq: bool, of: &[usize]| dq || !held(of).is_empty();
         let spinning = self
             .bodies
@@ -144,6 +149,11 @@ impl Model {
                     (I::point(*dm), std::array::from_fn(|k| sub_o(moved.1[k], own.1[k])), std::array::from_fn(|r| std::array::from_fn(|c| sub_o(moved.2[r][c], own.2[r][c]))))
                 })
                 .collect();
+            // Its imbalance is known only to its measure: anywhere within that, at any angle.
+            let unknown = b.rest.as_ref().map_or((0.0, 0.0, 0.0), |(turn, r, t)| b.unknown_about(turn.axis, r, t));
+            if b.unknown != [0.0; 2] && rest.is_none() {
+                return None;
+            }
             let rest = rest.map(|(turn, at_rest, r, t)| {
                 let read = |m: &Moments| spun(&carried(m, &r, &t), turn.axis);
                 (at_rest, read(&own), changes.iter().map(read).collect::<Vec<Spun>>())
@@ -159,6 +169,9 @@ impl Model {
             for (k, d) in &partials {
                 let (dr, dp) = (rows(d), [d[9], d[10], d[11]]);
                 let (direct, size) = share(&dr, &dp, &rdd, &acc, &whole);
+                if let Some((at_rest, ..)) = &rest {
+                    mass[*k] = add_up(mass[*k], mul_up(depart_bound(unknown, at_rest.reach[*k]), micro.hi));
+                }
                 let rest = rest.as_ref().and_then(|(at_rest, own, changes)| Some((at_rest.along(*k)?, at_rest.reach[*k], own, changes)));
                 let (sum, at_middle) = match &rest {
                     None => (direct, direct.m),
@@ -235,6 +248,11 @@ impl Model {
     pub(crate) fn effort_over(&self, plan: &Plan, step: (f64, f64)) -> Option<(I, I, f64)> {
         let sw = self.swept(step)?;
         let (r, over, at) = self.step_frames(step);
+        if let Some(row) = plan.own {
+            let k = self.coords.len() + self.balances.len() + row;
+            let wide = |x: I| add_o(x, I::new(-sw.noise[k], sw.noise[k]));
+            return Some((wide(sw.f[k].bound(r)), wide(sw.mid[k]), sw.mass[k]));
+        }
         if !plan.others.iter().all(|b| self.shares_over(b, &over, &at, r).is_some()) {
             return None;
         }
@@ -273,6 +291,19 @@ impl Model {
         }
         let bound = bound?;
         Some((bound, middle.unwrap_or(bound), mass))
+    }
+
+    /// The effort at any moment of `step`, its bodies' masses anywhere in their proven bounds.
+    pub(crate) fn effort_range(&self, plan: &Plan, step: (f64, f64)) -> Option<I> {
+        self.effort_over(plan, step).map(|(e, _, mass)| add_o(e, I::new(-mass, mass)))
+    }
+
+    /// The rate of actuator `a`'s joint at any moment of `step`. None where its position is not shown to be continuous
+    /// there: a step in it is a rate without bound, which the rate's formula, each side's own slope, drops.
+    pub(crate) fn rate_range(&self, a: usize, step: (f64, f64)) -> Option<I> {
+        let (radius, over, at) = self.step_frames(step);
+        let act = &self.actuators[a];
+        smooth(&act.drive, &over, &Ctx::new(0.0, self.params.clone()), step).then(|| read(&act.rate, &over, &at)).flatten().map(|x| x.bound(radius))
     }
 
     #[allow(clippy::type_complexity)]
@@ -395,10 +426,12 @@ impl Model {
     }
 
     fn inside(&self, a: usize, plan: &Plan, e: I, tol: f64, c: &Ctx) -> bool {
-        let apart = plan.limits.iter().all(|&b| self.actuators[b].held() || self.actuators[b].lo.over(c).hi <= self.actuators[b].hi.over(c).lo);
         let act = &self.actuators[a];
-        let (lo, hi) = (super::eased(act.lo.over(c), tol).0, super::eased(act.hi.over(c), tol).1);
-        apart && e.lo > lo && e.hi < hi
+        let within = |over: &dyn Fn(&Num) -> I| {
+            let apart = plan.limits.iter().map(|&b| &self.actuators[b]).all(|b| b.held() || over(&b.lo).hi <= over(&b.hi).lo);
+            apart && e.lo > super::eased(over(&act.lo), tol).0 && e.hi < super::eased(over(&act.hi), tol).1
+        };
+        within(&|n| n.over(c)) || within(&|n| n.over_sides(c))
     }
 
     fn judge(&self, a: usize, tol: f64, plan: &Plan, step: (f64, f64)) -> Judged {
@@ -469,7 +502,7 @@ impl Model {
         ends.dedup();
         // Only unsettled pieces inside a loose root, so `loose` matches windows of `ends`.
         let loose = unsettled.iter().copied().filter(|u| steps.loose.iter().any(|s| u.0 >= s.0 && u.1 <= s.1)).collect();
-        Bounded { steps: Steps { ends, unchecked: steps.unchecked.clone(), loose, basis: steps.basis.clone() }, unsettled, proven, halved, failed }
+        Bounded { steps: Steps { ends, unchecked: steps.unchecked.clone(), loose, strays: steps.strays.clone(), basis: steps.basis.clone() }, unsettled, proven, halved, failed }
     }
 
     #[cfg(test)]

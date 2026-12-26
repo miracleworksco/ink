@@ -11,6 +11,30 @@ fn bar_in_tension() {
     assert!(imbalance(&s) < 1e-6);
 }
 
+/// Turned by a hair, the bar has a line from its hold that runs along its own face, shown in neither the part nor the
+/// air at any length: halved down to a rounding it took a billion pieces, and the solve never ended.
+#[test]
+fn a_line_from_a_hold_along_the_parts_own_face_ends() {
+    let study = |far: &str| {
+        let turned = |f: &str| format!("(move (rotate-x (rotate-y (rotate-z {f} 3e-5deg) 5e-4deg) 5e-7deg) -0.5 -4.00000002 -4)");
+        let far = if far.is_empty() { String::new() } else { format!("(temperature warm {} {far})", turned("(- 0.4 x)")) };
+        format!(
+            "(study s (shape {}) (heat (k 167W/m/K)) (source q (power 5W) (region {})) (temperature cold {} 25degC) {far})",
+            turned("(box-bounds -2 9 0 2.5 0 3)"),
+            turned("(- x)"),
+            turned("(+ x 0)")
+        )
+    };
+    let hottest = |far: &str| solve(&study(far), "s", 1.0).max_nodal().unwrap().value;
+    // By hand, q L^2 / 2 k.
+    let by_hand = 25.0 + 5.0 * 9.0 / (2.0 * 0.167 * 2.5 * 3.0);
+    assert!((hottest("") - by_hand).abs() < 1e-3, "{} C against {by_hand} C", hottest(""));
+    // Another hold across a cell from it is still seen: one at its value holds, one at another is refused.
+    assert!(hottest("25degC") < 25.1);
+    let err = solve_err(&study("50degC"), Some(1.0));
+    assert!(err.contains("hold the part at different values"), "{err}");
+}
+
 #[test]
 fn the_solvers_precision_is_a_floor_only_for_what_it_is_derived_for() {
     let bar = held_bar("(- x 0.998)").replace("(elastic (E 68900MPa) (nu 0.33))", "(elastic (E 68900MPa) (nu 0.33) (density 2700kg/m3))");

@@ -14,9 +14,34 @@ use rayon::prelude::*;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-pub(super) fn integrate_kept(shape: &Arc<Tape>, gs: &[Option<&Tape>], moments: bool, ctx: &Ctx, lo: V3, hi: V3, until: Until, key: Option<u128>) -> Measured {
+pub(super) fn integrate_kept(
+    shape: &Arc<Tape>,
+    gs: &[Option<&Tape>],
+    moments: bool,
+    ctx: &Ctx,
+    lo: V3,
+    hi: V3,
+    until: Until,
+    key: Option<u128>,
+    mass_key: impl FnOnce() -> Option<u128>,
+) -> Measured {
     let resumed = match (until, key) {
-        (Until::Moments(_), Some(k)) => match kept(k) {
+        (Until::Moments(a), Some(k)) => match kept(k).or_else(|| {
+            // Both searches halve the same boxes up to the mass stopping rule.
+            // Publish that round's estimate under its own key before continuing.
+            // A disk hit alone has no frontier to resume from.
+            let mass = mass_key()?;
+            let mut next = None;
+            crate::cache::answer(Some(mass), || {
+                let (mass, search) = integrate_within(shape, gs, moments, ctx, lo, hi, Until::Accuracy(a), BOXES, None, true);
+                // An empty region or an interrupted search has no frontier.
+                // Return what it found directly. Only a disk hit needs a
+                // fresh search, and the cache rejects interrupted work.
+                next = Some(search.unwrap_or_else(|| Kept::Done(mass.clone())));
+                mass
+            });
+            next
+        }) {
             Some(Kept::Done(m)) => return m,
             Some(Kept::Paused(p)) => Some(p),
             None => None,
@@ -286,6 +311,7 @@ pub(super) fn integrate_within(
     };
     let mut why = None;
     let mut reached_it = false;
+    let mut needs_moments = false;
     let excess = |open: &[f64], settled: &[f64]| match until {
         Until::Accuracy(a) | Until::Moments(a) => over_room(open[n] + settled[n], open[2 * n] + settled[2 * n], a),
         Until::Res(_) => None,
@@ -298,6 +324,7 @@ pub(super) fn integrate_within(
         let moment = if matches!(until, Until::Accuracy(_)) && moments { 0.0 } else { others };
         if first <= 1.0 && moment <= 1.0 {
             reached_it = true;
+            needs_moments = others > 1.0;
             break;
         }
         if let Until::Accuracy(a) | Until::Moments(a) = until
@@ -510,7 +537,7 @@ pub(super) fn integrate_within(
     };
     let m = done(sums, lo, hi, res, boxes, why, moved);
     let k = (keeps && !crate::stop::reached()).then(|| {
-        if reached_it { Kept::Paused(Paused { s, open, settled, open_bytes, marks, moment_marks, mark, last, kept_share, extrude, scale }) } else { Kept::Done(m.clone()) }
+        if needs_moments { Kept::Paused(Paused { s, open, settled, open_bytes, marks, moment_marks, mark, last, kept_share, extrude, scale }) } else { Kept::Done(m.clone()) }
     });
     (m, k)
 }

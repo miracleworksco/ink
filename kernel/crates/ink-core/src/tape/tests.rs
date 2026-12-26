@@ -7,6 +7,27 @@ use crate::interval::I;
 mod rounding;
 
 #[test]
+fn subtracting_the_intersection_from_the_union_leaves_material() {
+    use crate::eval::{eval_interval, eval_interval_grad};
+
+    let mut g = Graph::new();
+    let (x, y) = (g.var(Var::X), g.var(Var::Y));
+    let union = g.min(x, y);
+    let intersection = g.max(x, y);
+    let ctx = Ctx::new(0.0, vec![]);
+    let bounds = [I::new(-1.0, 1.0), I::new(-1.0, 1.0), I::point(0.0)];
+    // At (-1, 1) the difference is -1 and its complement is +1.
+    for (op, a, b, value) in [(BinOp::Max, union, intersection, -1.0), (BinOp::Min, intersection, union, 1.0)] {
+        let neg_b = g.un(UnOp::Neg, b);
+        let root = g.bin(op, a, neg_b);
+        let tape = Tape::new(&g, root);
+        for range in [eval_interval(&tape, &ctx, bounds, None), eval_interval_grad(&tape, &ctx, bounds).v] {
+            assert!(range.contains(value), "{op:?}: {range:?} excludes {value}");
+        }
+    }
+}
+
+#[test]
 fn joint_compilation_shares_work_and_keeps_output_order() {
     let mut g = Graph::new();
     let t = g.var(Var::T);
@@ -46,7 +67,8 @@ fn a_param_s_way_is_the_one_every_read_moves_the_output() {
     let both = g.un(UnOp::Abs, c);
     let out = g.min(f, both);
     let t = Tape::new(&g, out);
-    assert_eq!([0, 1, 2, 3].map(|k| t.param_way(k)), [Some(1), Some(-1), Some(0), None]);
+    assert_eq!(t.param_ways(&[0, 1, 2, 3]), [Some(1), Some(-1), Some(0), None]);
+    assert_eq!(t.param_ways(&[3, 1]), [None, Some(-1)]);
 }
 
 #[test]

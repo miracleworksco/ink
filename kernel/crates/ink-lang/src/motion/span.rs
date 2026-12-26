@@ -1,5 +1,95 @@
 use super::*;
 
+fn jacket(g: &ink_core::graph::Graph, mut f: u32) -> Option<u32> {
+    let mut routed = false;
+    while let Node::Tag(t, child) = g.nodes[f as usize] {
+        routed |= g.tag_names[t as usize] == "routed-cable";
+        f = child;
+    }
+    (routed && matches!(g.nodes[f as usize], Node::Lipschitz(..))).then_some(f)
+}
+
+/// The chord of a turning bow may include zero when read across a long span.
+/// Subdivide time first, then bound space over each closed interval. This is
+/// only an upper bound for numeric validation. Fall back to the usual search
+/// if any piece is left open.
+pub(crate) fn jacket_reach(v: &ModelView, f: u32) -> Option<crate::Reach> {
+    use ink_kernel::query::{Extent, extent};
+    let span = v.ctx.t_span?;
+    let g = &v.doc.g;
+    let f = jacket(g, f)?;
+    if v.plane || span.0 >= span.1 || !g.depends_on_t(f) {
+        return None;
+    }
+    let tape = std::sync::Arc::new(Tape::new(g, f));
+    let window = v.doc.domain();
+    let mut bounds = window;
+    let covered = promise_over(&tape, &mut v.ctx.clone(), span, BETWEEN_ASKS, &mut |ctx| {
+        match extent(&tape, ctx, window) {
+            Extent::Bounded(lo, hi) => bounds = ink_core::v3::box_union(bounds, (lo, hi)),
+            Extent::Empty => {}
+            Extent::Unbounded | Extent::Stopped => return false,
+        }
+        true
+    });
+    covered.then_some(crate::Reach { lo: bounds.0, hi: bounds.1, whole: true, stopped: false })
+}
+
+/// Ask the cheaper overlap question when a moving jacket has a known slope.
+/// At every point less than d from a negative point of f, f < slope * d.
+/// The converse need not hold. Only outright separation proves the gap.
+fn jacket_clear(v: &mut ModelView, claim: &Claim, span: (f64, f64), opts: ClaimOptions) -> Option<Check> {
+    let Claim::Clearance(a, b, gap) = *claim else { return None };
+    let g = &v.doc.g;
+    if !(gap > 0. && g.depends_on_t(a) && g.motion_reads(a).is_empty() && g.motion_reads(b).is_empty()) {
+        return None;
+    }
+    let mut scope = crate::validity::scope(v);
+    let f = jacket(g, v.doc.placement_of(a).filter(|p| p.at.preserves_distances(g, &scope)).map_or(a, |p| p.shape))?;
+    // A cable tag only selects this search. The promise and its frame supply the bound.
+    if !v.doc.solves_read(&[a, b]).is_empty() || !claims::banded_reads(v, &[a, b]).is_empty() {
+        return None;
+    }
+    let Node::Lipschitz(_, k, frame) = g.nodes[f as usize] else { return None };
+    let Node::Frame(xyz) = g.nodes[frame as usize] else { return None };
+    let slope = g.as_const(k)?;
+    let offset = interval::mul_up(slope, gap);
+    if !(slope > 0. && offset > 0. && offset.is_finite()) || ink_core::graph::wild(offset) || xyz.map(Some) != [Var::X, Var::Y, Var::Z].map(|axis| g.var_node(axis)) {
+        return None;
+    }
+    // A bow divides by its chord. Subdivide until its formula is known
+    // to be real over every interval, as required for the slope promise.
+    if !promise_over(&Tape::new(g, f), &mut scope, span, BETWEEN_ASKS, &mut |_| true) {
+        return None;
+    }
+    let delta = v.doc.g.constant(offset);
+    let grown = v.doc.g.sub(a, delta);
+    let t0 = v.ctx.t;
+    for part in apart::groups(v, b) {
+        let probe = Claim::Disjoint(grown, part);
+        let check = over_whole(v, &probe, None, span, opts, None).ok()?;
+        v.set_moment(t0).ok()?;
+        if !matches!(check, Ranged::Decided(c) if c.status == Status::Holds && c.held == Some(claims::Held::Outright)) {
+            return None;
+        }
+    }
+    Some(super::proven(span, "the wire stays clear even enlarged by the required gap"))
+}
+
+fn promise_over(tape: &Tape, scope: &mut Ctx, span: (f64, f64), pieces: usize, check: &mut impl FnMut(&Ctx) -> bool) -> bool {
+    if ink_kernel::stop::reached() {
+        return false;
+    }
+    scope.t = ink_core::eval::span_mid(span);
+    scope.t_span = Some(span);
+    if ink_core::eval::promise_valid(tape, scope, tape.ssa.len() - 1, [interval::I::ENTIRE; 3]) {
+        return check(scope);
+    }
+    let (a, b) = span;
+    let m = a.midpoint(b);
+    pieces > 1 && a < m && m < b && promise_over(tape, scope, (a, m), pieces / 2, check) && promise_over(tape, scope, (m, b), pieces / 2, check)
+}
+
 pub(crate) fn over_span(v: &mut ModelView, claim: Claim, bound: Option<u32>, span: (f64, f64), opts: ClaimOptions, proven: Option<ProvenBox>) -> Result<Asked<Check>, InkError> {
     let t0 = v.ctx.t;
     let bound = bound.filter(|&b| claims::reads_t(v, &[b]));
@@ -25,14 +115,51 @@ pub(crate) fn over_span(v: &mut ModelView, claim: Claim, bound: Option<u32>, spa
         }
         if bound.is_none()
             && !solved
+            && let Some(check) = chains::supported(v, &claim, span, opts.accuracy.unwrap_or(0.0))
+        {
+            return Ok(Asked::Done(check));
+        }
+        if bound.is_none()
+            && !solved
             && let Some(check) = rollers::clear(v, &claim, span)
         {
             return Ok(Asked::Done(check));
         }
         if !opts.beside && bound.is_none() && !solved {
+            let short = apart::distant(v, &claim, span, opts);
+            v.set_moment(t0)?;
+            if let Some(c) = short? {
+                return Ok(Asked::Done(c));
+            }
+            let still = chains::clear(v, &claim, span, opts);
+            v.set_moment(t0)?;
+            if let Some(c) = still? {
+                return Ok(Asked::Done(c));
+            }
+        }
+        if !opts.beside && bound.is_none() && !solved {
+            let clear = jacket_clear(v, &claim, span, opts);
+            v.set_moment(t0)?;
+            if let Some(c) = clear {
+                return Ok(Asked::Done(c));
+            }
+            let apart = apart::by_motion(v, &claim, span, opts);
+            v.set_moment(t0)?;
+            if let Some(c) = apart? {
+                return Ok(Asked::Done(c));
+            }
+        }
+        if !opts.beside && bound.is_none() && !solved {
             let still = as_standing(v, &claim, span, opts);
             v.set_moment(t0)?;
             if let Some(c) = still? {
+                return Ok(Asked::Done(c));
+            }
+        }
+        if !opts.beside && bound.is_none() && !solved {
+            let spun = spun::as_spun(v, &claim, span, opts);
+            v.set_moment(t0)?;
+            if let Some(c) = spun? {
                 return Ok(Asked::Done(c));
             }
         }
@@ -43,27 +170,12 @@ pub(crate) fn over_span(v: &mut ModelView, claim: Claim, bound: Option<u32>, spa
                 return Ok(Asked::Done(c));
             }
         }
-        if opts.ranged_only {
-            let alone = ClaimOptions { beside: false, ..opts };
-            let r = ranged(v, &claim, bound, span, alone, proven);
-            v.set_moment(t0)?;
-            return Ok(Asked::Done(match r? {
-                Ranged::Decided(c) => c,
-                Ranged::Left(why, answer) => {
-                    let stopped = usize::from(ink_kernel::stop::reached() || answer.as_ref().is_some_and(|a| a.evidence.stopped()));
-                    let m = Motion { stopped, ..Motion::none(ink_kernel::ranged::Status::Unknown, span) };
-                    let base = answer.unwrap_or_else(|| checked(Status::Unknown, if stopped > 0 { Evidence::Stopped } else { Evidence::Unproven(why.clone()) }));
-                    Check { status: Status::Unknown, accuracy: None, motion: Some(Stepped { ranged: false, left: Some(why), ..Stepped::of(m, false, None) }), ..base }
-                }
-                Ranged::Wait(..) => unreachable!("ranged_only runs with beside: false"),
-            }));
-        }
         let keep = |sampled: Check, why: String, answer: Option<Check>| Check {
             motion: sampled.motion.map(|s| Stepped { left: Some(why), left_answer: answer.map(Box::new), ..s }),
             ..sampled
         };
         if opts.beside && !solved {
-            let r = ranged(v, &claim, bound, span, opts, proven);
+            let r = over_whole(v, &claim, bound, span, opts, proven);
             v.set_moment(t0)?;
             let finish_left = move |v: &mut ModelView, claim: Claim, roots: Vec<u32>, why: String, answer: Option<Check>| -> Result<Check, InkError> {
                 // A moment already seen too close to call rules out a yes, not a clash at another: the rest is searched for one.
@@ -83,16 +195,17 @@ pub(crate) fn over_span(v: &mut ModelView, claim: Claim, bound: Option<u32>, spa
                 if sampled.status == Status::Fails && sampled.accuracy.is_some() {
                     return Ok(sampled);
                 }
-                if let Some(open) = open {
-                    return Ok(with_moments(open, sampled));
+                let limit = answer.as_ref().is_some_and(|a| at_limit(&a.evidence));
+                let left = match open {
+                    Some(open) => with_moments(open, sampled),
+                    None => keep(sampled, why, answer),
+                };
+                if !stepped_on(&claim, &left) {
+                    return Ok(left);
                 }
-                if sampled.status == Status::Holds && sampled.motion.as_ref().is_some_and(|s| s.basis.is_none()) {
-                    let limit = answer.as_ref().is_some_and(|a| at_limit(&a.evidence));
-                    let c = between(v, &claim, &roots, bound, span, ClaimOptions { beside: false, ..opts }, keep(sampled, why, answer), limit, proven);
-                    v.set_moment(t0)?;
-                    return c;
-                }
-                Ok(keep(sampled, why, answer))
+                let c = between(v, &claim, &roots, bound, span, ClaimOptions { beside: false, ..opts }, left, limit, proven);
+                v.set_moment(t0)?;
+                c
             };
             // What one search beside others leaves is asked further only once each of them has had its own: the
             // rest is searched here, one claim at a time, and a hard one would hold up all that wait for it.
@@ -129,8 +242,10 @@ pub(crate) fn over_span(v: &mut ModelView, claim: Claim, bound: Option<u32>, spa
                             let why = "with t ranged over the span the search left it undecided".to_string();
                             use ink_kernel::ranged::Status as S;
                             if whole && (p.status() == S::Proven || p.status() == S::Disproven && matches!(wait_mode, WaitMode::Normal)) {
-                                if let Some(c) = resolve_wait(v, &claim, bound, span, t0, opts, proven, p, whole, read, &witness_scope, charged, &asked_in, wait_mode, still_exact)?
-                                {
+                                let c = in_steps_share(v, |v| {
+                                    resolve_wait(v, &claim, bound, span, t0, opts, proven, p, whole, read, &witness_scope, charged, &asked_in, wait_mode, still_exact)
+                                })?;
+                                if let Some(c) = c {
                                     return Ok(Asked::Done(c));
                                 }
                                 return Ok(Asked::Done(after(v, claim, roots, why, None, None)?));
@@ -138,7 +253,9 @@ pub(crate) fn over_span(v: &mut ModelView, claim: Claim, bound: Option<u32>, spa
                             let limit_ev = claims::in_window(Status::of(p.status()), whole, witness_scope.undecided(v, Evidence::Empty(p.clone())));
                             let asked = claim.clone();
                             let more: Resolve = Box::new(move |v| {
-                                resolve_wait(v, &asked, bound, span, t0, opts, proven, p, whole, read, &witness_scope, charged, &asked_in, wait_mode, still_exact)
+                                in_steps_share(v, |v| {
+                                    resolve_wait(v, &asked, bound, span, t0, opts, proven, p, whole, read, &witness_scope, charged, &asked_in, wait_mode, still_exact)
+                                })
                             });
                             Ok(Asked::Done(after(v, claim, roots, why, Some(limit_ev), Some(more))?))
                         }),
@@ -152,7 +269,7 @@ pub(crate) fn over_span(v: &mut ModelView, claim: Claim, bound: Option<u32>, spa
         // frame than at even one world pose. Only change the order of the
         // two searches. Keep the ranged result if we need a witness hunt.
         let early = if !solved && (matches!(claim, Claim::Touches(..)) || matches!(claim, Claim::Disjoint(..)) && helical_pair(&v.doc.g, &roots)) {
-            let r = ranged(v, &claim, bound, span, opts, proven);
+            let r = over_whole(v, &claim, bound, span, opts, proven);
             v.set_moment(t0)?;
             match r? {
                 Ranged::Decided(c) => return Ok(Asked::Done(c)),
@@ -167,11 +284,11 @@ pub(crate) fn over_span(v: &mut ModelView, claim: Claim, bound: Option<u32>, spa
             return Ok(Asked::Done(sampled));
         }
         let over = move |v: &mut ModelView, claim: &Claim, sampled: Check| -> Result<Check, InkError> {
-            let r = early.map_or_else(|| ranged(v, claim, bound, span, opts, proven), Ok);
+            let r = early.map_or_else(|| over_whole(v, claim, bound, span, opts, proven), Ok);
             v.set_moment(t0)?;
             Ok(match r? {
                 Ranged::Decided(c) => c,
-                Ranged::Left(why, answer) if sampled.status == Status::Holds && sampled.motion.as_ref().is_some_and(|s| s.basis.is_none()) => {
+                Ranged::Left(why, answer) if stepped_on(claim, &sampled) => {
                     let limit = answer.as_ref().is_some_and(|a| at_limit(&a.evidence));
                     let c = between(v, claim, &roots, bound, span, opts, keep(sampled, why, answer), limit, proven);
                     v.set_moment(t0)?;
@@ -368,7 +485,7 @@ fn include_hold(total: &mut Check, piece: &Check) {
 }
 
 pub(super) fn in_pieces(v: &mut ModelView, asked: &Claim, opts: ClaimOptions, k: u32, window: (f64, f64), world_reach: Option<(u32, crate::Reach)>) -> Result<Check, InkError> {
-    let boxes = std::mem::replace(&mut v.search_boxes, ink_kernel::query::BOXES / PERIOD_PIECES);
+    let boxes = v.give_boxes(ink_kernel::query::BOXES / PERIOD_PIECES);
     let at = |i: usize| if i == PERIOD_PIECES { window.1 } else { window.0 + (window.1 - window.0) * i as f64 / PERIOD_PIECES as f64 };
     if let Some(total) = in_pieces_parallel(v, asked, opts, k, world_reach, at) {
         v.search_boxes = boxes;
@@ -520,6 +637,110 @@ pub(super) const BETWEEN_FIRST: usize = 4;
 
 pub(super) const BETWEEN_BOXES: usize = 1 << 13;
 
+/// Whether steps between its moments may settle what they left: for a yes, where they all held; else for a clash
+/// alone, where one was too close to call.
+fn stepped_on(claim: &Claim, left: &Check) -> bool {
+    (left.status == Status::Holds || left.status == Status::Unknown && apart(claim)) && left.motion.as_ref().is_some_and(|s| s.basis.is_none())
+}
+
+/// A claim whose search can be run beside others.
+fn apart(claim: &Claim) -> bool {
+    matches!(claim, Claim::Disjoint(..) | Claim::Subset(..))
+}
+
+/// What a claim is given over its whole motion, and over each step of it where that left it open. A search costs about in
+/// proportion to the motion it covers, so a pair the steps settle (teeth meshing over a turn) costs about the same in
+/// one search or in steps, and one they do not has spent little on finding out.
+const STEP_BOXES: usize = ink_kernel::query::BOXES / 8;
+
+/// A clearance is searched over one step after another, not side by side, so stopping short of an answer over the whole
+/// costs far more than going on: it is given all its boxes there.
+fn over_whole(v: &mut ModelView, claim: &Claim, bound: Option<u32>, span: (f64, f64), opts: ClaimOptions, proven: Option<ProvenBox>) -> Result<Ranged, InkError> {
+    let ask = |v: &mut ModelView| ranged(v, claim, bound, span, opts, proven);
+    if apart(claim) { in_steps_share(v, ask) } else { ask(v) }
+}
+
+fn in_steps_share<T>(v: &mut ModelView, ask: impl FnOnce(&mut ModelView) -> T) -> T {
+    let boxes = v.search_boxes;
+    v.search_boxes = boxes.min(STEP_BOXES);
+    let r = ask(v);
+    v.search_boxes = boxes;
+    r
+}
+
+/// `claim` over each of `steps`, their searches run side by side: one search alone keeps few threads busy.
+/// A step that refutes it ends them all, and those after it say nothing.
+#[allow(clippy::too_many_arguments)]
+fn over_steps(
+    v: &mut ModelView,
+    claim: &Claim,
+    roots: &[u32],
+    bound: Option<u32>,
+    steps: &[(f64, f64)],
+    opts: ClaimOptions,
+    validated: Option<f64>,
+    proven: Option<ProvenBox>,
+) -> Result<Vec<Ranged>, InkError> {
+    let refuted = |r: &Ranged| matches!(r, Ranged::Decided(c) if c.status != Status::Holds);
+    let t0 = v.ctx.t;
+    let mut out = Vec::with_capacity(steps.len());
+    let (mut searches, mut waits) = (Vec::new(), Vec::new());
+    for (i, &s) in steps.iter().enumerate() {
+        // The search needs only a varying bound, but validation still needs
+        // every original input, including the expression for a fixed distance.
+        let r = if let Some(tol) = validated
+            && let Some(c) = claims::validate(v, claim, roots, tol, opts.res, Ctx { t_span: Some(s), ..v.ctx.clone() }, Some(s), None)
+        {
+            match c.evidence {
+                Evidence::Outside(why) => Ranged::Left(why, None),
+                _ => Ranged::Decided(c),
+            }
+        } else if let Some((travel, own)) = sweeps(v, roots, s, BETWEEN_FAR) {
+            Ranged::Left(
+                format!("a body it reads travels {travel:.1} within the step, over {BETWEEN_FAR} times its size ({own:.2}): further than the search a step is given follows"),
+                None,
+            )
+        } else {
+            ranged_whole(v, claim, bound, s, ClaimOptions { beside: apart(claim), ..opts }, proven)?
+        };
+        let end = refuted(&r);
+        out.push(match r {
+            Ranged::Wait(search, whole, read, scope, charged, mode) => {
+                searches.push(search);
+                waits.push((i, whole, read, scope, charged, mode));
+                Ranged::Left(String::new(), None)
+            }
+            r => r,
+        });
+        if end {
+            return Ok(out);
+        }
+    }
+    let k_t = v.t_param();
+    let ran = ink_kernel::runners::each(&searches, |s| s.run());
+    for ((search, found), (i, whole, read, scope, charged, mode)) in searches.into_iter().zip(ran).zip(waits) {
+        let whole = found.whole.unwrap_or(whole);
+        let Some(p) = found.proof else {
+            out[i] = Ranged::Left("the time limit stopped the bounds search".into(), Some(checked(Status::Unknown, Evidence::Stopped)));
+            continue;
+        };
+        let still_exact = charged == 0.0 && !read.iter().any(|&(pk, _)| pk == k_t);
+        let open = claims::in_window(Status::of(p.status()), whole, scope.undecided(v, Evidence::Empty(p.clone())));
+        let clash = p.disproven();
+        let c = resolve_wait(v, claim, bound, steps[i], t0, opts, proven, p, whole, read, &scope, charged, &(search.tape, search.ctx), mode, still_exact)?;
+        out[i] = match c {
+            Some(c) => Ranged::Decided(c),
+            // A clash not confirmed where it was found is looked for again in the world.
+            None if clash => ranged_whole(v, claim, bound, steps[i], opts, proven)?,
+            None => Ranged::Left("with t ranged over the span the search left it undecided".into(), Some(open)),
+        };
+        if refuted(&out[i]) {
+            break;
+        }
+    }
+    Ok(out)
+}
+
 // A sampled hold or a range refusal contributes no proof between moments.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn between(
@@ -534,76 +755,67 @@ pub(crate) fn between(
     proven: Option<ProvenBox>,
 ) -> Result<Check, InkError> {
     let outside = matches!(prior.evidence, Evidence::Outside(_));
-    // A shorter time range can separate the shapes before the spatial
-    // clearance search needs a single box.
-    let limit = limit && !matches!(claim, Claim::Clearance(_, _, d) if *d > 0.0);
     let tol = claims::claim_accuracy(v, claim, opts.accuracy);
     let mut moments = claims::samples(span);
     moments.dedup();
-    let mut todo: std::collections::VecDeque<(f64, f64)> = moments.windows(2).map(|w| (w[0], w[1])).collect();
+    let steps: Vec<(f64, f64)> = moments.windows(2).map(|w| (w[0], w[1])).collect();
+    // Its first steps lie all along the motion: it may be hard to settle in one part of it only.
+    let stride = steps.len().div_ceil(BETWEEN_FIRST).max(1);
+    let mut todo: std::collections::VecDeque<(f64, f64)> = (0..stride).flat_map(|k| steps.iter().skip(k).step_by(stride)).copied().collect();
     let (mut asks, mut gaps, mut last) = (0, Vec::new(), None);
+    // Too close to call at some moment, no step over it holds: the steps are searched for a clash alone.
+    let open = prior.status != Status::Holds && !outside;
+    let mut hunt = open;
     if !outside
+        && !hunt
         && !ink_kernel::stop::reached()
-        && let Ranged::Decided(c) = ranged(v, claim, bound, span, ClaimOptions { in_pieces: true, ..opts }, proven)?
+        && let Ranged::Decided(c) = over_whole(v, claim, bound, span, ClaimOptions { in_pieces: true, ..opts }, proven)?
     {
         return Ok(c);
     }
-    let boxes = std::mem::replace(&mut v.search_boxes, BETWEEN_BOXES);
+    let boxes = v.search_boxes;
     let first = todo.len();
     let (mut held, mut left) = (0, 0);
     let mut cover = Check { held: Some(claims::Held::Outright), ..checked(Status::Holds, Evidence::Stepped) };
-    while !ink_kernel::stop::reached()
-        && let Some(s) = todo.pop_front()
-    {
-        if limit || asks >= BETWEEN_ASKS || first + 2 * left > BETWEEN_ASKS || (asks == BETWEEN_FIRST.min(first) && held == 0) {
-            gaps.push(s);
+    // A few steps go first. Where any holds, all there are follow, side by side; where none does, the rest are only
+    // searched for a clash.
+    while !ink_kernel::stop::reached() && !todo.is_empty() {
+        hunt |= asks > 0 && held == 0;
+        if asks >= BETWEEN_ASKS || !hunt && first + 2 * left > BETWEEN_ASKS || hunt && !apart(claim) {
             gaps.extend(todo.drain(..));
             break;
         }
-        asks += 1;
-        // The search needs only a varying bound, but validation still needs
-        // every original input, including the expression for a fixed distance.
-        let asked = if outside && let Some(c) = claims::validate(v, claim, roots, tol, opts.res, Ctx { t_span: Some(s), ..v.ctx.clone() }, Some(s), None) {
-            match c.evidence {
-                Evidence::Outside(why) => Ok(Ranged::Left(why, None)),
-                _ => {
-                    v.search_boxes = boxes;
-                    return Ok(c);
+        let n = if asks == 0 && !hunt { BETWEEN_FIRST } else { BETWEEN_ASKS - asks };
+        let steps: Vec<(f64, f64)> = todo.drain(..n.min(todo.len())).collect();
+        asks += steps.len();
+        v.give_boxes(if hunt { BETWEEN_BOXES } else { STEP_BOXES });
+        let found = over_steps(v, claim, roots, bound, &steps, opts, outside.then_some(tol), proven);
+        v.search_boxes = boxes;
+        for (s, r) in steps.into_iter().zip(found?) {
+            match r {
+                Ranged::Decided(c) if c.status == Status::Holds => {
+                    include_hold(&mut cover, &c);
+                    held += 1;
                 }
-            }
-        } else if let Some((travel, own)) = sweeps(v, roots, s, BETWEEN_FAR) {
-            Ok(Ranged::Left(
-                format!("a body it reads travels {travel:.1} within the step, over {BETWEEN_FAR} times its size ({own:.2}): further than the search a step is given follows"),
-                None,
-            ))
-        } else {
-            ranged_whole(v, claim, bound, s, opts, proven)
-        };
-        if asked.is_err() {
-            v.search_boxes = boxes;
-        }
-        match asked? {
-            Ranged::Decided(c) if c.status == Status::Holds => {
-                include_hold(&mut cover, &c);
-                held += 1;
-            }
-            Ranged::Decided(c) => {
-                v.search_boxes = boxes;
-                return Ok(Check { motion: c.motion.map(|s| Stepped { motion: Motion { span, ..s.motion }, ..s }), ..c });
-            }
-            Ranged::Left(w, a) => {
-                left += 1;
-                let mid = ink_core::eval::span_mid(s);
-                match s.0 < mid && mid < s.1 {
-                    true => todo.extend([(s.0, mid), (mid, s.1)]),
-                    false => gaps.push(s),
+                Ranged::Decided(c) => {
+                    return Ok(Check { motion: c.motion.map(|s| Stepped { motion: Motion { span, ..s.motion }, ..s }), ..c });
                 }
-                last = Some((w, a));
+                Ranged::Left(w, a) => {
+                    left += 1;
+                    let mid = ink_core::eval::span_mid(s);
+                    match !hunt && s.0 < mid && mid < s.1 {
+                        true => todo.extend([(s.0, mid), (mid, s.1)]),
+                        false => gaps.push(s),
+                    }
+                    last = Some((w, a));
+                }
+                Ranged::Wait(..) => unreachable!("each step's search was run"),
             }
-            Ranged::Wait(..) => unreachable!("only beside other searches is t ranged searched apart"),
         }
     }
-    v.search_boxes = boxes;
+    if open {
+        return Ok(prior);
+    }
     gaps.sort_by(|a, b| a.0.total_cmp(&b.0));
     let joined = join_gaps(gaps);
     // Only a deadline leaves work in the queue. Count the intervals we
@@ -628,7 +840,7 @@ pub(crate) fn between(
         return Ok(result);
     }
     let reason = if limit {
-        "the search over the whole span ended at its limit of boxes, and a search over a step between two moments is given far fewer"
+        "the search over the whole span ended at its limit of boxes, and so did those over steps of it"
     } else {
         "what it reads may move further within a step than the room the claim has at the moments"
     };
@@ -660,22 +872,24 @@ pub(crate) fn between(
     Ok(Check { status: Status::Unknown, accuracy: None, motion, ..prior })
 }
 
-pub(crate) fn bounded_at(v: &mut ModelView, claim: &Claim, roots: &[u32], t: f64) -> bool {
+pub(crate) fn bounded_at(v: &mut ModelView, claim: &Claim, roots: &[u32], tol: f64, t: f64) -> bool {
     let ctx = v.ctx.clone();
     v.at_point(ctx, |v| {
         v.motion = None;
-        v.set_moment(t).is_ok() && jumps(v, claim, roots).is_none()
+        v.set_moment(t).is_ok() && jumps(v, claim, roots, tol).is_none()
     })
 }
 
-pub(crate) fn jumps(v: &mut ModelView, claim: &Claim, roots: &[u32]) -> Option<(Check, Option<(f64, f64)>)> {
-    jumps_with_stop(v, claim, roots, ink_kernel::stop::reached, ink_kernel::stop::reached)
+/// `tol`: how near a shape is to be the same either side of a switch, the claim's accuracy.
+pub(crate) fn jumps(v: &mut ModelView, claim: &Claim, roots: &[u32], tol: f64) -> Option<(Check, Option<(f64, f64)>)> {
+    jumps_with_stop(v, claim, roots, tol, ink_kernel::stop::reached, ink_kernel::stop::reached)
 }
 
 pub(super) fn jumps_with_stop(
     v: &mut ModelView,
     claim: &Claim,
     roots: &[u32],
+    tol: f64,
     stopped: impl Fn() -> bool + Copy,
     between_drives_stopped: impl Fn() -> bool,
 ) -> Option<(Check, Option<(f64, f64)>)> {
@@ -683,7 +897,7 @@ pub(super) fn jumps_with_stop(
     // A scalar bound (including joint position limits) applies to the values the drive takes.
     // Only spatial claims need the move between them. Speed reads still need a bounded rate below.
     if !matches!(claim, Claim::Value(..))
-        && let Some(jump) = switched_jump(v, roots, span, stopped)
+        && let Some(jump) = leaps::found(v, roots, span, tol, !matches!(claim, Claim::Range(..) | Claim::Point { .. }), stopped)
     {
         return Some(jump);
     }
@@ -737,241 +951,6 @@ pub(super) fn jumps_with_stop(
     None
 }
 
-/// A joint whose drive provably jumps inside the span is not a motion: what it carries is in one place and then
-/// another, and a claim about each moment says nothing of the move between. The drive need read no speed for this
-/// (a placement reads its sine and cosine), so it is looked for here, among the joints' drives that switch on t
-/// (a select whose condition reads it, or a floor of it); most models have none. A dwell that ramps on from where it
-/// stood is no jump; a switch between values apart that the search cannot follow (it may flip and back between the
-/// moments it reads, or the search ran out) is not shown to be none, and a claim over it is not settled either.
-/// Each drive is worked out once per span and scope.
-fn switched_jump(v: &mut ModelView, roots: &[u32], span: (f64, f64), stopped: impl Fn() -> bool + Copy) -> Option<(Check, Option<(f64, f64)>)> {
-    if !(span.0 < span.1) || !roots.iter().any(|&r| v.doc.g.depends_on_t(r)) {
-        return None;
-    }
-    let mut joints: Vec<(String, bool, u32)> = Vec::new();
-    for a in &v.doc.assemblies {
-        for i in &a.instances {
-            let Some(j) = &i.joint else { continue };
-            if !joints.iter().any(|d| d.1 == j.turn && d.2 == j.drive) && v.doc.g.depends_on_t(j.drive) && v.doc.solves_read(&[j.drive]).is_empty() {
-                joints.push((format!("{}/{}", a.name, i.name), j.turn, j.drive));
-            }
-        }
-    }
-    if joints.is_empty() {
-        return None;
-    }
-    // Asked over the span, whatever moment the view stands at.
-    let at = (v.ctx.t, v.ctx.t_span);
-    (v.ctx.t, v.ctx.t_span) = (span.0, Some(span));
-    let jumped: Vec<_> = joints
-        .into_iter()
-        .filter_map(|(joint, turn, drive)| {
-            let key = if turn { "switched turn" } else { "switched slide" };
-            v.per_body(key, drive, &[], None, |v| drive_jumps(v, drive, turn, span, stopped)).as_ref().clone().map(|j| (joint, turn, drive, j))
-        })
-        .collect();
-    (v.ctx.t, v.ctx.t_span) = at;
-    if jumped.is_empty() {
-        return None;
-    }
-    let read = v.doc.g.reachable(roots);
-    let (joint, turn, _, found) = jumped.into_iter().find(|j| read.binary_search(&j.2).is_ok())?;
-    let unit = if turn { "degrees" } else { "mm" };
-    // Where a claim's failure is not taken as found: the piece a jump is shown in. Where one is only not shown to be
-    // none, a failure at a moment is one, as asking checks (`bounded_at`).
-    let (s, narrowed) = match &found {
-        Drive::Jumps(_, _, s) => (*s, Some(*s)),
-        Drive::Unsettled(s, _) => (*s, None),
-    };
-    // The shortest decimal inside the piece the jump was found in.
-    let m = ink_core::eval::span_mid(s);
-    let (t, digits) = (0..=9).map(|k| ((m * 10f64.powi(k)).round() / 10f64.powi(k), k as usize)).find(|&(t, _)| s.0 <= t && t <= s.1).unwrap_or((m, 9));
-    let why = match found {
-        Drive::Jumps(from, to, _) => format!(
-            "joint '{joint}' jumps by {} {unit} at t = {t:.digits$} (from {} to {}): a part cannot be in one place and then another, and a claim at \
-             each moment says nothing of the move between. Write the move as a ramp, or ask each side of it (--t-span)",
-            claims::sig(if turn { turn_distance(from, to) } else { (to - from).abs() }),
-            claims::sig(from),
-            claims::sig(to)
-        ),
-        Drive::Unsettled(_, why) => format!(
-            "joint '{joint}' is not shown not to jump between t = {} and {}: {why}. A part cannot be in one place and then another, and a claim at \
-             each moment says nothing of a move between. Write the move as a ramp, or ask a span that leaves the switch out (--t-span)",
-            claims::sig(s.0),
-            claims::sig(s.1)
-        ),
-    };
-    let mut c = checked(Status::Unknown, Evidence::NotCovered(why));
-    if let Some(claim_span) = v.motion {
-        let m = Motion { undecided: vec![s], t: Some(m), ..Motion::none(ink_kernel::ranged::Status::Unknown, claim_span) };
-        c.motion = Some(Stepped { ranged: true, ..Stepped::of(m, true, None) });
-    }
-    Some((c, narrowed))
-}
-
-fn turn_distance(from: f64, to: f64) -> f64 {
-    let d = (to % 360.0 - from % 360.0).abs() % 360.0;
-    d.min(360.0 - d)
-}
-
-/// What `drive_jumps` found of a drive in a span.
-#[derive(Clone, Debug, PartialEq)]
-enum Drive {
-    /// Shown to jump in the piece of time: its value just before and just after.
-    Jumps(f64, f64, (f64, f64)),
-    /// Not shown not to jump in the piece of time, and why.
-    Unsettled((f64, f64), String),
-}
-
-/// What one switch of a drive does in a piece of time (`jumps_across`).
-#[derive(Clone, Debug, PartialEq)]
-enum Piece {
-    /// It cannot flip there.
-    Still,
-    /// It may flip there, shown neither to jump nor not: between states whose values meet (a ramp may go on from where
-    /// it stood), or where the ranged params the drive reads leave its ends open.
-    Open,
-    /// Shown to jump: the drive's value at the piece's start and at its end.
-    Jumps(f64, f64),
-    /// It may flip there between states whose values are apart, and back, unseen; or through more than the search follows.
-    Unsettled(String),
-}
-
-/// The pieces a switch is left open in (`Piece::Open`) that the search follows.
-const FOLLOWED: usize = 64;
-
-/// The most whole numbers a floor may step through in a piece of time for the search to follow it.
-const STEPS_FOLLOWED: f64 = 64.0;
-
-/// Where `drive` is shown to jump in `span`, or not shown not to: bisected while its rate is not bounded, to
-/// `MAX_STEPS` pieces of the span, each such piece then tried (`jumps_across`). A search that stops or runs out
-/// before the span's end leaves the rest of it unsettled; a jump shown anywhere is told before a piece unsettled.
-fn drive_jumps(v: &mut ModelView, drive: u32, turn: bool, span: (f64, f64), stopped: impl Fn() -> bool) -> Option<Drive> {
-    let switches = switches(&v.doc.g, drive);
-    if switches.is_empty() {
-        return None;
-    }
-    // Like turn_rate, check both components on the circle. The rate bound cancels exact
-    // whole turns at the switch, even when the arm also moves across the time interval.
-    let components = if turn { crate::turn_sin_cos(&mut v.doc.g, drive).to_vec() } else { vec![drive] };
-    let tapes: Vec<_> = components.into_iter().map(|n| Tape::new(&v.doc.g, n)).collect();
-    let least = (span.1 - span.0) / MAX_STEPS as f64;
-    // Reading params ranged here, it switches at a moment for each of their values: what pieces leave open past what
-    // this search follows is the claim's own search's to follow over them.
-    let ranged = v.doc.params_read(&[drive]).into_iter().any(|k| v.ctx.p_spans.get(k as u32).is_some());
-    // Where it is unsettled so far (the pieces' hull), and why, first.
-    let (mut todo, mut open, mut unsettled) = (vec![span], 0, None::<((f64, f64), String)>);
-    let hull = |u: &Option<((f64, f64), String)>, s: (f64, f64)| u.as_ref().map_or(s, |(w, _)| (w.0.min(s.0), w.1.max(s.1)));
-    while let Some(s) = todo.pop() {
-        // The pieces still to try lie from this one's start to the span's end.
-        let rest = |why: String| Some(Drive::Unsettled(hull(&unsettled, (s.0, span.1)), why));
-        if stopped() {
-            return rest("the search for where its drive switches reached its deadline there".into());
-        }
-        if open > FOLLOWED {
-            return match ranged {
-                true => unsettled.map(|(s, why)| Drive::Unsettled(s, why)),
-                false => rest(format!("its drive may switch at more than {FOLLOWED} moments before there that the search shows neither to jump nor not, more than it follows")),
-            };
-        }
-        let wide = (s.0.next_down(), s.1.next_up());
-        let ctx = Ctx { t: ink_core::eval::span_mid(wide), t_span: Some(wide), ..v.ctx.clone() };
-        if tapes.iter().all(|tape| ink_kernel::motion::rate(tape, &ctx, [interval::I::point(0.0); 3], wide).is_some()) {
-            continue;
-        }
-        let m = ink_core::eval::span_mid(s);
-        if s.1 - s.0 > least && s.0 < m && m < s.1 {
-            todo.extend([(m, s.1), (s.0, m)]);
-            continue;
-        }
-        for piece in switches.iter().map(|&sw| jumps_across(v, drive, sw, s)) {
-            match piece {
-                Piece::Jumps(from, to) => return Some(Drive::Jumps(from, to, s)),
-                Piece::Unsettled(why) => unsettled = Some((hull(&unsettled, s), unsettled.map_or(why, |u| u.1))),
-                Piece::Open => open += 1,
-                Piece::Still => {}
-            }
-        }
-    }
-    unsettled.map(|(s, why)| Drive::Unsettled(s, why))
-}
-
-/// The nodes of `drive` that switch on t: a select whose condition reads it, a floor of something that does.
-fn switches(g: &ink_core::graph::Graph, drive: u32) -> Vec<u32> {
-    g.reachable(&[drive])
-        .into_iter()
-        .filter(|&n| match g.nodes[n as usize] {
-            Node::Select(c, ..) | Node::Un(UnOp::Floor, c) => g.depends_on_t(c),
-            _ => false,
-        })
-        .collect()
-}
-
-/// What switch `sw` of `drive` does inside `s`. Held in each state it can take there (a select's two branches where
-/// its condition may change sign; each whole number a floor's argument may cross), the drive is bounded over all of
-/// `s`, so it is always in one of those bounds. Where they fall apart into pieces, the drive at the start of `s` in
-/// one and at its end in another takes values of each and none between, which no continuous move does: a jump. In
-/// the same one, it may still have left it and come back unseen.
-fn jumps_across(v: &mut ModelView, drive: u32, sw: u32, s: (f64, f64)) -> Piece {
-    let at = |v: &ModelView, n: u32, t: f64| ink_core::eval::eval_interval(&Tape::new(&v.doc.g, n), &Ctx { t, t_span: None, ..v.ctx.clone() }, [interval::I::point(0.0); 3], None);
-    let over = |v: &ModelView, n: u32| {
-        let ctx = Ctx { t: ink_core::eval::span_mid(s), t_span: Some(s), ..v.ctx.clone() };
-        ink_core::eval::eval_interval_scope(&Tape::new(&v.doc.g, n), &ctx, [interval::I::point(0.0); 3], None)
-    };
-    let states = match v.doc.g.nodes[sw as usize] {
-        Node::Select(c, x, y) => {
-            let c = over(v, c);
-            if !(c.lo < 0.0 && c.hi >= 0.0) {
-                return Piece::Still;
-            }
-            vec![x, y]
-        }
-        Node::Un(UnOp::Floor, u) => {
-            let all = over(v, u);
-            let (k, last) = (all.lo.floor(), all.hi.floor());
-            if !(k < last) {
-                return Piece::Still;
-            }
-            if !(last - k < STEPS_FOLLOWED) {
-                return Piece::Unsettled(format!("its drive steps through more than {STEPS_FOLLOWED} whole numbers there, more than the search follows"));
-            }
-            (0..=(last - k) as usize).map(|i| v.doc.g.constant(k + i as f64)).collect()
-        }
-        _ => return Piece::Still,
-    };
-    let mut held: Vec<interval::I> = states
-        .into_iter()
-        .map(|state| {
-            let map = std::collections::HashMap::from([(sw, state)]);
-            let n = v.doc.g.replace(drive, &map);
-            over(v, n)
-        })
-        .collect();
-    // Bounds that meet join: what is left are the drive's pieces of value there, each apart from the others.
-    held.sort_by(|a, b| a.lo.total_cmp(&b.lo));
-    let mut apart: Vec<interval::I> = Vec::new();
-    for h in held {
-        match apart.last_mut() {
-            Some(l) if h.lo <= l.hi => l.hi = l.hi.max(h.hi),
-            _ => apart.push(h),
-        }
-    }
-    if apart.len() < 2 {
-        return Piece::Open;
-    }
-    let (first, last) = (at(v, drive, s.0), at(v, drive, s.1));
-    let within = |a: interval::I| apart.iter().position(|b| b.lo <= a.lo && a.hi <= b.hi);
-    match (within(first), within(last)) {
-        (Some(i), Some(j)) if i != j => Piece::Jumps(first.mid(), last.mid()),
-        (Some(_), Some(_)) => Piece::Unsettled(format!(
-            "its drive switches there between values apart, and may leave them and come back within {} s, between the moments the search reads",
-            claims::sig(s.1 - s.0)
-        )),
-        // Its ends not each in one piece of value: params ranged, each of their values switching at its own moment.
-        _ => Piece::Open,
-    }
-}
-
 /// How much of the claim's span may be undecided given the drive-jump outcome.
 /// Past the deadline before every required drive has been checked, the whole claim
 /// span is undecided — an unchecked drive may jump in the prefix a drive 1 cleared.
@@ -983,6 +962,44 @@ fn narrowed_bound(narrowed: bool, s: (f64, f64), claim_span: (f64, f64), later_u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_turning_jackets_reach_includes_the_excursion_between_its_ends() {
+        use crate::motion::tests::{field, view};
+        let span = (0., 1.);
+        let mut v = view(
+            r#"(import "std")
+            (t-span 0 1s)
+            (def u (/ t 1s))
+            (def d (+ (square u) (square (- 1 u))))
+            (def jacket (tag routed-cable (lipschitz 1 (move (box 2 2 2) (/ (* 4000 u (- 1 u)) d) 0 0))))"#,
+            span,
+        );
+        v.ctx.t_span = Some(span);
+        // Each term of d can vanish, but not on the same half. At t = 0.5 the box is at x = 2000.
+        let reach = jacket_reach(&v, field(&v, "jacket")).unwrap();
+        assert!(reach.whole && reach.hi[0] >= 2001.);
+    }
+
+    #[test]
+    fn a_moving_jacket_keeps_the_gap_only_with_its_full_slope() {
+        use crate::motion::tests::{field, view};
+        let span = (0., 1.);
+        let mut v = view(
+            r#"(import "std")
+            (t-span 0 1s)
+            (def u (/ t 1s))
+            (def jacket (tag routed-cable (lipschitz 2 (* 2 (move (box 2 2 2) u 0 0)))))
+            (def block (move (box 2 2 2) 0.5 (+ 2.75 (square (- u 0.5))) 0))"#,
+            span,
+        );
+        v.set_motion(Some(span)).unwrap();
+        let (a, b) = (field(&v, "jacket"), field(&v, "block"));
+        let mut clear = |gap| jacket_clear(&mut v, &Claim::Clearance(a, b, gap), span, ClaimOptions::default()).is_some();
+        // 1 mm apart at either end, 0.75 mm at the middle.
+        assert!(clear(0.5));
+        assert!(!clear(0.9));
+    }
 
     #[test]
     fn an_interval_cover_keeps_the_weakest_hold_in_any_order() {
@@ -1000,61 +1017,6 @@ mod tests {
         }
     }
 
-    /// What the search finds of `drive` over t 0 to 1 s, stopped where `stopped` says.
-    fn drive(d: &str, stopped: impl Fn() -> bool) -> Option<Drive> {
-        let mut v = crate::motion::tests::view(&format!("(import \"std\")\n(t-span 0 1s)\n(def drive {d})\n"), (0.0, 1.0));
-        let f = crate::motion::tests::field(&v, "drive");
-        drive_jumps(&mut v, f, false, (0.0, 1.0), stopped)
-    }
-
-    /// Audit P1-4: jumps the search used to pass. A floor stepping 2.4 whole numbers within each of its finest pieces
-    /// (it tried only one); a pulse out to 90 degrees and back within one, both its ends at 0; and a jump at 0.9 s
-    /// after more than `FOLLOWED` moments where the drive's sides meet, or after the deadline. Each is a jump shown,
-    /// or a piece not shown to be none; a ramp, a dwell and a wave that switch on t without jumping stay passed.
-    #[test]
-    fn a_drive_that_jumps_between_the_moments_searched_is_not_passed() {
-        let never = || false;
-        let Some(Drive::Jumps(from, to, s)) = drive("(* 90 (floor (* 10000 (/ t 1s))))", never) else { panic!("a stepping floor jumps") };
-        assert!((from, to) == (0.0, 180.0) && s.0 == 0.0 && s.1 <= 1.0 / MAX_STEPS as f64, "{from} {to} {s:?}");
-        let pulse = drive("(select (- (* (- (/ t 1s) 0.3) (- (/ t 1s) 0.3)) 1e-10) 90 0)", never);
-        let Some(Drive::Unsettled(s, why)) = pulse else { panic!("{pulse:?}") };
-        assert!(s.0 < 0.3 && 0.3 < s.1 && s.1 - s.0 <= 1.0 / MAX_STEPS as f64 && why.contains("come back"), "{s:?} {why}");
-        let wave = "(sin (* 200 pi (/ t 1s)))";
-        let meets = format!("(select (- 0 {wave}) (* 50 (sqrt (abs {wave}))) (* -50 (sqrt (abs {wave}))))");
-        let late = drive(&format!("(+ {meets} (select (- t 0.9s) 0 90))"), never);
-        let Some(Drive::Unsettled(s, why)) = late else { panic!("{late:?}") };
-        assert!(s.0 < 0.9 && s.1 == 1.0 && why.contains("more than 64 moments"), "{s:?} {why}");
-        let step = "(select (- t 0.9s) 0 90)";
-        assert!(matches!(drive(step, never), Some(Drive::Jumps(0.0, 90.0, s)) if s.0 < 0.9 && 0.9 <= s.1));
-        let stopped = drive(step, || true);
-        assert!(matches!(&stopped, Some(Drive::Unsettled((0.0, 1.0), why)) if why.contains("deadline")), "{stopped:?}");
-        for still in [
-            "(* 90 (clamp (/ t 1s) 0 1))",
-            "(select (- t 0.5s) 0 (* 40 (/ (- t 0.5s) 1s)))",
-            "(* 100 (abs (- (* 2 (- (* 300 (/ t 1s)) (floor (* 300 (/ t 1s))))) 1)))",
-            "(+ (* 10 (sqrt (abs (sin (* 100 pi (/ t 1s)))))) (select (- t 0.9s) 0 (* 90 (/ (- t 0.9s) 1s))))",
-        ] {
-            assert_eq!(drive(still, never), None, "{still}");
-        }
-    }
-
-    #[test]
-    fn a_whole_turn_wrap_moves_neither_component_but_a_slide_still_jumps() {
-        let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/motion/turn-wraps.ink")).unwrap();
-        let span = (0.0, 1.5);
-        let mut v = crate::motion::tests::view(&src, span);
-        for name in ["chosen", "wrapped", "flipped"] {
-            let drive = v.doc.assemblies.iter().flat_map(|a| &a.instances).find(|i| i.name == name).unwrap().joint.as_ref().unwrap().drive;
-            let turn = drive_jumps(&mut v, drive, true, span, || false);
-            if name == "flipped" {
-                assert!(matches!(turn, Some(Drive::Jumps(..))), "{turn:?}");
-            } else {
-                assert_eq!(turn, None, "{name}");
-            }
-            assert!(matches!(drive_jumps(&mut v, drive, false, span, || false), Some(Drive::Jumps(..))));
-        }
-    }
-
     #[test]
     fn a_position_limit_checks_both_sides_of_a_jump_while_speed_and_clearance_stay_unknown() {
         let src = r#"(import "std")
@@ -1069,23 +1031,6 @@ mod tests {
         assert_eq!(status("clear"), Status::Unknown);
         let outside = crate::motion::tests::asserted(&src.replace("limits -90 90", "limits -90 20"));
         assert_eq!(outside.iter().find(|r| r.name == "limits:root/a").unwrap().check.status, Status::Fails);
-    }
-
-    /// A joint whose drive may flip out to 90 degrees and back between the moments searched leaves a claim over its
-    /// span unsettled, saying where and why.
-    #[test]
-    fn a_joint_not_shown_not_to_jump_says_where_and_why() {
-        let src = "(import \"std\")\n(t-span 0 1s)\n(body arm (shape (box 4 2 2)))\n\
-                   (assembly root (instance a arm (at) (turn z (select (- (* (- (/ t 1s) 0.3) (- (/ t 1s) 0.3)) 1e-10) 90 0))))\n";
-        let mut v = crate::motion::tests::view(src, (0.0, 1.0));
-        v.set_motion(Some((0.0, 1.0))).unwrap();
-        let drive = v.doc.assemblies.iter().flat_map(|a| &a.instances).find_map(|i| i.joint.as_ref()).unwrap().drive;
-        let (c, s) = switched_jump(&mut v, &[drive], (0.0, 1.0), || false).expect("not passed");
-        let Evidence::NotCovered(why) = &c.evidence else { panic!("{c:?}") };
-        assert_eq!(c.status, Status::Unknown);
-        assert!(why.starts_with("joint 'root/a' is not shown not to jump between t = 0.2998 and 0.3: its drive switches there between values apart"), "{why}");
-        let undecided = c.motion.unwrap().motion.undecided;
-        assert!(s.is_none() && undecided.len() == 1 && undecided[0].0 < 0.3 && 0.3 < undecided[0].1, "{undecided:?}");
     }
 
     /// When a later required drive stays unchecked because the deadline passed, the

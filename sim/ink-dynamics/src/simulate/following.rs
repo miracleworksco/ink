@@ -1,6 +1,6 @@
 use super::Simulation;
 use super::linalg::{Lu, modes_of};
-use super::simulation::Progress;
+use super::simulation::{Progress, asks};
 use super::types::{Following, Layout, Ringing, Span, Springs};
 use crate::model::springs::At;
 
@@ -9,6 +9,7 @@ impl Simulation {
         let model = &self.model;
         let joints = model.released();
         let lines = model.spring_lines();
+        let rest = self.rest().and_then(Result::ok).map(|s| s.springs());
         let mut p = self.progress.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         self.step(&mut p, self.span.1);
         let modal = self.modal(&p);
@@ -69,7 +70,20 @@ impl Simulation {
                     Span { name: name.to_string(), site: site.to_string(), least, most }
                 })
                 .collect();
-            Springs { joints: out, held, spans, still }
+            let mut all = Springs { joints: out, held, spans, still };
+            if let Some(rest) = rest {
+                // What gave way is read here, and all else where it is followed on.
+                for (mine, own) in all.joints.iter_mut().filter_map(|j| rest.joints.iter().find(|r| r.path == j.path).cloned().map(|r| (j, r))) {
+                    *mine = own;
+                }
+                let gone = |l: usize| model.line_carriers(l).iter().any(|j| p.gave.is_some_and(|g| self.lay.group[*j] == self.lay.group[g]));
+                for (l, (mine, own)) in all.spans.iter_mut().zip(rest.spans).enumerate() {
+                    if !gone(l) {
+                        *mine = own;
+                    }
+                }
+            }
+            all
         }
     }
 
@@ -82,7 +96,7 @@ impl Simulation {
         let still: Vec<[f64; 3]> = self.model.beside(t, &sim).ok()?.into_iter().map(|q| [q[0], 0.0, 0.0]).collect();
         let m = self.model.state_near(t, &still);
         let st = m.springs.as_ref()?;
-        rest(st, &m.fr, &m.noise_r).ok()
+        rest(st, &asks(&m.fr, &self.lay.left), &m.noise_r, &self.lay.w).ok()
     }
 
     fn modal(&self, p: &Progress) -> Option<Box<dyn Fn(usize, &[f64]) -> Option<(f64, f64)> + '_>> {
@@ -92,7 +106,7 @@ impl Simulation {
         }
         let n = self.lay.n();
         let m: Vec<Vec<f64>> = (0..nw).map(|a| (0..nw).map(|b| p.last.mss[ns + a][ns + b]).collect()).collect();
-        let (lam, shapes) = modes_of(&m, &p.last.keff)?;
+        let (lam, shapes) = modes_of(&m, &p.last.held(ns))?;
         let (y, v) = (p.y[ns..n].to_vec(), p.y[n + ns..2 * n].to_vec());
         Some(Box::new(move |w: usize, centres: &[f64]| {
             let d: Vec<f64> = y.iter().zip(centres).map(|(a, c)| a - c).collect();
@@ -114,20 +128,32 @@ impl Simulation {
     }
 }
 
-pub(super) fn rest(st: &At, fr: &[f64], noise: &[f64]) -> Result<Vec<f64>, usize> {
+/// Where the springs hold their joints still, each needing `fr` as it is written and more as those that weigh, `heavy`, lean from
+/// there, or one they do not hold.
+pub(super) fn rest(st: &At, fr: &[f64], noise: &[f64], heavy: &[usize]) -> Result<Vec<f64>, usize> {
     let nr = fr.len();
+    let lean: Vec<Vec<f64>> = (0..nr).map(|j| (0..nr).map(|i| if heavy.contains(&i) { st.lean(j, i) } else { 0.0 }).collect()).collect();
+    let need = |d: &[f64], j: usize| fr[j] + lean[j].iter().zip(d).map(|(a, b)| a * b).sum::<f64>();
     let mut d = vec![0.0; nr];
     let taut = |d: &[f64]| -> Vec<bool> { st.tensions(d).iter().map(|t| *t > 0.0).collect() };
     for _ in 0..16 {
         let fs = st.force(&d);
-        let rr: Vec<f64> = (0..nr).map(|j| fs[j] - fr[j]).collect();
+        let rr: Vec<f64> = (0..nr).map(|j| fs[j] - need(&d, j)).collect();
         let stiffness = st.stiffness(&d);
         let scale: Vec<_> = (0..nr).map(|j| if stiffness[j][j] > 0.0 { stiffness[j][j].sqrt() } else { 1.0 }).collect();
         let scaled: Vec<_> = stiffness.iter().zip(&scale).map(|(row, si)| row.iter().zip(&scale).map(|(k, sj)| k / si / sj).collect()).collect();
         let kinv = crate::model::pinv(&scaled);
         let before = taut(&d);
-        for (j, row) in kinv.iter().enumerate() {
-            d[j] += row.iter().zip(&rr).zip(&scale).map(|((a, b), si)| a * (b / si)).sum::<f64>() / scale[j];
+        let give = |rr: &[f64]| -> Vec<f64> {
+            let row = |(j, row): (usize, &Vec<f64>)| row.iter().zip(rr).zip(&scale).map(|((a, b), si)| a * (b / si)).sum::<f64>() / scale[j];
+            kinv.iter().enumerate().map(row).collect()
+        };
+        // What the springs give to it, each give asking them for more.
+        let further: Vec<Vec<f64>> = (0..nr).map(|i| give(&lean.iter().map(|row| row[i]).collect::<Vec<_>>())).collect();
+        let whole = (0..nr).map(|j| (0..nr).map(|i| f64::from(u8::from(i == j)) + further[i][j]).collect()).collect();
+        let Some(whole) = Lu::of(whole) else { break };
+        for (d, x) in d.iter_mut().zip(whole.solve(&give(&rr))) {
+            *d += x;
         }
         if taut(&d) == before {
             break;
@@ -136,7 +162,7 @@ pub(super) fn rest(st: &At, fr: &[f64], noise: &[f64]) -> Result<Vec<f64>, usize
     let (fs, tensions) = (st.force(&d), st.tensions(&d));
     for j in 0..nr {
         let pull: f64 = (0..st.kl.len()).map(|l| (tensions[l] + st.t0[l]) * st.g[l][j].abs()).sum::<f64>() + (st.kj[j] * d[j]).abs();
-        if (fs[j] - fr[j]).abs() > 1e-6 * (fr[j].abs() + pull) + 16.0 * noise[j] {
+        if (fs[j] - need(&d, j)).abs() > 1e-6 * (fr[j].abs() + pull) + 16.0 * noise[j] {
             return Err(j);
         }
     }

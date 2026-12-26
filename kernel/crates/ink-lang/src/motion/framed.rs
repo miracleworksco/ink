@@ -80,7 +80,7 @@ impl Frame {
         (0..8).all(|m: usize| Frame::inside(tape, c, interval::octant(b, m), splits - 1))
     }
 
-    fn proof(&self, v: &ModelView, f: u32, p: ink_kernel::ranged::Proof) -> Option<ink_kernel::ranged::Proof> {
+    fn proof(&self, v: &ModelView, f: u32, mut p: ink_kernel::ranged::Proof) -> Option<ink_kernel::ranged::Proof> {
         use ink_kernel::{query::Verdict, ranged::Proof};
         let verdict = match p.verdict {
             Verdict::Disproven { witness, params, .. } => {
@@ -100,7 +100,15 @@ impl Frame {
                 if !shown {
                     return None;
                 }
-                Verdict::Disproven { witness: w, t: self.t_of(&params), value: ink_core::eval::eval_point(&tape, &c, w), params }
+                let value = ink_core::eval::eval_point(&tape, &c, w);
+                // The walk from the witness was in the same moving frame. Keep its
+                // result only if the world field confirms a deeper point at this pose.
+                p.deepest = p.deepest.and_then(|(point, _)| {
+                    let at = self.point(v, &c, point);
+                    let upper = ink_core::eval::eval_interval(&tape, &c, at.map(interval::I::point), None).hi;
+                    (upper < value).then_some((at, upper))
+                });
+                Verdict::Disproven { witness: w, t: self.t_of(&params), value, params }
             }
             Verdict::Unknown { cells, volume, ended, cell, attained, hunt } => {
                 let attained = attained.map(|a| if self.charge > 0.0 { interval::add_up(a, self.charge) } else { a });

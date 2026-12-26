@@ -69,7 +69,7 @@ fn the_readme_lists_every_benchmark_and_names_each_number_missing() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to mass properties (ink mass)"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to mass properties (ink mass)")]
 fn b06_plate_mass_properties_match_the_polygon_moments() {
     let d = ink(["mass", &bench("06-mass-properties.ink"), "--target", "plate-mp", "--density", "m", "--res", "0.25", "--keys", "mass,center_of_mass,inertia,volume"]);
     let t = &d["targets"][0];
@@ -115,7 +115,7 @@ fn b09_housing_overlaps_only_in_its_press_fits() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to sweeps, lofts or integrals over them"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to sweeps, lofts or integrals over them")]
 fn b19_sweeps_match_area_times_length_and_the_loft_its_ruled_sections() {
     let f = bench("19-spline-sweep-loft.ink");
     let check = ink(["check", &f]);
@@ -133,7 +133,7 @@ fn b19_sweeps_match_area_times_length_and_the_loft_its_ruled_sections() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to sheet metal or its rules"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to sheet metal or its rules")]
 fn b31_bracket_is_the_formed_volume_and_moved_holes_break_the_rules() {
     let f = bench("31-sheet-bracket.ink");
     let t = &ink(["mass", &f, "--res", "0.1"])["targets"][0];
@@ -193,13 +193,13 @@ fn ray(file: &str, target: &str, from: [f64; 3], dir: [f64; 3]) -> Value {
 }
 
 #[test]
-#[ignore = "slow benchmark: benchmarks/run.sh"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow benchmark: benchmarks/run.sh")]
 fn b10_slider_crank_parts_stay_apart_over_a_turn() {
     no_interference(&ink(["interfere", &bench("10-slider-crank.ink"), "--t-span", "0:1"]));
 }
 
 #[test]
-#[ignore = "slow benchmark: benchmarks/run.sh"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow benchmark: benchmarks/run.sh")]
 fn b11_gearbox_meshes_stay_apart_over_a_pitch() {
     let d = ink(["interfere", &bench("11-gearbox.ink"), "--t-span", "0:1"]);
     no_interference(&d);
@@ -208,7 +208,7 @@ fn b11_gearbox_meshes_stay_apart_over_a_pitch() {
 }
 
 #[test]
-#[ignore = "slow benchmark: benchmarks/run.sh"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow benchmark: benchmarks/run.sh")]
 fn b18_ten_thousand_holes_two_ways_and_ten_thousand_pins() {
     let f = bench("18-large-pattern.ink");
     let v = ink(["mass", &f, "--res", "0.2"]);
@@ -228,7 +228,7 @@ fn b18_ten_thousand_holes_two_ways_and_ten_thousand_pins() {
 }
 
 #[test]
-#[ignore = "slow benchmark: benchmarks/run.sh"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow benchmark: benchmarks/run.sh")]
 fn b20_redistanced_shell_wall_is_2_mm_and_the_naive_one_is_not() {
     let f = bench("20-organic-shell.ink");
     let dir = Scratch::new("b20");
@@ -253,7 +253,7 @@ fn b20_redistanced_shell_wall_is_2_mm_and_the_naive_one_is_not() {
 }
 
 #[test]
-#[ignore = "slow benchmark: benchmarks/run.sh"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow benchmark: benchmarks/run.sh")]
 fn b22_imported_plate_measures_as_its_source_offset_and_shell() {
     let f = bench("22-import-offset-measure.ink");
     near("volume", num(&ink(["mass", &f, "--res", "0.2", "--target", "part"])["targets"][0]["volume"]["estimate"]), 20984.07, 0.003);
@@ -277,14 +277,14 @@ fn b22_imported_plate_measures_as_its_source_offset_and_shell() {
 }
 
 #[test]
-#[ignore = "slow benchmark: benchmarks/run.sh"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow benchmark: benchmarks/run.sh")]
 fn b26_enclosure_wall_is_2_mm_without_false_thin_spots() {
     let a = &ink(["require", &bench("26-enclosure.ink"), "--name", "walls"])["requirements"][0];
     near("min thickness", num(&a["value"]), 1.2, 0.05);
 }
 
 #[test]
-#[ignore = "slow benchmark: benchmarks/run.sh"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow benchmark: benchmarks/run.sh")]
 fn b33_imported_knob_keeps_its_measured_error_volume_and_knurl() {
     let f = bench("33-large-stl.ink");
     let dir = Scratch::new("b33");

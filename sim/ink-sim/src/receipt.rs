@@ -43,17 +43,9 @@ pub(crate) fn add(out: &mut J, s: &mut ModelView, sv: &Of, name: &str) {
     if !heat {
         out["part_centroid_mm"] = v3(center);
     }
-    // Gravity's load, where there is one, comes first.
-    let body = r.applied.len().saturating_sub(st.loads.len());
     for (i, (_, total)) in r.applied.iter().enumerate() {
         let Some(load) = out["loads"].get_mut(i) else { break };
-        load["kind"] = json!(match i.checked_sub(body).and_then(|k| st.loads.get(k)) {
-            None => "gravity",
-            Some(_) if heat => "power",
-            Some(l) if l.pressure.is_some() => "pressure",
-            Some(l) if l.torque.is_some() => "torque",
-            Some(_) => "force",
-        });
+        load["kind"] = json!(applied_kind(st, r, i, heat));
         if let Some(Some(f)) = r.load_footprints.get(i) {
             load["landed"] = landed(f);
         }
@@ -71,7 +63,7 @@ pub(crate) fn add(out: &mut J, s: &mut ModelView, sv: &Of, name: &str) {
             _ => json!({"unavailable": "its region meets none of the part's surface or material"}),
         };
     };
-    if sv.solved {
+    if sv.solved && r.modes.is_empty() {
         let size = |v: &[f64; 3]| if heat { v[0].abs() } else { vec3::norm(*v) };
         let all: f64 = r.reactions.iter().map(|(_, v)| size(v)).sum();
         for (j, (fx, (_, total))) in st.fixes.iter().zip(&r.reactions).enumerate() {
@@ -83,7 +75,7 @@ pub(crate) fn add(out: &mut J, s: &mut ModelView, sv: &Of, name: &str) {
             }
         }
     }
-    if out["setup_only"] == true {
+    if out["setup_only"] == true || !r.modes.is_empty() {
         out["fixes"] = J::Array(
             st.fixes
                 .iter()
@@ -123,6 +115,97 @@ pub(crate) fn add(out: &mut J, s: &mut ModelView, sv: &Of, name: &str) {
     }
 }
 
+fn load_kind(l: &crate::StudyLoad) -> &'static str {
+    if l.pressure.is_some() {
+        "pressure"
+    } else if l.torque.is_some() {
+        "torque"
+    } else {
+        "force"
+    }
+}
+
+fn applied_kind(st: &Study, r: &Report, i: usize, heat: bool) -> &'static str {
+    // Gravity's load, where there is one, comes first.
+    let body = r.applied.len().saturating_sub(st.loads.len());
+    match i.checked_sub(body).and_then(|k| st.loads.get(k)) {
+        None => "gravity",
+        Some(_) if heat => "power",
+        Some(l) => load_kind(l),
+    }
+}
+
+pub(crate) fn applied_loads(st: &Study, r: &Report) -> Option<String> {
+    let mut lines = Vec::new();
+    for (i, (name, force)) in r.applied.iter().enumerate() {
+        let kind = applied_kind(st, r, i, false);
+        let (total, unit) = if kind == "torque" { (r.applied_moments.get(i)?, "N mm") } else { (force, "N") };
+        let mut line = words::load(name, kind, &words::point(*total), unit);
+        if let Some([lo, _, hi]) = r.load_footprints.get(i).and_then(Option::as_ref).and_then(|f| f.pressure) {
+            let pressure = if lo == hi { words::g(lo) } else { format!("{}..{}", words::g(lo), words::g(hi)) };
+            line += &format!(" (net force, {pressure} MPa)");
+        }
+        lines.push(line);
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// Only what is held and where the loads act. A fix called "pin" need not allow a turn.
+pub(crate) fn buckling_setup(st: &Study, report: Option<&Report>) -> String {
+    let axes = ["x", "y", "z"];
+    let fixes = st.fixes.iter().map(|fx| {
+        let name = &fx.name;
+        if let Boundary::Mirror { axis, at } = fx.boundary {
+            return format!("{name} symmetry plane at {} = {} mm", axes[axis], words::g(at));
+        }
+        let held = if fx.free.is_empty() {
+            "held"
+        } else if fx.rigid {
+            "held rigidly"
+        } else {
+            "mean motion held"
+        };
+        let mut what = if fx.normal {
+            format!("{name} {held} along the surface normal")
+        } else {
+            let constrained: Vec<_> = axes.into_iter().zip(fx.dofs).filter_map(|(a, d)| d.then_some(a)).collect();
+            let along = match constrained.as_slice() {
+                [a, b, c] => format!("{a}, {b} and {c}"),
+                _ => constrained.join(" and "),
+            };
+            format!("{name} {held} in {along}")
+        };
+        if fx.moved {
+            what += " with prescribed displacement";
+        }
+        let mut said = vec![what];
+        freedoms(fx, &mut said);
+        said.join(", ")
+    });
+    let loads = st.loads.iter().enumerate().map(|(i, l)| {
+        let mut what = format!("{} {}", l.name, load_kind(l));
+        if let Some(r) = report
+            && let Some(Some(f)) = r.load_footprints.get(i + r.applied.len().saturating_sub(st.loads.len()))
+        {
+            // The centre of the load region, to the nearest micron.
+            let p = f.at.map(|v| (v * 1000.0).round() / 1000.0);
+            let coords: Vec<_> = axes.into_iter().zip(p).filter(|(_, v)| *v != 0.0).map(|(a, v)| format!("{a} = {}", words::g(v))).collect();
+            let at = if coords.is_empty() { words::point(f.at) } else { coords.join(", ") };
+            what += &format!(" applied at {at} mm");
+        } else {
+            what += " specified";
+        }
+        what
+    });
+    let gravity = st.gravity.map(|_| "gravity applied".to_owned());
+    let count = st.fixes.len() + st.loads.len() + usize::from(gravity.is_some());
+    let mut parts: Vec<_> = fixes.chain(loads).chain(gravity).take(2).collect();
+    if count > 2 {
+        parts.push(format!("{count} supports and loads in all, see ink solve FILE --study {} --plain", st.name));
+    }
+    if parts.is_empty() { "No supports or loads specified.".into() } else { parts.join(". ") + "." }
+}
+
 fn landed(f: &Footprint) -> J {
     let mut o = json!({"at": v3(f.at), "lo": v3(f.lo), "hi": v3(f.hi)});
     if f.area > 0.0 {
@@ -135,6 +218,16 @@ fn landed(f: &Footprint) -> J {
         o["pressure_mpa"] = json!({"min": n(lo), "mean": n(mean), "max": n(hi)});
     }
     o
+}
+
+fn freedoms(fx: &crate::StudyFix, said: &mut Vec<String>) {
+    let turns: Vec<_> = fx.free.iter().filter(|m| m.omega != [0.0; 3]).collect();
+    if turns.len() == 3 && turns.iter().all(|m| m.at == turns[0].at) {
+        said.push(format!("free to turn every way about {}", words::point(turns[0].at)));
+    } else {
+        said.extend(turns.iter().map(|m| format!("free to turn about the axis {} through {}", words::point(m.omega), words::point(m.at))));
+    }
+    said.extend(fx.free.iter().filter(|m| m.omega == [0.0; 3]).map(|m| format!("free to slide along {}", words::point(m.v))));
 }
 
 fn holds(s: &ModelView, fx: &crate::StudyFix, heat: bool) -> (Vec<&'static str>, String) {
@@ -157,13 +250,7 @@ fn holds(s: &ModelView, fx: &crate::StudyFix, heat: bool) -> (Vec<&'static str>,
         let mm = moved.iter().map(|v| v.map_or("a field".to_string(), words::g)).collect::<Vec<_>>().join(", ");
         said.push(format!("moved by ({mm}) mm"));
     }
-    let turns: Vec<_> = fx.free.iter().filter(|m| m.omega != [0.0; 3]).collect();
-    if turns.len() == 3 && turns.iter().all(|m| m.at == turns[0].at) {
-        said.push(format!("free to turn every way about {}", words::point(turns[0].at)));
-    } else {
-        said.extend(turns.iter().map(|m| format!("free to turn about the axis {} through {}", words::point(m.omega), words::point(m.at))));
-    }
-    said.extend(fx.free.iter().filter(|m| m.omega == [0.0; 3]).map(|m| format!("free to slide along {}", words::point(m.v))));
+    freedoms(fx, &mut said);
     if !fx.free.is_empty() {
         said.push(if fx.rigid { "held rigidly as one but for that".into() } else { "its region's mean motion held, its material free to deform".into() });
     }
@@ -258,6 +345,10 @@ pub(crate) mod words {
         vec(v).or_else(|| v.as_f64().map(g)).or_else(|| v.as_str().map(str::to_string)).unwrap_or_else(|| "none".into())
     }
 
+    pub(super) fn load(name: &str, kind: &str, total: &str, unit: &str) -> String {
+        format!("{name}: {kind} {total} {unit}")
+    }
+
     fn place(l: &J, centre: &str) -> String {
         if let Some(p) = l["plane"].as_str() {
             return format!("on the plane {p}");
@@ -331,7 +422,8 @@ pub(crate) mod words {
         }
         let _ = writeln!(s, "loads:");
         for l in out["loads"].as_array().into_iter().flatten() {
-            let _ = writeln!(s, "  {}: {} {} {unit}", any(&l["name"]), any(&l["kind"]), any(&l["total"]));
+            let (v, u) = if l["kind"] == "torque" { (&l["moment_nmm"], "N mm") } else { (&l["total"], unit) };
+            let _ = writeln!(s, "  {}", load(&any(&l["name"]), &any(&l["kind"]), &any(v), u));
             if let Some(f) = l.get("landed") {
                 let _ = writeln!(s, "    {}", place(f, "acting at"));
             }
@@ -354,7 +446,9 @@ pub(crate) mod words {
             found.extend(r["modes"].as_array().and_then(|m| m.first()).map(|m| format!("lowest mode {} Hz", any(&m["frequency_hz"]))));
             found.extend(r.get("unavailable").map(|w| format!("none: {}", any(w))));
             let _ = writeln!(s, "results: {}", found.join("; "));
-            let _ = writeln!(s, "equilibrium imbalance {}", any(&out["equilibrium_imbalance"]));
+            if let Some(imbalance) = out.get("equilibrium_imbalance") {
+                let _ = writeln!(s, "equilibrium imbalance {}", any(imbalance));
+            }
         }
         for w in out["warnings"].as_array().into_iter().flatten() {
             let _ = writeln!(s, "warning: {}", any(w));

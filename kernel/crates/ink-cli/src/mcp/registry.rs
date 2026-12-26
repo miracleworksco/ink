@@ -67,7 +67,7 @@ impl Operation {
         let result = match self.id.as_str() {
             "parts.info" => json!({"parts":"array","errors":"array"}),
             "check" => {
-                json!({"ok":"boolean","coverage":"state and reason per pillar","coverage_line":"string","not_checked":"what proof left to ask","staged":["revision","stage","applied_scope","execution_status","verdict","requested_checks","blockers","checks","counts","remaining","next_action","ms"]})
+                json!({"ok":"boolean","headline":"the verdict in words, with what was not looked at","coverage":"state and reason per pillar","coverage_line":"string","not_checked":"what proof left to ask","staged":["revision","stage","applied_scope","execution_status","verdict","requested_checks","blockers","checks","counts","remaining","next_action","ms"]})
             }
             "interfere" => json!({"verification_scope":"object","all_pairs_proven_clear":"boolean"}),
             "require" => json!({"all_yes":"boolean","requirements":"array"}),
@@ -169,6 +169,7 @@ fn native(cmd: &'static str, write: bool) -> Operation {
                     "share" => "model.json",
                     "slice" => "section.dxf",
                     "parts" => "catalog.json",
+                    "effort" => "loads.csv",
                     _ => "view.png",
                 });
             } else {
@@ -195,7 +196,7 @@ fn native(cmd: &'static str, write: bool) -> Operation {
             } else {
                 "Model inventory only in this build. Placed inspection requires a newer binary."
             };
-            for key in ["targets", "frames", "bounds", "world", "pose"] {
+            for key in ["targets", "frames", "ports", "bounds", "world", "pose"] {
                 props.insert(key.into(), ops::schema(cmd, key));
             }
         }
@@ -390,6 +391,13 @@ pub fn set_action_specs(specs: Vec<ActionSpec>) {
     let _ = SPECS.set(specs);
 }
 
+/// The options `cmd` takes for the action its `words` start with, where the distribution says.
+pub fn option_names(cmd: &str, words: &[String]) -> Option<Vec<&'static str>> {
+    let of = |action: &str| SPECS.get()?.iter().find(|s| s.command == cmd && s.action == action);
+    let spec = words.iter().find(|w| !w.starts_with('-')).and_then(|w| of(w)).or_else(|| of(""))?;
+    Some(spec.flags.iter().map(|f| f.0).collect())
+}
+
 fn specialist(cmd: &'static str, action: Option<&'static str>, write: bool, summary: &'static str) -> Operation {
     specialist_from(SPECS.get().map_or(&[], Vec::as_slice), cmd, action, write, summary)
 }
@@ -480,9 +488,10 @@ fn specialist_from(specs: &[ActionSpec], cmd: &'static str, action: Option<&'sta
             match key {
                 "param" | "part" | "ignore" | "setups" | "add-capability" | "remove-capability" | "sliding" | "ignore-pair" | "keepout-box" | "keepout-cyl" | "group"
                 | "prefer" | "thread" | "datum" | "gdt" => json!({"type":["string","array"],"items":{"type":"string"}}),
+                "note" | "fit" if cmd == "drawing" => json!({"type":["string","array"],"items":{"type":"string"}}),
                 // A firmware command's words, and each command, init message or switch event a sim schedules.
                 "firmware" | "command" | "init" | "switch" if cmd == "hw" => json!({"type":["string","array"],"items":{"type":"string"}}),
-                "process" if cmd == "verify" => json!({"type":"string","enum":["3d-print","cnc","sheet-metal","molded-plastic"]}),
+                "process" if cmd == "verify" => json!({"type":"string","enum":ink::lang::fabrication::Process::names().collect::<Vec<_>>()}),
                 "schema" if cmd == "step" => json!({"type":"string","enum":["AP203","AP214IS","AP242DIS"]}),
                 "threads" if cmd == "step" => json!({"type":"string","enum":["refuse","tap-drill","nominal"]}),
                 "backend" if cmd == "step" => json!({"type":"string","enum":["solidcore","occt"]}),
@@ -529,7 +538,7 @@ fn specialist_from(specs: &[ActionSpec], cmd: &'static str, action: Option<&'sta
         if props.get(key).is_none() {
             props[key] = json!({"type":"string"});
         }
-        if !matches!(id.as_str(), "verify.tool-access" | "verify.service-access" | "bench.remember" | "shop.remember") {
+        if !matches!(id.as_str(), "verify.dfm" | "verify.tool-access" | "verify.service-access" | "bench.remember" | "shop.remember") {
             required.push(key);
         }
         example[key] = json!(value);
@@ -546,12 +555,13 @@ fn specialist_from(specs: &[ActionSpec], cmd: &'static str, action: Option<&'sta
     if let Some((_, sets)) = alternatives {
         required.retain(|k| !sets.iter().any(|s| s.contains(k)));
     }
-    if id == "verify.poses" && props.get("t-span").is_some() {
-        example["t-span"] = json!("0:1");
-    }
     if matches!(id.as_str(), "buy.quote" | "buy.preflight") {
         example["sku"] = json!("WCP-0995");
-        summary = "Offline vendor check. No files are uploaded.";
+        // (Without --live nothing leaves the machine, and over MCP there is no --live.)
+        summary = match a {
+            "quote" => "What does one vendor charge for this part or SKU? Runs offline. On the command line, --live may upload your file.",
+            _ => "Would one vendor make this part as it is? Runs offline. On the command line, --live may upload your file.",
+        };
     }
     if id == "print.slice" {
         example["gcode"] = json!("model.gcode");

@@ -4,7 +4,7 @@
 use crate::cells::place;
 use crate::eval::{Ctx, eval_points};
 use crate::numerics::max_nonfinite;
-use crate::solution::{NO_FIX, Solution};
+use crate::solution::{Extreme, NO_FIX, Solution};
 use crate::tape::Tape;
 use ink_core::interval::{I, add_dir, div_o, mul_dir, mul_o};
 use ink_core::{V3, v3};
@@ -15,6 +15,8 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 mod geometry;
+mod groove;
+mod mirror;
 mod survey;
 
 use geometry::read_back;
@@ -198,6 +200,10 @@ pub struct Corners {
     strength: Option<Arc<Tape>>,
     judge: f64,
     pub(crate) margin: f64,
+    /// The planes (axis, place) `shape` has its images across, where it is a whole of which the study solves a part.
+    mirrors: Vec<(usize, f64)>,
+    /// That whole, where this is the part: searched for corners too.
+    pub(crate) whole: Option<Box<Corners>>,
     geometry: OnceLock<Geometry>,
     pub(crate) climbed: OnceLock<(Vec<(u32, V3)>, Vec<u32>)>,
     #[cfg(test)]
@@ -212,11 +218,20 @@ impl Corners {
             strength,
             judge,
             margin,
+            mirrors: Vec::new(),
+            whole: None,
             geometry: OnceLock::new(),
             climbed: OnceLock::new(),
             #[cfg(test)]
             unshared: false,
         }
+    }
+
+    /// With `whole`, this part and its images across `mirrors` (axis, place). A corner of the whole on or beside a plane
+    /// can be an outside corner of the part, or lie half in each.
+    pub fn mirrored(self, whole: Arc<Tape>, mirrors: Vec<(usize, f64)>) -> Corners {
+        let whole = Corners { mirrors, ..Corners::new(whole, self.ctx.clone(), self.strength.clone(), self.judge, self.margin) };
+        Corners { whole: Some(Box::new(whole)), ..self }
     }
 
     #[cfg(test)]
@@ -334,6 +349,107 @@ impl Corners {
             geo.surveyed.fetch_add(new, Ordering::SeqCst);
         }
         geo.generation.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Loaded rounds beside each other their cells read only in part.
+pub struct UnreadRounds {
+    /// The most the peak there may be, and where.
+    pub most: Extreme,
+    /// That round's radius, and its cells.
+    pub radius: f64,
+    pub cell: f64,
+    pub lo: V3,
+    pub hi: V3,
+    /// Points of them, and how far about each is theirs.
+    pub on: Vec<(V3, f64)>,
+}
+
+impl UnreadRounds {
+    /// How many times the read there `most` is.
+    pub fn under_read(&self) -> f64 {
+        round_under_read((self.radius / self.cell).max(ROUNDS.start))
+    }
+
+    /// With all of `r`, no higher.
+    fn with(mut self, r: UnreadRounds) -> UnreadRounds {
+        self.lo = std::array::from_fn(|a| self.lo[a].min(r.lo[a]));
+        self.hi = std::array::from_fn(|a| self.hi[a].max(r.hi[a]));
+        self.on.extend(r.on);
+        self
+    }
+
+    /// Cells it reads its peak on as near as any.
+    pub fn read_on(&self) -> f64 {
+        self.radius / ROUNDS.end
+    }
+}
+
+/// How many times the read beside a loaded inside round of radius `cells` cells its peak may be. Near a notch of any
+/// depth, load and shape the stress goes by the distance from its tip and its radius alone (Creager and Paris), and
+/// cells read it as that field some way in: a cell and a quarter while they hold the round only in part, and less by as
+/// much as they hold it better past that. Over the worst of 780 reads of ellipses (1 + 2 a / b), slots and edge notches
+/// 1.5 to 25 radii deep, 0.3 to 8 cells in radius, by 4% at 2.5 cells and 7% or more elsewhere (2026-12-25).
+fn round_under_read(cells: f64) -> f64 {
+    let from = 1.25 * (crate::RESOLVED_RADIUS_CELLS / cells).min(1.0) + 0.5 * cells;
+    2.0 * (2.0 * from / cells).sqrt() / (1.0 + 0.5 * cells / from)
+}
+
+/// The rounds asked for their peak, in cells of radius: a smaller one is a corner to them, and a larger one reads as
+/// near as any peak does.
+const ROUNDS: std::ops::Range<f64> = 0.2..6.0;
+
+impl Solution {
+    /// The inside rounds of `ROUNDS`, no corners and clear of the supports, whose peak may be over the `value` read at
+    /// `peak`, those beside each other as one, the highest first: cells split about one peak, or a peak on a wide round,
+    /// say nothing of them. Apart, the round `peak` is on, whose own grids judge it where they all peak there. Each stress
+    /// is read over `scale` there, where given.
+    pub fn unread_rounds(&self, value: f64, peak: Option<V3>, scale: Option<&dyn Fn(&[V3]) -> Vec<f64>>) -> (Vec<UnreadRounds>, Option<UnreadRounds>) {
+        let Some(c) = self.corners.as_deref() else { return (Vec::new(), None) };
+        let geo = c.geometry(self);
+        let clear = |r: &&(u32, f64, V3)| self.near_support[r.0 as usize] == NO_FIX && self.cells[r.0 as usize].frac >= 0.5 && r.1.is_finite();
+        let reads: Vec<&(u32, f64, V3)> = self.reads().iter().filter(clear).collect();
+        let over = scale.map(|f| f(&reads.iter().map(|r| r.2).collect::<Vec<_>>()));
+        let least = value / round_under_read(ROUNDS.start);
+        let high: Vec<(f64, V3)> = reads.iter().enumerate().map(|(i, r)| (over.as_ref().map_or(r.1, |o| r.1 / o[i]), r.2)).filter(|h| h.0 > least).collect();
+        let near = Blocks::new((1.5 * geo.surface.largest).max(f64::MIN_POSITIVE), high.iter().map(|h| h.1));
+        let mut rounds: Vec<UnreadRounds> = (0..geo.surface.cands.len())
+            .into_par_iter()
+            .filter_map(|k| {
+                let (_, ctr, own) = geo.surface.cands[k];
+                let beside = |j: &usize| (0..3).all(|a| (high[*j].1[a] - ctr[a]).abs() <= 1.5 * own);
+                let read = near.near(ctr).filter(beside).map(|j| high[j].0).max_by(f64::total_cmp)?;
+                let (radius, at) = geo.round(&c.shape, c.judge, k, ROUNDS.end)?;
+                let most = read * round_under_read((radius / own).max(ROUNDS.start));
+                Some(UnreadRounds { most: Extreme { value: most, at }, radius, cell: own, lo: at, hi: at, on: vec![(at, 2.0 * own + 0.5 * radius)] })
+            })
+            .collect();
+        // The peak's own round: from the widest at the peak, all reached a cell at a time that are no smaller to speak of.
+        // A keyway in its rim or a hole beside it is another's.
+        let beside = |r: &UnreadRounds, p: V3| (0..3).all(|a| (r.most.at[a] - p[a]).abs() <= 1.5 * r.cell);
+        let mut front: Vec<V3> = peak.into_iter().collect();
+        let own = front.first().map_or(0.0, |p| rounds.iter().filter(|r| beside(r, *p)).map(|r| r.radius).fold(0.0, f64::max));
+        let mut held: Vec<UnreadRounds> = Vec::new();
+        while let Some(p) = front.pop() {
+            for r in rounds.extract_if(.., |r| r.radius >= 0.7 * own && beside(r, p)) {
+                front.push(r.most.at);
+                held.push(r);
+            }
+        }
+        held.sort_by(|a, b| b.most.value.total_cmp(&a.most.value));
+        let held = held.into_iter().reduce(UnreadRounds::with);
+        rounds.retain(|r| r.most.value > value);
+        rounds.sort_by(|a, b| b.most.value.total_cmp(&a.most.value).then(a.most.at.iter().zip(&b.most.at).fold(std::cmp::Ordering::Equal, |o, (x, y)| o.then(x.total_cmp(y)))));
+        // Each taken with all it reaches by steps of two cells.
+        let mut apart: Vec<UnreadRounds> = Vec::new();
+        while !rounds.is_empty() {
+            let mut one = rounds.remove(0);
+            while let Some(i) = rounds.iter().position(|r| (0..3).all(|a| r.hi[a] >= one.lo[a] - 2.0 * r.cell && r.lo[a] <= one.hi[a] + 2.0 * r.cell)) {
+                one = one.with(rounds.remove(i));
+            }
+            apart.push(one);
+        }
+        (apart, held)
     }
 }
 
@@ -678,11 +794,11 @@ pub(crate) struct LeftOut {
 }
 
 #[derive(Default)]
-pub(crate) struct Left(pub(crate) Mutex<LeftOut>, pub(crate) OnceLock<Option<V3>>);
+pub(crate) struct Left(pub(crate) Mutex<LeftOut>, pub(crate) OnceLock<Option<V3>>, pub(crate) OnceLock<Option<(V3, f64)>>);
 
 impl Clone for Left {
     fn clone(&self) -> Left {
-        Left(Mutex::new(self.0.lock().expect("left out").clone()), self.1.clone())
+        Left(Mutex::new(self.0.lock().expect("left out").clone()), self.1.clone(), self.2.clone())
     }
 }
 

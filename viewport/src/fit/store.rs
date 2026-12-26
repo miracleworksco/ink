@@ -1,14 +1,12 @@
 //! A body's fitted boxes written out as the renderer reads them (`Dump`): each tree stored once,
 //! each quadric and atom once, and each refused box's slope.
 
+use super::Step;
 use super::algebra::{Form, Poly};
-use super::boxes::Part;
 use super::tree::Built;
-use super::{BodyIn, InCell, Step};
 use crate::ink_open::program::{Node, Program};
 use crate::scene::{self, Dump};
 use ink_core::hash::MixHash;
-use rayon::prelude::*;
 use std::collections::HashMap;
 use std::hash::BuildHasher;
 
@@ -96,15 +94,14 @@ pub(super) fn built_hash(built: &Built) -> u64 {
 }
 
 /// A cell's slope bound: its formula's there, or where that has none (a box of two copies joined
-/// has none of its own, across the seam), the formula's it was made from (repeat::slope).
-pub(super) fn cell_slope(b: &BodyIn, c: &InCell) -> f32 {
-    let (lo, hi) = (c.lo.map(f64::from), c.hi.map(f64::from));
-    let own = if c.program != c.raw_program { steps_lipschitz(&b.programs[c.program as usize], lo, hi) } else { f64::NAN };
+/// has none of its own, across the seam), that of the formula it was made from (repeat::slope).
+pub(super) fn cell_slope(ssa: &[Step], raw: Option<&[Step]>, lo: [f32; 3], hi: [f32; 3]) -> f32 {
+    let (lo, hi) = (lo.map(f64::from), hi.map(f64::from));
+    let own = steps_lipschitz(ssa, lo, hi);
     let l = if own.is_finite() && own > 0.0 {
         own
     } else {
-        let raw = &b.programs[c.raw_program as usize];
-        let p = Program { code: raw.iter().map(|x| Node { op: x.op, a: x.a as usize, b: x.b as usize, c: x.c as usize, v: x.v }).collect() };
+        let p = Program { code: raw.unwrap_or(ssa).iter().map(|x| Node { op: x.op, a: x.a as usize, b: x.b as usize, c: x.c as usize, v: x.v }).collect() };
         crate::repeat::slope(&p, lo, hi)
     };
     l as f32
@@ -139,7 +136,6 @@ pub(super) fn steps_lipschitz(s: &[Step], lo: [f64; 3], hi: [f64; 3]) -> f64 {
 }
 
 pub(super) struct Store {
-    full: u32,
     lo: [f32; 3],
     hi: [f32; 3],
     programs: Vec<scene::Program>,
@@ -156,11 +152,10 @@ pub(super) struct Store {
 }
 
 impl Store {
-    pub(super) fn new(b: &BodyIn) -> Store {
+    pub(super) fn new(lo: [f32; 3], hi: [f32; 3]) -> Store {
         Store {
-            full: b.full,
-            lo: b.lo,
-            hi: b.hi,
+            lo,
+            hi,
             programs: Vec::new(),
             quads: Vec::new(),
             atoms: Vec::new(),
@@ -170,7 +165,7 @@ impl Store {
             amap: HashMap::default(),
             made: HashMap::default(),
             refused: None,
-            cells: Vec::with_capacity(b.cells.len()),
+            cells: Vec::new(),
         }
     }
 
@@ -236,39 +231,6 @@ impl Store {
         p
     }
 
-    /// Stores boxes fitted above the cell, in order; how many hold the surface.
-    pub(super) fn push_fitted(&mut self, fitted: &[Part]) -> usize {
-        if fitted.len() < 4096 {
-            let mut boxes = 0usize;
-            for part in fitted {
-                let t = &part.built;
-                let program = match t.state {
-                    2 => continue,
-                    0 => self.refused(),
-                    _ => self.tree(t, built_hash(t)),
-                };
-                boxes += 1;
-                self.cells.push(scene::Cell { lo: part.lo, hi: part.hi, program, lipschitz: 0.0 });
-            }
-            return boxes;
-        }
-        // Pre-hash large exact-fitted arrays in parallel without duplicate HashMap work, then
-        // insert sequentially in exact order for bit-identical program/quad/atom numbering.
-        let hashes: Vec<u64> = fitted.par_iter().map(|part| if part.built.state == 1 { built_hash(&part.built) } else { 0 }).collect();
-        let mut boxes = 0usize;
-        for (part, h) in fitted.iter().zip(hashes) {
-            let t = &part.built;
-            let program = match t.state {
-                2 => continue,
-                0 => self.refused(),
-                _ => self.tree(t, h),
-            };
-            boxes += 1;
-            self.cells.push(scene::Cell { lo: part.lo, hi: part.hi, program, lipschitz: 0.0 });
-        }
-        boxes
-    }
-
     /// Each of a run's programs (an item and its hash) as stored.
     pub(super) fn number<'a>(&mut self, items: impl IntoIterator<Item = (Item<'a>, u64)>) -> Vec<u32> {
         items
@@ -291,7 +253,7 @@ impl Store {
         self.atoms.shrink_to_fit();
         self.atom_idx.shrink_to_fit();
         self.ops.shrink_to_fit();
-        let body = scene::Body { start: 0, count: self.cells.len() as u32, full: self.full, lo: self.lo, hi: self.hi };
+        let body = scene::Body { start: 0, count: self.cells.len() as u32, full: 0, lo: self.lo, hi: self.hi };
         Dump {
             lo: self.lo,
             hi: self.hi,
@@ -306,58 +268,5 @@ impl Store {
             atom_idx: self.atom_idx,
             ops: self.ops,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parallel_push_fitted_matches_serial_bit_for_bit() {
-        let body = BodyIn { name: "test".into(), lo: [-1.0; 3], hi: [1.0; 3], programs: Vec::new(), cells: Vec::new(), full: 0, fitted: Vec::new() };
-        let mut fitted = Vec::with_capacity(5000);
-        for i in 0..5000usize {
-            let state = match i % 17 {
-                0 => 2,
-                5 => 0,
-                _ => 1,
-            };
-            let mut f = Form::default();
-            f.p[0] = (i % 64) as f64;
-            f.p[1] = 1.0;
-            if i % 3 == 0 {
-                f.k = 1.0;
-                f.q[4] = 1.0;
-                f.q[5] = 1.0;
-            }
-            let built = if state == 1 { Built { state, why: 0, ops: vec![255, 2], atoms: vec![f] } } else { Built { state, ..Built::default() } };
-            fitted.push(Part { lo: [i as f32, 0.0, 0.0], hi: [i as f32 + 1.0, 1.0, 1.0], built });
-        }
-        let mut par_store = Store::new(&body);
-        let par_boxes = par_store.push_fitted(&fitted);
-        let par_dump = par_store.finish();
-
-        let mut ser_store = Store::new(&body);
-        let mut ser_boxes = 0;
-        for part in &fitted {
-            let t = &part.built;
-            let program = match t.state {
-                2 => continue,
-                0 => ser_store.refused(),
-                _ => ser_store.tree(t, built_hash(t)),
-            };
-            ser_boxes += 1;
-            ser_store.cells.push(scene::Cell { lo: part.lo, hi: part.hi, program, lipschitz: 0.0 });
-        }
-        let ser_dump = ser_store.finish();
-
-        assert_eq!(par_boxes, ser_boxes);
-        assert_eq!(bytemuck::cast_slice::<_, u8>(&par_dump.cells), bytemuck::cast_slice::<_, u8>(&ser_dump.cells));
-        assert_eq!(bytemuck::cast_slice::<_, u8>(&par_dump.programs), bytemuck::cast_slice::<_, u8>(&ser_dump.programs));
-        assert_eq!(bytemuck::cast_slice::<_, u8>(&par_dump.quads), bytemuck::cast_slice::<_, u8>(&ser_dump.quads));
-        assert_eq!(bytemuck::cast_slice::<_, u8>(&par_dump.atoms), bytemuck::cast_slice::<_, u8>(&ser_dump.atoms));
-        assert_eq!(par_dump.atom_idx, ser_dump.atom_idx);
-        assert_eq!(par_dump.ops, ser_dump.ops);
     }
 }

@@ -14,6 +14,15 @@ export interface SlicePlane {
   normal: V3;
 }
 
+/** The surface a zoom's point is on, as the picture it was read from showed it. */
+export interface ZoomSurface {
+  /** The instance drawn there (a belt's tooth, not the belt), and its placement. */
+  readonly inst: number;
+  readonly xf: Float32Array;
+  readonly time: number;
+  readonly slice: SlicePlane | null;
+}
+
 /** The point of the scene a zoom at the pointer keeps under it, for as long as its gesture lasts. */
 export interface ZoomAnchor {
   /** Where the pointer was as it began (CSS pixels), and when its last event came. */
@@ -26,6 +35,9 @@ export interface ZoomAnchor {
   point: V3;
   /** The surface there is still to be looked up in the picture. */
   unread: boolean;
+  /** What `point` was found on, once read. */
+  surface?: ZoomSurface;
+  inward?: boolean;
 }
 
 export interface FrameStats {
@@ -66,6 +78,8 @@ export interface Frame {
   shownCam: ArrayBuffer;
   /** `round.spare.x`'s switches and the LOD radius (`writeRound`). */
   roundSpare: number;
+  /** Its ghosts are traced a pixel a block (`GhostGrain`): that block's logarithm, 0 a pixel each; null: it has no say in that. */
+  ghostLog: number | null;
   lodRad: number;
   pipelined: boolean;
   fe: FrameEncoder;
@@ -95,9 +109,9 @@ export interface Frame {
   view: ArrowView;
 }
 
-/** `w` x `h` scaled down (never under 64 a side) to at most `most` pixels. */
+/** `w` x `h` scaled down to at most `most` pixels. */
 export function fitPixels(w: number, h: number, most: number): [number, number] {
   if (w * h <= most) return [w, h];
   const fit = Math.sqrt(most / (w * h));
-  return [Math.max(64, Math.floor(w * fit)), Math.max(64, Math.floor(h * fit))];
+  return [Math.max(1, Math.floor(w * fit)), Math.max(1, Math.floor(h * fit))];
 }

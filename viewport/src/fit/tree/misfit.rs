@@ -1,11 +1,14 @@
-//! How far a piece's form strays from its step's values, sampled at the box's 27 points (and,
-//! strict, 64 more inside).
+//! How far a piece's form strays from its step's values, sampled at the box's 27 points (and 64
+//! more inside, where it is not finite at them all).
 
 use super::super::Step;
 use super::super::algebra::{fval, pval_deg, smax};
 use super::form::numbers_axes;
 use super::*;
 use std::cell::Cell;
+
+/// The box's middle, of its 27 points.
+const MIDDLE: usize = 13;
 
 impl TreeBuilder<'_> {
     #[allow(clippy::too_many_arguments)]
@@ -87,14 +90,14 @@ impl TreeBuilder<'_> {
                 return f64::INFINITY;
             };
             let values = &samples[row];
-            if !values[self.ei].is_finite() {
+            if !values[MIDDLE].is_finite() {
                 return f64::INFINITY;
             }
             let (worst, got) = self.gap(&p.f, values, &pt);
             (worst, got == 27)
         };
         drop(pt);
-        if whole && !self.strict {
+        if whole {
             return worst_outer;
         }
         let (c, h) = (&self.c, &self.h);

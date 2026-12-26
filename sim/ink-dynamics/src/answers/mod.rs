@@ -5,15 +5,20 @@ mod closed_loops;
 mod couplings;
 mod drive_balance;
 mod effort;
+mod friction;
+mod joins;
 mod loaded;
+mod own_joints;
 mod parallel_meshes;
 mod parallel_share;
+mod pulses;
 mod reactions;
 mod shaft_coupling;
 mod simulation;
 mod spin_band;
 mod springs;
 mod supports;
+mod wires;
 
 use crate::{Model, build, gravity};
 use ink_lang::Doc;
@@ -31,10 +36,7 @@ fn doc(src: &str) -> Doc {
 
 fn view(src: &str, overrides: &[(String, ink_lang::Given)], t: f64) -> ModelView {
     let d = Doc::load_str_in(&REGISTRY, src, "answers.ink", Path::new("."), overrides).unwrap_or_else(|e| panic!("{} at {}", e.message, e.line));
-    let (ctx, unsolved) = d.ctx_at(overrides, t).unwrap();
-    let mut v = ModelView::new(d, ctx);
-    v.unsolved = unsolved;
-    v
+    d.pose(overrides, t).unwrap().view(d)
 }
 
 fn load_error(src: &str) -> String {

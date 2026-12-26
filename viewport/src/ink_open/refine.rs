@@ -59,12 +59,15 @@ fn next_level(levels: &[(f64, f64)]) -> (f64, f64) {
     (boxes * growth(|l| l.0), seconds * if n >= 2 { growth(|l| l.1) } else { 1.5 })
 }
 
+// Both a timed formula and a kept model can store slopes from GradTimeCache.
+pub(super) const TIME_SLOPES: &[u8] = b"time-slopes-v2";
+
 pub(super) fn formula_key(b: &Source, cx: &OpenCtx) -> cache::Key {
-    let mut h = Keyed::new("formula-v6");
+    let mut h = Keyed::new(super::FORMULA_VERSION);
     h.program(&Program::from_tape(&b.tape, &cx.all)).promises(&b.tape, &cx.all).grids(&b.tape.grids).f64s(&b.lo).f64s(&b.hi);
     h.u64(b.timed as u64).u64(cx.o.own as u64).f64(cx.o.grid).u64(cx.o.boxes as u64);
     if b.timed {
-        h.u64(cx.windows as u64).f64(cx.t0).f64(cx.t1);
+        h.bytes(TIME_SLOPES).u64(cx.windows as u64).f64(cx.t0).f64(cx.t1);
     }
     h.u64(b.paint.len() as u64);
     for (k, t) in &b.paint {
@@ -790,7 +793,7 @@ pub(super) fn build_formula_boxes(
     }
     let target = 4.0 * cell;
     let mut box_mm = made_of.iter().flatten().map(|m| m.s).fold(f64::INFINITY, f64::min);
-    // A preview draws what it has not made as boxes.
+    // A preview draws nothing of what it has not made.
     if proxies && !to_make.is_empty() {
         for &(k, _) in &to_make {
             let (f, key) = proxy_fitted(&bodies[k]);

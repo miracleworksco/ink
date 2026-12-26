@@ -296,6 +296,7 @@ fn settle(slot: u32) {
   // whether a box beyond it marched before a nearer box's hit stopped it
   // (march_piece's `known`) is down to the GPU's order, the answer is not.
   var refused_from = 1e30;
+  var refused_by = 0u;
   var m = FKey(-3.4e38, -3.4e38, 0u, 0u);
   for (var k = 0u; k < jn; k++) {
     let b = fbox_at(jbase + k);
@@ -307,7 +308,10 @@ fn settle(slot: u32) {
     if (answer & F_REFUSED) != 0u {
       // (A cap can hit at the cut, before its box entry.)
       let earliest = select(tin, min(tin, at_cut), (fmem[b + 6u] & F_CAP) != 0u && !lamp);
-      refused_from = min(refused_from, earliest);
+      if earliest < refused_from {
+        refused_from = earliest;
+        refused_by = F_WAITS | fmem[b + 5u];
+      }
     }
     if c < 3.4e38 && (fmem[b + 6u] & F_CAP) != 0u && (answer & F_STARTED_IN) != 0u && !lamp {
       if u <= 0.0 {
@@ -354,9 +358,12 @@ fn settle(slot: u32) {
       // (A moving quad's ray: its pixels stay lit, as `lamp_quad` left them.)
       if fjob_quad(slot) == 0u {
         gbuf[i].flags |= UNFINISHED;
+        if !BOUNDED {
+          gbuf[i].look = refused_by;
+        }
       }
     } else {
-      gbuf[i] = G(1e30, 0.0, 0.0, 1.0, -1, 0u, UNFINISHED, 0u);
+      gbuf[i] = G(1e30, 0.0, 0.0, 1.0, -1, refused_by, UNFINISHED, 0u);
     }
     return;
   }

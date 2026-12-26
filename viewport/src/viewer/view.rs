@@ -1,5 +1,6 @@
 //! The viewer: a model, the eye on it, and the frames drawn of it, paced to the time they cost.
 
+use crate::lit::{Parallel, Slot};
 use crate::overlay::SimOverlay;
 use crate::viewer::arrows::{Arrow, Arrows};
 use crate::viewer::draw::{Clock, Gpu, Model, PendingBand, PictureDraw, WORK};
@@ -50,7 +51,10 @@ pub struct Frame {
     pub all_ms: f64,
     pub w: u32,
     pub h: u32,
+    /// Of the window's pixels each way, as its cost had it. (Its solid parts' may be more, `w`, and its ghosts' less: `film`.)
     pub share: f64,
+    /// How much coarser its ghosts were traced than `w` and `h`, a logarithm.
+    pub film: u32,
     pub look: Look,
     pub moving: bool,
     pub sample: u32,
@@ -68,6 +72,8 @@ pub struct Frame {
     pub prep: Option<(u32, u32)>,
 }
 /// (The floor is its own submission, before the picture's, and not in the picture's time.)
+/// `PASSES`' clear walls and ghosts.
+const SHEETS: usize = 2;
 pub const PASSES: [&str; 8] = ["eye", "formulas", "sheets", "lamp", "ao", "shade", "show", "floor"];
 impl Frame {
     pub fn ms(&self) -> f64 {
@@ -191,7 +197,14 @@ pub struct Viewer {
     floor_ms: f64,
     ceiling: Ceiling,
     leapt: bool,
+    /// Moving pictures' ghosts are traced coarser than their solid parts, as they are most of the cost; and the next one's are not, once.
+    filling: bool,
+    unfilled: bool,
     sought: bool,
+    /// Ticks' time since a moment was last asked for, while a slider may be dragging it.
+    asked: Option<f64>,
+    /// Moments are asked for one after another: what is seen moves, as in play.
+    sliding: bool,
     look_was: Option<f64>,
     since_look: u32,
     sized_by: Option<f64>,
@@ -220,8 +233,10 @@ pub struct Viewer {
     said_prep: Option<(u32, u32)>,
     reshow: bool,
     pub stale: Option<String>,
-    /// Its loose wires are a guess: said beside its name.
-    pub guessed: bool,
+    /// It is not the model itself yet, and why: said beside its name.
+    pub provisional: Option<&'static str>,
+    /// It has strands, whose shape is an estimate: and whether that is of a pose before this one.
+    pub(crate) estimated: Option<bool>,
     pub overlay: bool,
     said_gpu_loss: bool,
     pub slice: Option<([f64; 3], [f64; 3])>,
@@ -229,22 +244,21 @@ pub struct Viewer {
 
 impl Viewer {
     pub fn new(gpu: Arc<Gpu>, format: wgpu::TextureFormat, size: (u32, u32), scale: f64) -> Viewer {
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let (shade, readout, pick_readout, arrows, sim_overlays, clock) = (Slot::new(), Slot::new(), Slot::new(), Slot::new(), Slot::new(), Slot::new());
+        let mut passes = Parallel::new();
+        passes.push(|| shade.set(Shade::new(device, format)));
+        passes.push(|| arrows.set(Arrows::new(device, queue, format)));
+        passes.push(|| sim_overlays.set(SimOverlayPass::new(device, queue, format)));
+        passes.push(|| readout.set(Readout::new(device, format, 0)));
+        passes.push(|| pick_readout.set(Readout::new(device, format, 1)));
+        passes.push(|| clock.set(Clock::new(&gpu)));
         // A host's device may be lost: refuse here rather than take wgpu's panic.
-        let scopes = [wgpu::ErrorFilter::Validation, wgpu::ErrorFilter::Internal, wgpu::ErrorFilter::OutOfMemory].map(|f| gpu.device.push_error_scope(f));
-        let (shade, readout, clock) = (Shade::new(&gpu.device, format), Readout::new(&gpu.device, format, 0), Clock::new(&gpu));
-        let pick_readout = Readout::new(&gpu.device, format, 1);
-        let arrows = Arrows::new(&gpu.device, &gpu.queue, format);
-        let sim_overlays = SimOverlayPass::new(&gpu.device, &gpu.queue, format);
-        let mut refused = None;
-        for scope in scopes.into_iter().rev() {
-            if let Some(e) = pollster::block_on(scope.pop()) {
-                refused = Some(e);
-            }
-        }
-        if let Some(e) = refused {
+        if let Err(e) = passes.run(device) {
             gpu.check_loss_after_failure();
             assert!(gpu.loss().is_some(), "making the viewer's passes: {e}");
         }
+        let (shade, readout, pick_readout, arrows, sim_overlays, clock) = (shade.take(), readout.take(), pick_readout.take(), arrows.take(), sim_overlays.take(), clock.take());
         Viewer {
             gpu,
             model: None,
@@ -285,7 +299,11 @@ impl Viewer {
             floor_ms: 0.0,
             ceiling: None,
             leapt: true,
+            filling: false,
+            unfilled: false,
             sought: false,
+            asked: None,
+            sliding: false,
             look_was: None,
             since_look: 0,
             sized_by: None,
@@ -313,7 +331,8 @@ impl Viewer {
             said_prep: None,
             reshow: false,
             stale: None,
-            guessed: false,
+            provisional: None,
+            estimated: None,
             overlay: true,
             said_gpu_loss: false,
             slice: None,
@@ -332,6 +351,7 @@ impl Viewer {
     pub fn loaded(&mut self, mut model: Model) {
         self.cancel_resting();
         self.sought = false;
+        self.stop_sliding();
         model.set_slice(self.slice);
         let (lo, hi) = model.bounds();
         let mut nav = Nav::new(lo.map(f64::from), hi.map(f64::from), self.size.0 as f64, self.size.1 as f64);
@@ -352,6 +372,7 @@ impl Viewer {
     pub fn reloaded(&mut self, mut model: Model) {
         self.cancel_resting();
         self.sought = false;
+        self.stop_sliding();
         model.set_slice(self.slice);
         let (lo, hi) = model.bounds();
         match &mut self.nav {
@@ -384,6 +405,13 @@ impl Viewer {
         (self.picked, self.click_from) = picked;
     }
 
+    /// Where there is no model to look at meanwhile, that is said, and not what was wrong with the last one.
+    pub(crate) fn reading_again(&mut self) {
+        if self.model.is_none() {
+            (self.loading, self.dirty) = (true, true);
+        }
+    }
+
     pub fn reload_failed(&mut self, why: String) {
         self.stale = Some(why);
         self.reshow = true;
@@ -398,6 +426,7 @@ impl Viewer {
     pub fn unload(&mut self, name: &str) {
         self.cancel_resting();
         self.sought = false;
+        self.stop_sliding();
         self.model = None;
         self.show_was = None;
         self.kept = None;
@@ -479,6 +508,28 @@ impl Viewer {
         self.sim_overlays.set_part_paths(paths);
     }
 
+    pub(crate) fn set_rods(&mut self, slots: &[usize], rods: crate::strands::Rods) {
+        if let Some(m) = &mut self.model {
+            let was = m.bounds();
+            m.set_rods(slots, rods);
+            let now = m.bounds();
+            self.dirty = true;
+            if let Some(nav) = self.nav.as_mut().filter(|_| now != was) {
+                let (w, h) = (nav.lens.w, nav.lens.h);
+                let home = |(lo, hi): ([f32; 3], [f32; 3])| Nav::new(lo.map(f64::from), hi.map(f64::from), w, h);
+                // (Not moved since it opened: the view it opens with, of all of it.)
+                if nav.pose == home(was).pose {
+                    let all = home(now);
+                    (nav.pose, nav.about) = (all.pose, all.about);
+                    self.leapt = true;
+                }
+                nav.bounds(now.0.map(f64::from), now.1.map(f64::from));
+            }
+            // (Moved by hand, as a moment asked for is.)
+            self.come_to();
+        }
+    }
+
     pub(crate) fn set_sim_overlays(&mut self, overlays: Vec<SimOverlay>) {
         if self.sim_overlays.set_overlays(overlays) {
             self.sync_sim_overlays();
@@ -542,7 +593,7 @@ impl Viewer {
     pub fn place_now(&mut self) {
         let gpu = self.gpu.clone();
         if let Some(m) = self.model.as_mut()
-            && m.at_time(&gpu, self.time, true).is_some_and(|k| k.2)
+            && (m.rods_moved() | m.at_time(&gpu, self.time, true).is_some_and(|k| k.2))
         {
             (self.dirty, self.leapt) = (true, true);
         }
@@ -573,6 +624,7 @@ impl Viewer {
                 self.warnings.push(format!("the {} march's shaders made in {:.2} s (at {:.3} s)", p.march.name(), p.seconds, self.born.elapsed().as_secs_f64()));
             }
             if p.switched {
+                m.make_moving(&self.gpu);
                 self.cancel_resting();
                 if !(p.faster && self.samples > 0 && self.rested()) {
                     (self.dirty, self.leapt) = (true, true);
@@ -581,7 +633,31 @@ impl Viewer {
         }
         if let Some(m) = self.model.as_mut() {
             self.warnings.extend(m.passes.take_notes());
+            if m.passes.settle_film() {
+                self.gpu.save_pipelines();
+                self.model_appearance_changed();
+            }
         }
+    }
+
+    /// Its ghosts' formulas are drawn as a film till what marches them is made.
+    pub(crate) fn films(&self) -> bool {
+        self.model.as_ref().is_some_and(|m| m.passes.films())
+    }
+
+    /// It is made, and the picture shown is still the film's (`poll` begins another).
+    fn film_over(&self) -> bool {
+        self.model.as_ref().is_some_and(|m| m.passes.film_over())
+    }
+
+    /// Whether a picture begun now would be exact, waiting till it is where asked to.
+    pub(crate) fn exact(&self, wait: bool) -> bool {
+        let Some(m) = &self.model else { return true };
+        if wait {
+            let _within = self.gpu.keeper.enter();
+            m.passes.make_march();
+        }
+        !m.passes.films()
     }
 
     pub fn preparing(&self) -> Option<(crate::shapes::March, u32, u32)> {
@@ -604,15 +680,34 @@ impl Viewer {
     }
 
     pub fn moving(&self) -> bool {
-        self.nav.as_ref().is_some_and(|n| n.moving())
+        self.sliding || self.nav.as_ref().is_some_and(|n| n.moving())
+    }
+
+    /// In play, or dragged by a slider: its moments follow on each other.
+    fn runs(&self) -> bool {
+        self.playing || self.sliding
+    }
+
+    /// Something else is to be seen, not by play. A tick since the last says that a hand drags it there, and not that a host asks
+    /// for this and that moment.
+    fn come_to(&mut self) {
+        self.sliding |= !self.playing && self.asked.is_some_and(|s| s > 0.0);
+        self.sought |= !self.runs();
+        self.asked = Some(0.0);
+    }
+
+    /// What is drawn next is a picture of one moment.
+    pub(crate) fn stop_sliding(&mut self) {
+        self.dirty |= self.sliding;
+        (self.asked, self.sliding) = (None, false);
     }
 
     pub fn still(&self) -> bool {
-        !self.playing && self.nav.as_ref().is_none_or(|n| !n.gliding() && (n.hold == Hold::Nothing || self.rest >= REST_S))
+        !self.runs() && self.nav.as_ref().is_none_or(|n| !n.gliding() && (n.hold == Hold::Nothing || self.rest >= REST_S))
     }
 
     pub fn wants_frame(&self) -> bool {
-        self.gpu.loss().is_none() && (self.wants_draw() || (self.reshow && self.can_show_again()))
+        self.gpu.loss().is_none() && (self.wants_draw() || self.film_over() || (self.reshow && self.can_show_again()))
     }
 
     pub(crate) fn wants_draw(&self) -> bool {

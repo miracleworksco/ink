@@ -219,6 +219,25 @@ fn moments_go_on_from_the_volumes_search() {
 }
 
 #[test]
+fn moments_first_preserves_the_mass_round_and_its_accuracy() {
+    let (shape, lo, hi) = cylinder();
+    let ctx = Ctx::new(0.0, vec![]);
+    let ask = |until| measured(&shape, &[None, None], true, &ctx, lo, hi, until);
+    let own = |until| integrate(&shape, &[None, None], true, &ctx, lo, hi, until);
+    let moments = ask(Until::Moments(ACCURACY));
+    let before = crate::cache::here().0;
+    let mass = ask(Until::Accuracy(ACCURACY));
+    if crate::cache::enabled() {
+        assert_eq!(crate::cache::here(), (before, true), "the mass answer should already be on disk");
+    }
+    assert!(mass.boxes < moments.boxes);
+    assert_eq!(format!("{moments:?}"), format!("{:?}", own(Until::Moments(ACCURACY))));
+    assert_eq!(format!("{mass:?}"), format!("{:?}", own(Until::Accuracy(ACCURACY))));
+    let tighter = Until::Accuracy(ACCURACY / 2.0);
+    assert_eq!(format!("{:?}", ask(tighter)), format!("{:?}", own(tighter)));
+}
+
+#[test]
 fn kept_search_does_not_collide_across_param_slots() {
     let cyl_param = |p_r: u32, p_h: Option<u32>| -> Arc<Tape> {
         let mut b = crate::test_fields::B::new();

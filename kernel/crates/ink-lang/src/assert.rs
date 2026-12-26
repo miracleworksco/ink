@@ -6,10 +6,28 @@ impl Doc {
         if self.asserts.iter().any(|a| a.name == n) {
             return Err(self.err(name, format!("requirement '{n}' already exists")));
         }
-        let (c, bound) = self.claim(claim)?;
+        let (made, reads) = self.reading(|me| me.claim_and_mass(claim));
+        let ((c, bound), of) = made?;
+        if let Some(reads) = reads {
+            let paths: Vec<_> = self
+                .reads_behind(reads.iter().copied())
+                .into_iter()
+                .filter_map(|r| match r {
+                    load_reads::Read::Placement(i) => Some(self.load_reads.paths[i].clone()),
+                    _ => None,
+                })
+                .collect();
+            if !paths.is_empty() {
+                self.claim_placements.insert(n.clone(), (paths, relative_claim(self, claim)));
+            }
+        }
         let (res, tol) = self.assert_options(&c, options)?;
         let quantity = self.accuracy_quantity(&c);
         let text = self.form_text(claim)?;
+        let (c, bound) = match of {
+            Some(of) => self.no_claim_of_mass(claim, &of)?,
+            None => (c, bound),
+        };
         self.asserts.push(AssertDef {
             name: n,
             claim: c,
@@ -25,6 +43,32 @@ impl Doc {
             fixed: Vec::new(),
         });
         Ok(())
+    }
+
+    /// The claim `e` writes, and the body whose stated mass it reads as a number, itself or through what it reads.
+    pub(super) fn claim_and_mass(&mut self, e: &Sexp) -> R<((Claim, Option<NodeId>), Option<String>)> {
+        let (made, read) = self.reading(|me| me.claim(e));
+        let (c, bound) = made?;
+        // An integral reads what its author asks for, including the bound. A parameter that only
+        // helped make the part's shape or density is not a read of that number by the claim.
+        let mut fields = match c {
+            Claim::Integral { .. } | Claim::Mean { .. } => Vec::new(),
+            _ => self.claim_roots(&c),
+        };
+        fields.extend(bound);
+        let of = self.mass_behind(&read, &fields).map(str::to_string);
+        Ok(((c, bound), of))
+    }
+
+    /// In place of a claim that reads the mass `of` states, one with no answer, that says what to ask. A stated mass is
+    /// the part's as it was published: at another size, or beside others, `ink mass` has another weight.
+    pub(super) fn no_claim_of_mass(&mut self, at: &Sexp, of: &str) -> R<(Claim, Option<NodeId>)> {
+        let why = format!(
+            "it reads the mass that '{of}' states, a number that need not be what it weighs here, so no claim is decided on it. Ask for the weight, as `ink mass` has it: \
+             (integral {of} (attr density) OP LIMIT), e.g. (integral {of} (attr density) < 5g)"
+        );
+        let zero = self.g.constant(0.0);
+        Ok((Claim::Value(crate::estimate::marker(self, at, zero, why)?, Cmp::Gt, 0.0), None))
     }
 
     fn assert_options(&mut self, c: &Claim, options: &[Sexp]) -> R<(Option<f64>, Option<f64>)> {
@@ -106,7 +150,9 @@ impl Doc {
     }
 
     pub(super) fn claim(&mut self, c: &Sexp) -> R<(Claim, Option<NodeId>)> {
+        let outer = std::mem::replace(&mut self.claiming, true);
         let claim = self.claim_parse(c);
+        self.claiming = outer;
         let bound = self.bound.take();
         Ok((claim?, bound))
     }
@@ -128,7 +174,7 @@ impl Doc {
         };
         const BOUND: &str = "a claim's bound must be a number (constants and params), not a field of x y z or t";
         Ok(match (head, a) {
-            ("empty", [f]) => match self.eval(f, env)? {
+            ("empty", [f]) => match self.eval_read(f, env)? {
                 Value::Print(p) => Claim::Print(p),
                 value => Claim::Empty(self.as_field(value, f)?),
             },
@@ -142,7 +188,7 @@ impl Doc {
                 Claim::Touches(p, q)
             }
             ("value", [f, op, v]) => {
-                let (value, bound) = (self.eval(f, env)?, self.eval(v, env)?);
+                let (value, bound) = (self.eval_read(f, env)?, self.eval_read(v, env)?);
                 if matches!((&value, &bound), (Value::Field(..), Value::Field(..))) {
                     self.compared("value", [&value, &bound], c)?;
                 }
@@ -154,16 +200,25 @@ impl Doc {
                 let b = self.as_field(bound, v)?;
                 let bound_node = b;
                 let b = self.claim_bound(b).ok_or_else(|| self.err(c, BOUND))?;
+                // Another claim on this value may have a limit with the same float, 8 beside 8.00000000000000008: each keeps its own.
+                let mut f = f;
+                while let Some(&other) = self.value_bounds.get(&(f, b.to_bits()))
+                    && other != bound_node
+                    && let params = self.load_params()
+                    && self.exact_value(other, &params).zip(self.exact_value(bound_node, &params)).is_none_or(|(a, b)| a != b)
+                {
+                    f = self.g.again(f);
+                }
                 self.value_bounds.insert((f, b.to_bits()), bound_node);
                 Claim::Value(f, cmp, b)
             }
-            ("disjoint", [p, q]) => match (self.eval(p, env)?, self.eval(q, env)?) {
+            ("disjoint", [p, q]) => match (self.eval_read(p, env)?, self.eval_read(q, env)?) {
                 (Value::Print(pr), Value::Field(r, _)) | (Value::Field(r, _), Value::Print(pr)) if pr.bridge.is_none() => Claim::Print(pr.clipped(&mut self.g, r)),
                 (Value::Point(at), Value::Field(f, _)) | (Value::Field(f, _), Value::Point(at)) => Claim::Point { f, at, inside: false },
                 (Value::Point(_), Value::Point(_)) => return Err(self.err(c, "disjoint takes a shape and a shape or a point, not two points")),
                 (vp, vq) => Claim::Disjoint(self.as_field(vp, p)?, self.as_field(vq, q)?),
             },
-            ("subset", [p, q]) => match (self.eval(p, env)?, self.field(q, env)?) {
+            ("subset", [p, q]) => match (self.eval_read(p, env)?, self.field(q, env)?) {
                 (Value::Print(pr), r) if pr.bridge.is_none() => Claim::Print(pr.excluded(&mut self.g, r)),
                 (Value::Point(at), f) => Claim::Point { f, at, inside: true },
                 (vp, r) => Claim::Subset(self.as_field(vp, p)?, r),
@@ -278,7 +333,8 @@ impl Doc {
         if self.g.depends_on_spatial_or_t(f) {
             return None;
         }
-        Some(self.load_eval(f))
+        // Asked again where the claim is judged (`claim_at`), at the params it is judged at.
+        Some(self.eval_at_load(f, &self.ctx_for(&[f])))
     }
 
     fn integrands(&mut self, target: &Sexp, exprs: &[&Sexp], env: &mut Env) -> R<(Vec<(NodeId, Vec<Vec<NodeId>>)>, Vec<Option<Placed>>)> {
@@ -288,33 +344,58 @@ impl Doc {
             .map(|s| self.resolve(s))
             .transpose()
             .map_err(|m| self.err(target, m))?;
-        let mut items: Vec<(NodeId, String, String, Result<Attrs, &'static str>, Option<Placed>)> = match path {
+        let items = match &path {
             Some(path) => {
-                let items = self.items(&path).map_err(|m| self.err(target, m))?;
+                let items = self.items(path).map_err(|m| self.err(target, m))?;
+                self.read_placement(path.clone());
                 items
-                    .into_iter()
-                    .map(|it| {
-                        let who = self.named(&it);
-                        let (shape, attrs) = (self.placed_field(&it), self.placed_attrs(&it));
-                        let frame = it.instance.map(|(_, at)| Placed { shape: it.shape, at });
-                        (shape, it.label, who, Ok(attrs), frame)
-                    })
-                    .collect()
             }
-            None => vec![(self.field(target, env)?, target.to_string(), format!("'{target}'"), Err("is a field, with no attributes"), None)],
+            None => Vec::new(),
         };
-        if items.is_empty() {
-            let empty = self.g.constant(1.0);
-            items.push((empty, target.to_string(), format!("'{target}'"), Err("has no bodies, so no attributes"), None));
-        }
         let mut out: Vec<(NodeId, Vec<Vec<NodeId>>)> = Vec::new();
         let mut frames = Vec::new();
         let mut first = String::new();
-        for (shape, label, who, attrs, frame) in items {
-            let outer = self.integrand_of.replace((who, attrs));
-            let fields = exprs.iter().map(|e| self.fields(e, env)).collect::<R<Vec<_>>>();
+        for item in items.iter().map(Some).chain(items.is_empty().then_some(None)) {
+            let mut shape_reads = None;
+            let (shape, label, who, attrs, frame) = if let Some(it) = item {
+                let (body, frame) = match &it.instance {
+                    Some((body, at)) => (body.clone(), Some(Placed { shape: it.shape, at: *at })),
+                    None => (it.label.clone(), None),
+                };
+                (self.placed_field(it), it.label.clone(), self.named(it), Ok((body, self.placed_attrs(it))), frame)
+            } else {
+                let (f, why) = match path {
+                    Some(_) => (self.g.constant(1.0), "has no bodies, so no attributes"),
+                    None => {
+                        let (field, reads) = self.reading(|me| me.field(target, env));
+                        shape_reads = reads;
+                        (field?, "is a field, with no attributes")
+                    }
+                };
+                (f, target.to_string(), format!("'{target}'"), Err(why), None)
+            };
+            let outer = self.integrand_of.replace((who, attrs, target.to_string()));
+            let (fields, read) = self.reading_separately(|me| exprs.iter().map(|e| me.fields(e, env)).collect::<R<Vec<_>>>());
             self.integrand_of = outer;
-            let fields = fields?;
+            let mut fields = fields?;
+            let given = read.iter().flat_map(|r| r.iter().copied());
+            let params = fields.iter().flat_map(|f| self.params_read(f)).map(load_reads::Read::Param);
+            let density = self.reads_behind(given.chain(params)).contains(&load_reads::Read::Density);
+            self.load_reads.note_integrand(read, &label);
+            // Within one body `by-body` is that body's own, in what another body overlaps too: each is integrated whole.
+            let own: HashMap<NodeId, NodeId> = self.by_body.iter().filter_map(|(&f, each)| Some((f, *each.get(&label)?))).collect();
+            if !own.is_empty() {
+                fields.iter_mut().flatten().for_each(|f| *f = self.g.replace(*f, &own));
+            }
+            if density {
+                let notes = match (item, path.as_deref()) {
+                    (Some(it), Some(path)) => self.model_mass_note(it, &items)?.into_iter().chain(self.unused_mass_note(it, path)).collect(),
+                    _ => self.field_mass_notes(shape_reads)?,
+                };
+                for why in notes {
+                    fields.iter_mut().flatten().for_each(|f| *f = self.estimated(&why, *f));
+                }
+            }
             match out.first() {
                 None => first = label,
                 Some((_, those)) => {
@@ -335,7 +416,7 @@ impl Doc {
     }
 
     pub(super) fn fields(&mut self, e: &Sexp, env: &mut Env) -> R<Vec<NodeId>> {
-        match self.eval(e, env)? {
+        match self.eval_read(e, env)? {
             Value::Field(f, _) => Ok(vec![f]),
             Value::Vec(v) if !v.is_empty() => v
                 .iter()
@@ -348,17 +429,14 @@ impl Doc {
         }
     }
 
+    /// The claim with its limit as it is in `ctx`: NaN where that has no value, being refused there, or undefined (0/0, which
+    /// is evaluated as 0). `claims::decide` answers neither yes nor no of a limit that is no number.
     pub fn claim_at(&self, c: &Claim, bound: Option<NodeId>, ctx: &Ctx) -> Claim {
         let mut claim = c.clone();
-        if let Some(node) = bound {
-            match &mut claim {
-                Claim::Clearance(_, _, value)
-                | Claim::Metric { value, .. }
-                | Claim::Value(_, _, value)
-                | Claim::Integral { bound: value, .. }
-                | Claim::Mean { bound: value, .. } => *value = self.scalar(node, ctx),
-                _ => {}
-            }
+        if let (Some(node), Some(limit)) = (bound, claim.limit_mut()) {
+            let on = [ink_core::interval::I::point(0.0); 3];
+            let undefined = self.g.as_const(node).is_none() && crate::eval::eval_interval(&Tape::new(&self.g, node), &ctx.point(), on, None) == ink_core::interval::I::ENTIRE;
+            *limit = if undefined { f64::NAN } else { self.scalar(node, ctx) };
         }
         claim
     }
@@ -441,5 +519,24 @@ fn claim_hint(head: &str, a: &[Sexp], uncalled: Option<&Sexp>, usage: &str, metr
     match near {
         Some(n) => format!("did you mean '{n}'? {}", own(n).unwrap_or_else(|| format!("its metrics: {metrics}"))),
         None => usage.to_string(),
+    }
+}
+
+// Only these direct comparisons survive a common rigid motion. Even the
+// sum of two origins on one carriage is measured against the world.
+fn relative_claim(doc: &Doc, c: &Sexp) -> bool {
+    // These are syntax forms. Only distance is dispatched as a function.
+    let placed = |p: &Sexp| p.sym().is_some_and(|name| name.contains('/'));
+    let shape = |e: &Sexp| matches!(e.head_args(), Some(("shape-of", [p])) if placed(p));
+    let literal = |e: &Sexp| matches!(e.k, SK::Num(..));
+    let origin = |e: &Sexp| matches!(e.head_args(), Some(("get", [f, k])) if matches!(&k.k, SK::Str(s) if s == "origin") && matches!(f.head_args(), Some(("frame-of", [p] | [p, _])) if placed(p)));
+    match c.head_args() {
+        Some(("disjoint" | "touches" | "overlaps" | "subset", [a, b])) => shape(a) && shape(b),
+        Some(("clearance", [a, b, d])) => shape(a) && shape(b) && literal(d),
+        Some(("range", [a, lo, hi, b])) => shape(a) && shape(b) && literal(lo) && literal(hi),
+        Some(("value", [d, _, limit])) if literal(limit) && doc.function("distance").is_some_and(|f| f.scope == Scope::STD) => {
+            matches!(d.head_args(), Some(("distance", [a,b])) if origin(a) && origin(b))
+        }
+        _ => false,
     }
 }

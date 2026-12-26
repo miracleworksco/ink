@@ -103,7 +103,8 @@ impl<'a> Effort<'a> {
             return Some(open_fact(fact, undecided, why));
         }
         fact.notes.push(format!("at t = {}", m.t));
-        fact.left_out.extend(unsettled_masses(run));
+        let r = held.and_then(|p| run.model.reactions.iter().position(|r| r.path == *p));
+        fact.left_out.extend(unsettled_masses(run).chain(r.map_or_else(|| run.model.any_wires(), |r| run.model.reaction_wires(r))));
         if run.span.is_some() {
             fact.left_out.push("a reaction's peak between the moments read: they are chosen for the efforts".into());
         }

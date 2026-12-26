@@ -1,4 +1,5 @@
 use super::super::couplings::times_up;
+use super::super::springs::{Give, Riding, Swing};
 use super::super::{M3, Strip, V3, Wrench, mul, mv, rot, split, tr, vee};
 use ink_core::interval::add_up;
 use ink_core::v3::{cross, dot};
@@ -170,6 +171,19 @@ impl<'a> Posed<'a> {
             })
             .collect();
         Posed { r, rd, rt, rdd, pdd, p, w, al, partial }
+    }
+
+    /// What this body needs for a give of the released joints that carry it.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn give(&self, pd: V3, gv: V3, mass: f64, c: V3, inertia: &M3, released: &[usize], swings: &[Swing], out: &mut Give) {
+        let (x, acceleration, _) = self.moving(mass, c, gv);
+        // Its weight is as the base speeding up against gravity.
+        let acceleration = std::array::from_fn(|k| acceleration[k] - gv[k]);
+        let rdc = mv(&self.rd, &c);
+        let rows: Vec<_> = self.partials(c).collect();
+        let speed = std::array::from_fn(|k| pd[k] + rdc[k]);
+        let inertia = mul(&mul(&self.r, inertia), &self.rt);
+        Riding { turning: self.w, speeding: self.al, centre: x, speed, acceleration, rows: &rows, mass, inertia }.give(swings, released, out);
     }
 
     pub(super) fn moving(&self, mass: f64, c: V3, gv: V3) -> (V3, V3, V3) {

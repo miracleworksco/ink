@@ -28,9 +28,18 @@ pub(crate) fn session(reg: &'static Registry, a: &Args) -> Result<Session, InkEr
         ModelView::load_for_claims(reg, Path::new(&file), &params.values, t)?
     } else if record_construction {
         ModelView::load_with_construction(reg, Path::new(&file), &params.values, t)?
+    } else if t == 0. && a.cmd == "check" && a.flag("load")? && a.get("stage").is_none() && a.get("name").is_none() {
+        // Only listing the model can leave the walk for later. Even at
+        // t = 0 a query may need a time derivative or sample playback.
+        ModelView::load_pose(reg, Path::new(&file), &params.values)?
     } else {
         ModelView::load_in(reg, Path::new(&file), &params.values, t)?
     };
+    // An assembly that the design places nowhere has no wires laid until it is asked for.
+    if !a.extra.is_empty() || ["target", "targets", "a", "b"].iter().any(|k| a.get(k).is_some()) {
+        let given = ["target", "targets", "a", "b"].iter().flat_map(|k| a.opts.get(*k).into_iter().flatten()).chain(&a.extra);
+        s = s.laid_for(given.flat_map(|g| g.split(|c: char| c == ',' || c.is_whitespace() || "[]\"".contains(c))).filter(|n| !n.is_empty()))?;
+    }
     if over_ranges && let Some((k, (lo, hi))) = params.values.iter().find_map(|(k, _)| s.doc.ranged_named(k).map(|r| (k, r.1))) {
         return Err(InkError {
             hint: Some(format!("look at one value with ink eval, ink check (its conditions), ink render --param {k}=V")),
@@ -38,13 +47,15 @@ pub(crate) fn session(reg: &'static Registry, a: &Args) -> Result<Session, InkEr
         });
     }
     if over_ranges {
-        let normalized = normalize_t_span_args(a);
-        let scope = claim_scope(&s, normalized.as_ref().unwrap_or(a))?;
-        s.set_claim_scope(&scope)?;
+        return scoped(s, a);
     }
-    if !over_ranges && a.cmd != "check" && reg.command(&a.cmd).is_none() {
-        ink::lang::command::solved(&s)?;
-    }
+    Ok(s)
+}
+
+pub(crate) fn scoped(mut s: Session, a: &Args) -> Result<Session, InkError> {
+    let normalized = normalize_t_span_args(a);
+    let scope = claim_scope(&s, normalized.as_ref().unwrap_or(a))?;
+    s.set_claim_scope(&scope)?;
     Ok(s)
 }
 
@@ -121,7 +132,10 @@ pub(crate) fn scope_fields(out: &mut J, s: &Session) {
 }
 
 pub trait CliView {
+    /// The targets `a` asks of that can be read at this pose. The answer says why each other one is not available.
     fn items(&mut self, a: &Args) -> Result<Vec<Item>, InkError>;
+    /// Those of `items` that can be read. An error where none can: there is nothing to answer.
+    fn readable(&mut self, a: &Args, items: Vec<Item>) -> Result<Vec<Item>, InkError>;
     fn file(&self) -> String;
     fn stem(&self) -> String;
     fn value_at(&self, v: &Value, p: V3) -> J;
@@ -131,14 +145,30 @@ pub trait CliView {
     fn colors(&self, item: &Item, verts: &[V3], k: usize) -> Vec<[f32; 3]>;
 }
 
-fn unmeasured(doc: &ink::lang::Doc, f: ink::graph::NodeId) -> Option<J> {
-    let ks = doc.unmeasured(&[f]);
+/// The names of what `f` reads that has no value here, where it is worked out only when asked for.
+fn unmeasured(s: &Session, f: ink::graph::NodeId) -> Option<J> {
+    let doc = &s.doc;
+    let ks: Vec<usize> = doc.unmeasured(&[f]).into_iter().filter(|&k| s.ctx.params[k].is_nan()).collect();
     (!ks.is_empty()).then(|| json!({"derived": ks.iter().map(|&k| &doc.params[k].name).collect::<Vec<_>>()}))
+}
+
+pub(crate) fn none_yet(s: &Session, f: ink::graph::NodeId) -> bool {
+    unmeasured(s, f).is_some()
 }
 
 impl CliView for Session {
     fn items(&mut self, a: &Args) -> Result<Vec<Item>, InkError> {
-        ink::lang::command::items(self, a)
+        let items = ink::lang::command::items(self, a)?;
+        self.readable(a, items)
+    }
+
+    fn readable(&mut self, a: &Args, items: Vec<Item>) -> Result<Vec<Item>, InkError> {
+        let none = items.is_empty();
+        let open = self.available(items, |it| attrs_asked(a, &it.attrs));
+        match self.refused.first() {
+            Some((who, e)) if open.is_empty() && !none => Err(ink::lang::not_available(who, e)),
+            _ => Ok(open),
+        }
     }
 
     fn file(&self) -> String {
@@ -153,7 +183,7 @@ impl CliView for Session {
         match v {
             Value::Field(f, _) => match self.doc.g.as_const(*f) {
                 Some(c) => n(c),
-                None if let Some(j) = unmeasured(&self.doc, *f) => j,
+                None if let Some(j) = unmeasured(self, *f) => j,
                 None => n(ink::eval::eval_point(&Tape::new(&self.doc.g, *f), &self.ctx, p)),
             },
             Value::Str(s) => json!(s),
@@ -177,7 +207,7 @@ impl CliView for Session {
         match v {
             Value::Field(f, _) => match self.doc.g.as_const(*f) {
                 Some(c) => n(c),
-                None if let Some(j) = unmeasured(&self.doc, *f) => j,
+                None if let Some(j) = unmeasured(self, *f) => j,
                 None if self.refusal(&[*f]).is_some() => J::Null,
                 None if !self.doc.g.depends_on(*f, |x| matches!(x, ink::graph::Var::X | ink::graph::Var::Y | ink::graph::Var::Z)) => n(self.doc.scalar(*f, &self.ctx)),
                 None => json!({"field": {"nodes": self.doc.g.reachable(&[*f]).len()}}),
@@ -252,4 +282,45 @@ pub fn paint<const N: usize>(s: &Session, fields: [Option<ink::graph::NodeId>; N
 
 pub fn union_bounds(bs: &[(V3, V3, f64)]) -> Option<(V3, V3)> {
     bs.iter().map(|&(lo, hi, _)| (lo, hi)).reduce(ink::v3::box_union)
+}
+
+#[test]
+fn only_a_load_listing_can_defer_a_wires_motion() {
+    let file = std::env::temp_dir().join(format!("ink-wire-{}.ink", std::process::id()));
+    std::fs::write(
+        &file,
+        r#"(import "std")
+        (t-span 0 1s)
+        (body socket (shape (box-bounds -2 2 -2 2 -4 0)) (port p (at) (pins pin) (lead 4)))
+        (assembly root
+          (instance a socket (at (rot-y 90)))
+          (instance b socket (at (rot-y -90) (move (+ 100 (* 8 (/ t 1s))) 0 0)))
+          (wiring loom (clearance 0.1) (wire lead a/p b/p (fep-wire 24) (length 130))))"#,
+    )
+    .unwrap();
+    let args = |cmd: &str, more: &[&str]| Args::parse(&[cmd, &file.to_string_lossy()].iter().chain(more).map(|s| s.to_string()).collect::<Vec<_>>());
+    let deferred = |a: Args| {
+        let mut s = session(registry(), &a).unwrap();
+        let wire = s.doc.items("root/loom/lead").unwrap()[0].shape;
+        s.refused_over_motion(&[wire]).is_some()
+    };
+    let listing = args("check", &["--load"]);
+    let answer = dispatch(registry(), &listing).unwrap();
+    assert_eq!(answer["wire_motion"]["wires"], json!(["root/loom/lead"]));
+    assert!(deferred(listing));
+    for &(cmd, ..) in COMMANDS {
+        if !no_file(registry(), cmd) {
+            assert!(!deferred(args(cmd, &[])), "{cmd}");
+        }
+    }
+    assert!(!deferred(args("check", &["--load", "--t", "1"])));
+    // It loads with a wire that is too short to lie, and says so.
+    assert!(answer["wires_not_laid"].is_null());
+    std::fs::write(&file, std::fs::read_to_string(&file).unwrap().replace("(length 130)", "(length 90)")).unwrap();
+    let short = dispatch(registry(), &args("check", &["--load"])).unwrap();
+    assert_eq!(
+        short["wires_not_laid"],
+        json!({"note": "Ink could not lay all of 1 wire: root/loom/lead. These results cover no more than the pieces it laid. Run `ink require FILE --name 'wiring:*/laid/*'` to see why.", "wires": ["root/loom/lead"]})
+    );
+    std::fs::remove_file(file).unwrap();
 }

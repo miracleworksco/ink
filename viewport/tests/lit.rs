@@ -184,7 +184,7 @@ fn lamp_rays(moving: bool) {
     let (mut all_through, mut all_through_dark) = (0, 0);
     for (k, xf) in moments.iter().enumerate() {
         if moving {
-            s.place(xf);
+            s.place(0.0, xf);
             tables.grow_trees(&s);
             passes.show(&queue, &tables.trees, &tables.irec, tables.roots);
             m.placed_at(xf);

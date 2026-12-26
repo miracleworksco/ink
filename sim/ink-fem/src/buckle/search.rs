@@ -232,9 +232,21 @@ pub(super) fn low_end(nu0: f64, delta: f64) -> f64 {
     if bound > nu0 { 1.0 / (bound - nu0) } else { f64::INFINITY }
 }
 
-pub(super) fn finish_search(nu0: f64, delta: f64, failure: Option<String>, stable: impl FnMut(f64) -> Option<Result<(), ()>>) -> (f64, f64, usize, Option<String>) {
+/// The low end checked, the factor, the checks made and why there is no answer. `unresolved`: why the search ended short of
+/// its tolerance (two modes nearly alike, as a square bar's, part slowly). Its quotient is over the lowest factor all
+/// the same, and the check needs nothing of it: a part shown stable at `STABLE_TO` times its loads has its answer.
+pub(super) fn finish_search(
+    nu0: f64,
+    delta: f64,
+    failure: Option<String>,
+    unresolved: Option<String>,
+    mut stable: impl FnMut(f64) -> Option<Result<(), ()>>,
+) -> (f64, f64, usize, Option<String>) {
     let mut low = low_end(nu0, delta);
     let mut factor = if nu0 >= 0.0 { f64::INFINITY } else { -1.0 / nu0 };
+    if failure.is_none() && unresolved.is_some() {
+        return if stable(STABLE_TO) == Some(Ok(())) { (STABLE_TO, factor, 1, None) } else { (low, factor, 1, unresolved) };
+    }
     let (mut checks, mut unchecked) = (0, false);
     if failure.is_none() {
         let (checked, met, made) = checked_low(low, stable);

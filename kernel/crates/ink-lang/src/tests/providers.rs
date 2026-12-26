@@ -344,3 +344,116 @@ fn a_reaction_clock_warns_only_when_its_inputs_move() {
         assert_eq!(warnings.contains(&"claim safe".to_string()), warns, "{package}, varying load {varying_load}");
     }
 }
+
+#[test]
+fn on_demand_param_behind_dynamic_reads_survives_set_moment_and_plan_run() {
+    #[derive(Clone)]
+    struct LazyDensity;
+    impl Form for LazyDensity {
+        fn name(&self) -> &str {
+            "density"
+        }
+        fn provider(&self, _: &Doc) -> Option<Arc<dyn ParamProvider>> {
+            Some(Arc::new(self.clone()))
+        }
+    }
+    impl ParamProvider for LazyDensity {
+        fn name(&self) -> &str {
+            "density"
+        }
+        fn owns(&self) -> &[usize] {
+            &[0]
+        }
+        fn uses_t(&self) -> bool {
+            false
+        }
+        fn on_demand(&self) -> bool {
+            true
+        }
+        fn warm_starts(&self) -> bool {
+            false
+        }
+        fn provide(&self, params: &mut [f64], _: f64) -> Result<Option<String>, Refused> {
+            params[0] = 2.5;
+            Ok(None)
+        }
+    }
+
+    #[derive(Clone)]
+    struct DynamicMotion;
+    impl Form for DynamicMotion {
+        fn name(&self) -> &str {
+            "sim"
+        }
+        fn provider(&self, _: &Doc) -> Option<Arc<dyn ParamProvider>> {
+            Some(Arc::new(self.clone()))
+        }
+    }
+    impl ParamProvider for DynamicMotion {
+        fn name(&self) -> &str {
+            "sim"
+        }
+        fn owns(&self) -> &[usize] {
+            &[1]
+        }
+        fn uses_t(&self) -> bool {
+            true
+        }
+        fn warm_starts(&self) -> bool {
+            false
+        }
+        fn reads(&self) -> Option<Vec<usize>> {
+            Some(vec![0])
+        }
+        fn provide(&self, params: &mut [f64], t: f64) -> Result<Option<String>, Refused> {
+            params[1] = 20.0 * t;
+            Ok(None)
+        }
+        fn error(&self, _: &[f64], _: f64) -> Option<Vec<f64>> {
+            Some(vec![1e-3])
+        }
+        fn steps(&self, _: &[f64], (a, b): (f64, f64)) -> Option<Result<Steps, Refused>> {
+            Some(Ok(Steps { ends: vec![a, 0.5 * (a + b), b], unchecked: Vec::new(), loose: Vec::new(), strays: Vec::new(), basis: "test steps".into() }))
+        }
+    }
+
+    let make = || {
+        let src = r#"(import "std") (t-span 0 1s)
+            (param density 0)
+            (param pos 0)
+            (body cube (shape (box 4 4 4)))
+            (assembly root
+              (instance a cube)
+              (instance b cube (at (move (+ 8 pos) 0 0))))"#;
+        let mut d = Doc::load_str_in(&CORE, src, "test", Path::new("."), &[]).unwrap();
+        d.params[0].default = f64::NAN;
+        let f_density = parse("(probe density)").unwrap().remove(0);
+        let f_sim = parse("(probe sim)").unwrap().remove(0);
+        d.keep_form("probe", "density", &f_density, Arc::new(LazyDensity), Reads::default()).unwrap();
+        d.keep_form("probe", "sim", &f_sim, Arc::new(DynamicMotion), Reads::default()).unwrap();
+        let ctx = d.load_ctx();
+        let mut v = view::ModelView::new(d, ctx);
+        v.set_motion(Some((0.0, 1.0))).unwrap();
+        v
+    };
+
+    // 1. ModelView::read (now_wanted) keeps the dynamically-read on-demand param across set_moment.
+    let mut v = make();
+    let pos = v.doc.g.var(Var::Param(1));
+    v.read(&[pos]).unwrap();
+    assert_eq!(v.ctx.params[0], 2.5);
+    v.set_moment(0.5).unwrap();
+    assert_eq!(v.ctx.params[0], 2.5);
+    v.set_moment(0.0).unwrap();
+    assert_eq!(v.ctx.params[0], 2.5);
+
+    // 2. interfere::plan + Plan::run keeps the same param across motion stepping so Numbers::still holds.
+    let mut v = make();
+    let items = v.doc.items("root").unwrap();
+    let target = v.doc.target("root");
+    let plan = crate::interfere::plan(&mut v, items, target.as_ref(), None, None).unwrap();
+    let pairs = plan.run(&mut v, None, &|_| None).unwrap();
+    assert_eq!(pairs.len(), 1);
+    assert_eq!(pairs[0].status(), claims::Status::Holds);
+    assert_eq!(v.ctx.params[0], 2.5);
+}

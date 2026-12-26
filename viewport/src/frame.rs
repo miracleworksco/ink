@@ -167,15 +167,36 @@ pub fn lit_moving_with(b: Build, own: &str, changing: Option<&str>, march: crate
     lit_text(b.moving(), true, own, changing, march, changing.is_some(), 64)
 }
 
+/// lit/common.wgsl `ROUND_FILM`.
+pub(crate) const ROUND_FILM: u32 = 0x0800_0000;
+
+/// What a clear walls' pass draws of the pixels whose ray meets a box a formula draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SheetsOf {
+    /// All of them, face by face with the formulas where it `marches`.
+    Every,
+    /// None: it leaves them (`//Y:`, `//L:`) and draws the rest as fitted, or a moving picture's ghosts' boxes as a film.
+    Fitted,
+    /// Those alone (`sheets_left`, `//XL:`), a body swept as fitted till its first such box; and a later round's (`sheets`).
+    Left,
+}
+
 /// The clear walls' pass (lit/sheets.wgsl), a moving picture's (in singles, `b` whatever) or a resting
 /// one's. `marches`: some clear or ghosted body is drawn from formulas `changing` marches (`//X:`);
 /// else `changing` is at most a clear part's paint, and no body is walked a face at a time.
-pub fn lit_sheets(b: Build, moving: bool, changing: Option<&str>, march: crate::shapes::Cross, marches: bool) -> String {
-    lit_text(if moving { b.moving() } else { b }, moving, SHEETS, changing, march, marches && changing.is_some(), 64)
+pub fn lit_sheets(b: Build, moving: bool, changing: Option<&str>, march: crate::shapes::Cross, marches: bool, of: SheetsOf) -> String {
+    let marks: &[&str] = match of {
+        SheetsOf::Every => &[],
+        SheetsOf::Fitted => &["//Y:", "//L:"],
+        SheetsOf::Left => &["//L:", "//XL:", "//XS:"],
+    };
+    lit_text(if moving { b.moving() } else { b }, moving, &cut(SHEETS, marks), changing, march, marches && changing.is_some(), 64)
 }
 
 /// Between the eye's pass and the clear walls': the tiles to draw (lit/plan_sheets.wgsl).
 pub const PLAN_SHEETS: &str = include_str!("lit/plan_sheets.wgsl");
+/// A moving picture's clear walls traced a pixel in each block, given to the rest.
+pub const VEIL_FILL: &str = include_str!("lit/veil_fill.wgsl");
 const SHEETS: &str = include_str!("lit/sheets.wgsl");
 
 fn lit_text(b: Build, moving: bool, own: &str, changing: Option<&str>, march: crate::shapes::Cross, marches: bool, lanes: u32) -> String {
@@ -361,13 +382,14 @@ pub fn lit_passes_hi(fused: bool, geo_hi: bool) -> Vec<(&'static str, String)> {
         ("ground cast", ground_text(Build::new(fused, geo_hi))),
         ("ground ao", crate::lit::ground::AO_WGSL.to_string()),
         ("plan sheets", PLAN_SHEETS.to_string()),
+        ("veil fill", VEIL_FILL.to_string()),
         ("studio env prefilter", crate::lit::studio::ENV_WGSL.to_string()),
         ("final unsure tally", lit_changing_for_hi(fused, geo_hi, include_str!("lit/unsure.wgsl"), None, crate::shapes::Cross::Proof)),
     ]
 }
 
 pub fn fused(device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
-    let here = IN.with_borrow(|k| k.clone()).filter(|k| &k.device == device);
+    let here = IN.with_borrow(|k| k.as_ref().map(|k| k.store.clone())).filter(|k| &k.device == device);
     let global = here.is_none() && KEEP.load(std::sync::atomic::Ordering::Relaxed);
     let asked = match &here {
         Some(k) => *k.asked.lock().unwrap(),
@@ -438,10 +460,13 @@ pub struct Hit {
     pub cell: i32,
     pub inst: i32,
 }
-/// Maximum words stored in read-only storage buffer bank 0 (`prg`, binding 4): 64 MiB.
-/// Any geometry beyond `geo_split` overflows into `geo_hi` (binding 5, `rgba32uint` 2D array texture,
-/// 1024x1024 = 16 MiB/layer, up to 256 layers = 4 GiB) using 0 additional storage buffer slots.
-pub const GEO_BANK0_MAX_WORDS: u32 = 16_777_216;
+/// Maximum words stored in read-only storage buffer bank 0 (`prg`, binding 4): all a box's word can
+/// name (28 bits, 1 GiB). Only a device that binds less has geometry beyond `geo_split`, which
+/// overflows into `geo_hi` (binding 5, `rgba32uint` 2D array texture, 1024x1024 = 16 MiB/layer, up to
+/// 256 layers = 4 GiB) using 0 additional storage buffer slots. A pass that reads both is another
+/// text and slow to make: past 64 MiB, a printer's clear walls took NVIDIA's driver 9 s, and 15 s
+/// with formulas, for 0.7 and 1.1 s from the buffer alone.
+pub const GEO_BANK0_MAX_WORDS: u32 = 1 << 28;
 pub const GEO_TEX_WIDTH: u32 = 1024;
 pub const GEO_TEX_HEIGHT: u32 = 1024;
 #[cfg(test)]
@@ -516,6 +541,8 @@ impl FormulaJob {
 }
 pub const FORMULA_BOX_WORDS: u64 = 8;
 pub const FORMULA_RES_WORDS: u64 = 4;
+/// The word of `fatom` with the rounds that ran (lit/formula_walk.wgsl `F_USED`).
+pub const F_USED: u64 = 10;
 /// fctl (16 words) and the binned march's groups' counts, runs and cursors (`F_MAX_GROUPS` each).
 pub const FORMULA_CTL_BYTES: u64 = 4 * (16 + 3 * F_MAX_GROUPS as u64);
 pub const FORMULA_ARGS_BYTES: u64 = F_GROUP_ARGS + 16 * F_MAX_GROUPS as u64;
@@ -569,7 +596,8 @@ pub fn keep_pipelines() {
     KEEP.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
-type Made = std::collections::HashMap<(String, bool, [u8; 32]), wgpu::ComputePipeline>;
+/// (None: not made, or being made by whoever has it locked.)
+type Made = std::collections::HashMap<(String, bool, [u8; 32]), std::sync::Arc<std::sync::Mutex<Option<wgpu::ComputePipeline>>>>;
 
 static KEPT: std::sync::Mutex<Option<(wgpu::Device, Made)>> = std::sync::Mutex::new(None);
 static ASKED: std::sync::Mutex<Option<(wgpu::Device, bool)>> = std::sync::Mutex::new(None);
@@ -583,8 +611,17 @@ struct Store {
     asked: std::sync::Mutex<Option<bool>>,
 }
 
+/// Where this thread's shaders are kept, and how many were made since it entered, by it and the threads it gave `Keeping`.
+#[derive(Clone)]
+struct Here {
+    store: std::sync::Arc<Store>,
+    made: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    /// They are made before any model asks: counted for none.
+    ahead: bool,
+}
+
 thread_local! {
-    static IN: std::cell::RefCell<Option<std::sync::Arc<Store>>> = const { std::cell::RefCell::new(None) };
+    static IN: std::cell::RefCell<Option<Here>> = const { std::cell::RefCell::new(None) };
 }
 
 impl Keeper {
@@ -593,12 +630,26 @@ impl Keeper {
     }
 
     pub fn enter(&self) -> Within {
-        Within(IN.replace(Some(self.0.clone())))
+        self.enter_as(false)
+    }
+
+    /// `enter`, for shaders made before a model asks for them (`lit::make_ahead`).
+    pub(crate) fn enter_ahead(&self) -> Within {
+        self.enter_as(true)
+    }
+
+    fn enter_as(&self, ahead: bool) -> Within {
+        Within(IN.replace(Some(Here { store: self.0.clone(), made: Default::default(), ahead })))
     }
 }
 
+/// The shaders made since this thread entered a `Keeper`.
+pub(crate) fn made_here() -> u32 {
+    IN.with_borrow(|k| k.as_ref().map_or(0, |k| k.made.load(std::sync::atomic::Ordering::Relaxed)))
+}
+
 #[derive(Clone)]
-pub struct Keeping(Option<std::sync::Arc<Store>>);
+pub struct Keeping(Option<Here>);
 
 pub fn keeping_here() -> Keeping {
     Keeping(IN.with_borrow(|k| k.clone()))
@@ -610,7 +661,7 @@ impl Keeping {
     }
 }
 
-pub struct Within(Option<std::sync::Arc<Store>>);
+pub struct Within(Option<Here>);
 
 impl Drop for Within {
     fn drop(&mut self) {
@@ -622,61 +673,80 @@ pub fn pipeline(device: &wgpu::Device, entry: &str, text: &str, checked: bool, c
     pipelines(device, &[entry], text, checked, cache, kept).remove(0)
 }
 
+/// The pipeline this thread's keeper has of `entry` of `text`, if it is made.
+pub(crate) fn kept_pipeline(device: &wgpu::Device, entry: &str, text: &str, checked: bool) -> Option<wgpu::ComputePipeline> {
+    use sha2::Digest;
+    let here = IN.with_borrow(|k| k.clone()).filter(|k| &k.store.device == device)?;
+    let key = (entry.to_string(), checked, sha2::Sha256::digest(text.as_bytes()).into());
+    let slot = here.store.made.lock().unwrap().get(&key).cloned()?;
+    let made = slot.try_lock().ok()?;
+    made.clone()
+}
+
 /// A pipeline for each of `entries` of one text: its module is made once, for those not kept already.
+/// One another thread is making is waited for, not made again (`lit::make_ahead`).
 pub fn pipelines(device: &wgpu::Device, entries: &[&str], text: &str, checked: bool, cache: Option<&wgpu::PipelineCache>, kept: bool) -> Vec<wgpu::ComputePipeline> {
-    let here = IN.with_borrow(|k| k.clone()).filter(|k| &k.device == device);
-    let global = here.is_none() && KEEP.load(std::sync::atomic::Ordering::Relaxed);
+    use std::sync::atomic::Ordering::Relaxed;
+    let here = IN.with_borrow(|k| k.clone()).filter(|k| &k.store.device == device);
+    let global = here.is_none() && KEEP.load(Relaxed);
+    let ahead = here.as_ref().is_some_and(|k| k.ahead);
     let hash = (kept && (here.is_some() || global)).then(|| {
         use sha2::Digest;
         <[u8; 32]>::from(sha2::Sha256::digest(text.as_bytes()))
     });
-    let mut made_module = None;
+    let new_module = || {
+        if !ahead {
+            crate::lit::SHADERS_MADE.fetch_add(1, Relaxed);
+        }
+        module(device, entries[0], text, checked)
+    };
+    let made_module = std::cell::OnceCell::new();
+    let make = |entry: &str, module: &wgpu::ShaderModule| {
+        if let Some(k) = &here {
+            k.made.fetch_add(1, Relaxed);
+        }
+        if !ahead {
+            crate::lit::PIPELINES_MADE.fetch_add(1, Relaxed);
+        }
+        let began = std::time::Instant::now();
+        let p = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(entry),
+            layout: None,
+            module,
+            entry_point: Some(entry),
+            compilation_options: wgpu::PipelineCompilationOptions { zero_initialize_workgroup_memory: false, ..Default::default() },
+            cache: here.as_ref().map_or(cache, |k| k.store.cache.as_ref()),
+        });
+        // (Which pass a driver new to a scene's shaders takes its time over.)
+        if std::env::var_os("WFH_OPEN_TIMES").is_some() {
+            eprintln!("ink_open: the driver made {entry} in {:.3} s", began.elapsed().as_secs_f64());
+        }
+        p
+    };
     entries
         .iter()
         .map(|&entry| {
-            let key = hash.map(|h| (entry.to_string(), checked, h));
-            if let Some(key) = &key {
-                let found = match &here {
-                    Some(k) => k.made.lock().unwrap().get(key).cloned(),
-                    None => KEPT.lock().unwrap().as_ref().filter(|(d, _)| d == device).and_then(|(_, m)| m.get(key).cloned()),
-                };
-                if let Some(p) = found {
-                    return p;
-                }
-            }
-            let module = made_module.get_or_insert_with(|| {
-                crate::lit::SHADERS_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                module(device, entries[0], text, checked)
-            });
-            crate::lit::PIPELINES_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let began = std::time::Instant::now();
-            let p = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: None,
-                module,
-                entry_point: Some(entry),
-                compilation_options: wgpu::PipelineCompilationOptions { zero_initialize_workgroup_memory: false, ..Default::default() },
-                cache: here.as_ref().map_or(cache, |k| k.cache.as_ref()),
-            });
-            // (Which pass a driver new to a scene's shaders takes its time over.)
-            if std::env::var_os("WFH_OPEN_TIMES").is_some() {
-                eprintln!("ink_open: the driver made {entry} in {:.3} s", began.elapsed().as_secs_f64());
-            }
-            if let Some(key) = key {
-                match &here {
-                    Some(k) => {
-                        k.made.lock().unwrap().insert(key, p.clone());
+            let Some(hash) = hash else { return make(entry, made_module.get_or_init(new_module)) };
+            let key = (entry.to_string(), checked, hash);
+            let slot = match &here {
+                Some(k) => k.store.made.lock().unwrap().entry(key).or_default().clone(),
+                None => {
+                    let mut k = KEPT.lock().unwrap();
+                    if k.as_ref().is_none_or(|(d, _)| d != device) {
+                        *k = Some((device.clone(), Made::new()));
                     }
-                    None => {
-                        let mut k = KEPT.lock().unwrap();
-                        if k.as_ref().is_none_or(|(d, _)| d != device) {
-                            *k = Some((device.clone(), Made::new()));
-                        }
-                        k.as_mut().unwrap().1.insert(key, p.clone());
-                    }
+                    k.as_mut().unwrap().1.entry(key).or_default().clone()
                 }
+            };
+            let mut slot = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(p) = &*slot {
+                return p.clone();
             }
-            p
+            // Only a sound one is kept. One that is not is made once more, for its error to reach whoever asked for it.
+            match crate::readback::gpu_errors(device, || Ok(make(entry, made_module.get_or_init(new_module)))) {
+                Ok(p) => slot.insert(p).clone(),
+                Err(_) => make(entry, &new_module()),
+            }
         })
         .collect()
 }

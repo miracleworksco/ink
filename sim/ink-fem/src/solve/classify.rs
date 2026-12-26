@@ -261,6 +261,7 @@ fn whole_cells(st: &Study, cells: &[([i64; 3], [u16; 3], V3)], size: f64, level:
                 sub: *sub,
                 thinnest,
                 lam: None,
+                gap: None,
             }
         })
         .collect()
@@ -341,9 +342,17 @@ pub(super) fn pieces_in(tape: &Tape, ctx: &Ctx, b: [interval::I; 3], floor: f64,
     (!points.is_empty()).then_some(points)
 }
 
+/// A cell left with a feature thinner than its cells hold: where, its side, which phases, and about how thin.
+pub(super) struct Left {
+    pub(super) at: V3,
+    pub(super) size: f64,
+    pub(super) thin: u8,
+    pub(super) width: f64,
+}
+
 /// Thin features left at the floor, with the phases left. Within THIN cells of where the phase is
 /// resolved it is a taper's edge, whose error the claim's coarser grids measure, so it is not left.
-pub(super) fn left_at_floor(st: &Study, cur: &[Classified]) -> Vec<(V3, u8)> {
+pub(super) fn left_at_floor(st: &Study, cur: &[Classified]) -> Vec<Left> {
     let Study { h, ref grid, .. } = *st;
     let at_lin = |l: usize| -> std::ops::Range<usize> {
         let a = cur.partition_point(|c| st.lin(c.idx) < l);
@@ -365,7 +374,7 @@ pub(super) fn left_at_floor(st: &Study, cur: &[Classified]) -> Vec<(V3, u8)> {
             let (ctr, size) = place(grid, c);
             let near = |phase: u8| offsets().any(|o| resolved_at(std::array::from_fn(|a| ctr[a] + o[a] * size), phase));
             let left = [MATERIAL, AIR].into_iter().filter(|&p| c.thin & p != 0 && !near(p)).fold(0, |m, p| m | p) | c.thin & PROPERTY;
-            (left != 0).then_some((ctr, left))
+            (left != 0).then_some(Left { at: ctr, size, thin: left, width: c.thinnest.unwrap_or(0.0) })
         })
         .collect()
 }

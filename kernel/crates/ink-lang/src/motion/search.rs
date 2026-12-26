@@ -141,23 +141,48 @@ pub(super) fn ranged_as_read(v: &mut ModelView, claim: &Claim, bound: Option<u32
             return Ok(Ranged::Decided(Check { note: Some(BLEND_MEMBERS), ..c }));
         }
     }
+    // Where both repeat but for a bore's flat or a few holes, one tooth of each stands for all: asked first, as whole each
+    // tooth is searched in turn (a 17:85 mesh, a flat in its pinion's bore: 36 s, and 2 s so). Not where the motion may jump:
+    // it holds nowhere then. Nor where something is added to either: a hub's arm asked on its own is no less to search, and
+    // asked four ways more (two links of an arm: 144 s for 1.4).
+    let (parts, both) = stand::repeating_parts(v, claim).map_or((Vec::new(), false), |(parts, both)| (parts, both));
+    let first = both && parts.len() == 1 && opts.goes_on;
+    if first && let Some(c) = parts_hold(v, claim, &parts, bound, span, ClaimOptions { beside: false, ..opts }, PARTS)? {
+        return Ok(Ranged::Decided(c));
+    }
+    if opts.goes_on
+        && let Some((parts, accuracy)) = stand::on_a_rack(v, claim, opts)
+        && let Some(c) = parts_hold(v, claim, &parts, bound, span, ClaimOptions { beside: false, accuracy: Some(accuracy), ..opts }, RACK)?
+    {
+        return Ok(Ranged::Decided(c));
+    }
     let whole = ranged_whole(v, claim, bound, span, opts, proven)?;
-    if matches!(whole, Ranged::Decided(_)) || !opts.in_pieces {
+    if matches!(whole, Ranged::Decided(_)) || !opts.in_pieces || first || parts.is_empty() {
         return Ok(whole);
     }
-    let Some(parts) = repeating_parts(v, claim) else { return Ok(whole) };
+    Ok(parts_hold(v, claim, &parts, bound, span, opts, PARTS)?.map_or(whole, Ranged::Decided))
+}
+
+/// `claim`, shown by `parts` all holding, and outright where each does so; None where one does not hold.
+fn parts_hold(v: &mut ModelView, claim: &Claim, parts: &[Claim], bound: Option<u32>, span: (f64, f64), opts: ClaimOptions, note: &'static str) -> Result<Option<Check>, InkError> {
     let outright = each_outright(claim, parts.len());
-    let mut held: Option<Check> = None;
-    for part in &parts {
-        match ranged_whole(v, part, bound, span, opts, None)? {
-            Ranged::Decided(c) if c.status == Status::Holds && (!outright || c.held == Some(claims::Held::Outright)) => held = Some(c),
-            _ => return Ok(whole),
+    let (mut last, mut all) = (None, true);
+    for part in parts {
+        let Ranged::Decided(c) = ranged_whole(v, part, bound, span, opts, None)? else { return Ok(None) };
+        // (Some way apart is apart outright.)
+        let clear = c.held == Some(claims::Held::Outright) || matches!(claim, Claim::Disjoint(..)) && matches!(part, Claim::Clearance(..));
+        if c.status != Status::Holds || outright && !clear {
+            return Ok(None);
         }
+        all &= clear;
+        last = Some(c);
     }
-    Ok(match held {
-        Some(c) => Ranged::Decided(Check { held: c.held.map(|_| claims::Held::ToAccuracy { near: None }), note: Some(PARTS), ..c }),
-        None => whole,
-    })
+    let held = |c: &Check| match claim {
+        Claim::Disjoint(..) if all => Some(claims::Held::Outright),
+        _ if all => c.held.clone(),
+        _ => c.held.as_ref().map(|_| claims::Held::ToAccuracy { near: None }),
+    };
+    Ok(last.map(|c| Check { held: held(&c), note: Some(note), ..c }))
 }
 
 /// Whether a claim asked of several shapes that together contain one of its own
@@ -170,41 +195,8 @@ fn each_outright(claim: &Claim, parts: usize) -> bool {
     parts > 1 && !matches!(claim, Claim::Clearance(_, _, d) if *d > 0.0)
 }
 
-const PARTS: &str = "asked of the part of a shape that repeats about its own axis (a wheel's teeth and flanges, without its bore's flat or its set screw's hole), and of what is added to it: the shape lies within them, so clear of them is clear of it";
-
-fn repeating_parts(v: &mut ModelView, claim: &Claim) -> Option<Vec<Claim>> {
-    use ink_core::symmetry::{Order, nearly_about, turn_symmetry};
-    let (a, b, gap) = match *claim {
-        Claim::Disjoint(a, b) => (a, b, None),
-        Claim::Clearance(a, b, d) => (a, b, Some(d)),
-        _ => return None,
-    };
-    let again = |a: u32, b: u32| match gap {
-        None => Claim::Disjoint(a, b),
-        Some(d) => Claim::Clearance(a, b, d),
-    };
-    for (side, other, first) in [(b, a, false), (a, b, true)] {
-        let reached: std::collections::HashSet<u32> = v.doc.g.reachable(&[side]).into_iter().collect();
-        let placed: Vec<(u32, crate::Placed)> = v.doc.placements().into_iter().filter(|(w, _)| reached.contains(w)).collect();
-        let outer: Vec<(u32, crate::Placed)> = placed.iter().filter(|(w, _)| !placed.iter().any(|(o, _)| o != w && v.doc.g.reachable(&[*o]).contains(w))).copied().collect();
-        let [(w, p)] = outer[..] else { continue };
-        if turn_symmetry(&v.doc.g, p.shape).order != Order::Of(1) {
-            continue;
-        }
-        let Some(near) = nearly_about(&mut v.doc.g, p.shape, 2) else { continue };
-        if near.at != [0.0; 3] || near.symmetry.order == Order::Of(1) {
-            continue;
-        }
-        let of = |v: &mut ModelView, part: u32| {
-            let crate::Value::Field(world, _) = v.doc.to_world(&crate::Value::Field(part, None), &p.at) else { return side };
-            v.doc.g.replace(side, &[(w, world)].into())
-        };
-        let mut parts = vec![of(v, near.core)];
-        parts.extend(near.added.map(|p| of(v, p)));
-        return Some(parts.into_iter().map(|part| if first { again(part, other) } else { again(other, part) }).collect());
-    }
-    None
-}
+pub(super) const PARTS: &str = "asked of the part of a shape that repeats about its own axis (a wheel's teeth and flanges, without its bore's flat or its set screw's hole), and of what is added to it: the shape lies within them, so clear of them is clear of it";
+const RACK: &str = "asked over one tooth: of what repeats of the gear, against the rack's row of teeth carried on for ever; and over the whole motion of what else either has. The row holds the rack's own, ends and all";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FrameMode {
@@ -262,7 +254,7 @@ pub(crate) fn exact_still(v: &mut ModelView, claim: &Claim, span: (f64, f64), op
         return Ok(None);
     };
     let alone = ClaimOptions { beside: false, ..opts };
-    let prev_boxes = if is_still { None } else { Some(std::mem::replace(&mut v.search_boxes, 1 << 16)) };
+    let prev_boxes = if is_still { None } else { Some(v.give_boxes(1 << 16)) };
     let res = ranged_in(v, claim, None, span, alone, FrameMode::Exact, false, None, None);
     if let Some(prev) = prev_boxes {
         v.search_boxes = prev;
@@ -699,7 +691,7 @@ fn scoped(
             )))
         }
         _ => {
-            let (c, own) = ink_kernel::stop::within(if opts.beside || opts.ranged_only { 1.0 } else { 0.5 }, || match (&drive, opts.in_pieces) {
+            let (c, own) = ink_kernel::stop::within(if opts.beside { 1.0 } else { 0.5 }, || match (&drive, opts.in_pieces) {
                 (Some(d), true) => in_pieces(v, &asked, opts, k, d.window, world_reach),
                 _ => {
                     if let Some((target, r)) = world_reach {

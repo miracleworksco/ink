@@ -1,4 +1,4 @@
-use super::{asserts_at, asserts_in, claims_at_moment, doc, load_error, model, near};
+use super::{asserts_at, asserts_in, claims, claims_at_moment, doc, every_claim_at, load_error, model, near};
 use ink_lang::claims::{Evidence, Status};
 
 #[test]
@@ -101,6 +101,20 @@ fn a_claim_inside_a_commands_jump_is_undecided() {
     assert_eq!(inside.status, Status::Unknown, "{:?}", inside.evidence);
     let after = status((0.1001, 0.1002));
     assert_eq!(after.status, Status::Fails, "{:?}", after.evidence);
+}
+
+#[test]
+fn a_springs_rms_at_one_stiffness_does_not_cover_its_range() {
+    let motion = "(* 0.1 (- 1 (cos (* (sqrt 100000) (/ t 1s)))))";
+    let block = sprung_block("0.1s", "(* K 1N/mm)", "(actuator)", motion, "(require rms (value (effort-rms root/a/b) < 30N))");
+    let src = format!("(param K 212.5 (tol -187.5 187.5)) {block}");
+    let rms = |pinned: &[(&str, f64)]| asserts_at(&src, pinned).into_iter().find(|x| x.name == "rms").unwrap().check;
+    // The midpoint passes, but the same drive resonates inside the range.
+    assert_eq!(rms(&[("K", 212.5)]).status, Status::Holds);
+    assert_eq!(rms(&[("K", 100.0)]).status, Status::Fails);
+    let range = rms(&[]);
+    assert_eq!(range.status, Status::Unknown, "{:?}", range.evidence);
+    assert!(matches!(&range.evidence, Evidence::Unsolved(e) if e.message.contains("ranged 'K'")), "{:?}", range.evidence);
 }
 
 #[test]
@@ -271,5 +285,190 @@ fn a_rate_inside_a_switch_is_its_bounds_not_the_quintics() {
         let src = sprung_block("1s", "3947841.760435743N/mm", "", command, &format!("(require fast {claim})"));
         let c = asserts_in(&src, &[], Some((0.100000000001, 0.1000000000011))).into_iter().find(|x| x.name == "fast").unwrap().check;
         assert_eq!(c.status, Status::Fails, "{command}: {:?}", c.evidence);
+    }
+}
+
+/// An upright arm on a sprung hinge leans until its spring meets the push and its weight, which leans with it: 981 N mm a radian,
+/// and what a load on its tip asks the same way.
+#[test]
+fn a_part_that_leans_is_pushed_further_by_its_own_weight() {
+    let arm = |stiffness: f64, up: f64, more: &str, inside: &str, limit: f64| {
+        let src = format!(
+            r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 0.2s) (springs)
+            (body base (shape (box 60 60 10)) (attr mass 1kg)) (body arm (shape (move (box 20 20 200) 0 0 (/ {up} 2))) (attr mass 1kg) (frame tip (at (move 0 0 {up}))))
+            (assembly armed (instance s arm) {inside})
+            (assembly (rig (a 0deg)) (instance b base (at (move 0 0 -20))) (instance p armed (at) (turn y a) (stiffness {stiffness}N*mm)) {more})
+            (assembly root (instance m (rig 0deg))) (load push root/m/p/s (torque 0N*mm 10N*mm 0N*mm))
+            (require e (value (abs (following-error root/m/p)) < {limit}))"#
+        );
+        let e = every_claim_at(&src, &[]).into_iter().find(|c| c.0 == "e").unwrap();
+        (e.1, e.2)
+    };
+    let leans = |stiffness: f64, up: f64, more: &str, inside: &str, per_rad: f64| {
+        let deg = (10.0 / (stiffness - per_rad)).to_degrees();
+        for (share, status) in [(0.998, Status::Fails), (1.002, Status::Holds)] {
+            let said = arm(stiffness, up, more, inside, share * deg);
+            assert_eq!(said.0, status, "{stiffness} {up} {more} {inside}: {share} of {deg}: {}", said.1);
+        }
+    };
+    for stiffness in [2000.0, 5000.0, 20000.0] {
+        leans(stiffness, 200.0, "", "", 981.0);
+        // Hanging, its weight pulls it back.
+        leans(stiffness, -200.0, "", "", -981.0);
+    }
+    // A push down on its tip moves with the tip, one that stays where it is does not, and one stated on the part's own axes turns too.
+    leans(4000.0, 200.0, "(load down p/s (force 0N 0N -5N) (at (frame-of p/s tip)))", "", 981.0 + 1000.0);
+    leans(4000.0, 200.0, "(load down p/s (force 0N 0N -5N) (at (at (move 0 0 200))))", "", 981.0);
+    leans(4000.0, 200.0, "", "(load down s (force 0N 0N -5N) (at (frame-of s tip)))", 981.0);
+    // Under 981 N mm a radian it falls: a clear no to any limit it passes, and no yes to one it has not reached.
+    for (stiffness, limit, status) in [(970.0, 0.55, Status::Fails), (970.0, 3.0, Status::Unknown), (400.0, 3.0, Status::Fails)] {
+        let said = arm(stiffness, 200.0, "", "", limit);
+        assert!(said.0 == status && (status == Status::Fails || said.1.contains("too soft to hold root/m/p up")), "{stiffness} {limit}: {said:?}");
+    }
+}
+
+/// A part that gives way leaves open what it carries or is carried by, and no part beside it.
+#[test]
+fn a_part_that_gives_way_takes_no_other_with_it() {
+    let (w, own) = (40.0f64, 1e5f64.sqrt());
+    let car = |t: f64| 5.0 * w * w / (own * own - w * w) * ((w * t).sin() - w / own * (own * t).sin());
+    let peak = (0..=100_000).map(|k| car(1e-5 * f64::from(k)).abs()).fold(0.0, f64::max);
+    let said = |arm: &str, push: f64, place: &str, limit: f64| {
+        let src = format!(
+            r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 1s) (springs)
+            (body arm (shape (move (box 20 20 200) 0 0 100)) (attr mass 1kg)) (body block (shape (box 60 60 60)) (attr mass 1kg))
+            (assembly (rig (a 0deg) (x 0mm)) (instance c block (at (move 300 0 0)) (slide x x) (stiffness 100N/mm) (effort-limits -{limit}N {limit}N))
+                (instance p arm {place} (turn y a) (stiffness {arm}N*mm)))
+            (assembly root (instance m (rig 0deg (* 5mm (sin (* {w}rad (/ t 1s)))))))
+            (load push root/m/p (torque 0N*mm {push}N*mm 0N*mm))
+            (require car (value (abs (following-error root/m/c)) < {})) (require arm (value (abs (following-error root/m/p)) < 1))"#,
+            0.01 * limit
+        );
+        let all = every_claim_at(&src, &[]);
+        ["car", "arm", "root/m/c"].map(|n| all.iter().find(|c| c.0.contains(n)).map(|c| (c.1, c.2.clone())).unwrap())
+    };
+    let (apart, on) = ("(at)", "(at (move 0 0 40) (frame-of c))");
+    // Too soft to stand; thrown too far to tell at the start; held.
+    for (arm, push) in [("500", 5.0), ("5000", 3000.0), ("5000", 5.0)] {
+        for (share, status) in [(0.998, Status::Fails), (1.002, Status::Holds)] {
+            let [car, tilt, effort] = said(arm, push, apart, share * 100.0 * peak);
+            assert_eq!((car.0, effort.0), (status, status), "{arm} {push}: {share} of {peak}: {car:?} {effort:?}");
+            assert_eq!(tilt.0 == Status::Holds, (arm, push) == ("5000", 5.0), "{tilt:?}");
+        }
+    }
+    let [car, _, effort] = said("500", 5.0, on, 200.0 * peak);
+    assert!(car.0 != Status::Holds && effort.0 != Status::Holds, "{car:?} {effort:?}");
+}
+
+/// A stiff part is told as finely beside one that swings far as it is alone.
+#[test]
+fn a_part_that_swings_far_blurs_no_other() {
+    let (w, own) = (40.0f64, 1e5f64.sqrt());
+    let car = |t: f64| 5.0 * w * w / (own * own - w * w) * ((w * t).sin() - w / own * (own * t).sin());
+    let peak = (0..=100_000).map(|k| car(1e-5 * f64::from(k)).abs()).fold(0.0, f64::max);
+    for (share, status) in [(0.998, Status::Fails), (1.002, Status::Holds)] {
+        let src = format!(
+            r#"(import "std") (gravity 0 0 0) (t-span 0 1s) (springs) (body block (shape (box 60 60 60)) (attr mass 1kg))
+            (assembly (rig (x 0mm)) (instance c block (at) (slide x x) (stiffness 100N/mm)) (instance far block (at (move 0 500 0)) (slide x 0mm) (stiffness 0.5N/mm)))
+            (assembly root (instance m (rig (* 5mm (sin (* {w}rad (/ t 1s)))))))
+            (load push root/m/far (force 50N 0N 0N))
+            (require car (value (abs (following-error root/m/c)) < {})) (require far (value (following-error root/m/far) < 200.5))"#,
+            share * peak
+        );
+        // By hand the other swings to 2 F / k, 200 mm.
+        let all = every_claim_at(&src, &[]);
+        assert_eq!(["car", "far"].map(|n| all.iter().find(|c| c.0 == n).unwrap().1), [status, Status::Holds], "{share} of {peak}: {all:?}");
+    }
+}
+
+/// A part gives further on a base that turns, for the base throws it out harder the further out it is.
+#[test]
+fn a_part_on_a_turning_base_is_thrown_as_far_out_as_it_has_given() {
+    let held = |src: &dyn Fn(f64) -> String, peak: f64, what: &str| {
+        for (share, status) in [(0.995, Status::Fails), (1.005, Status::Holds)] {
+            assert_eq!(claims(&src(share * peak)).remove(0).1, status, "{what}: {share} of {peak}");
+        }
+    };
+    let part = "(body tab (shape (cylinder-z 20 5)) (attr density 2.7g/cm3)) (body part (shape (box 80 80 80)) (attr mass 1kg))";
+    let head = r#"(import "std") (gravity 0 0 0) (t-span 0 0.1s) (springs)"#;
+    // A slide 20 mm out, on 100 N/mm, let go at w: x'' = w^2 (20 + x) - k/m x, from rest. Weighed where it is written,
+    // it pulls 2 m w^2 20, 1600 N at 200 rad/s, where it pulls 2666.7.
+    for w in [30.0f64, 100.0, 200.0] {
+        let slide = |limit: f64| {
+            format!(
+                "{head} {part} (assembly (rig (a 0deg) (x 0mm)) (instance tab tab (at (move 0 0 -60)) (turn z a))
+                (instance p part (at (move 20 0 60) (frame-of tab)) (slide x x) (stiffness 100N/mm) (effort-limits -{limit}N {limit}N)))
+                (assembly root (instance m (rig (* {w}rad (/ t 1s)) 0mm)))"
+            )
+        };
+        held(&slide, 100.0 * 2.0 * w * w * 20.0 / (1e5 - w * w), &format!("a slide at {w} rad/s"));
+    }
+    // An arm 100 mm long on a sprung hinge 200 mm out, half a degree off the radius: thrown back to it with
+    // m w^2 200 100 for each radian, beside its spring's.
+    let (inertia, k) = (1000.0 * (1e4 + 6400.0 / 6.0) * 1e-6, 1e5);
+    for w in [20.0f64, 60.0] {
+        let arm = |limit: f64| {
+            format!(
+                "{head} {part} (assembly (rig (a 0deg) (b 0deg)) (instance tab tab (at (move 0 0 -60)) (turn z a))
+                (instance p part (at (rot-z 0.5) (move 200 0 60) (frame-of tab)) (turn z b) (stiffness {k}N*mm) (effort-limits -{limit}N*mm {limit}N*mm)))
+                (assembly root (instance m (rig (* {w}rad (/ t 1s)) 0deg)))"
+            )
+            .replace("(shape (box 80 80 80))", "(shape (move (box 80 80 80) 100 0 0))")
+        };
+        let thrown = 1e-3 * w * w * 200.0 * 100.0;
+        assert!((k + thrown) / inertia > 7e3, "it comes round in the span");
+        held(&arm, k * 2.0 * thrown * 0.5f64.to_radians() / (k + thrown), &format!("an arm at {w} rad/s"));
+    }
+}
+
+/// A table turning freely keeps its angular momentum: it slows as the sprung part on it is thrown out, by as much.
+#[test]
+fn a_free_table_slows_as_what_it_carries_gives() {
+    let src = r#"(import "std") (gravity 0 0 0) (t-span 0 0.02s) (springs)
+        (body tab (shape (cylinder-z 100 10)) (attr mass 1kg)) (body part (shape (box 80 80 80)) (attr mass 1kg)) (def spin (simulate 0deg 1500deg/s))
+        (assembly (rig (a 0deg) (x 0mm)) (instance tab tab (at) (turn z a)) (instance p part (at (move 100 0 60) (frame-of tab)) (slide x x) (stiffness 100N/mm)))
+        (assembly root (instance m (rig spin 0mm)))
+        (require lag (value (abs (following-error root/m/p)) < 5))"#;
+    let sim = crate::simulation(&doc(src)).unwrap().unwrap();
+    let own = 0.5 * 100.0 * 100.0 + 6400.0 / 6.0;
+    let w0 = 1500f64.to_radians();
+    for t in [0.005, 0.01, 0.017] {
+        let (w, x) = (sim.at(0, t).unwrap()[1].to_radians(), sim.at(1, t).unwrap()[0]);
+        let kept = w0 * (own + 1e4) / (own + (100.0 + x).powi(2));
+        assert!(x > 0.2, "it gives {x} mm at {t} s");
+        near(w, kept, 0.02 * (w0 - kept), &format!("at {t} s, {x} mm out"));
+    }
+}
+
+/// The forces are read to first order in the gives: where a give is no longer small, what that leaves out is a band on it.
+#[test]
+fn a_give_too_large_for_its_forces_is_not_settled() {
+    // A table let go turning, its sprung part thrown out until the spring holds the energy that its turn has lost.
+    let (own, m, w) = (0.5 * 100.0 * 100.0 + 6400.0 / 6.0, 1.0, 1500f64.to_radians());
+    let inertia = |x: f64| own + m * (100.0 + x).powi(2);
+    let furthest = |k: f64| {
+        let over = |x: f64| 1e3 * k * x * x > (w * inertia(0.0)).powi(2) * (1.0 / inertia(0.0) - 1.0 / inertia(x));
+        let (mut lo, mut hi) = (1e-9, 1e4);
+        for _ in 0..200 {
+            let x = 0.5 * (lo + hi);
+            if over(x) { hi = x } else { lo = x }
+        }
+        lo
+    };
+    let status = |k: f64, share: f64| {
+        let limit = share * furthest(k);
+        let src = format!(
+            r#"(import "std") (gravity 0 0 0) (t-span 0 0.3s) (springs)
+            (body tab (shape (cylinder-z 100 10)) (attr mass 1kg)) (body part (shape (box 80 80 80)) (attr mass 1kg)) (def spin (simulate 0deg 1500deg/s))
+            (assembly (rig (a 0deg) (x 0mm)) (instance tab tab (at) (turn z a)) (instance p part (at (move 100 0 60) (frame-of tab)) (slide x x) (stiffness {k}N/mm)))
+            (assembly root (instance m (rig spin 0mm)))
+            (require lag (value (abs (following-error root/m/p)) < {limit}))"#
+        );
+        asserts_at(&src, &[]).into_iter().find(|x| x.name == "lag").unwrap().check.status
+    };
+    assert!(furthest(500.0) < 0.5 && furthest(5.0) > 20.0, "{} {}", furthest(500.0), furthest(5.0));
+    assert_eq!((status(500.0, 0.98), status(500.0, 1.02)), (Status::Fails, Status::Holds));
+    for share in [0.7, 0.9, 1.1, 1.3] {
+        assert_eq!(status(5.0, share), Status::Unknown, "{share} of a give of {} mm", furthest(5.0));
     }
 }

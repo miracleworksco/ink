@@ -1,5 +1,5 @@
-use super::validate::{on_span, on_wrap};
-use super::{Friction, Reach, times};
+use super::validate::{CouplingGeom, on_span, on_wrap};
+use super::{Felt, Friction, Reach, times, times_up};
 use crate::model::line::Line;
 use crate::model::{Model, Moment, Rides, V3};
 #[cfg(test)]
@@ -9,6 +9,86 @@ use ink_core::interval::add_up;
 use ink_core::v3::{add, cross, dot, norm, scale};
 
 impl Model {
+    /// The lines whose tensions are not found, each with whether it pushes as it pulls.
+    fn open_lines(&self, m: &Moment) -> Vec<(usize, bool)> {
+        let refused = |c: usize| m.tensions.is_empty() || self.tension_refusal(m, c).is_some();
+        self.couplings.iter().enumerate().filter(|(c, _)| refused(*c)).flat_map(|(_, c)| c.line_range().map(move |l| (l, c.link))).collect()
+    }
+
+    /// What each of `open` puts along a joint (its reaction, axis and whether it turns) per unit of its tension.
+    fn open_row(&self, m: &Moment, geom: &CouplingGeom, open: &[(usize, bool)], (r, axis, turn): (usize, usize, bool)) -> Vec<f64> {
+        let at = |k: usize| m.reactions[r].frame[k];
+        let (a, o) = ([axis, 3 + axis, 6 + axis].map(at), [9, 10, 11].map(at));
+        let of = |l: usize| self.couplings.iter().rfind(|c| c.first <= l).expect("a line's coupling");
+        open.iter().map(|&(l, _)| f64::from(of(l).side[r]) * geom.along(l, o, a, turn)).collect()
+    }
+
+    /// How far each of the tensions `m`'s statics leave open loads each joint (`(reaction, axis, turn)`) along its motion, a
+    /// column each, over what its lines do: 0 where none of it. Open: of the lines whose tensions are not found, what leaves
+    /// every passive joint's balance as it is.
+    pub(in crate::model) fn open_shares(&self, m: &Moment, joints: &[(usize, usize, bool)]) -> Vec<Vec<f64>> {
+        let open = self.open_lines(m);
+        if open.is_empty() {
+            return vec![Vec::new(); joints.len()];
+        }
+        let geom = CouplingGeom::eval(self, &Ctx::new(m.t, self.params.clone()), &m.reactions);
+        let row = |joint| {
+            let along = self.open_row(m, &geom, &open, joint);
+            let size = along.iter().copied().fold(0.0, f64::hypot);
+            along.into_iter().map(|x| if size > 0.0 { x / size } else { 0.0 }).collect::<Vec<f64>>()
+        };
+        let balances: Vec<Vec<f64>> = self.balances.iter().map(|b| row((b.reaction, b.axis, b.turn))).collect();
+        let (sigma, vecs, _) = crate::couple::svd(&balances, open.len());
+        let least = 1e-9 * sigma.iter().fold(0.0f64, |m, x| m.max(*x));
+        let free: Vec<usize> = (0..open.len()).filter(|&k| sigma[k] <= least).collect();
+        let loads = |row: Vec<f64>| free.iter().map(|&k| row.iter().zip(&vecs).map(|(x, v)| x * v[k]).sum::<f64>()).map(|x| if x.abs() > 1e-9 { x } else { 0.0 }).collect();
+        joints.iter().map(|&j| loads(row(j))).collect()
+    }
+
+    /// The first of `joints` (its reaction, axis and whether it turns, and what drives it gives) that no tensions of the
+    /// open lines leave carrying its load, those lines pulling alone unless links and every joint of their trains that no
+    /// motor drives balanced; with how far the nearest leaves it off.
+    pub(in crate::model) fn unmet_joint(&self, m: &Moment, joints: &[((usize, usize, bool), f64)]) -> Option<(usize, f64)> {
+        let open = self.open_lines(m);
+        let geom = CouplingGeom::eval(self, &Ctx::new(m.t, self.params.clone()), &m.reactions);
+        let load = |(r, axis, turn): (usize, usize, bool)| {
+            let w = &m.reactions[r];
+            let ((force, moment), (nf, nm)) = (w.local(), w.rounding());
+            let about = add_up(nm, times_up(nf, norm([9, 10, 11].map(|k| w.frame[k]))));
+            if turn { (moment[axis], about) } else { (force[axis], nf) }
+        };
+        // By joint: what each line puts on it, what is asked of them, and how far that is read.
+        type Row = (Vec<f64>, f64, f64);
+        let row = |joint: (usize, usize, bool), gives: f64| -> Row {
+            let ((load, noise), along) = (load(joint), self.open_row(m, &geom, &open, joint));
+            (along, load - gives, add_up(noise, 1e-6 * (load.abs() + gives.abs())))
+        };
+        let mut rows: Vec<Row> = joints.iter().map(|&(j, gives)| row(j, gives)).collect();
+        let mut rest: Vec<Row> = self.balances.iter().map(|b| row((b.reaction, b.axis, b.turn), 0.0)).collect();
+        // The joints their lines reach, and those that theirs do.
+        let mut reached = vec![false; open.len()];
+        let mut from = 0;
+        while from < rows.len() {
+            rows[from..].iter().for_each(|r| reached.iter_mut().zip(&r.0).for_each(|(on, x)| *on |= *x != 0.0));
+            from = rows.len();
+            let (more, others) = rest.into_iter().partition(|r: &Row| r.0.iter().zip(&reached).any(|(x, on)| *on && *x != 0.0));
+            rows.extend::<Vec<Row>>(more);
+            rest = others;
+        }
+        let size: Vec<f64> = rows.iter().map(|r| r.0.iter().copied().fold(0.0, f64::hypot)).map(|s| if s > 0.0 { s } else { 1.0 }).collect();
+        let ways: Vec<(usize, f64)> = open.iter().enumerate().filter(|x| reached[x.0]).flat_map(|(l, &(_, link))| [Some((l, 1.0)), link.then_some((l, -1.0))]).flatten().collect();
+        let columns: Vec<Vec<f64>> = ways.iter().map(|&(l, by)| rows.iter().zip(&size).map(|(r, s)| by * r.0[l] / s).collect()).collect();
+        let asked: Vec<f64> = rows.iter().zip(&size).map(|(r, s)| r.1 / s).collect();
+        let off = crate::couple::unmet_by_pulls(&columns, &asked);
+        let most = asked.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+        let over = |(i, (off, s)): (usize, (&f64, &f64))| {
+            let reaches = rows[i].0.iter().any(|x| *x != 0.0);
+            let band = add_up(rows[i].2, if reaches { 1e-6 * most * s } else { 0.0 });
+            (!((off * s).abs() <= band)).then_some((i.min(joints.len()), off * s))
+        };
+        off.iter().zip(&size).enumerate().filter_map(over).next()
+    }
+
     pub(in crate::model) fn spread(&self, m: &Moment, deps: &[(usize, (f64, f64, f64))]) -> Reach {
         let (nl, nq, nr) = (m.tensions.len(), self.coords.len(), self.reactions.len());
         let mut out = Reach { t: vec![0.0; nl], f: vec![0.0; nq], r: vec![(0.0, 0.0); nr] };
@@ -136,6 +216,23 @@ impl Model {
         self.couplings.iter().map(|c| (c.name.as_str(), c.line_range())).collect()
     }
 
+    /// The separate lines behind a joint's resultant, with their force uncertainty.
+    /// Two wheels can pull against one another across a section of the shaft.
+    pub(crate) fn shaft_pulls(&self, r: usize, m: &Moment) -> Option<Vec<(V3, V3, f64)>> {
+        let ctx = self.ctx(m.t).ok()?;
+        let mut pulls = vec![];
+        for (k, c) in self.couplings.iter().enumerate().filter(|(_, c)| c.side[r] != 0 && !c.torque) {
+            for (i, (t, band, spin)) in self.pull_bands(k, m, None).enumerate() {
+                let Line { p, u, .. } = c.line_at(i, &ctx);
+                // A span's point is at B, with direction from B to A. A cable
+                // can leave a drum at an angle, so take the end on this shaft.
+                let here = if c.side[r] < 0 { add(p, scale(u, c.lines[i].3.at(&ctx))) } else { p };
+                pulls.push((here, scale(u, f64::from(c.side[r]) * t), band + spin));
+            }
+        }
+        Some(pulls)
+    }
+
     pub fn coupling_pull(&self, r: usize, m: &Moment) -> Option<V3> {
         let mut pull = [0.0; 3];
         if self.couplings.iter().all(|c| c.side[r] == 0) && !m.frictions.iter().any(|fr| self.bears(fr, r)) {
@@ -160,7 +257,16 @@ impl Model {
 
     pub(in crate::model) fn bears(&self, fr: &Friction, r: usize) -> bool {
         let has = |&(c, e): &(usize, usize)| self.couplings[c].carries[r][e];
-        fr.on.iter().all(has) && !fr.all.iter().all(has)
+        let own = |&(c, e): &(usize, usize)| self.couplings[c].ends[e].input.as_ref().is_some_and(|i| i.joint == self.reactions[r].path);
+        let turns = |&(c, e): &(usize, usize)| self.couplings[c].ends[e].carriers.iter().any(|i| i.turn && i.joint == self.reactions[r].path);
+        let felt = match fr.felt {
+            Felt::All => true,
+            Felt::Bearing => fr.on.iter().all(own),
+            Felt::PastSlide => !fr.on.iter().all(own),
+            Felt::Arm => fr.on.iter().all(turns),
+            Felt::PastArm => !fr.on.iter().all(turns),
+        };
+        felt && fr.on.iter().all(has) && !fr.all.iter().all(has)
     }
 
     pub fn bears_unpaired(&self, r: usize) -> bool {
@@ -183,6 +289,75 @@ impl Model {
         m.lossless.iter().map(|&c| &self.couplings[c]).filter(|c| c.moves(&act.coupled)).map(|c| c.name.as_str()).collect()
     }
 
+    /// A load on an intermediate shaft can hide power returning through a
+    /// screw even while the motor supplies power. Follow the train outward
+    /// from the motor and check what each unstated stage gives its drive.
+    pub fn backdriven(&self, a: usize, m: &Moment) -> bool {
+        if m.rate[a] == 0. || m.lossless.is_empty() || m.tensions.is_empty() {
+            return false;
+        }
+        if super::enters(m.effort[a], m.rate[a]) {
+            return true;
+        }
+        let act = &self.actuators[a];
+        let Ok(ctx) = self.ctx(m.t) else {
+            return false;
+        };
+        // Match discover_loss_sites: one belt's spans pull against each
+        // other, but two screws on one shaft lose power independently.
+        let mut stages = std::collections::BTreeMap::new();
+        for (ci, c) in self.couplings.iter().enumerate() {
+            for l in c.line_range() {
+                let key = m.tension_modes[l].map_or((false, ci), |mode| (true, mode));
+                stages.entry(key).or_insert_with(Vec::new).push((ci, l));
+            }
+        }
+        let mut geom = None;
+        let mut joints = vec![act.path.as_str()];
+        let mut next = 0;
+        while let Some(&joint) = joints.get(next) {
+            next += 1;
+            let mut back = false;
+            stages.retain(|_, lines| {
+                let mut reached = false;
+                let mut delivered = 0.;
+                let mut rate = 0.;
+                for &(ci, l) in lines.iter() {
+                    let c = &self.couplings[ci];
+                    for (end, e) in c.ends.iter().enumerate() {
+                        let Some(input) = e.input.as_ref().filter(|i| i.joint == joint) else {
+                            continue;
+                        };
+                        reached = true;
+                        if !m.lossless.contains(&ci) {
+                            continue;
+                        }
+                        let (turn, axis, origin) = super::joint_of(input, &ctx);
+                        let g = geom.get_or_insert_with(|| CouplingGeom::eval(self, &ctx, &m.reactions));
+                        let effort = m.tensions[l] * g.along(l, origin, axis, turn);
+                        delivered += if end == 0 { -effort } else { effort };
+                        rate = super::rate_of(input, &ctx, &[]);
+                    }
+                }
+                if reached {
+                    back |= super::bounds::leaves(delivered, rate);
+                    for &(ci, _) in lines.iter() {
+                        for input in self.couplings[ci].ends.iter().filter_map(|e| e.input.as_ref()) {
+                            if !joints.contains(&input.joint.as_str()) {
+                                joints.push(&input.joint);
+                            }
+                        }
+                    }
+                }
+                !reached
+            });
+            if back {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn loss_leaves_out(&self, a: usize) -> bool {
         let act = &self.actuators[a];
         !self.unseparated.is_empty() && self.couplings.iter().any(|c| c.efficiency.is_some() && c.moves(&act.coupled))
@@ -192,8 +367,14 @@ impl Model {
         self.couplings.iter().any(|c| c.side[r] != 0)
     }
 
+    /// The couplings that relate `a` and `b` (a belt's two runs, each its own): those written from `a` to `b` first.
+    pub fn couplings_between(&self, a: &str, b: &str) -> Vec<usize> {
+        let from = |a: &str, b: &str| -> Vec<usize> { (0..self.couplings.len()).filter(|&c| self.couplings[c].ends[0].path == a && self.couplings[c].ends[1].path == b).collect() };
+        [from(a, b), from(b, a)].concat()
+    }
+
     pub fn coupling_index(&self, a: &str, b: &str) -> Option<usize> {
-        self.couplings.iter().position(|c| (c.ends[0].path == a && c.ends[1].path == b) || (c.ends[0].path == b && c.ends[1].path == a))
+        self.couplings_between(a, b).first().copied()
     }
 
     pub(crate) fn coupled_on(&self, path: &str, m: &Moment) -> Option<(V3, V3)> {
@@ -291,11 +472,24 @@ impl Model {
         let vals = |n: &[Num]| -> Vec<f64> { n.iter().map(|e| e.at(&ctx)).collect() };
         let along = |fr: &Friction, k: usize| -> f64 {
             let end = &self.couplings[fr.on[0].0].ends[fr.on[0].1];
-            let Some((_, d)) = end.dq.iter().find(|x| x.0 == k) else { return 0.0 };
+            // Of what is lost between a wheel and the turning parts that carry it, what turns: they, or the wheel past them.
+            let arms = || -> f64 {
+                let each = end
+                    .carriers
+                    .iter()
+                    .filter(|i| i.turn)
+                    .flat_map(|i| i.along.iter().filter(|x| x.0 == k).map(|(_, d)| dot(fr.moment, super::joint_of(i, &ctx).1) * super::unit_of(true) * d.at(&ctx)));
+                each.sum()
+            };
+            if fr.felt == Felt::Arm {
+                return arms();
+            }
+            let carried = if fr.felt == Felt::Bearing { arms() } else { 0.0 };
+            let Some((_, d)) = end.dq.iter().find(|x| x.0 == k) else { return -carried };
             let ((r, o), (dr, dp)) = (split(&vals(&end.on)), split(&vals(d)));
             let w = mul(&dr, &tr(&r));
             let at_origin = mv(&w, &o.map(|x| -x));
-            dot(fr.force, std::array::from_fn(|i| at_origin[i] + dp[i])) + dot(fr.moment, vee(&w))
+            dot(fr.force, std::array::from_fn(|i| at_origin[i] + dp[i])) + dot(fr.moment, vee(&w)) - carried
         };
         (0..self.coords.len()).map(|k| (m.frictions.iter().map(|fr| along(fr, k)).sum(), m.f_ideal[k] - m.f[k])).collect()
     }

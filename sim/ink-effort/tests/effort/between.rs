@@ -20,9 +20,13 @@ fn rated(file: &str) -> (Design, &'static dyn Tool, Effort<'static>) {
 
 /// Rating `name` on the arm over every moment, as `within-ratings` asks it.
 fn over_moments(design: &Design, tables: &'static dyn Tool, effort: &Effort<'static>, name: &str) -> Fact {
+    over_moments_of(ARM, design, tables, effort, name)
+}
+
+fn over_moments_of(part: &str, design: &Design, tables: &'static dyn Tool, effort: &Effort<'static>, name: &str) -> Fact {
     let tools: &[&dyn Tool] = &[tables, effort];
     let moments = |m: usize| effort.at(m).map(|tool| Box::new(tool) as Box<dyn Tool + '_>);
-    over(design, &about(name, ARM), "t", tools, 1, &moments).0
+    over(design, &about(name, part), "t", tools, 1, &moments).0
 }
 
 /// The speed facts of every moment the plug offers.
@@ -126,4 +130,31 @@ fn an_effort_beside_a_step_the_run_does_not_follow_is_not_settled() {
     // The steps not read are weighed on the moments beside them: the weights fill the span.
     let time: f64 = effort.steps().iter().sum();
     assert!((time - 2.0).abs() < 1e-9, "{time}");
+}
+
+/// tests/data/eased-roller.ink: a roller too fast to follow is read round, its shake a band on its own motor's
+/// torque and on no other's, and a move eased by exp and ln is followed, and its speed bounded, all over the span.
+/// Every rating of both was not settled, for want of what the roller and the ease do between the moments read.
+#[test]
+fn a_roller_too_fast_to_follow_opens_no_motor() {
+    const ROLLER: &str = "root/j/roller";
+    const CAM: &str = "root/j/cam";
+    let (design, tables, effort) = rated("eased-roller.ink");
+    for part in [ARM, ROLLER, CAM] {
+        for name in ["motor-torque", "motor-speed"] {
+            let rating = over_moments_of(part, &design, tables, &effort, name);
+            assert_eq!(rating.held, Some(Verdict::Yes), "{name} of {part}: {rating:?}");
+        }
+    }
+    // By hand: 73.51 g of roller, 0.2 mm off its axis, is 0.1442 N mm at most either way.
+    let shake = std::f64::consts::PI * 100.0 * 30.0 * 7.8e-6 * 9.81 * 0.2;
+    let moments = (0..).map_while(|m| effort.at(m)).count();
+    let torque = |m: usize, part: &str| Claims::new(&design, &[&effort.at(m).unwrap()]).answer(&about("torque", part));
+    let width = |f: &Fact| f.band.map_or(0.0, |b| b.1 - b.0);
+    for m in 0..moments {
+        let (arm, roller) = (torque(m, ARM), torque(m, ROLLER));
+        assert!((2.0 * shake..2.4 * shake).contains(&width(&roller)), "{shake}: {roller:?}");
+        // The arm's weight alone asks 106 N mm of its motor: its band is between its own steps.
+        assert!(width(&arm) < 0.1 * 106.0, "{arm:?}");
+    }
 }

@@ -1,15 +1,17 @@
 //! Settles the split cells: slivers taken by a neighbour, kept on their own field, or left
 //! (their claims unknown), laminates, the nodes, and what the cells leave unresolved.
 
-use crate::cells::{AIR, K, MATERIAL, MIN_FRACTION, Numbering, PROPERTY, Placed, in_cell, number, place, rounded};
+use crate::cells::{AIR, K, MATERIAL, MIN_FRACTION, Numbering, PROPERTY, Placed, in_cell, meet_by_an_edge, number, place, rounded};
+use crate::gaps::{Around, Gap};
 use crate::memory;
 use crate::occupancy::Classified;
 use crate::octree::Grid;
+use crate::report::rounded_width;
 use ink_core::V3;
 use rayon::prelude::*;
 
 use super::SolveError;
-use super::classify::{key, left_at_floor};
+use super::classify::{Left, key, left_at_floor};
 use super::study::Study;
 
 mod absorb;
@@ -242,14 +244,50 @@ pub(super) struct Unresolved {
     pub(super) stepped: Option<(usize, V3)>,
     pub(super) glued: Option<(usize, V3, f64)>,
     pub(super) thin_left: Option<(usize, V3)>,
+    /// The narrowest of it, where all of it is air.
+    pub(super) thin_gap: Option<f64>,
     pub(super) material_left: Option<(usize, V3)>,
     pub(super) interface_shared: Option<(usize, V3, f64)>,
+}
+
+/// The cells, each with a gap about it, or that meets another by an edge alone, told which of the samples it touches
+/// are apart from it.
+fn asked(st: &Study, mut cells: Vec<Classified>) -> Vec<Classified> {
+    let Study { s, ctx, dims, ref grid, ref local, .. } = *st;
+    let mut by_an_edge: ink_core::hash::FxMap<usize, Vec<usize>> = Default::default();
+    for (i, j) in meet_by_an_edge(&cells, dims) {
+        by_an_edge.entry(i).or_default().push(j);
+        by_an_edge.entry(j).or_default().push(i);
+    }
+    let gaps: Vec<_> = cells
+        .par_iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            let (ctr, size) = place(grid, c);
+            let (around, at) = (Around { shape: &s.shape, local: Some(local), ctx, ctr, size }, |o: &Classified| place(grid, o));
+            let gap = match (&c.gap, by_an_edge.get(&i)) {
+                (Some(gap), _) => {
+                    let others = ties::beside(c).flat_map(|g| in_cell(&cells, dims, g)).filter(|&j| key(&cells[j]) != key(c)).map(|j| &cells[j]);
+                    gap.ask(&around, c, others, &at)
+                }
+                (None, Some(others)) => Gap::default().ask(&around, c, others.iter().map(|&j| &cells[j]), &at),
+                (None, None) => return None,
+            };
+            Some((i, gap))
+        })
+        .collect();
+    for (i, gap) in gaps {
+        cells[i].gap = (gap.bridge.is_some() || !gap.apart.is_empty()).then(|| std::sync::Arc::new(gap));
+    }
+    cells
 }
 
 /// `taken`: material the walk found beside the cells and took as the part's own; `apart`: points
 /// of material no reading of their samples' follows. Each is followed to what it joins (`tied`).
 pub(super) fn settle(st: &Study, cur: Vec<Classified>, short: bool, said: bool, taken: &[V3], apart: &[V3]) -> Result<Cells, SolveError> {
     let Study { s, ctx, h, dims, ref grid, .. } = *st;
+    let cur = asked(st, cur);
+    super::halt()?;
     // An almost empty cell has too little stiffness to carry its own nodes.
     let (mut classified, slivers): (Vec<Classified>, Vec<Classified>) = cur.into_iter().partition(|c| c.frac >= MIN_FRACTION);
     laminates(st, &mut classified);
@@ -262,16 +300,23 @@ pub(super) fn settle(st: &Study, cur: Vec<Classified>, short: bool, said: bool, 
     }
     let depth = classified.iter().map(|c| c.level).max().unwrap_or(0);
     // Stopped short of the floor by the budget: every thin feature is left.
-    let mut left: Vec<(V3, u8)> = if short { classified.iter().filter(|c| c.thin != 0).map(|c| (place(grid, c).0, c.thin)).collect() } else { left_at_floor(st, &classified) };
+    let whole = |c: &Classified, thin: u8| {
+        let (at, size) = place(grid, c);
+        Left { at, size, thin, width: c.thinnest.unwrap_or(0.0) }
+    };
+    let mut left: Vec<Left> = if short { classified.iter().filter(|c| c.thin != 0).map(|c| whole(c, c.thin)).collect() } else { left_at_floor(st, &classified) };
     // Unconfirmed or mixed-material slivers are left unresolved: taken, a copper skin over
     // plastic was carried as plastic.
-    left.extend(slivers.left.iter().filter(|c| c.unconfirmed_material || c.thin & PROPERTY != 0).map(|c| (place(grid, c).0, PROPERTY)));
-    left.extend(slivers.unalike.iter().map(|&at| (at, PROPERTY)));
+    left.extend(slivers.left.iter().filter(|c| c.unconfirmed_material || c.thin & PROPERTY != 0).map(|c| whole(c, PROPERTY)));
+    left.extend(slivers.unalike.iter().map(|&at| Left { at, size: h, thin: PROPERTY, width: 0.0 }));
     let counted = memory::Cells::of(&classified, dims);
     st.budget.check(s, counted)?;
     memory::warn(s, h, counted, said);
     super::halt()?;
-    let glued = glued(st, &classified);
+    let glued = glued(classified.iter().chain(&took)).map(|(n, at, width)| {
+        let (width, at) = if width > 0.0 { Around { shape: &s.shape, local: Some(&st.local), ctx, ctr: at, size: h }.narrowest((width, at)) } else { (width, at) };
+        (n, at, width)
+    });
     let Numbering { cell_nodes, node_idx, hang, hung_on } = number(&classified, dims, depth, &[], false);
     super::halt()?;
     let (unsure, deferred);
@@ -287,10 +332,16 @@ pub(super) fn settle(st: &Study, cur: Vec<Classified>, short: bool, said: bool, 
     // its thin-feature and material-left diagnostics must be surfaced, as if `split_as` were unset.
     let supplies_answer = s.split_as.is_none_or(|j| h < j * (1.0 - 1e-9));
     let left_of = |kind: u8| -> Option<(usize, V3)> {
-        let of: Vec<V3> = left.iter().filter(|l| l.1 & kind != 0).map(|l| l.0).collect();
+        let of: Vec<V3> = left.iter().filter(|l| l.thin & kind != 0).map(|l| l.at).collect();
         of.first().filter(|_| supplies_answer).map(|&at| (of.len(), rounded(at)))
     };
     let (thin_left, material_left) = (left_of(MATERIAL | AIR), left_of(PROPERTY));
+    // How wide the narrowest gap is, where all that is left is air.
+    let narrowest = left.iter().filter(|l| l.thin & AIR != 0).min_by(|a, b| a.width.total_cmp(&b.width));
+    let thin_gap = narrowest.filter(|_| thin_left.is_some() && left.iter().all(|l| l.thin & MATERIAL == 0)).and_then(|l| {
+        let width = Around { shape: &s.shape, local: Some(&st.local), ctx, ctr: l.at, size: l.size }.air_width()?;
+        Some(rounded_width(width)).filter(|w| *w > 0.0)
+    });
     super::halt()?;
     let interface_shared = interface_shared(st, &classified);
     super::halt()?;
@@ -321,6 +372,6 @@ pub(super) fn settle(st: &Study, cur: Vec<Classified>, short: bool, said: bool, 
         counted,
         slivers,
         missed,
-        unresolved: Unresolved { stepped, glued, thin_left, material_left, interface_shared },
+        unresolved: Unresolved { stepped, glued, thin_left, thin_gap, material_left, interface_shared },
     })
 }

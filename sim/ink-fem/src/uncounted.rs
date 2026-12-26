@@ -20,7 +20,7 @@
 
 use crate::cells::{K, cell_box};
 use crate::eval::{Ctx, eval_interval};
-use crate::occupancy::{Cov, WHOLE, occupied_spread, unit_normal};
+use crate::occupancy::{Cov, WHOLE, occupied_spread, plane_occupancy, unit_normal, unit_plane};
 use crate::tape::{BOTH, FIRST, Op, SECOND, Tape};
 use ink_core::graph::BinOp;
 use ink_core::interval::I;
@@ -251,6 +251,56 @@ fn thickens(whole: [&Tape; 2], cell: ([&Tape; 2], [I; 3]), ctx: &Ctx, p: V3, ste
     false
 }
 
+/// Whether the sample at `mid` counts less than it holds, by half the least layer told: against the share of its box the
+/// terms its centre follows (`bare`) hold, read anew in sixteenths of its side, and what lies on their face, by how
+/// thick it is out from points of the face.
+fn short(tape: &Tape, bare: &Tape, ctx: &Ctx, mid: V3, step: f64, counted: f64) -> bool {
+    const N: usize = 16;
+    let spread = |k: usize| (k as f64 + 0.5) / N as f64 - 0.5;
+    let at: Vec<V3> = (0..N * N * N).map(|k| std::array::from_fn(|a| mid[a] + step * spread([k % N, k / N % N, k / (N * N)][a]))).collect();
+    let share = |g: &[f64; 4]| unit_plane(g).map_or(f64::from(u8::from(g[0] < 0.0)), |(n, d)| plane_occupancy(&[-d, n[0], n[1], n[2]], step / N as f64));
+    let own = eval::eval_grads(bare, ctx, &at).iter().map(share).sum::<f64>() / at.len() as f64;
+    let Some((n, _)) = unit_plane(&eval::eval_grads(bare, ctx, &[mid])[0]) else { return true };
+    let least = (0..3).min_by(|&a, &b| n[a].abs().total_cmp(&n[b].abs())).expect("an axis");
+    let u = v3::unit(v3::cross(n, std::array::from_fn(|a| f64::from(a == least))));
+    let w = v3::cross(n, u);
+    // Points of the face as seen along it, over the box's diagonal, each with its share of that square.
+    let wide = 3f64.sqrt() * step;
+    let mut feet: Vec<V3> = (0..N * N).map(|k| v3::add(mid, v3::add(v3::scale(u, wide * spread(k % N)), v3::scale(w, wide * spread(k / N))))).collect();
+    for _ in 0..4 {
+        let g = eval::eval_grads(bare, ctx, &feet);
+        for (f, g) in feet.iter_mut().zip(&g) {
+            let rate = v3::dot([g[1], g[2], g[3]], n);
+            if rate != 0.0 {
+                *f = v3::sub(*f, v3::scale(n, g[0] / rate));
+            }
+        }
+    }
+    let within = |p: &V3, half: f64| (0..3).all(|a| (p[a] - mid[a]).abs() < half * step);
+    let inside = |p: &V3| within(p, 0.5);
+    let holds = |p: V3| inside(&p) && eval::eval_point(tape, ctx, p) < 0.0 && eval::eval_point(bare, ctx, p) >= 0.0;
+    let thick = |f: &V3| {
+        let out = |t: f64| v3::add(*f, v3::scale(n, t * step));
+        // From a 4096th of a sample, doubling while it holds, then halved to a sixteenth of the last.
+        let mut lo = 1.0 / 4096.0;
+        if !holds(out(lo)) {
+            return 0.0;
+        }
+        while lo < 1.0 && holds(out(2.0 * lo)) {
+            lo *= 2.0;
+        }
+        let mut hi = 2.0 * lo;
+        for _ in 0..4 {
+            let m = 0.5 * (lo + hi);
+            if holds(out(m)) { lo = m } else { hi = m }
+        }
+        0.5 * (lo + hi)
+    };
+    // (a face on the box's own side is of it: what lies on it may lie within)
+    let layer = feet.iter().filter(|f| within(f, 0.5 + 1e-6)).map(thick).sum::<f64>() * (wide / step / N as f64).powi(2);
+    counted + 0.5 * LEAST < own + layer
+}
+
 /// How many strides `thickens` follows a thin edge for.
 const THICKENS: usize = 64;
 
@@ -273,6 +323,12 @@ pub(crate) struct Told {
 
 /// `tape` is `whole` over the cell.
 pub(crate) fn uncounted_in(tape: &Arc<Tape>, whole: &Arc<Tape>, ctx: &Ctx, size: f64, pts: &[V3], xis: &[V3], occ: &[(f64, V3, Cov)]) -> Told {
+    uncounted_but(tape, whole, ctx, size, pts, xis, occ, &|_| false)
+}
+
+/// `uncounted_in`, passing over a layer at any point `known` holds at, for the next.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn uncounted_but(tape: &Arc<Tape>, whole: &Arc<Tape>, ctx: &Ctx, size: f64, pts: &[V3], xis: &[V3], occ: &[(f64, V3, Cov)], known: &dyn Fn(V3) -> bool) -> Told {
     let mut told = Told::default();
     if occ.iter().all(|o| o.0 == 1.0) {
         return told;
@@ -575,7 +631,7 @@ pub(crate) fn uncounted_in(tape: &Arc<Tape>, whole: &Arc<Tape>, ctx: &Ctx, size:
             if !(occ[i] == read || bounded && lost) {
                 return None;
             }
-            on.retain(|p| !thick(*p));
+            on.retain(|p| !thick(*p) && !known(*p));
             if on.is_empty() {
                 return None;
             }
@@ -586,7 +642,10 @@ pub(crate) fn uncounted_in(tape: &Arc<Tape>, whole: &Arc<Tape>, ctx: &Ctx, size:
             eval_interval(whole, ctx, mid.map(I::point), Some(&mut chosen));
             open.iter_mut().zip(&chosen).filter(|(o, _)| **o == BOTH).for_each(|(o, c)| *o = *c);
             let own = whole.narrowed(&open);
-            on.into_iter().find(|&p| !thickens([whole, &own], ([tape, bare()], cell), ctx, p, step))
+            let layer = on.into_iter().find(|&p| !thickens([whole, &own], ([tape, bare()], cell), ctx, p, step))?;
+            // Where no bounds show the count short, by a closer reading: a curved face's one plane may count more than
+            // a fillet's first thin rise on it holds, and then nothing is left out.
+            (bounded && lost || short(tape, bare(), ctx, mid, step, occ[i].0)).then_some(layer)
         })
     });
     (told.apart, told.unsettled) = (loose, unsettled);

@@ -15,10 +15,12 @@
 use crate::ink_open::{self, Options};
 use crate::lit::looks::Tables;
 use crate::motion::{IDENTITY, Table, mul34_f32};
-use crate::scene::{GeoPatch, Scene};
+use crate::scene::{GeoPatch, Placing, Scene};
 use flate2::{Compress, Compression, Crc, FlushCompress, Status};
 use rayon::prelude::*;
-use serde_json::json;
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::path::Path;
 
 pub struct ExportSummary {
@@ -53,7 +55,8 @@ pub fn export_ink(path: &Path, options: &Options, out: &Path) -> Result<ExportSu
     }
     std::fs::write(out, &bytes).map_err(|e| format!("{}: {e}", out.display()))?;
 
-    let max_gpu_buffer_bytes = geo_bytes.min(crate::frame::GEO_BANK0_MAX_WORDS as usize * 4);
+    // (The player's Bank 0: web/src/geometry.ts.)
+    let max_gpu_buffer_bytes = geo_bytes.min(128 << 20);
     Ok(ExportSummary {
         name,
         bodies: scene.shown.len(),
@@ -91,15 +94,62 @@ impl Frame {
     }
 }
 
+// A placement is the one manifest row repeated for every occurrence. Write
+// it straight to the frame instead of building a JSON object and twelve
+// numbers per row, then copying them all into the enclosing object.
+#[derive(Serialize)]
+struct Placement<'a> {
+    path: Cow<'a, str>,
+    body: u32,
+    look: u32,
+    clear: bool,
+    // The old JSON values wrote each f32 as the exact value widened to f64.
+    #[serde(serialize_with = "transform")]
+    xf: &'a [f32; 12],
+}
+
+fn transform<S: serde::Serializer>(xf: &[f32; 12], serializer: S) -> Result<S::Ok, S::Error> {
+    xf.map(f64::from).serialize(serializer)
+}
+
+#[derive(Serialize)]
+struct Manifest<'a> {
+    name: &'a str,
+    lo: [f64; 3],
+    hi: [f64; 3],
+    cell: f64,
+    clear_needs_formulas: bool,
+    clear_has_formulas: bool,
+    bodies: Vec<Value>,
+    shown: Vec<u32>,
+    instances: Vec<Placement<'a>>,
+    #[serde(serialize_with = "looks")]
+    looks: &'a [[f32; 8]],
+    moving_parts: Vec<Value>,
+    deforming_bodies: Vec<u32>,
+    time_span: Option<[f64; 2]>,
+    motion: Value,
+    geo_bytes: usize,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, Value>,
+}
+
+fn looks<S: serde::Serializer>(rows: &[[f32; 8]], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(rows.iter().map(|row| row.map(f64::from)))
+}
+
 pub fn encode(name: &str, labels: &[String], s: &Scene, tables: &Tables, motion: Option<&Table>, frame: Frame) -> Result<(Vec<u8>, usize), String> {
     let (manifest, tail_bin, geo_bytes, geo_padded) = bundle_parts_split(name, labels, s, tables, motion);
     let pad = [0u8; 16];
-    let slices: [&[u8]; 5] = [bytemuck::cast_slice(&s.meta), bytemuck::cast_slice(&s.tree), bytemuck::cast_slice(&s.surf), &pad[..geo_padded - geo_bytes], &tail_bin];
+    // (On this machine the page is given the DAGs as it uploads them: of a printer it rewrote 55 MB each time.)
+    let meta: &[u8] = bytemuck::cast_slice(&s.meta);
+    let (at, ops) = s.ops_reg64().filter(|_| frame == Frame::Plain).unwrap_or((meta.len(), &[]));
+    let slices: [&[u8]; 7] = [&meta[..at], ops, &meta[at + ops.len()..], bytemuck::cast_slice(&s.tree), bytemuck::cast_slice(&s.surf), &pad[..geo_padded - geo_bytes], &tail_bin];
     let out = framed(b"INKB", 2, &manifest, &slices, frame)?;
     Ok((out, geo_bytes))
 }
 
-fn bundle_parts_split(name: &str, labels: &[String], s: &Scene, tables: &Tables, motion: Option<&Table>) -> (serde_json::Map<String, serde_json::Value>, Vec<u8>, usize, usize) {
+fn bundle_parts_split<'a>(name: &'a str, labels: &'a [String], s: &'a Scene, tables: &'a Tables, motion: Option<&Table>) -> (Manifest<'a>, Vec<u8>, usize, usize) {
     let geo_bytes = geo_words(s) * 4;
     let geo_padded = geo_bytes.div_ceil(16) * 16;
     let ((mut manifest, tail_bin), fixed) = rayon::join(
@@ -110,11 +160,17 @@ fn bundle_parts_split(name: &str, labels: &[String], s: &Scene, tables: &Tables,
         },
         || fixed_manifest(s),
     );
-    manifest.extend(fixed);
+    manifest.extra.extend(fixed);
     if !s.patch_ops.is_empty() {
-        manifest.insert("patch_ops_offsets".into(), json!(s.patch_ops));
+        manifest.extra.insert("patch_ops_offsets".into(), json!(s.patch_ops));
     }
     (manifest, tail_bin, geo_bytes, geo_padded)
+}
+
+#[cfg(test)]
+fn fields(manifest: Manifest<'_>) -> serde_json::Map<String, Value> {
+    let Value::Object(m) = json!(manifest) else { unreachable!() };
+    m
 }
 
 #[cfg(test)]
@@ -126,7 +182,7 @@ fn bundle_parts(name: &str, labels: &[String], s: &Scene, tables: &Tables, motio
     }
     bin.resize(geo_padded, 0);
     bin.extend_from_slice(&tail_bin);
-    (manifest, bin, geo_bytes)
+    (fields(manifest), bin, geo_bytes)
 }
 
 /// Fixed manifest fields for a whole scene (`encode`): generated in parallel with `changing_at`.
@@ -206,6 +262,7 @@ fn fixed_manifest(s: &Scene) -> serde_json::Map<String, serde_json::Value> {
         "compiled_groups": compiled_groups,
         "hybrid": hybrid_json,
         "compiled_empty": compiled_empty,
+        "compiled_ranges": s.moving.as_ref().filter(|_| s.marched > 0).and_then(|m| m.wgsl_ranges()),
         "compiled_paint": compiled_paint,
         "geo_offset": geo_offset,
     });
@@ -240,18 +297,17 @@ pub fn encode_delta(
 
 /// A delta's manifest and payload (`encode_delta`).
 #[allow(clippy::too_many_arguments)]
-fn delta_parts(
+fn delta_parts<'a>(
     base_revision: u64,
     revision: u64,
     patch: &GeoPatch,
-    name: &str,
-    labels: &[String],
-    s: &Scene,
-    tables: &Tables,
+    name: &'a str,
+    labels: &'a [String],
+    s: &'a Scene,
+    tables: &'a Tables,
     motion: Option<&Table>,
     held: Option<Option<&Table>>,
-) -> Result<(serde_json::Map<String, serde_json::Value>, Vec<u8>), String> {
-    let geo_bytes = geo_words(s) * 4;
+) -> Result<(Manifest<'a>, Vec<u8>), String> {
     if patch.at as usize + patch.words.len() != geo_words(s) {
         return Err(format!("a patch of {} words at {}: not the end of the scene's {} words", patch.words.len(), patch.at, geo_words(s)));
     }
@@ -268,11 +324,10 @@ fn delta_parts(
         "patch_geo_bytes": patch.words.len() * 4,
         "patch_ops_offsets": patch.ops,
     });
-    manifest.extend(delta.as_object().unwrap().clone());
+    manifest.extra.extend(delta.as_object().unwrap().clone());
     if motion_kept {
-        manifest.insert("motion_kept".into(), json!(true));
+        manifest.extra.insert("motion_kept".into(), json!(true));
     }
-    manifest.insert("geo_bytes".into(), json!(geo_bytes));
     Ok((manifest, bin))
 }
 
@@ -283,7 +338,7 @@ fn geo_words(s: &Scene) -> usize {
 /// `[magic | version | json_len | bin_len | json, padded to 16 | bin]`, each section gzipped
 /// (as the version after `plain`, the plain frame's) or not; `bin` is `slices` end to end, never
 /// copied into one.
-fn framed(magic: &[u8; 4], plain: u32, manifest: &serde_json::Map<String, serde_json::Value>, slices: &[&[u8]], frame: Frame) -> Result<Vec<u8>, String> {
+fn framed(magic: &[u8; 4], plain: u32, manifest: &Manifest<'_>, slices: &[&[u8]], frame: Frame) -> Result<Vec<u8>, String> {
     let json_bytes = serde_json::to_vec(manifest).map_err(|e| format!("encoding manifest: {e}"))?;
     let gzipped;
     let gzipped_slice;
@@ -483,23 +538,26 @@ fn moment_program(moving: &crate::shapes::Moving) -> Option<serde_json::Value> {
 
 /// The manifest's fields a patch may change (`encode_delta`), the motion's tables appended to
 /// `bin` unless the client keeps those it holds (`kept`: no table offset then means anything).
-fn changing(name: &str, labels: &[String], s: &Scene, tables: &Tables, motion: Option<&Table>, kept: bool, bin: &mut Vec<u8>) -> serde_json::Map<String, serde_json::Value> {
+fn changing<'a>(name: &'a str, labels: &'a [String], s: &'a Scene, tables: &'a Tables, motion: Option<&Table>, kept: bool, bin: &mut Vec<u8>) -> Manifest<'a> {
     changing_at(name, labels, s, tables, motion, kept, 0, bin)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn changing_at(
-    name: &str,
-    labels: &[String],
-    s: &Scene,
-    tables: &Tables,
+fn changing_at<'a>(
+    name: &'a str,
+    labels: &'a [String],
+    s: &'a Scene,
+    tables: &'a Tables,
     motion: Option<&Table>,
     kept: bool,
     base_offset: usize,
     bin: &mut Vec<u8>,
-) -> serde_json::Map<String, serde_json::Value> {
-    let moving_parts: Vec<_> =
-        s.moving.as_ref().map(|m| m.parts.iter().filter(|p| p.bodies.len() > 1).map(|p| json!({ "body": p.body, "bodies": p.bodies })).collect()).unwrap_or_default();
+) -> Manifest<'a> {
+    let moving_parts: Vec<_> = s
+        .moving
+        .as_ref()
+        .map(|m| m.parts.iter().filter(|p| p.bodies.len() > 1).map(|p| json!({ "body": p.body, "bodies": p.bodies, "ranged": p.ranged().then_some(p.first) })).collect())
+        .unwrap_or_default();
 
     // (Bodies whose shape changes with time: the browser's history cannot carry them rigidly.)
     let deforming_bodies: Vec<u32> = s.moving.as_ref().map(|m| m.deforming().collect()).unwrap_or_default();
@@ -511,23 +569,28 @@ fn changing_at(
     // (Sampled rows' words: none where the program gives every moment.)
     let row_words = if program.is_some() { 0 } else { moment_words };
 
+    let told = Told::of(s);
+    let belts = belts(s, motion, &told, base_offset, bin);
     let motion_json = if let Some((t0, t1)) = time_span {
         let (times, moving_instances, xf_offset, rigid_groups, group_xf_offset, member_rel_offset) = if let Some(m) = motion {
-            let moving: Vec<usize> = m.moving();
+            let moving: Vec<usize> = m.moving().into_iter().filter(|&i| s.piece_of[i].is_none()).collect();
             let nt = m.n_frames();
-            if !m.groups.is_empty() && m.groups.len() * nt + moving.len() < moving.len() * nt {
+            // (A belt's frames ride the groups.)
+            if !m.trains.trains.is_empty() || !m.groups.is_empty() && m.groups.len() * nt + moving.len() < moving.len() * nt {
                 let (g_off, mut r_off) = ((base_offset + bin.len()) as u32, (base_offset + bin.len()) as u32);
                 if !kept {
                     bin.extend_from_slice(bytemuck::cast_slice(&m.group_xf));
                     pad16(bin);
                     r_off = (base_offset + bin.len()) as u32;
                     for g in &m.groups {
-                        bin.extend_from_slice(bytemuck::cast_slice(&g.rel));
+                        for (_, rel) in g.members.iter().zip(&g.rel).filter(|(i, _)| told.part(**i).is_some()) {
+                            bin.extend_from_slice(bytemuck::cast_slice(rel));
+                        }
                     }
                     pad16(bin);
                 }
-                let groups: Vec<Vec<usize>> = m.groups.iter().map(|g| g.members.clone()).collect();
-                (m.times.clone(), moving, 0u32, Some(groups), Some(g_off), Some(r_off))
+                let groups: Vec<Vec<usize>> = m.groups.iter().map(|g| g.members.iter().filter_map(|&i| told.part(i)).collect()).collect();
+                (m.times.clone(), told.parts_of(&moving), 0u32, Some(groups), Some(g_off), Some(r_off))
             } else {
                 // (Each moving instance's group and offset, in `moving`'s order.)
                 let mut of = vec![(0usize, IDENTITY); m.n_instances()];
@@ -547,7 +610,7 @@ fn changing_at(
                     }
                 }
                 pad16(bin);
-                (m.times.clone(), moving, off, None, None, None)
+                (m.times.clone(), told.parts_of(&moving), off, None, None, None)
             }
         } else {
             let n = 120usize;
@@ -593,73 +656,196 @@ fn changing_at(
         serde_json::Value::Null
     };
 
-    let bodies: Vec<_> = s
-        .placing
-        .iter()
-        .map(|p| {
-            json!({
-                "n": p.n,
-                "anchor": p.anchor,
-                "lo": p.lo,
-                "unit": p.unit,
-                "root": p.root,
-                "depth": p.depth,
-                "la": p.la,
-                "empty": p.empty,
-                "bounds_lo": p.bounds.0,
-                "bounds_hi": p.bounds.1,
-            })
+    let body = |p: &Placing| {
+        json!({
+            "n": p.n,
+            "anchor": p.anchor,
+            "lo": p.lo,
+            "unit": p.unit,
+            "root": p.root,
+            "depth": p.depth,
+            "la": p.la,
+            "empty": p.empty,
+            "bounds_lo": p.bounds.0,
+            "bounds_hi": p.bounds.1,
         })
-        .collect();
+    };
+    let mut bodies: Vec<_> = s.placing.iter().map(body).collect();
 
-    let instances: Vec<_> = s
-        .inst_body
+    // (A belt told of by one of its pieces has no body of its own: one with nothing in it, as large as they reach.)
+    let mut shown = s.shown.clone();
+    let mut stands = |i: usize| {
+        shown.push(bodies.len() as u32);
+        bodies.push(body(&Placing { empty: true, bounds: told.reach(s, i), ..s.placing[s.shown[s.inst_body[i] as usize] as usize] }));
+        (shown.len() as u32 - 1, &IDENTITY)
+    };
+    let instances: Vec<_> = told
+        .instances
         .iter()
-        .enumerate()
-        .map(|(i, &body)| {
-            let irec = tables.irec.get(i).copied().unwrap_or([0, body, u32::MAX, 0]);
-            json!({
-                "path": labels.get(i).cloned().unwrap_or_else(|| format!("part {i}")),
-                "body": body,
-                "look": irec[1],
-                "clear": (irec[0] & 1) != 0,
-                "xf": s.xf[i],
-            })
+        .map(|&i| {
+            let (body, xf) = if s.piece_of[i].is_some() { stands(i) } else { (s.inst_body[i], &s.xf[i]) };
+            let irec = tables.irec.get(i).copied().unwrap_or([0, s.inst_body[i], u32::MAX, 0]);
+            let path = labels.get(i).map_or_else(|| Cow::Owned(format!("part {i}")), |p| Cow::Borrowed(p.as_str()));
+            Placement { path, body, look: irec[1], clear: (irec[0] & 1) != 0, xf }
         })
         .collect();
 
     // (Whether a clear body is drawn from formulas, `clear_has_formulas`, or painted by one too.)
-    let clear_formulas = |paint: bool| {
-        s.inst_body.iter().enumerate().any(|(i, &b)| {
-            let is_clear = tables.irec.get(i).is_some_and(|r| (r[0] & 1) != 0);
-            if !is_clear {
-                return false;
-            }
-            let has_refused = s.fitted_refused.iter().any(|&(_, rb)| rb == b);
-            let has_moving_part = s.moving.as_ref().is_some_and(|m| m.parts.iter().any(|p| p.body == b && (!p.bodies.is_empty() || paint && p.paint.is_some())));
-            has_refused || has_moving_part
-        })
-    };
+    let clear_formulas = |paint: bool| s.inst_body.iter().enumerate().any(|(i, &b)| tables.irec.get(i).is_some_and(|r| (r[0] & 1) != 0) && by_formula(s, b, paint));
     let (clear_needs_formulas, clear_has_formulas) = (clear_formulas(true), clear_formulas(false));
-    let manifest = json!({
-        "name": name,
-        "lo": s.lo,
-        "hi": s.hi,
-        "cell": s.cell,
-        "clear_needs_formulas": clear_needs_formulas,
-        "clear_has_formulas": clear_has_formulas,
-        "bodies": bodies,
-        "shown": s.shown,
-        "instances": instances,
-        "looks": tables.looks,
-        "moving_parts": moving_parts,
-        "deforming_bodies": deforming_bodies,
-        "time_span": time_span.map(|(a, b)| [a, b]),
-        "motion": motion_json,
-        "geo_bytes": geo_words(s) * 4,
-    });
-    let serde_json::Value::Object(m) = manifest else { unreachable!() };
-    m
+    // (The wires wherever they hang along the timeline: the floor is under them all along.)
+    let (mut lo, mut hi) = (s.lo, s.hi);
+    for (h, p) in s.hung.iter().flat_map(|h| h.at.iter().map(move |p| (h, p))) {
+        for k in 0..3 {
+            (lo[k], hi[k]) = (lo[k].min(p[k] - h.radius), hi[k].max(p[k] + h.radius));
+        }
+    }
+    Manifest {
+        name,
+        lo: lo.map(f64::from),
+        hi: hi.map(f64::from),
+        cell: s.cell.into(),
+        clear_needs_formulas,
+        clear_has_formulas,
+        bodies,
+        shown,
+        instances,
+        looks: &tables.looks,
+        moving_parts,
+        deforming_bodies,
+        time_span: time_span.map(|(a, b)| [a, b]),
+        motion: motion_json,
+        geo_bytes: geo_words(s) * 4,
+        extra: belts.into_iter().map(|b| ("belts".to_string(), b)).collect(),
+    }
+}
+
+/// Whether slot `b`'s body is drawn from a formula (its refused boxes, a part's windows), or `paint`ed by one.
+fn by_formula(s: &Scene, b: u32, paint: bool) -> bool {
+    s.fitted_refused.iter().any(|&(_, of)| of == b)
+        || s.moving.as_ref().is_some_and(|m| m.parts.iter().any(|p| p.body == b && (!p.bodies.is_empty() || paint && p.paint.is_some())))
+}
+
+/// The instances a manifest lists: one a part, a belt's many pieces told as the belt alone (`belts` says them).
+struct Told {
+    /// The scene's instance of each.
+    instances: Vec<usize>,
+    /// Each scene instance's own among them, if it is one a part.
+    part: Vec<Option<usize>>,
+}
+
+impl Told {
+    fn of(s: &Scene) -> Told {
+        let instances: Vec<usize> = s.listed().collect();
+        let mut part = vec![None; s.inst_body.len()];
+        for (k, &i) in instances.iter().enumerate() {
+            part[i] = Some(k);
+        }
+        Told { instances, part }
+    }
+
+    /// (A frame of a belt's path, past the instances, is none.)
+    fn part(&self, i: usize) -> Option<usize> {
+        self.part.get(i).copied().flatten()
+    }
+
+    fn parts_of(&self, instances: &[usize]) -> Vec<usize> {
+        instances.iter().filter_map(|&i| self.part(i)).collect()
+    }
+
+    /// The box about every piece `i` stands for, where they are first placed. A wire's is about where it hangs there.
+    fn reach(&self, s: &Scene, i: usize) -> ([f32; 3], [f32; 3]) {
+        if let Some(h) = s.hung.iter().find(|h| s.piece_of[h.first] == Some(i as u32)) {
+            return h.reach();
+        }
+        let mut reach = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+        for j in (0..s.inst_body.len()).filter(|&j| s.piece_of[j] == Some(i as u32)) {
+            let (lo, hi) = s.placing[s.shown[s.inst_body[j] as usize] as usize].bounds;
+            for corner in 0..8 {
+                let p: [f32; 3] = std::array::from_fn(|k| if corner >> k & 1 == 1 { hi[k] } else { lo[k] });
+                for r in 0..3 {
+                    let v = (0..3).map(|c| s.xf[j][r * 4 + c] * p[c]).sum::<f32>() + s.xf[j][r * 4 + 3];
+                    (reach.0[r], reach.1[r]) = (reach.0[r].min(v), reach.1[r].max(v));
+                }
+            }
+        }
+        if reach.0[0] <= reach.1[0] { reach } else { ([0.0; 3], [0.0; 3]) }
+    }
+}
+
+/// The belts and chains drawn as their pieces (`ink_open::Options::pieces`), which the player places (web/src/nav/belts.ts,
+/// train.rs), or none:
+///
+/// - `frames`: the frames their paths are made of. `xf`, or where `group` is a number, that rigid group's times it.
+/// - `belts`: `stands_for`, the instance listed for each, never drawn itself; `members`, a piece each,
+///   `[slot in shown, ...where]`, and the `path` they ride (`train::Train`): the first of its `frames`; its `segs`, a run
+///   `[]` or a wrap `[r, rho, way]`; `stretch`; `closed`. Where on it (`train::At`): `u`, or `u, chord`, or
+///   `seg, k, n, size`. With no path the belt is still for now, and where is the 12 words of a placement. A `strand` (a wire
+///   that hangs, strands.rs `Hanging`) has its centre line in place of both: from `offset` in the payload `members + 1`
+///   places of 3 f32 for each of its `times`, or, of none, for where it stays; its `radius`, of rods
+///   `strands::ROD` large; and the parts its two ends are `on`, by path.
+/// - `formulas`: whether anything drawn is marched by a formula, a belt kept whole beside its pieces aside.
+fn belts(s: &Scene, motion: Option<&Table>, told: &Told, base_offset: usize, bin: &mut Vec<u8>) -> Option<serde_json::Value> {
+    use crate::train::{At, Seg};
+    let stand = |i: usize| s.piece_of[i].map(|of| of as usize);
+    if s.piece_of.iter().all(Option::is_none) {
+        return None;
+    }
+    let (mut frames, mut belts) = (Vec::new(), Vec::new());
+    if let Some(m) = motion {
+        let n = m.n_instances();
+        let mut rides = vec![None; m.trains.frames];
+        for (g, grp) in m.groups.iter().enumerate() {
+            for (&i, rel) in grp.members.iter().zip(&grp.rel).filter(|(i, _)| **i >= n) {
+                rides[i - n] = Some(json!({ "xf": rel, "group": g }));
+            }
+        }
+        frames = rides.into_iter().enumerate().map(|(f, ride)| ride.unwrap_or_else(|| json!({ "xf": m.base[n + f] }))).collect();
+        for t in m.trains.trains.iter().filter(|t| !t.members.is_empty()) {
+            let members: Vec<_> = t
+                .members
+                .iter()
+                .map(|&(i, at)| {
+                    let slot = s.inst_body[i];
+                    match at {
+                        At::Material { u, chord: None } => json!([slot, u]),
+                        At::Material { u, chord: Some(half) } => json!([slot, u, half]),
+                        At::Cover { seg, k, n, size } => json!([slot, seg, k, n, size]),
+                    }
+                })
+                .collect();
+            let segs: Vec<_> = t.segs.iter().map(|seg| if let Seg::Arc { r, rho, way } = seg { json!([r, rho, way]) } else { json!([]) }).collect();
+            belts.push(json!({
+                "stands_for": stand(t.members[0].0).and_then(|of| told.part(of)),
+                "path": { "first": t.first, "segs": segs, "stretch": t.stretch, "closed": t.closed },
+                "members": members,
+            }));
+        }
+    }
+    // (Sent whole each time, also in a delta that keeps the motion's tables.)
+    for h in s.hung.iter() {
+        let offset = base_offset + bin.len();
+        bin.extend_from_slice(bytemuck::cast_slice(&h.at));
+        pad16(bin);
+        belts.push(json!({
+            "stands_for": stand(h.first).and_then(|of| told.part(of)),
+            "strand": { "radius": h.radius, "times": h.times, "offset": offset, "on": h.on },
+            "members": (h.first..h.first + crate::strands::PIECES).map(|i| [s.inst_body[i]]).collect::<Vec<_>>(),
+        }));
+    }
+    // What rides nothing stands where it is: every belt of a model that is still.
+    let mut riding: std::collections::HashSet<usize> = motion.iter().flat_map(|m| &m.trains.trains).flat_map(|t| t.members.iter().map(|m| m.0)).collect();
+    riding.extend(s.hung.iter().flat_map(|h| h.first..h.first + crate::strands::PIECES));
+    let mut members: Vec<Vec<serde_json::Value>> = vec![Vec::new(); told.instances.len()];
+    for i in (0..s.inst_body.len()).filter(|i| !riding.contains(i)) {
+        if let Some(k) = stand(i).and_then(|of| told.part(of)) {
+            members[k].push(json!(std::iter::once(s.inst_body[i] as f64).chain(s.xf[i].iter().map(|&v| v as f64)).collect::<Vec<_>>()));
+        }
+    }
+    belts.extend(members.into_iter().enumerate().filter(|(_, m)| !m.is_empty()).map(|(k, m)| json!({ "stands_for": k, "members": m })));
+    let whole: std::collections::HashSet<usize> = (0..s.piece_of.len()).filter_map(|i| stand(i).filter(|&of| s.piece_of[of].is_none())).collect();
+    let formulas = s.inst_body.iter().enumerate().any(|(i, &b)| !whole.contains(&i) && by_formula(s, b, false));
+    Some(json!({ "frames": frames, "belts": belts, "formulas": formulas }))
 }
 
 fn pad16(v: &mut Vec<u8>) {
@@ -719,7 +905,7 @@ mod tests {
         let labels = opened.labels.clone();
         let (s, tables, motion) = opened.scene().unwrap();
         let mut bin = Vec::new();
-        let manifest = changing("drive", &labels, &s, &tables, motion.as_ref(), false, &mut bin);
+        let manifest = fields(changing("drive", &labels, &s, &tables, motion.as_ref(), false, &mut bin));
         let program = &manifest["motion"]["moment_program"];
         // (The program gives every moment: no row sampled beside it.)
         assert_eq!((manifest["motion"]["moment_words"].as_u64(), manifest["motion"]["moments_offset"].as_u64()), (Some(0), Some(0)), "{}", file.display());
@@ -807,23 +993,44 @@ mod tests {
     }
 
     #[test]
+    fn placement_and_paint_keep_their_json_numbers() {
+        let (mut s, mut t, _, labels) = opened("moving.ink");
+        s.xf[0][3] = 0.1;
+        t.looks[0][7] = f32::from_bits(3);
+        let manifest = changing("paint", &labels, &s, &t, None, false, &mut Vec::new());
+        let expected = json!({ "path": labels[0], "body": s.inst_body[0], "look": t.irec[0][1], "clear": (t.irec[0][0] & 1) != 0, "xf": s.xf[0] });
+        assert_eq!(serde_json::to_vec(&manifest.instances[0]).unwrap(), serde_json::to_vec(&expected).unwrap());
+        let got = fields(manifest);
+        assert_eq!(got["looks"], json!(t.looks));
+    }
+
+    #[test]
     fn a_bundle_decodes_to_its_manifest_and_payload_exactly_gzipped_or_plain() {
-        let (s, t, m, labels) = opened("moving.ink");
-        let (manifest, bin, _) = bundle_parts("moving", &labels, &s, &t, m.as_ref());
-        let json = serde_json::to_vec(&manifest).unwrap();
-        let mut sizes = Vec::new();
-        for (frame, version) in [(Frame::Gzipped, 3), (Frame::Plain, 2)] {
-            let (bytes, geo_bytes) = encode("moving", &labels, &s, &t, m.as_ref(), frame).unwrap();
-            let (magic, got_version, got, got_bin) = decode(&bytes).unwrap();
-            assert_eq!((&magic, got_version), (b"INKB", version));
-            assert_eq!(got, serde_json::Value::Object(manifest.clone()));
-            assert!(got_bin == bin, "the payload byte for byte");
-            assert_eq!(got_bin[..geo_bytes], *bytemuck::cast_slice::<u32, u8>(&[&s.meta[..], &s.tree, bytemuck::cast_slice(&s.surf)].concat()));
-            assert!(got["motion"].is_object() && s.meta_ops > s.meta_aidx);
-            sizes.push(bytes.len());
+        for (name, listed) in [("moving.ink", false), ("press-and-star.ink", true)] {
+            let (s, t, m, labels) = opened(name);
+            let (manifest, bin, _) = bundle_parts("moving", &labels, &s, &t, m.as_ref());
+            let json = serde_json::to_vec(&manifest).unwrap();
+            let mut sizes = Vec::new();
+            for (frame, version) in [(Frame::Gzipped, 3), (Frame::Plain, 2)] {
+                let (bytes, geo_bytes) = encode("moving", &labels, &s, &t, m.as_ref(), frame).unwrap();
+                let (magic, got_version, got, got_bin) = decode(&bytes).unwrap();
+                assert_eq!((&magic, got_version), (b"INKB", version));
+                assert_eq!(got, serde_json::Value::Object(manifest.clone()));
+                let mut geo = bytemuck::cast_slice::<u32, u8>(&[&s.meta[..], &s.tree, bytemuck::cast_slice(&s.surf)].concat()).to_vec();
+                assert!(bin[..geo_bytes] == geo);
+                if frame == Frame::Plain {
+                    // As it is uploaded, so that the page has no DAG left to rewrite.
+                    let ops = &mut geo[..s.meta.len() * 4];
+                    let left = |ops: &[u8]| crate::scene::build_ops_reg64(ops, s.meta_ops, s.meta.len() as u32, &[]).unwrap().len();
+                    assert_eq!((left(ops) > 0, s.upload_reg64(ops), left(ops)), (listed, true, 0));
+                }
+                assert!(got_bin[..geo_bytes] == geo && got_bin[geo_bytes..] == bin[geo_bytes..], "the payload byte for byte");
+                assert!(got["motion"].is_object() && s.meta_ops > s.meta_aidx);
+                sizes.push(bytes.len());
+            }
+            assert_eq!(sizes[1], (16 + json.len()).div_ceil(16) * 16 + bin.len(), "plain: the header, the manifest padded, the payload");
+            assert!(sizes[0] < sizes[1], "gzipped smaller than plain");
         }
-        assert_eq!(sizes[1], (16 + json.len()).div_ceil(16) * 16 + bin.len(), "plain: the header, the manifest padded, the payload");
-        assert!(sizes[0] < sizes[1], "gzipped smaller than plain");
     }
 
     #[test]
@@ -833,6 +1040,7 @@ mod tests {
         // (The scene's last words as the patch: the end of its geometry.)
         let patch = GeoPatch { at: (words - s.surf.len().min(64)) as u32, words: bytemuck::cast_slice(&s.surf[s.surf.len() - s.surf.len().min(64)..]).to_vec(), ops: Vec::new() };
         let (manifest, bin) = delta_parts(5, 6, &patch, "moving", &labels, &s, &t, m.as_ref(), None).unwrap();
+        let manifest = fields(manifest);
         for (frame, version) in [(Frame::Gzipped, 2), (Frame::Plain, 1)] {
             let bytes = encode_delta(5, 6, &patch, "moving", &labels, &s, &t, m.as_ref(), None, frame).unwrap();
             let (magic, got_version, got, got_bin) = decode(&bytes).unwrap();
@@ -849,7 +1057,10 @@ mod tests {
         let m = m.expect("moving.ink's motion table");
         assert!(!samples_moments(&s), "moving.ink's moments come from a program");
         let patch = GeoPatch { at: geo_words(&s) as u32, words: Vec::new(), ops: Vec::new() };
-        let parts = |held| delta_parts(5, 6, &patch, "moving", &labels, &s, &t, Some(&m), held).unwrap();
+        let parts = |held| {
+            let (manifest, bin) = delta_parts(5, 6, &patch, "moving", &labels, &s, &t, Some(&m), held).unwrap();
+            (fields(manifest), bin)
+        };
         let (sent, sent_bin) = parts(None);
         let (kept, kept_bin) = parts(Some(Some(&m)));
         assert!(sent.get("motion_kept").is_none() && sent_bin.len() >= m.group_xf.len() * 48, "{} bytes", sent_bin.len());
@@ -906,9 +1117,11 @@ mod tests {
                 }
             }
         }
-        let (s, t, _, labels) = opened("moving.ink");
+        // (Its two, placed twice: a table's instances are the scene's.)
+        let (mut s, t, _, labels) = opened("moving.ink");
+        (s.inst_body, s.xf, s.piece_of) = (s.inst_body.repeat(2), s.xf.repeat(2), s.piece_of.repeat(2));
         let mut bin = Vec::new();
-        let manifest = changing("rigid", &labels, &s, &t, Some(&table), false, &mut bin);
+        let manifest = fields(changing("rigid", &labels, &s, &t, Some(&table), false, &mut bin));
         let motion = &manifest["motion"];
         assert_eq!(motion["rigid_groups"], json!([[0, 1, 2], [3]]));
         let go = motion["group_xf_offset"].as_u64().unwrap() as usize;
@@ -916,6 +1129,123 @@ mod tests {
         assert_eq!(bin[go..go + 11 * 2 * 48], *bytemuck::cast_slice::<[f32; 12], u8>(&table.group_xf));
         let rels: Vec<[f32; 12]> = table.groups.iter().flat_map(|g| g.rel.iter().copied()).collect();
         assert_eq!(bin[ro..ro + 4 * 48], *bytemuck::cast_slice::<[f32; 12], u8>(&rels));
+    }
+
+    /// The guess a moving wire is first drawn by is as far on as its time let it come. Once it is found where it hangs,
+    /// nothing of the guess is told: a model is told the same to the byte however busy the machine was.
+    #[test]
+    fn a_wire_found_is_told_the_same_whatever_was_guessed_first() {
+        use crate::strands::{How, Make, Piece, Run, Strand};
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ink/moving.ink");
+        let told = |guess: f64| {
+            let ends = |t: f64| [[-20.0, 0.0, 0.0], [10.0 * t, 0.0, 0.0]];
+            let make = Make(std::sync::Arc::new(move |_| {
+                vec![Run {
+                    strands: vec![Strand { path: "root/wire".into(), on: None, radius: 0.5, color: [0.2; 3], roughness: 0.5 }],
+                    settle: Box::new(move |pose, how, _| {
+                        let ([from, to], low) = (ends(pose.t), if how == How::Whole { -12.0 } else { guess });
+                        let middle = [0.5 * (from[0] + to[0]), 0.0, low];
+                        Ok(vec![vec![Piece { from, to: middle, bend: None }, Piece { from: middle, to, bend: None }]])
+                    }),
+                    ends: Box::new(move |pose| vec![ends(pose.t)]),
+                }]
+            }));
+            let mut opened = ink_open::open(&file, &Options { grid: 60.0, fit_grid: 60.0, fit_in_background: false, strands: Some(make), ..Options::default() }).unwrap();
+            let (labels, strands) = (opened.labels.clone(), opened.strands.clone().unwrap());
+            opened.hang_strands(true, &|| false);
+            let (mut s, tables, motion) = opened.scene().unwrap();
+            s.hung = strands.rest(&|| false, &mut |_| ()).0.into();
+            encode("moving", &labels, &s, &tables, motion.as_ref(), Frame::Plain).unwrap().0
+        };
+        assert!(told(-30.0) == told(-5.0));
+    }
+
+    #[test]
+    fn a_wires_box_follows_its_first_settled_pose_even_if_the_preview_differs() {
+        use crate::strands::{Make, Piece, Run, Strand};
+        use std::sync::Arc;
+
+        let ends = |t: f64| [[0., t * 20., 0.], [64., t * 20., 0.]];
+        let make = Make(Arc::new(move |_| {
+            vec![Run {
+                strands: vec![Strand { path: "root/wire".into(), on: None, radius: 1., color: [1., 0., 0.], roughness: 0.5 }],
+                ends: Box::new(move |p| vec![ends(p.t)]),
+                settle: Box::new(move |p, _, _| {
+                    let [from, to] = ends(p.t);
+                    Ok(vec![vec![Piece { from, to, bend: None }]])
+                }),
+            }]
+        }));
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ink/moving.ink");
+        let opened = ink_open::open(&file, &Options { strands: Some(make), grid: 60., fit_grid: 60., ..Options::default() }).unwrap();
+        let (mut s, _, _) = opened.scene().unwrap();
+        let told = Told::of(&s);
+        let i = s.hung[0].first;
+        let bounds = told.reach(&s, i);
+        s.xf[i][3] += 100.;
+        assert_eq!(told.reach(&s, i), bounds);
+        assert_eq!(bounds, ([-1., -1., -1.], [65., 1., 1.]));
+        Arc::make_mut(&mut s.hung)[0].at[0][2] = 5.;
+        assert_eq!(told.reach(&s, i).1[2], 6.);
+    }
+
+    /// tests/ink/belts.ink as a page's bundle tells it (`keep`, the whole belts beside their pieces) and as the app's
+    /// engine does: a part each belt, its pieces and the path they ride apart. INK_WRITE_BELTS=web/test writes the
+    /// player's fixture: the app's bundle, and where every piece is at moments of it (`Table::at`), which
+    /// web/test/belts.test.ts places them by.
+    #[test]
+    fn a_belt_is_told_as_one_part_and_its_pieces_apart() {
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ink/belts.ink");
+        for keep in [false, true] {
+            let options = Options { grid: 200.0, fit_grid: 200.0, fit_in_background: false, pieces: true, web_share: keep, ..Options::default() };
+            let opened = ink_open::open(&file, &options).unwrap();
+            let labels = opened.labels.clone();
+            let (s, tables, motion) = opened.scene().unwrap();
+            let motion = motion.unwrap();
+            // Its box is of what is drawn, not how far a belt has run: all but the last mm that of the belts drawn whole.
+            let whole = ink_open::open(&file, &Options { pieces: false, web_share: false, ..options }).unwrap().dump;
+            assert!((0..3).all(|k| (s.lo[k] - whole.lo[k]).abs() < 1.0 && (s.hi[k] - whole.hi[k]).abs() < 1.0), "{:?} {:?}, not {:?} {:?}", s.lo, s.hi, whole.lo, whole.hi);
+            let (bytes, _) = encode("belts", &labels, &s, &tables, Some(&motion), Frame::Gzipped).unwrap();
+            let (_, _, m, bin) = decode(&bytes).unwrap();
+            let paths: Vec<&str> = m["instances"].as_array().unwrap().iter().map(|i| i["path"].as_str().unwrap()).collect();
+            assert_eq!(paths.len(), 11, "{paths:?}");
+            assert_eq!(paths.iter().filter(|p| p.ends_with("/belt")).count(), 3, "{paths:?}");
+            let slots = m["shown"].as_array().unwrap().len() as u64;
+            let belts = m["belts"]["belts"].as_array().unwrap();
+            let told: Vec<&str> = belts.iter().map(|b| paths[b["stands_for"].as_u64().unwrap() as usize]).collect();
+            assert_eq!(told, ["root/loop/belt", "root/held/belt", "root/chained/belt"]);
+            let members: Vec<_> = belts.iter().flat_map(|b| b["members"].as_array().unwrap()).collect();
+            assert!(members.len() == s.piece_of.iter().flatten().count() && members.iter().all(|b| b[0].as_u64().unwrap() < slots));
+            assert_eq!(m["belts"]["formulas"], json!(false));
+            // Only a whole one kept is marched; the app is sent no formula at all. Its own body is an empty box about it.
+            assert_eq!((m["marched"].as_u64().unwrap() > 0, m["has_moving"] == json!(true)), (keep, keep));
+            for b in belts {
+                let slot = m["instances"][b["stands_for"].as_u64().unwrap() as usize]["body"].as_u64().unwrap() as usize;
+                let body = &m["bodies"][m["shown"][slot].as_u64().unwrap() as usize];
+                assert_eq!(body["empty"], json!(!keep));
+                assert!((0..3).all(|k| body["bounds_lo"][k].as_f64() < body["bounds_hi"][k].as_f64()), "{body}");
+            }
+            // The groups name the instances listed, their offsets no more than those.
+            let groups = m["motion"]["rigid_groups"].as_array().unwrap();
+            let listed: usize = groups.iter().map(|g| g.as_array().unwrap().iter().inspect(|i| assert!(i.as_u64().unwrap() < paths.len() as u64)).count()).sum();
+            assert!(bin.len() >= m["motion"]["member_rel_offset"].as_u64().unwrap() as usize + listed * 48);
+            // Still, each piece is where it is first placed.
+            let mut still = Vec::new();
+            let first = fields(changing("belts", &labels, &s, &tables, None, false, &mut still));
+            let at: Vec<[f32; 12]> = first["belts"]["belts"][0]["members"].as_array().unwrap().iter().map(|b| std::array::from_fn(|k| b[k + 1].as_f64().unwrap() as f32)).collect();
+            let stand = s.piece_of.iter().flatten().next().copied();
+            assert_eq!(at, s.piece_of.iter().zip(&s.xf).filter(|(of, _)| **of == stand).map(|(_, xf)| *xf).collect::<Vec<_>>());
+            if let (false, Some(dir)) = (keep, std::env::var_os("INK_WRITE_BELTS")) {
+                let short = |xf: [f32; 12]| xf.map(|v| (v as f64 * 1e4).round() / 1e4);
+                let at = [0.37, 1.113].map(|t| {
+                    let xf = motion.at(t).1;
+                    let members: Vec<_> = motion.trains.trains.iter().flat_map(|b| &b.members).map(|m| short(xf[m.0])).collect();
+                    json!({ "t": t, "members": members })
+                });
+                std::fs::write(Path::new(&dir).join("belts.inkb"), &bytes).unwrap();
+                std::fs::write(Path::new(&dir).join("belts.json"), serde_json::to_vec(&at).unwrap()).unwrap();
+            }
+        }
     }
 
     #[test]

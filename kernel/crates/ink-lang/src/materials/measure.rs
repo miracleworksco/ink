@@ -1,9 +1,42 @@
 use super::*;
 use ink_core::eval::eval_interval;
 use ink_core::interval::{I, div_o, mul_o, sub_o};
-use std::sync::Arc;
+use ink_core::save::{Loader, Save, Saver};
+use std::sync::{Arc, OnceLock};
 
+ink_core::saved! {
+/// A body whose density is known: what its `KnownBody` is compiled of.
 #[derive(Clone)]
+pub(super) struct KnownIds {
+    shape: NodeId,
+    density: NodeId,
+    copies: f64,
+    /// A shape of revolution's section and its density by circumference.
+    radial: Option<(NodeId, NodeId)>,
+}
+}
+
+impl KnownIds {
+    pub(super) fn new(g: &mut Graph, shape: NodeId, density: NodeId, copies: f64) -> Self {
+        use ink_core::symmetry::{Order, turn_symmetry};
+        let invariant = |n| {
+            let s = turn_symmetry(g, n);
+            s.order == Order::Every && s.slack == 0.0
+        };
+        let radial = (invariant(shape) && invariant(density)).then(|| {
+            let zero = g.constant(0.0);
+            let section = g.subst(shape, &[(Var::Y, zero)]);
+            let density = g.subst(density, &[(Var::Y, zero)]);
+            let x = g.var(Var::X);
+            let full_turn = g.constant(360.0);
+            let tau = g.un_real(UnOp::Rad, full_turn);
+            let circumference = g.mul(tau, x);
+            (section, g.mul(density, circumference))
+        });
+        Self { shape, density, copies, radial }
+    }
+}
+
 pub(super) struct KnownBody {
     pub(super) shape_id: NodeId,
     pub(super) density_param: Option<usize>,
@@ -14,28 +47,14 @@ pub(super) struct KnownBody {
 }
 
 impl KnownBody {
-    pub(super) fn new(g: &mut Graph, s: NodeId, rho: NodeId, copies: f64) -> Self {
-        use ink_core::symmetry::{Order, turn_symmetry};
-        let invariant = |n| {
-            let s = turn_symmetry(g, n);
-            s.order == Order::Every && s.slack == 0.0
-        };
-        let radial = (invariant(s) && invariant(rho)).then(|| {
-            let zero = g.constant(0.0);
-            let section = g.subst(s, &[(Var::Y, zero)]);
-            let density = g.subst(rho, &[(Var::Y, zero)]);
-            let x = g.var(Var::X);
-            let full_turn = g.constant(360.0);
-            let tau = g.un_real(UnOp::Rad, full_turn);
-            let circumference = g.mul(tau, x);
-            let weighted = g.mul(density, circumference);
-            (Arc::new(Tape::new(g, section)), Arc::new(Tape::new(g, weighted)))
-        });
-        let density_param = match g.nodes[rho as usize] {
+    pub(super) fn new(g: &Graph, of: &KnownIds) -> Self {
+        let tape = |n| Arc::new(Tape::new(g, n));
+        let density_param = match g.nodes[of.density as usize] {
             graph::Node::Var(Var::Param(k)) => Some(k as usize),
             _ => None,
         };
-        Self { shape_id: s, density_param, shape: Arc::new(Tape::new(g, s)), density: Arc::new(Tape::new(g, rho)), copies, radial }
+        let radial = of.radial.map(|(section, weighted)| (tape(section), tape(weighted)));
+        Self { shape_id: of.shape, density_param, shape: tape(of.shape), density: tape(of.density), copies: of.copies, radial }
     }
 
     pub(super) fn box_mass(&self, ctx: &Ctx, (lo, hi): (V3, V3)) -> I {
@@ -71,16 +90,30 @@ impl KnownMeasurement<'_> {
 #[derive(Clone)]
 pub(super) struct KeptShare {
     pub(super) name: String,
-    pub(super) shape: Arc<Tape>,
+    pub(super) shape: NodeId,
     pub(super) of: usize,
     pub(super) moment: f64,
     pub(super) owns: [usize; 1],
+    /// `shape`'s, compiled where a provider is first asked for (`PublishedMass::tapes`).
+    pub(super) tape: Arc<OnceLock<Arc<Tape>>>,
+}
+
+impl Save for KeptShare {
+    fn save(&self, w: &mut Saver) {
+        let KeptShare { name, shape, of, moment, owns, tape: _ } = self;
+        ink_core::saved!(to w; name, shape, of, moment, owns);
+    }
+    fn load(r: &mut Loader) -> Option<KeptShare> {
+        let (name, shape, of, moment, owns) = Save::load(r)?;
+        Some(KeptShare { name, shape, of, moment, owns, tape: Default::default() })
+    }
 }
 
 impl KeptShare {
     fn volume(&self, ctx: &Ctx) -> Result<(f64, I), Refused> {
-        let Some((lo, hi)) = mass_box(&self.name, &self.shape, ctx)? else { return Ok((0.0, I::point(0.0))) };
-        let v = query::measured(&self.shape, &[None], true, ctx, lo, hi, query::Until::Accuracy(query::ACCURACY));
+        let shape = self.tape.get().expect("compiled by `provider`");
+        let Some((lo, hi)) = mass_box(&self.name, shape, ctx)? else { return Ok((0.0, I::point(0.0))) };
+        let v = query::measured(shape, &[None], true, ctx, lo, hi, query::Until::Accuracy(query::ACCURACY));
         Ok((v.sums[0], I::new(v.lo[0], v.hi[0])))
     }
 }
@@ -90,7 +123,8 @@ impl Form for KeptShare {
         &self.name
     }
 
-    fn provider(&self, _: &Doc) -> Option<Arc<dyn ParamProvider>> {
+    fn provider(&self, doc: &Doc) -> Option<Arc<dyn ParamProvider>> {
+        self.tape.get_or_init(|| Arc::new(Tape::new(&doc.g, self.shape)));
         Some(Arc::new(self.clone()))
     }
 }
@@ -143,7 +177,21 @@ pub fn weighed(shape: &Arc<Tape>, rho: Option<&Tape>, ctx: &Ctx, lo: V3, hi: V3,
     query::measured(shape, &[rho, None], true, ctx, lo, hi, until)
 }
 
+/// The mass/volume measurement `ink mass` computes for `shape` at `rho`: `Ok(Some(m))` when bounded and non-empty,
+/// `Ok(None)` when empty, `Err(_)` when unbounded or stopped.
+pub fn weighed_in_box(shape: &Arc<Tape>, rho: Option<&Tape>, ctx: &Ctx) -> Result<Option<query::Measured>, String> {
+    let Some((lo, hi)) = mass_box("", shape, ctx).map_err(|e| e.why)? else { return Ok(None) };
+    Ok(Some(weighed(shape, rho, ctx, lo, hi, query::Until::Accuracy(query::ACCURACY))))
+}
+
+/// Whether a box shows some of it solid: kept by the shape, what it reads and the box.
 pub(super) fn holds_material(shape: &Arc<Tape>, ctx: &Ctx, lo: V3, hi: V3) -> bool {
+    let (key, ctx) = crate::cache::ask_region(crate::code(), "holds material", &[shape], ctx, (lo, hi), |_| {});
+    let limit = ink_kernel::stop::Limit::current();
+    crate::cache::answer_if(key, || finds_material(shape, &ctx, lo, hi), |_| !limit.reached())
+}
+
+fn finds_material(shape: &Arc<Tape>, ctx: &Ctx, lo: V3, hi: V3) -> bool {
     let scale = query::max_extent(lo, hi);
     let floor = 1e-6 * scale;
     if !(floor > 0.0 && floor.is_finite()) {

@@ -550,3 +550,23 @@ fn a_blend_too_small_for_a_float_sixteenth_still_has_its_zone() {
         assert!(c.is_none(), "{c:?}");
     }
 }
+
+/// A disc less a turning wheel keeps a peg where the wheel has a hole, and the peg sweeps past a small post. The wheel
+/// with its hole filled is a larger wheel, but the disc less that has no peg: it may not stand for this one.
+#[test]
+fn a_wheel_cut_from_a_disc_is_not_read_with_its_hole_filled() {
+    let at = (360.0 * 0.618_033_9_f64).to_radians();
+    let (x, y) = (7.0 * at.cos(), 7.0 * at.sin());
+    let src = format!(
+        "(import \"std\")\n(t-span 0 1s)\n\
+         (body wheel (shape (max (repeat-polar (min (cylinder-z 12 10) (move (box 3 1 4) 12 0 0)) 12) (neg (move (cylinder-z 0.1055 30) 7 0 0)))))\n\
+         (body post (shape (box 0.1055 0.1055 1)))\n\
+         (assembly root (instance w wheel (at) (turn z (* 360deg (/ t 1s)))) (instance p post (at (move {x} {y} 0))))\n\
+         (def left (max (cylinder-z 10 4) (neg (shape-of root/w))))\n(def post-in (shape-of root/p))"
+    );
+    let mut v = tests::view(&src, (0.0, 1.0));
+    let claim = Claim::Disjoint(tests::field(&v, "left"), tests::field(&v, "post-in"));
+    v.set_motion(Some((0.0, 1.0))).unwrap();
+    let c = claims::check(&mut v, claim, None, ClaimOptions::default()).unwrap();
+    assert_ne!(c.status, Status::Holds, "{c:?}");
+}

@@ -1,5 +1,5 @@
 use crate::mechanism::states_model;
-use crate::providers::unmeasured;
+use crate::providers::{readable, unmeasured};
 #[cfg(test)]
 use crate::tests::BUILDING;
 use crate::{gravity, no_gravity, simulate};
@@ -159,7 +159,10 @@ pub(super) struct Run {
     sim: OnceLock<Result<Arc<simulate::Simulation>, String>>,
 }
 
-static SIMULATIONS: std::sync::Mutex<Vec<(u128, Arc<simulate::Simulation>)>> = std::sync::Mutex::new(Vec::new());
+type Made = Arc<[(std::path::PathBuf, Option<u128>)]>;
+
+/// Those made, each with all that was read for it: what it weighs may rest on files its key does not name.
+static SIMULATIONS: std::sync::Mutex<Vec<(u128, Arc<simulate::Simulation>, Made)>> = std::sync::Mutex::new(Vec::new());
 
 impl Run {
     pub(super) fn sim(&self) -> Result<Arc<simulate::Simulation>, String> {
@@ -169,7 +172,7 @@ impl Run {
     fn made(&self) -> Result<Arc<simulate::Simulation>, String> {
         let reload = self.reload.as_ref().ok_or("a simulation needs the file's source, to load it again")?;
         let said = |e: InkError| e.hint.as_ref().map_or(e.message.clone(), |h| format!("{}: {h}", e.message));
-        let doc = reload.with_states("root").map_err(said)?;
+        let mut doc = reload.with_states("root").map_err(said)?;
         let mut fp = ink_core::graph::Fingerprint::default();
         fp.key(doc.sources());
         for (name, v) in &reload.overrides {
@@ -177,21 +180,29 @@ impl Run {
         }
         let key = fp.value();
         let made = || SIMULATIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let found = |made: &[(u128, Arc<simulate::Simulation>)]| made.iter().find(|(k, _)| *k == key).map(|(_, sim)| sim.clone());
-        if let Some(sim) = found(&made()) {
-            return Ok(sim);
+        let found = |made: &[(u128, Arc<simulate::Simulation>, Made)]| made.iter().find(|m| m.0 == key).map(|(_, sim, reads)| (sim.clone(), reads.clone()));
+        let kept = found(&made());
+        if let Some((sim, reads)) = kept {
+            // (What this load read is as it read it: the text of one that is in no file is nowhere else.)
+            let read: std::collections::HashSet<_> = doc.files_to_watch().collect();
+            if reads.iter().all(|f| read.contains(f) || ink_lang::is_as_read(f)) {
+                reload.reads().add(reads.iter());
+                return Ok(sim);
+            }
+            made().retain(|m| !Arc::ptr_eq(&m.1, &sim));
         }
         #[cfg(test)]
         BUILDING.take().into_iter().for_each(|f| f());
         let g = gravity(&doc).ok_or_else(|| said(no_gravity()))?;
         let span = doc.t_span.ok_or_else(|| format!("a simulation runs over the file's span: it declares no (t-span A B) ({SIMULATE_USAGE})"))?;
-        let (ctx, _) = doc.ctx_at(&reload.overrides, span.0)?;
+        let begins: Vec<NodeId> = doc.forms::<Simulated>().flat_map(|s| [s.x0, s.v0]).collect();
+        let ctx = doc.pose(&reload.overrides, span.0)?.reading(&mut doc, &begins).map_err(|e| format!("where the simulation starts: {}", e.message))?;
         let starts: Vec<(f64, f64)> = doc.forms::<Simulated>().map(|s| (doc.scalar(s.x0, &ctx), doc.scalar(s.v0, &ctx))).collect();
         let springs = doc.forms::<Springs>().any(|s| s.run);
         let model = states_model(doc, reload, "root", g, springs).map_err(said)?;
         let sim = Arc::new(simulate::Simulation::start(model, span, &starts)?);
         let mut made = made();
-        if let Some(sim) = found(&made) {
+        if let Some((sim, _)) = found(&made) {
             return Ok(sim);
         }
         let mut k = 0;
@@ -202,7 +213,7 @@ impl Run {
                 k += 1;
             }
         }
-        made.push((key, sim.clone()));
+        made.push((key, sim.clone(), reload.reads().all().into()));
         Ok(sim)
     }
 }
@@ -219,6 +230,15 @@ struct Simulating {
 }
 
 impl Simulating {
+    /// The simulation it is read from.
+    fn sim(&self) -> Result<Arc<simulate::Simulation>, String> {
+        let sim = self.run.sim()?;
+        match &self.of {
+            Of::Coordinate(_) => Ok(sim),
+            Of::Joint(path) => sim.followed(path),
+        }
+    }
+
     fn component(&self, sim: &simulate::Simulation) -> Result<(usize, f64), String> {
         match &self.of {
             Of::Coordinate(i) => Ok((*i, 1.0)),
@@ -245,18 +265,18 @@ impl ParamProvider for Simulating {
     }
 
     fn provide(&self, params: &mut [f64], t: f64) -> Result<Option<String>, Refused> {
-        let sim = self.run.sim()?;
+        let sim = self.sim()?;
         let (i, unit) = self.component(&sim)?;
         let x = sim.at(i, t)?;
-        for (&k, v) in self.owns.iter().zip(x.into_iter().map(|x| unit * x).chain([t])) {
+        for (&k, v) in self.owns.iter().zip(x.into_iter().map(|x| readable(unit * x).0).chain([t])) {
             params[k] = v;
         }
         let model = sim.model();
-        Ok(unmeasured(&model.unsettled))
+        Ok(unmeasured(&model.unsettled, model.any_wires()))
     }
 
     fn steps(&self, _params: &[f64], span: (f64, f64)) -> Option<Result<Steps, Refused>> {
-        Some(self.run.sim().and_then(|sim| {
+        Some(self.sim().and_then(|sim| {
             let (i, _) = self.component(&sim)?;
             let mut ends: Vec<f64> = (0..=EVEN).map(|k| span.0 + (span.1 - span.0) * k as f64 / EVEN as f64).collect();
             sim.reach(span.1, |traj| {
@@ -272,6 +292,7 @@ impl ParamProvider for Simulating {
                 ends,
                 unchecked: Vec::new(),
                 loose: Vec::new(),
+                strays: Vec::new(),
                 basis: format!(
                     "measured at the middles of {EVEN} even steps and at the turning points of each simulated coordinate or following error and the extrema of its speed, with the minimum and maximum of its acceleration, jerk and snap, each the middle of a step of its own: an estimate between them"
                 ),
@@ -281,14 +302,16 @@ impl ParamProvider for Simulating {
     }
 
     fn error(&self, params: &[f64], _t: f64) -> Option<Vec<f64>> {
-        let sim = self.run.sim().ok()?;
+        let sim = self.sim().ok()?;
         let (i, unit) = self.component(&sim).ok()?;
         let at = params[self.owns[5]];
         let mut w: Vec<f64> = sim.mass_band(i, at).iter().zip(sim.switch_band(i, at)).map(|(x, s)| unit * (x + s)).collect();
         if let Of::Joint(_) = &self.of {
             let (b, f) = (unit * sim.settled(i, at), sim.own(i));
             w.iter_mut().enumerate().for_each(|(d, x)| *x += b * f.powi(d as i32));
-        } else if w.iter().all(|x| *x == 0.0) {
+        }
+        w.iter_mut().zip(sim.at(i, at).ok()?).for_each(|(w, x)| *w += readable(unit * x).1);
+        if matches!(self.of, Of::Coordinate(_)) && w.iter().all(|x| *x == 0.0) {
             return None;
         }
         w.push(0.0);

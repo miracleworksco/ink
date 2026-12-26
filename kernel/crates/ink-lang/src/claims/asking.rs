@@ -73,6 +73,14 @@ fn ask_in(
     opts: ClaimOptions,
     proven: Option<crate::motion::ProvenBox>,
 ) -> Result<Asked<Check>, InkError> {
+    // The limit is a number only once what it reads is worked out. A refusal of it is answered with the claim's other inputs'.
+    let claim = match bound {
+        Some(b) if !v.doc.solves_read(&[b]).is_empty() => {
+            let _ = v.want_for(&[b], v.motion.is_some() && v.ctx.p_spans.is_empty());
+            v.doc.claim_at(&claim, bound, &v.ctx)
+        }
+        _ => claim,
+    };
     let Claim::Clearance(a, b, gap) = claim else { return ask_once(v, claim, bound, original_bound, opts, proven) };
     if opts.level_gap != LevelGap::Say {
         return ask_once(v, claim, bound, original_bound, opts, proven);
@@ -116,25 +124,31 @@ fn ask_once(
     parameters.sort_unstable();
     parameters.dedup();
     roots.extend(parameters);
-    let mut masses = Vec::new();
-    for i in v.doc.solves_read(&roots) {
-        let solve = &v.doc.solves[i];
-        if v.doc.ext[solve.ext].package == "mass" {
-            masses.push(v.doc.g.var(Var::Param(solve.owns[0] as u32)));
-        }
-    }
-    if !masses.is_empty()
-        && let Err(e) = v.want(&masses)
-    {
-        return Ok(Asked::Done(checked(Status::Unknown, Evidence::Unsolved(e))));
+    if let Err(e) = v.want_for(&roots, v.motion.is_some() && v.ctx.p_spans.is_empty()) {
+        // A solve that found nothing for want of a number says which number, not how it stopped.
+        let scope = judged_scope(v, &roots, v.motion).0;
+        let why = crate::validity::without_value(v, &roots, &scope).map_or(Evidence::Unsolved(e), Evidence::Outside);
+        return Ok(Asked::Done(checked(Status::Unknown, why).estimate()));
     }
     let tol = claim_accuracy(v, &claim, opts.accuracy);
     let inexact = v.inexact(&roots, &v.certified());
+    if inexact.only_features() && original_bound.is_none_or(|b| v.doc.g.fixed_scalar(b) && !v.inexact(&[b], &v.certified()).any()) {
+        // The envelope can drop operands. Conditions and numeric validity
+        // must still hold on the original expression before replacing it.
+        let (scope, span, _) = judged_scope(v, &roots, v.motion);
+        if validate(v, &claim, &roots, tol, opts.res, scope, span, None).is_none()
+            && let Some(c) = features::independent(v, &claim, ClaimOptions { accuracy: Some(tol), ..opts })
+        {
+            return Ok(Asked::Done(c));
+        }
+    }
     let inputs = v.doc.claim_motion_inputs(&claim, original_bound);
-    let jump = crate::motion::jumps(v, &claim, &inputs);
+    let jump = if opts.goes_on { None } else { crate::motion::jumps(v, &claim, &inputs, tol) };
     let motion = v.motion.filter(|&s| moves(v, &inputs, s));
     let moment = v.ctx.t;
-    let opts = ClaimOptions { accuracy: Some(tol), ..opts };
+    // Where something may jump only a clash is told (below), so all there is to find is found before it is: an answer
+    // finished later (`ModelView::upgrades`) would come after that, and say clear.
+    let opts = ClaimOptions { accuracy: Some(tol), beside: opts.beside && jump.is_none(), goes_on: jump.is_none() && motion.is_some(), ..opts };
     if jump.is_none() && motion.is_none() && real_bound.is_none() && planar(v, &claim, &roots) {
         return v.in_plane(|v| {
             let (scope, span, _) = judged_scope(v, &roots, v.motion);
@@ -161,11 +175,15 @@ fn ask_once(
         Claim::Subset(a, b) => Claim::Subset(crate::motion::at_moment(v, a), crate::motion::at_moment(v, b)),
         other => other,
     };
-    let c = match (motion, validate(v, &claim, &roots, tol, opts.res, scope, span, None)) {
+    let refused = validate(v, &claim, &roots, tol, opts.res, scope.clone(), span, None);
+    let outside = refused.is_some();
+    let c = match (motion, refused) {
         // A wide enclosure can exceed coordinate or precision limits even when
-        // every pose is valid. Ask only validated subintervals in that case.
+        // every pose is valid. Ask only validated subintervals in that case: a
+        // number with no value has none in a part of the span either.
         (Some(s), Some(c))
             if matches!(c.evidence, Evidence::Outside(_))
+                && crate::validity::numbers(&v.doc, &scope, &roots).is_none()
                 && matches!(claim, Claim::Clearance(_, _, d) if d > 0.0)
                 && real_bound.is_none()
                 && !v.doc.solves_read(&roots).iter().any(|&i| v.doc.solves[i].on_t) =>
@@ -185,18 +203,26 @@ fn ask_once(
         if compared {
             c.note = threshold_note(c.note);
         }
+        // Over a motion too, what its floats show is asked of the numbers as written: what a solve came to nobody wrote.
+        if let (Claim::Value(..), Some(span)) = (&claim, motion)
+            && tol == 0.0
+            && v.doc.solves_read(&roots).is_empty()
+        {
+            c = as_written(v, &claim, span, c);
+        }
         let Some((unknown, narrowed)) = jump else {
             return Ok(Asked::Done(finished(v, &claim, &roots, c, tol, inexact)));
         };
         let at = witness_moment(&c, moment);
         if c.status == Status::Fails && !narrowed.is_some_and(|(a, b)| at.is_none_or(|t| a <= t && t <= b)) {
             let done = finished(v, &claim, &roots, c, tol, inexact.clone());
-            if done.inexact.any() || at.is_some_and(|t| crate::motion::bounded_at(v, &claim, &inputs, t)) {
+            if done.inexact.any() || at.is_some_and(|t| crate::motion::bounded_at(v, &claim, &inputs, tol, t)) {
                 return Ok(Asked::Done(done));
             }
         }
-        // Two shapes that ride one frame keep to each other through any jump of it.
-        if let Some(span) = motion {
+        // Two shapes that ride one frame keep to each other through any jump of it, which the search for it takes to be
+        // in range.
+        if let Some(span) = motion.filter(|_| !outside) {
             let rides = crate::motion::exact_still(v, &claim, span, ClaimOptions { beside: false, ..opts });
             v.set_moment(moment)?;
             if let Some(c) = rides?.filter(|c| c.status != Status::Unknown) {
@@ -205,6 +231,28 @@ fn ask_once(
         }
         Ok(Asked::Done(finished(v, &claim, &roots, unknown, tol, inexact)))
     })
+}
+
+/// The answer `c` to a value over the motion `span`, where its written bounds settle it: 0.1 and 0.3 s are no floats.
+fn as_written(v: &ModelView, claim: &Claim, span: (f64, f64), c: Check) -> Check {
+    use crate::motion::Stepped;
+    use ink_kernel::motion::Motion;
+    use ink_kernel::ranged::Status as S;
+    let Claim::Value(f, cmp, x) = *claim else { return c };
+    let stepped = |status, t| Some(Stepped { ranged: true, ..Stepped::rigid(Motion { t, ..Motion::none(status, span) }) });
+    match (c.status, exactly(v, f, cmp, limit_of(v, f, x), Some(span))) {
+        (Status::Fails, Some(exactly::Decision::Fails(..))) if c.accuracy.is_some() => c,
+        (_, Some(exactly::Decision::OnLimit)) => Check { note: Some(BOUNDS_ACROSS), ..checked(Status::Unknown, Evidence::Unexamined) },
+        (_, Some(exactly::Decision::Fails(at, value))) => {
+            let motion = stepped(S::Disproven, Some(at.t));
+            let found = ValueSpan { status: S::Disproven, witness: Some((at, value)), ..ValueSpan::proven((value, value), 1, 0) };
+            Check { status: Status::Fails, accuracy: Some(0.0), evidence: Evidence::ValueSpan(found), motion, held: None, ..c }
+        }
+        (Status::Fails | Status::Unknown, Some(exactly::Decision::Holds)) => {
+            Check { motion: stepped(S::Proven, None), accuracy: Some(0.0), ..checked(Status::Holds, Evidence::Stepped) }
+        }
+        _ => c,
+    }
 }
 
 fn witness_moment(c: &Check, moment: f64) -> Option<f64> {
@@ -244,6 +292,9 @@ pub(crate) fn validate(
         let solve = &v.doc.solves[i];
         if v.doc.ext[solve.ext].package != "mass" {
             continue;
+        }
+        if let Some(why) = v.doc.unverified_mass(i) {
+            return Some(Check { accuracy: None, ..checked(Status::Unknown, Evidence::Unsolved(InkError::msg(why))) });
         }
         let k = solve.owns[0];
         let field = v.doc.g.var(Var::Param(k as u32));
@@ -338,7 +389,7 @@ impl Prepared {
         let (scope, span, _) = judged_scope(v, &roots, v.motion);
         for claim in &claims {
             let inputs = v.doc.claim_motion_inputs(claim, None);
-            if crate::motion::jumps(v, claim, &inputs).is_some() || validate(v, claim, &roots, tol, opts.res, scope.clone(), span, known).is_some() {
+            if crate::motion::jumps(v, claim, &inputs, tol).is_some() || validate(v, claim, &roots, tol, opts.res, scope.clone(), span, known).is_some() {
                 return None;
             }
         }

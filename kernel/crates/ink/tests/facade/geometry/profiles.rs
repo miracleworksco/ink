@@ -209,6 +209,32 @@ fn a_load_time_reach_holds_over_its_own_files_motion() {
 }
 
 #[test]
+fn a_load_time_reach_holds_over_the_motion_of_what_its_file_imports() {
+    let dir = crate::common::Scratch::new("reach-imported-span");
+    std::fs::write(dir.join("early.ink"), "(t-span -1s 1s)").unwrap();
+    std::fs::write(dir.join("late.ink"), "(t-span 0 9s)").unwrap();
+    let reach = "(def s (sweep (circle-2d (+ 2 (/ t 1s))) (vec (vec 0 0 0) (vec 0 0 20)) (vec 1 0 0)))";
+    std::fs::write(dir.join("middle.ink"), format!("(import \"std\")\n(import \"early.ink\" as e)\n(t-span 0 2s)\n{reach}")).unwrap();
+    std::fs::write(dir.join("plain.ink"), format!("(import \"std\")\n(import \"through.ink\")\n{reach}")).unwrap();
+    std::fs::write(dir.join("through.ink"), "(import \"early.ink\")").unwrap();
+    for (parent, last) in [
+        (format!("(import \"std\")\n(import \"early.ink\" as e)\n(t-span 0 4s)\n{reach}"), 4.0),
+        // Its own file states no motion.
+        (format!("(import \"std\")\n(import \"early.ink\" as e)\n{reach}"), 1.0),
+        ("(import \"middle.ink\" as m)".into(), 2.0),
+        // What another file imported first is no import of this one.
+        ("(import \"late.ink\" as l)\n(import \"middle.ink\" as m)".into(), 2.0),
+        // One the design has read already is still an import of the file that imports it after.
+        ("(import \"early.ink\")\n(import \"plain.ink\")".into(), 1.0),
+        ("(import \"through.ink\")\n(import \"plain.ink\")".into(), 1.0),
+    ] {
+        let d = ink::load_str(&parent, "parent", &dir).unwrap_or_else(|e| panic!("{parent}: {e:?}"));
+        d.covers_t(0.0, Some((-1.0, last))).unwrap_or_else(|e| panic!("{parent}: {e:?}"));
+        assert!(d.covers_t(last + 0.5, None).is_err(), "{parent}");
+    }
+}
+
+#[test]
 fn polygon_distance_refuses_curved_corners() {
     let load = |pts: &str| ink::load_str(&format!("(import \"std\")\n(def f (polygon-distance {pts}))"), "test", Path::new(ROOT)).map(|_| ());
     for pts in [

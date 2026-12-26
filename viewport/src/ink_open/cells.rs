@@ -1488,21 +1488,31 @@ pub(super) fn refused_formulas(store: &mut Dump, tape: &Tape, ctx: &Ctx, own: us
     let refused: Vec<usize> = (0..store.cells.len()).filter(|&i| store.programs[store.cells[i].program as usize].closed != 3).collect();
     let tw = ctx.t_span.map_or(I::point(ctx.t), |(a, b)| I::new(a, b));
     let base_v = whole.base_ranges(tw);
-    let mut marked: Vec<_> = refused
-        .par_iter()
+    // (Those stored together lie together: the whole is narrowed once for a few of them, and what is
+    // left of it for each.)
+    let marked: Vec<Vec<_>> = refused
+        .par_chunks(16)
         .map_init(
             || (base_v.clone(), LocalSets::default(), LocalOwn::new(&whole)),
-            |(scratch, local_sets, local_own), &i| {
-                if stop() {
-                    return None;
-                }
-                let c = &store.cells[i];
-                let (lo, hi) = (c.lo.map(|v| v as f64), c.hi.map(|v| v as f64));
-                let sub = narrowed(tape, ctx, lo, hi).flatten();
-                Some(marks(sub.as_ref().unwrap_or(tape), ctx, None, &whole, lo, hi, scratch, local_sets, |h, p| local_own.record(h, p)))
+            |(scratch, local_sets, local_own), few| {
+                let ends = |i: usize| (store.cells[i].lo.map(f64::from), store.cells[i].hi.map(f64::from));
+                let all = few.iter().map(|&i| ends(i)).reduce(|(lo, hi), (l, h)| (std::array::from_fn(|a| lo[a].min(l[a])), std::array::from_fn(|a| hi[a].max(h[a]))));
+                let near = all.filter(|_| few.len() > 1).and_then(|(lo, hi)| narrowed(tape, ctx, lo, hi).flatten());
+                let near = near.as_ref().unwrap_or(tape);
+                few.iter()
+                    .map(|&i| {
+                        if stop() {
+                            return None;
+                        }
+                        let (lo, hi) = ends(i);
+                        let sub = narrowed(near, ctx, lo, hi).flatten();
+                        Some(marks(sub.as_ref().unwrap_or(near), ctx, None, &whole, lo, hi, scratch, local_sets, |h, p| local_own.record(h, p)))
+                    })
+                    .collect()
             },
         )
         .collect::<Option<Vec<_>>>()?;
+    let mut marked = marked.concat();
     if stop() {
         return None;
     }

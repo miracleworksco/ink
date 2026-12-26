@@ -1,6 +1,6 @@
 //! A shape's own axis of turn symmetry, and the solids that nearly share it.
 
-use super::{NONE, Symmetry, turn_symmetry};
+use super::{NONE, Order, Symmetry, turn_symmetry};
 use crate::V3;
 use crate::graph::{BinOp, Graph, Node, NodeId, UnOp, Var};
 use std::collections::HashMap;
@@ -56,7 +56,8 @@ pub struct Nearly {
     pub cut: Option<NodeId>,
 }
 
-pub fn nearly_about(g: &mut Graph, f: NodeId, axis: usize) -> Option<Nearly> {
+/// `line`: a point of the line it turns about, whose own round solid is the core before one beside it.
+pub fn nearly_about(g: &mut Graph, f: NodeId, axis: usize, line: V3) -> Option<Nearly> {
     fn flatten(g: &Graph, op: BinOp, n: NodeId, out: &mut Vec<NodeId>) {
         match g.nodes[g.peel_tags(n) as usize] {
             Node::Bin(o, a, b) if o == op => {
@@ -85,7 +86,10 @@ pub fn nearly_about(g: &mut Graph, f: NodeId, axis: usize) -> Option<Nearly> {
     cuts.iter().for_each(|&c| flatten(g, BinOp::Min, c, &mut cut_solids));
     let mut solids = Vec::new();
     flatten(g, BinOp::Min, base, &mut solids);
-    let (seed, (at, mut symmetry)) = solids.iter().enumerate().find_map(|(i, &s)| own_axis(g, s, axis).filter(|(_, s)| shown(s)).map(|r| (i, r)))?;
+    let beside = |at: &V3| (1..3).map(|k| (at[(axis + k) % 3] - line[(axis + k) % 3]).abs()).fold(0.0, f64::max) > 1e-9;
+    let rank = |(at, s): &(V3, Symmetry)| (beside(at), s.order == Order::Of(2));
+    let round: Vec<(usize, (V3, Symmetry))> = solids.iter().enumerate().filter_map(|(i, &s)| own_axis(g, s, axis).filter(|(_, s)| shown(s)).map(|r| (i, r))).collect();
+    let (seed, (at, mut symmetry)) = round.into_iter().min_by_key(|(_, r)| rank(r))?;
     let mut core = solids[seed];
     let mut added: Option<NodeId> = None;
     for (i, &s) in solids.iter().enumerate() {
@@ -99,17 +103,22 @@ pub fn nearly_about(g: &mut Graph, f: NodeId, axis: usize) -> Option<Nearly> {
         }
     }
     let mut cut: Option<NodeId> = None;
+    // What a cut takes from the core it takes from what is added too.
+    let mut bounds = Vec::new();
     for &c in &cut_solids {
         let out = g.neg(c);
         let with = g.max(core, out);
         match own_axis(g, with, axis) {
-            Some((a, sym)) if a == at && shown(&sym) => (core, symmetry) = (with, sym),
+            Some((a, sym)) if a == at && shown(&sym) => {
+                (core, symmetry) = (with, sym);
+                bounds.push(out);
+            }
             _ => cut = Some(cut.map_or(c, |u| g.min(u, c))),
         }
     }
     let added = added.map(|p| {
-        let out = g.neg(core);
-        g.max(p, out)
+        bounds.push(g.neg(core));
+        bounds.iter().fold(p, |p, &out| g.max(p, out))
     });
     let cut = cut.map(|u| {
         let whole = added.map_or(core, |p| g.min(core, p));

@@ -1,5 +1,6 @@
 use super::{Ins, Op, Tape};
 use crate::graph::{BinOp, UnOp, Var};
+use crate::hash::FxMap;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
@@ -313,14 +314,18 @@ impl Tape {
         way
     }
 
-    pub fn param_way(&self, k: u32) -> Option<i8> {
-        let extra = self.extra_uses();
-        let ways = self.ways_with(&extra);
-        self.ssa.iter().zip(&ways).filter(|(i, _)| matches!(i.op, Op::Var(Var::Param(p)) if p == k)).fold(None, |acc, (_, &w)| match (acc, w.unwrap_or(0)) {
-            (None, w) => Some(w),
-            (Some(a), w) if a == w => Some(a),
-            _ => Some(0),
-        })
+    /// Which way each param of `ks` moves the value: 1 or -1 where all it reads of it moves it one way, 0 where that is
+    /// not shown, None where it reads none of it. One walk of the tape finds every one.
+    pub fn param_ways(&self, ks: &[u32]) -> Vec<Option<i8>> {
+        let ways = self.ways_with(&self.extra_uses());
+        let mut found: FxMap<u32, Option<i8>> = ks.iter().map(|&k| (k, None)).collect();
+        for (i, way) in self.ssa.iter().zip(&ways) {
+            let Op::Var(Var::Param(p)) = i.op else { continue };
+            let Some(all) = found.get_mut(&p) else { continue };
+            let w = way.unwrap_or(0);
+            *all = Some(if all.is_none_or(|x| x == w) { w } else { 0 });
+        }
+        ks.iter().map(|k| found[k]).collect()
     }
 
     fn joins(&self) -> &Joins {

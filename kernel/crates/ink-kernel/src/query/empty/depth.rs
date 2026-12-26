@@ -79,8 +79,8 @@ impl Empty {
     /// so far cannot raise it, so a floor already reached elsewhere stops samples sooner.
     fn depth(&self, n: &search::Node<Pieces>, floor: f64) -> f64 {
         let Some(b) = self.clip(n.b) else { return floor.max(0.0) };
-        let (ctx, read) = (&*n.ctx, n.state.0.read());
-        let except = n.state.2.as_ref().map(|(a, z)| Except { a: a.read(), b: z.read() });
+        let (ctx, read) = (&*n.ctx, n.state.0.tape());
+        let except = n.state.2.as_ref().map(|(a, z)| Except { a: a.tape(), b: z.tape() });
         let floor = floor.max(0.0);
         let Some(b) = contract(&read, ctx, b) else { return floor };
         if self.to_faces(b) <= floor {

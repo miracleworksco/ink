@@ -46,6 +46,59 @@ fn deadline(secs: f64) -> String {
 }
 
 #[test]
+fn a_material_run_cannot_reuse_the_outer_ends() {
+    let sc = Scratch::new("runs");
+    // Material on 0..2 and 6..8, without an explicit cut plane in the gap.
+    let file = sc.model(
+        "runs.ink",
+        r#"(import "std")
+        (def f (max (circle-2d 5) (neg z) (- z 8) (min (- (* z z) 4) (- 36 (* z z)))))
+        (def hull (bounds f (vec) (ends z 1e-7)))
+        (def run (nth (bounds f (vec) (runs z 1e-7)) 0))
+        (require outer (value (- (nth (nth hull 1) 2) (nth (nth hull 0) 2)) > 7))
+        (require continuous (value (- (nth run 1) (nth run 0)) > 7))"#,
+    );
+    let d = fresh(&sc, ["require", &file]).any();
+    let rows = by(&d["requirements"], "name");
+    assert_eq!(rows["outer"]["verdict"], "yes");
+    assert_ne!(rows["continuous"]["verdict"], "yes");
+}
+
+#[test]
+fn automatic_checks_keep_the_inventory_and_search_the_declared_range() {
+    let sc = Scratch::new("automatic-check");
+    let file = sc.model(
+        "fit.ink",
+        r#"(import "std")
+        (param w 20 (tol -0.5 0.5))
+        (body plate (shape (box w 10 10)))
+        (def guess (estimate-when 5 (- w 20.25) "inner guard"))
+        (def nested (estimate-when 9 guess "outer guard"))
+        (require narrow (value w <= 20.1))
+        (require fits (disjoint (shape-of plate) (move (sphere 2) 50 0 0)))"#,
+    );
+    let check = fresh(&sc, ["check", &file]).ok();
+    let separate = fresh(&sc, ["require", "--name=narrow", "--name=fits", "--", &file]).any();
+    let joined = fresh(&sc, ["check", "--", &file]).env("INK_CHECK_SESSION", sc.path("")).run();
+    assert_eq!(joined.code, Some(3));
+    let joined = joined.json();
+    let report: Value = serde_json::from_slice(&std::fs::read(sc.path("checked")).unwrap()).unwrap();
+    for key in ["sources", "requirements", "warnings", "params"] {
+        assert!(same(&report[key], &check[key]), "{key}");
+    }
+    assert_eq!(joined["sources"], check["sources"]);
+    let rows = by(&joined["requirements"], "name");
+    assert_eq!(rows["narrow"]["verdict"], "no");
+    assert_eq!(rows["fits"]["verdict"], "yes");
+    let reference = by(&separate["requirements"], "name");
+    for (name, row) in rows {
+        for key in ["verdict", "strength", "claim", "witness_on_inputs", "params", "accuracy"] {
+            assert_eq!(row[key], reference[&name][key], "{name} {key}");
+        }
+    }
+}
+
+#[test]
 fn a_timed_query_loads_std_sweeps() {
     let sc = Scratch::new("timed-sweeps");
     for (name, field) in [
@@ -203,6 +256,55 @@ fn mass_reads_the_materials_density_else_its_density_attr_and_a_density_named_th
     assert!((m["a"] - 10.16).abs() < 0.01 && (m["b"] - 16.0).abs() < 0.01, "{m:?}");
     let e = sc.ink(["mass", &mat, "--density", "densitty"]).err()["error"].clone();
     assert!(e["message"] == "'a' has no attr 'densitty'" && e["hint"] == "its attrs: material", "mass: {}", pretty(&e));
+}
+
+/// Every kind of wire weighs what a metre of it does times its length, its loose cores by theirs. A flat one of 20 g a metre was drawn at 3 g a metre, and passed for under 1 g.
+#[test]
+fn a_wire_of_any_make_weighs_its_grams_a_metre_times_its_length() {
+    let s = Scratch::new("wire-kinds");
+    let cores = "(cores (1 a/two/1 b/two/1) (2 a/two/2 b/two/2)) (strip from 20) (strip to 20)";
+    // Each with what its body weighs, g: by the grams a metre said, or worked out by hand from std's strands and plastic, 192 mm face to face
+    // or cut to the length said. Of 200 mm with 20 stripped at each end 160 are jacketed.
+    let kinds = [
+        ("flat", "a/w b/w (flat-cable 6 7.62 0.89 3 20 \"flat\")".to_string(), 20.0 * 0.192),
+        ("ribbon", "a/w b/w (ribbon 6 3)".into(), 6.0 * 1.4936 * 0.192),
+        ("folded", "a/w c/w (flat-cable 6 7.62 0.89 3 20 \"flat\") (folded 1.5) (length 240)".into(), 20.0 * 0.240),
+        ("round", "a/one b/one (pvc-wire 20) (length 200)".into(), 7.2336 * 0.200),
+        ("made", "a/one b/one (wire-make 1.5 9 20 100 100 \"round\") (length 200)".into(), 20.0 * 0.200),
+        ("sheathed", format!("(concat (vec 1.5 8 14 60 200 \"sheathed\") (vec (vec \"cores\" \"1\" \"2\") (vec \"core\" (fep-wire 28)))) (length 200) {cores}"), 14.0 * 0.160),
+        (
+            "twisted",
+            format!("(concat (stranded-wire 14 0.127 2 30 1.4 3 \"twisted\") (vec (vec \"cores\" \"1\" \"2\") (vec \"core\" (fep-wire 28)))) (length 200) {cores}"),
+            5.6436 * 0.160,
+        ),
+    ];
+    let end = |name: &str, way: f64, six: &str, two: &str| {
+        format!(
+            "(body {name} (shape (box-bounds -12 12 -4 4 0 11)) (port w (at (rot-x 90) (move 0 -4 9)) (pins {six}) (seats 2) (pitch 1.27) (lead 3))
+             (port one (at (rot-x 90) (move {} -4 5)) (pins 1) (lead 3)) (port two (at (rot-x 90) (move {} -4 3)) (pins {two}) (pitch 1.6) (lead 3)))\n",
+            10.0 * way,
+            -8.0 * way
+        )
+    };
+    let mut text = format!("(import \"std\")\n{}{}", end("near", 1.0, "6 5 4 3 2 1", "1 2"), end("far", -1.0, "1 2 3 4 5 6", "2 1"));
+    let (mut placed, mut asked) = (String::new(), String::new());
+    for (i, (name, wire, grams)) in kinds.iter().enumerate() {
+        let other = if *name == "folded" { "(instance c near (at (rot-z 90) (move 100 -70 0)))" } else { "(instance b far (at (rot-z 180) (move 0 -200 0)))" };
+        text += &format!("(assembly {name} (instance a near) {other} (wiring w (wire x {wire})))\n");
+        asked += &format!("(require {name}-light (integral root/{name}/w/x (attr density) < {}))\n", 0.9 * grams);
+        placed += &format!("(instance {name} {name} (at (move {} 0 0)))", 300 * i);
+    }
+    let m = s.model("kinds.ink", &format!("{text}(assembly root {placed})\n{asked}"));
+    let found: BTreeMap<String, f64> =
+        by(&s.ink(["mass", &m, "--target", "root"]).ok()["targets"], "target").into_iter().filter(|(k, _)| k.contains("/w/")).map(|(k, v)| (k, n(&v["mass"]))).collect();
+    for (name, _, grams) in &kinds {
+        let read = found[&format!("root/{name}/w/x")];
+        assert!((read / grams - 1.0).abs() < 0.005, "{name}: {read} g, by hand {grams}");
+        let light = s.ink(["require", &m, "--name", &format!("{name}-light")]).any();
+        assert_eq!(statuses(&light)[&format!("{name}-light")], "fails estimate", "{}", pretty(&light));
+    }
+    let loose: Vec<f64> = found.iter().filter(|(k, _)| k.contains("/x.")).map(|(_, v)| *v).collect();
+    assert!(loose.len() == 8 && loose.iter().all(|g| (g / (2.2683 * 0.020) - 1.0).abs() < 0.005), "{found:?}");
 }
 
 #[test]
@@ -1099,6 +1201,11 @@ fn staged_inspect_batches_placed_frames_and_bounds_and_isolates_bad_paths() {
     assert!(rows[1]["error"]["message"].is_string());
     assert_eq!(rows[2]["frames"]["end"]["world"], tip["world"]);
     assert_eq!(rows[3]["instances"][0]["frames"]["tip"]["world"], tip["local"]);
+    assert_eq!(result["not_available"][0]["target"], "missing");
+    // A star names each placement it matches, the highest there is.
+    let targets = |d: &Value| d["targets"].as_array().unwrap().iter().map(|r| r["target"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(targets(&sc.ink(["inspect", &file, "--targets", "root/a*"]).ok()), ["root/arm"]);
+    assert_eq!(targets(&sc.ink(["bounds", &file, "--target", "*/p"]).ok()), ["root/arm/p"]);
 }
 
 #[test]
@@ -1116,6 +1223,70 @@ fn inspect_says_what_each_part_is_made_of_and_what_moves() {
     let (arm, bolt) = (part("root/arm"), part("root/bolt"));
     assert_eq!((&arm["moves"], arm.get("material"), arm.get("catalog")), (&json!(true), None, None), "{v}");
     assert_eq!((&bolt["material"], &bolt["catalog"], bolt.get("moves")), (&json!("steel"), &json!("bolt"), None), "{v}");
+}
+
+#[test]
+fn inspect_says_where_each_pin_is_and_what_it_does() {
+    let sc = Scratch::new("inspect-ports");
+    let m = sc.model(
+        "m.ink",
+        "(import \"std\") (body supply (shape (box 9 9 9)) (port out (at (move 0 0 5)) (pins + -) (pitch 4mm) (gives (+ -) 24V 8.8A)))
+         (assembly root (instance psu supply (at (move 100 0 0))) (port dc (frame-of psu out)))",
+    );
+    let v = sc.ink(["inspect", &m, "--targets", "root", "--ports", "--world"]).ok();
+    let psu = &v["targets"][0]["instances"][0];
+    assert_eq!(
+        psu["ports"]["out"]["pins"]["+"],
+        serde_json::json!({"at": [-2.0, 0.0, 5.0], "leaves": [0.0, 0.0, 1.0], "says": "gives 24V 8.8A as +, with out/-", "world": {"at": [98.0, 0.0, 5.0], "leaves": [0.0, 0.0, 1.0]}})
+    );
+    assert_eq!(psu["pins_do"], serde_json::json!(["(gives (out/+ out/-) 24V 8.8A)"]));
+    assert_eq!(v["targets"][0]["ports"]["dc"]["pins"]["-"]["of"], "psu/out/-");
+}
+
+/// Each pin says on its own line what its part states of it, a pin that stands for one inside too; what has to be wired is the circuit check's to say.
+#[test]
+fn inspect_says_of_each_pin_what_it_does() {
+    let sc = Scratch::new("inspect-pins-say");
+    let m = sc.model(
+        "m.ink",
+        "(import \"std\") (body board (shape (box 9 9 9)) (states open pressed)
+           (port vin (at) (pins + -) (pitch 4mm) (limit 5A) (takes (+ -) (range 20V 28V) 0.5A)) (port usb (at) (pins + -) (pitch 4mm) (takes (+ -) 5V 1A))
+           (port out (at) (pins + -) (pitch 4mm) (gives (+ -) 3.3V 1A (when (powered vin/+ vin/-))) (gives (+ -) 3.3V 1A (when (powered usb/+ usb/-))))
+           (port io (at) (pins en tx led) (pitch 4mm) (signal en in 3.3V run (pulled-up)) (unused tx)) (port pe (at) (earth pe))
+           (port sw (at) (pins 1 2) (pitch 4mm) (joins 1 2 (when pressed))) (limit (vin/- usb/- out/-) 3A)
+           (port supply (at) (pins a b) (pitch 4mm) (gives ?))
+           (port diode (at) (pins a k) (pitch 4mm) (flyback a k))
+           (port clamp (at) (pins out g) (pitch 4mm) (flyback out g clamp))
+           (port coil (at) (pins a b) (pitch 4mm) (takes (a b) 24V 0.1A either-way) (flyback a b either-way)))
+         (assembly sub (instance b board) (port vin (frame-of b vin)) (port io (frame-of b io)))
+         (assembly root (instance b board) (instance s sub (at (move 40 0 0))) (port up (frame-of s io)) (port vin (frame-of s vin)))",
+    );
+    let v = sc.ink(["inspect", &m, "--ports"]).ok();
+    let ports = &v["targets"][0]["instances"][0]["ports"];
+    for (port, pin, says) in [
+        ("vin", "+", "limit 5A; takes (range 20V 28V) 0.5A as +, with vin/-"),
+        ("usb", "-", "takes 5V 1A as -, with usb/+; limit 3A together with vin/- out/-"),
+        ("io", "en", "signal in 3.3V run (pulled-up)"),
+        ("io", "tx", "may stay bare"),
+        ("io", "led", "says nothing of what it does"),
+        ("pe", "pe", "earth"),
+        ("sw", "1", "joins sw/2 (when pressed)"),
+        ("supply", "a", "gives power with supply/b, polarity unknown"),
+        ("diode", "a", "flyback diode to diode/k"),
+        ("diode", "k", "flyback diode from diode/a"),
+        ("clamp", "out", "flyback clamp to clamp/g"),
+        ("coil", "b", "takes 24V 0.1A either-way with coil/a; flyback clamp either way with coil/a"),
+    ] {
+        assert_eq!(ports[port]["pins"][pin]["says"], says, "{port}/{pin}");
+    }
+    let up = &v["targets"][0]["ports"];
+    for (port, pin, says) in
+        [("vin", "+", "limit 5A; takes (range 20V 28V) 0.5A as +, with vin/-"), ("up", "en", "signal in 3.3V run (pulled-up)"), ("up", "led", "says nothing of what it does")]
+    {
+        assert_eq!(up[port]["pins"][pin]["says"], says, "{port}/{pin}");
+    }
+    let back = ports["out"]["pins"]["-"]["says"].as_str().unwrap();
+    assert!(back.starts_with("gives 3.3V 1A (when (powered vin/+ vin/-)) as -, with out/+; ") && !back.contains("must"), "{back}");
 }
 
 #[test]
@@ -1143,6 +1314,84 @@ fn inspect_construction_emits_structured_json() {
     assert_eq!(c["bodies"][0]["material"]["name"], "aluminum-6061");
     assert_eq!(c["instances"][0]["path"], "root/p");
     assert_eq!(c["instances"][0]["transform"][0][3], json!(5.0));
+}
+
+/// STEP export keeps what it found of a part under this: it changes with whatever an answer about the part reads, and
+/// with nothing else.
+#[test]
+fn a_parts_fingerprint_is_its_shape_and_place_and_not_its_name() {
+    let sc = Scratch::new("inspect-fingerprint");
+    let of = |src: &str, args: &[&str]| {
+        let file = sc.model("m.ink", src);
+        let v = sc.ink([&["inspect", &file, "--fingerprint"], args].concat()).ok();
+        let all = v["targets"][0]["instances"].as_array().unwrap();
+        all.iter().map(|p| p["fingerprint"].as_str().expect("one a part").to_owned()).collect::<Vec<_>>()
+    };
+    const SRC: &str = r#"(import "std")
+(param w 10) (param gap 30)
+(body plate (shape (subtract (box w 20 6) (cylinder-z 3 10))) (attr density 2.7g/cm3))
+(body pin (shape (cylinder-z 3 (+ 4 (/ t 1s)))))
+(assembly root (instance a plate) (instance b plate (at (move gap 0 0))) (instance c pin (at (move 0 0 9))))"#;
+    let base = of(SRC, &[]);
+    assert!(base[0] != base[1] && base[1] != base[2] && base[0] != base[2], "{base:?}");
+    let renamed = SRC.replace("plate", "slab").replace("(param w 10)", "(param other 3) (param w 10)").replace("instance a", "instance z");
+    assert_eq!(of(&renamed, &[]), base, "the same parts by other names");
+    // Which of the three each change is to.
+    let changes: [(&str, Vec<String>, [bool; 3]); 6] = [
+        ("a param both plates read", of(SRC, &["--param", "w=10.001"]), [true, true, false]),
+        ("a place", of(SRC, &["--param", "gap=31"]), [false, true, false]),
+        ("the moment", of(SRC, &["--t", "1"]), [false, false, true]),
+        ("a formula", of(&SRC.replace("cylinder-z 3 10)", "cylinder-z 3.5 10)"), &[]), [true, true, false]),
+        ("a density", of(&SRC.replace("2.7g/cm3", "7.8g/cm3"), &[]), [true, true, false]),
+        ("a turn", of(&SRC.replace("(move gap 0 0)", "(move gap 0 0) (rot-z 90)"), &[]), [false, true, false]),
+    ];
+    for (what, now, differ) in changes {
+        assert_eq!([0, 1, 2].map(|i| now[i] != base[i]), differ, "{what}");
+    }
+    // A maker's mass gives a density only once that is asked for.
+    let weighed = |mass: &str| of(&SRC.replace("(attr density 2.7g/cm3)", &format!("(attr mass {mass})")), &[]);
+    assert_ne!(weighed("3g")[0], weighed("4g")[0]);
+    // Ink answers nothing of a model with a number out of its range, whoever reads it, nor where a part has no number yet.
+    for (from, to) in [("(param w 10)", "(def junk 1e200) (param w 10)"), ("(+ 4 (/ t 1s))", "(estimate-when 0 0 \"stop unavailable\")")] {
+        let file = sc.model("m.ink", &SRC.replace(from, to));
+        let v = sc.ink(["inspect", &file, "--fingerprint"]).run().json();
+        assert!(v["targets"][0]["instances"].as_array().unwrap().iter().all(|p| p["fingerprint"].is_null()), "{to}: {v}");
+    }
+}
+
+#[test]
+fn a_bad_rating_leaves_the_others_in_the_proof() {
+    let sc = Scratch::new("bad-rating");
+    sc.model(
+        "ratings.json",
+        r#"{"voltage-min": 4.8, "load": {"ordered":[{"number":3,"unit":"N"}]},
+            "broken": {"from":"sheet", "ordered":[{"read":"load","least":50,"unit":"N"},{}]},
+            "capacity": {"from":" ", "ordered":[{"read":"load"},{"number":10,"unit":"N"}]}}"#,
+    );
+    let ask = |fact: &str, require: &str| {
+        let src = format!(
+            r#"(import "std")
+            (body part (shape (box 1 1 1)) (attr ratings (read-json "ratings.json")))
+            (assembly root (instance p part {fact}))
+            (require other (value 1 < 2))
+            {require}"#
+        );
+        let proof = sc.ink(["check", &sc.model("part.ink", &src), "--stage", "proof"]).run().json();
+        let open = proof["not_checked"].as_array().unwrap();
+        assert!(open.iter().any(|q| q["why_not"] == "root/p: rating 'voltage-min': no `from`"), "{proof}");
+        assert!(open.iter().any(|q| q["why_not"] == "root/p: rating 'load': no `from`"), "{proof}");
+        assert!(open.iter().any(|q| q["why_not"].as_str().is_some_and(|s| s.contains("rating 'broken': a term"))), "{proof}");
+        assert_eq!(proof["checks"]["requirements"]["counts"]["yes"], 1, "{proof}");
+        proof
+    };
+    assert!(ask("", "")["coverage_line"].as_str().unwrap().contains("NOT checked: 3 unreadable ratings"));
+    // Neither a bad rating with the fact's name nor a partial lower bound may hide the load.
+    // Ordered comparisons have always run with a blank source. They can still disprove a load.
+    let rated = "(require safe (within-ratings root))";
+    let under = ask("(fact load 5N)", rated);
+    assert_eq!(under["verdict"], "incomplete");
+    assert_eq!(under["checks"]["requirements"]["counts"]["not settled"], 1);
+    assert_eq!(ask("(fact load 20N)", rated)["verdict"], "failed");
 }
 
 #[test]
@@ -1307,6 +1556,10 @@ fn staged_proof_under_a_param_override_covers_the_sweep_it_was_asked_for() {
 #[test]
 fn staged_process_checks_apply_the_requested_bend_radius_and_run_print_advice() {
     let sc = Scratch::new("stage-dfm");
+    // This executable has no linked Verify probe. A part still says how it is made.
+    let fdm = sc.model("fdm.ink", r#"(import "std") (body p (shape (box 10 10 10)) (attr process "fdm"))"#);
+    let proof = sc.ink(["check", &fdm, "--stage", "proof"]).ok();
+    assert_eq!(proof["checks"]["bom"]["made_by"], json!(["3d-print"]), "{proof}");
     let file = sc.model(
         "sheet.ink",
         r#"(import "std")
@@ -1352,11 +1605,122 @@ fn staged_proof_does_not_extend_clearance_to_other_assemblies_or_parameter_cases
         assert_eq!(two["all_pairs_proven_clear"], false);
         assert!(any_has(&two["remaining"], "other_assemblies"));
     }
+    // A one-part root skips clearance. Its own passing requirement says nothing about a second assembly.
+    let file = sc.model(
+        "single.ink",
+        r#"(import "std")
+        (body pin (shape (sphere 1)))
+        (assembly root (instance a pin))
+        (assembly other (instance a pin) (instance b pin))
+        (require size (value 1 < 2))"#,
+    );
+    let run = sc.ink(["check", &file, "--stage", "proof", "--require-proven"]).run();
+    assert_eq!(run.code, Some(3));
+    let out = run.json();
+    assert_eq!(out["verdict"], "incomplete");
+    assert!(out["blockers"].as_array().unwrap().iter().any(|b| b["check"] == "clearance"), "{out}");
     let file = sc.model("pose.ink", &MOVING_PAIR.replace("(t-span 0 2s)", ""));
     let pose = sc.ink(["check", &file, "--stage", "proof"]).ok();
     assert_eq!(pose["checks"]["clearance"]["verdict"], "passed");
     assert_eq!(pose["all_pairs_proven_clear"], false);
     assert!(any_has(&pose["remaining"], "full_motion_clearance"));
+}
+
+/// A yes that is only an estimate is no proof, and the verdict says so before anything else does: in JSON, in the line of
+/// what was covered and in words. It holds nothing up unless a proof was required.
+#[test]
+fn a_pass_that_rests_on_an_estimate_does_not_read_as_a_proof() {
+    let sc = Scratch::new("on-estimates");
+    let model = |claim: &str| {
+        format!(
+            "(import \"std\")\n(body plate (shape (box 20 20 2)) (attr density 1g/cm3))\n(body pin (shape (cylinder-z 1 4)))\n(assembly root (instance p plate) (instance q pin (at (move 0 0 3))))\n(require wide (value 20 > 19))\n{claim}\n"
+        )
+    };
+    let guessed = sc.model("guessed.ink", &model("(require light (value (estimate-when 5 1 \"weighed by hand\") < 9))"));
+    let proven = sc.model("proven.ink", &model(""));
+    for command in [&["require"][..], &["check", "--stage", "proof"]] {
+        let ask = |file: &str, more: &[&str]| {
+            let run = sc.ink([&[command[0], file], &command[1..], more].concat()).run();
+            (run.json(), run.code)
+        };
+        let ((d, code), (sure, _), (strict, held)) = (ask(&guessed, &[]), ask(&proven, &[]), ask(&guessed, &["--require-proven"]));
+        assert!(d["verdict"] == "passed_on_estimates" && d["estimated_yes"] == json!(["light"]) && code == Some(0), "{}", pretty(&d));
+        assert!(sure["verdict"] == "passed" && sure.get("estimated_yes").is_none(), "{}", pretty(&sure));
+        assert!(strict["verdict"] == "incomplete" && held == Some(3), "{}", pretty(&strict));
+        assert!(command[0] == "require" || d["coverage_line"].as_str().unwrap().contains("NOT proven: requirements (light)"), "{}", pretty(&d));
+    }
+    let words = sc.ink(["require", &guessed, "--plain"]).run();
+    assert!(words.stdout.lines().last().unwrap().starts_with("PASSED ON ESTIMATES, NOT PROVEN: light.") && words.code == Some(0), "{}", words.stdout);
+}
+
+#[test]
+fn a_secondary_assembly_cannot_claim_its_contacts_have_room() {
+    let sc = Scratch::new("selected-contacts");
+    let model = r#"(import "std")
+(body post (shape (box 20 20 2)) (attr material "brass") (port f (at (move 0 0 1)) (pins a b) (pitch 6)))
+(body top (shape (box-bounds -10 10 0 10 -1 1)) (attr material "brass") (port f (at (rot-x 180) (move 0 0 -1)) (pins 1 2) (pitch 6)))
+(body bottom (shape (box-bounds -10 10 -10 0 -1 1)) (attr material "brass") (port f (at (rot-x 180) (move 0 0 -1)) (pins 1 2) (pitch 6)))
+(assembly root (instance only post))
+(assembly run (instance a post) (instance b top (at (move 0 0 2))) (instance c bottom (at (move 0 0 2))) (wiring one (mate a/f b/f)) (wiring two (mate a/f c/f)))
+(assembly other (instance r run))
+(require size (value 1 < 2))"#;
+    let check = |file: &str, target: &str| sc.ink(["check", file, "--stage", "proof", "--target", target]).run().json();
+    let file = sc.model("contacts.ink", model);
+    for target in ["other", "other/r"] {
+        let out = check(&file, target);
+        assert_eq!(out["verdict"], "incomplete", "{out}");
+        assert_eq!(out["covered"]["nothing_open_in_it"], false, "{out}");
+        assert!(out["blockers"].as_array().unwrap().iter().any(|b| b["check"] == "wiring" && b["subject"] == json!(["other"])), "{out}");
+    }
+    assert_eq!(check(&file, "root")["covered"]["nothing_open_in_it"], true);
+    let main = model.replace("assembly root", "assembly spare").replace("assembly other", "assembly root");
+    let failed = check(&sc.model("overfull.ink", &main), "root");
+    assert_eq!(failed["verdict"], "failed", "{failed}");
+    assert!(failed["blockers"].as_array().unwrap().iter().any(|b| b["subject"] == json!(["wiring:root/seats"])), "{failed}");
+    let fits = main.replace("(pins a b)", "(pins a b) (seats 2)");
+    assert_eq!(check(&sc.model("fits.ink", &fits), "root")["covered"]["nothing_open_in_it"], true);
+}
+
+/// A proof of one assembly says which it covered and what of the file it did not check, and never passes: not in its
+/// verdict, its exit or any count of proof, whether that one is clear, clashes, or is a placement inside another.
+#[test]
+fn a_proof_of_one_assembly_is_no_pass_of_the_file() {
+    let sc = Scratch::new("one-assembly");
+    let text = MOVING_PAIR.to_string() + "\n(assembly wall (instance a pin) (instance b pin))\n(assembly shelf (instance a pin) (instance b pin (at (move 0 0 2.001))))";
+    let file = sc.model("three.ink", &text);
+    let ask = |file: &str, target: &str| {
+        let run = sc.ink(["check", file, "--stage", "proof", "--target", target]).run();
+        (run.json(), run.code)
+    };
+    let none_of = |d: &Value| d["verdict"] != "passed" && d["all_pairs_proven_clear"] == false && d["release_clear"] == false;
+    for (target, rest, clear) in [
+        ("root", json!(["wall", "shelf"]), true),
+        ("shelf", json!(["root", "wall"]), true),
+        ("wall", json!(["root", "shelf"]), false),
+        ("root/fixed", json!(["root", "wall", "shelf"]), true),
+    ] {
+        let (d, code) = ask(&file, target);
+        let (covered, open) = (&d["covered"], d["blockers"].as_array().unwrap().last().unwrap());
+        assert!(code == Some(3) && none_of(&d), "{target}: {code:?} {}", pretty(&d));
+        assert!(covered["target"] == target && covered["not_checked"] == rest && covered["nothing_open_in_it"] == clear, "{}", pretty(&d));
+        let note = open["detail"].as_str().unwrap();
+        assert!(
+            open["reason"] == "rest_not_checked" && note.contains("was NOT checked") && note.contains("whichever assembly") && !note.contains("nothing is left open"),
+            "{}",
+            pretty(&d)
+        );
+        assert_eq!(d["verdict"], if clear { "incomplete" } else { "failed" }, "{}", pretty(&d));
+    }
+    // The one assembly of a file is the file.
+    let one = sc.model("one.ink", &MOVING_PAIR.replace("assembly root", "assembly lamp"));
+    let (d, code) = ask(&one, "lamp");
+    assert!(code == Some(0) && d["verdict"] == "passed" && d["covered"].is_null(), "{code:?} {}", pretty(&d));
+    // Cases that were not asked stay open in it.
+    let cases = sc.model("cases.ink", &(text.replace("(t-span", "(param offset 10 (cases 2))\n(t-span").replace("(+ 10 ", "(+ offset ")));
+    let (d, _) = ask(&cases, "root");
+    assert!(d["covered"]["nothing_open_in_it"] == false && any_has(&d["remaining"], "parameter_case_clearance"), "{}", pretty(&d));
+    let bad = sc.ink(["check", &file, "--stage", "proof", "--target", "root,wall"]).err();
+    assert!(bad["error"]["message"].as_str().unwrap().contains("one --target"), "{bad}");
 }
 
 #[test]

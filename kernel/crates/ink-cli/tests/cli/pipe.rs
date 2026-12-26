@@ -27,3 +27,18 @@ fn a_reader_that_stops_early_ends_ink_quietly() {
     assert!(code == Some(0) && !stderr.contains("panicked") && !stderr.to_lowercase().contains("broken pipe"), "{code:?}: {stderr}");
     assert!(std::path::Path::new(&png).exists());
 }
+
+#[test]
+fn a_reader_that_stops_early_preserves_a_failed_check_exit_code() {
+    let s = Scratch::new("pipe-failed-check");
+    // Make the failed report larger than a typical pipe so the reader closes mid-write.
+    let mut reqs = String::from("(import \"std\")\n(body b (shape (box 10 10 10)))\n(assembly root (instance a b))\n");
+    for i in 0..300 {
+        reqs.push_str(&format!("(require req-long-diagnostic-name-{i:04} (value 1 > 2))\n"));
+    }
+    let big = s.model("reqs.ink", &reqs);
+    let (head, code, stderr) = into_head(&["require", &big, "--require-proven"], 16);
+    assert!(head.starts_with(b"{"), "{}", String::from_utf8_lossy(&head));
+    assert_eq!(code, Some(3), "expected failed require exit 3, got {code:?}: {stderr}");
+    assert!(!stderr.contains("panicked") && !stderr.to_lowercase().contains("broken pipe"), "unexpected stderr: {stderr}");
+}

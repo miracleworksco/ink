@@ -218,22 +218,14 @@ impl DofMatrix {
         DofMatrix { rows, cols: list.iter().map(|x| x.0.1).collect(), vals: list.iter().map(|x| x.1).collect() }
     }
 
-    pub(crate) fn from_triplets(n: usize, mut triplets: Vec<(u32, u32, u32, f64)>) -> DofMatrix {
-        triplets.par_sort_by_key(|&(r, c, g, _)| (r, c, g));
-        let mut rows = vec![0u32; n + 1];
-        let mut cols = Vec::new();
-        let mut vals = Vec::new();
-        let mut i = 0;
-        while i < triplets.len() {
-            let (r, c, _, mut sum) = triplets[i];
-            i += 1;
-            while i < triplets.len() && triplets[i].0 == r && triplets[i].1 == c {
-                sum += triplets[i].3;
-                i += 1;
-            }
+    /// Entries by bands of rows, sorted, no two alike.
+    pub(crate) fn from_bands(n: usize, bands: Vec<Vec<(u32, u32, f64)>>) -> DofMatrix {
+        let len = bands.iter().map(Vec::len).sum();
+        let (mut rows, mut cols, mut vals) = (vec![0u32; n + 1], Vec::with_capacity(len), Vec::with_capacity(len));
+        for (r, c, v) in bands.into_iter().flatten() {
             rows[r as usize + 1] += 1;
             cols.push(c);
-            vals.push(sum);
+            vals.push(v);
         }
         for r in 0..n {
             rows[r + 1] += rows[r];

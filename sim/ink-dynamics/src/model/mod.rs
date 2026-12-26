@@ -6,13 +6,18 @@ mod bounded;
 mod build;
 mod couplings;
 mod drives;
+mod forcing;
 mod inverse;
 mod kinematics;
+mod load_clock;
+pub(crate) use load_clock::LoadClock;
 mod line;
 mod moves;
+pub(crate) mod own;
 mod refusal;
 mod sampling;
 mod spin;
+mod step_key;
 
 pub mod modes;
 pub mod springs;
@@ -26,9 +31,10 @@ pub(crate) use self::bounded::Plan;
 pub use self::build::riding;
 pub(crate) use self::build::{carried, joint_axis};
 pub(crate) use self::couplings::{CLOSES, times_up};
-pub use self::couplings::{Friction, Reach, Site, enters, losses, times, unfed_need};
+pub use self::couplings::{Friction, Reach, Site, enters, losses, times};
 pub use self::drives::shares;
 pub(crate) use self::drives::{eigen, pinv};
+pub(crate) use self::forcing::{Source, Strays};
 pub use self::moves::MassMoves;
 pub use self::refusal::PointEffort;
 pub(crate) use self::refusal::{arm, eased};
@@ -42,12 +48,13 @@ use self::build::{path_frame, rides};
 use self::drives::dot_n;
 use self::kinematics::nums;
 pub(crate) use self::line::Line;
-use self::sampling::{Chosen, Tracked};
+use self::sampling::Chosen;
+pub(crate) use self::sampling::Tracked;
 use ink_core::eval::{Ctx, eval_point};
 use ink_core::graph::{Graph, NodeId, Var};
 use ink_core::interval::I;
 use ink_core::tape::Tape;
-use ink_core::v3::{cross, dot, norm};
+use ink_core::v3::{add, cross, dot, norm, sub};
 use ink_lang::view::ModelView;
 use ink_lang::{Doc, InkError};
 use std::collections::{HashMap, HashSet};
@@ -73,7 +80,12 @@ impl Num {
             return Num::of(&d.g, n);
         }
         let r = d.derivative(n, Var::T);
-        Num::S(Arc::new(Tape::new(&d.g, n)), Arc::new(Tape::new(&d.g, r)))
+        Num::sampled(&d.g, n, r)
+    }
+
+    /// What a solve on t sets, with its rate: read at moments alone.
+    fn sampled(g: &Graph, n: NodeId, rate: NodeId) -> Num {
+        Num::S(Arc::new(Tape::new(g, n)), Arc::new(Tape::new(g, rate)))
     }
 
     pub(crate) fn at(&self, ctx: &Ctx) -> f64 {
@@ -98,6 +110,18 @@ impl Num {
             Num::C(c) => I::point(*c),
             Num::T(t) => ink_core::eval::eval_interval(t, ctx, [I::point(0.0); 3], None),
             Num::S(..) => I::ENTIRE,
+        }
+    }
+
+    /// `over`, each switch read by cases too: over a join its terms all take one side at once, then the other, and the
+    /// bound is the hull of both. So a value the same on each side is bounded there as closely as on either, and one
+    /// that jumps keeps both its values. Asked only where the step has no rate, a join in it: elsewhere halving brings
+    /// `over` as close, for less.
+    fn over_sides(&self, ctx: &Ctx) -> I {
+        let origin = [I::point(0.0); 3];
+        match self {
+            Num::T(t) if crate::steps::rate_in(t, ctx, origin).is_none() => ink_core::interval::meet(self.over(ctx), ink_core::eval::eval_interval_cases(t, ctx, origin)),
+            _ => self.over(ctx),
         }
     }
 }
@@ -181,6 +205,12 @@ struct Applied {
     path: String,
     released: Vec<usize>,
     rest: Option<Arc<Turn>>,
+    /// Its point stays where it is as the part moves.
+    stays: bool,
+    /// The assembly stating it, in whose axes it is.
+    within: String,
+    /// Of each released joint that carries it: whether its point, and its direction, go with that joint's give.
+    leans: Vec<(usize, bool, bool)>,
 }
 
 struct Coupled {
@@ -249,9 +279,42 @@ struct End {
     /// Frames above and below `input`'s joint motion (for proving no extra placement spin in bounded steps).
     outside: Option<([Num; 12], [Num; 12], bool)>,
     carriers: Vec<Input>,
+    /// Per line, where it meets this end, to tell a wheel its lines are wound on from a part they are tied to. None where a
+    /// line is no span (a tooth's, a thread's).
+    meets: Option<Vec<Meets>>,
+}
+
+struct Meets {
+    at: [Num; 3],
+    /// Per coordinate: the point's partial, and that of the line's own point (B's), which the first is worked out from.
+    along: Vec<(usize, [Num; 3], [Num; 3])>,
 }
 
 impl End {
+    /// Whether its lines are spans clamped or tied to it: they meet it at a point that moves as it does there, along every
+    /// coordinate, where a wheel turns under a tangent point that does not go round with it.
+    fn tied(&self, ctx: &Ctx) -> bool {
+        let Some(lines) = &self.meets else { return false };
+        let v3 = |n: &[Num; 3]| -> V3 { n.each_ref().map(|e| e.at(ctx)) };
+        let of = |n: &[Num; 12]| split(&n.each_ref().map(|e| e.at(ctx)));
+        let (r, o) = of(&self.on);
+        lines.iter().all(|m| {
+            let arm = sub(v3(&m.at), o);
+            let part = |k: usize| -> V3 {
+                self.dq.iter().find(|x| x.0 == k).map_or([0.0; 3], |(_, d)| {
+                    let (dr, dp) = of(d);
+                    add(mv(&mul(&dr, &tr(&r)), &arm), dp)
+                })
+            };
+            let ks = m.along.iter().map(|x| x.0).chain(self.dq.iter().map(|x| x.0).filter(|k| !m.along.iter().any(|x| x.0 == *k)));
+            ks.into_iter().all(|k| {
+                let (at, near) = m.along.iter().find(|x| x.0 == k).map_or(([0.0; 3], [0.0; 3]), |(_, a, n)| (v3(a), v3(n)));
+                let own = part(k);
+                norm(sub(at, own)) <= 1e-6 * (norm(at) + norm(own)) + 1e-9 * norm(near)
+            })
+        })
+    }
+
     fn chain(&self) -> impl Iterator<Item = &Input> {
         self.input.iter().chain(&self.carriers)
     }
@@ -278,6 +341,7 @@ struct Balancing {
 }
 
 pub struct Reaction {
+    unverified_load: Option<String>,
     pub path: String,
     frame: [Num; 12],
     pub carries: Vec<String>,
@@ -379,6 +443,7 @@ struct Point {
 }
 
 pub struct Coordinate {
+    unverified_load: Option<String>,
     pub name: String,
     q: Num,
     dq: Num,
@@ -391,8 +456,15 @@ pub struct Coordinate {
 pub struct Actuator {
     pub(crate) accuracy: Option<f64>,
     pub path: String,
+    /// Why its limits have no value: refused, they would be read as 0.
+    unavailable: Option<String>,
+    pub(crate) unverified_load: Option<String>,
+    pub(crate) rms_refusal: Option<String>,
+    pub(crate) estimated_inputs: Vec<String>,
+    pub(crate) estimated_motion: Vec<String>,
     pub turn: bool,
     along: Vec<Num>,
+    drive: Num,
     rate: Num,
     lo: Num,
     hi: Num,
@@ -442,6 +514,25 @@ struct Group {
     effort: bool,
 }
 
+/// A wire that joints are asked to move and no answer counts all of (`Model::wires_note`).
+pub(crate) struct WireLeft {
+    pub(crate) wire: String,
+    /// The joints that part what holds it, whose motion bends it; or of one that is not weighed, those that carry it. And the reactions, by their
+    /// place in `Model::reactions`, of what is held so.
+    pub(crate) joints: Vec<String>,
+    pub(crate) reactions: Vec<usize>,
+    /// What those joints read, and what a coupling or a motor joins to that; and those couplings.
+    pub(crate) coords: Vec<usize>,
+    pub(crate) lines: Vec<usize>,
+    pub(crate) weighed: bool,
+}
+
+/// A joint, or a cable chain, whose friction no answer counts, and the coordinates that move it.
+pub(crate) struct Rubs {
+    pub(crate) what: String,
+    pub(crate) coords: Vec<usize>,
+}
+
 pub struct Model {
     /// m/s^2.
     pub gravity: [f64; 3],
@@ -453,13 +544,17 @@ pub struct Model {
     pub reactions: Vec<Reaction>,
     couplings: Vec<Coupled>,
     balances: Vec<Balancing>,
+    drives: Vec<own::Drives>,
     pub unseparated: Vec<String>,
     trains: Vec<usize>,
     tracked: Vec<Tracked>,
     groups: Vec<Group>,
+    pub(crate) estimated_inputs: Vec<String>,
     pub reads: Vec<String>,
     pub reads_carried: Vec<String>,
     pub span: Option<(f64, f64)>,
+    /// Last checked instant, released joint (if any), and why integration must stop.
+    pub(crate) load_stops: Vec<(f64, Option<usize>, String)>,
     params: Vec<f64>,
     pub driven_by_nothing: Vec<String>,
     pub held_by_nothing: Vec<String>,
@@ -467,6 +562,12 @@ pub struct Model {
     pub made_round: Vec<MadeRound>,
     pub spin_centres: Vec<SpinCentre>,
     pub deforming: Vec<(String, Option<f64>)>,
+    /// Bodies with a value that is refused, each with why, where the answer stands without them: those that nothing moves,
+    /// and a wire that could not be laid.
+    pub left_out: Vec<(String, String)>,
+    /// Wires whose pull no answer has in it, or whose weight.
+    pub(crate) wires: Vec<WireLeft>,
+    pub(crate) rubs: Vec<Rubs>,
     pub carried: Vec<(String, f64)>,
     pub measured: usize,
     pub published: usize,
@@ -506,6 +607,8 @@ pub struct Moment {
     noise_f: Vec<f64>,
     noise: Vec<f64>,
     pm: Vec<Vec<f64>>,
+    /// The joints an effort is read from, where motors share a coordinate (`own`); none where its coordinates' need gives it.
+    joints: Vec<own::Joints>,
     pub bound_f: Vec<f64>,
     pub bound: Vec<f64>,
     pub mass: Vec<f64>,
@@ -543,6 +646,10 @@ pub struct Moment {
     /// Its loops' closure (`couple::Basis::closure`): a simulation's step compares its evaluations' to see a dead point between them.
     pub(crate) closure: crate::couple::Closure,
     pub lossless: Vec<usize>,
+    /// Couplings whose loss is not found where it falls, and why: their efforts are given, their trains' tensions and reactions not.
+    pub(crate) unplaced: Vec<(usize, String)>,
+    /// Couplings whose loss is not known to be charged right, and why: nothing that rests on them is given.
+    pub(crate) unsplit: Vec<(usize, String)>,
     pub(crate) idle: Vec<(usize, Vec<(usize, f64)>, f64)>,
     pub f_ideal: Vec<f64>,
     pub apart: Vec<f64>,

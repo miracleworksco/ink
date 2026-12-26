@@ -2,7 +2,7 @@ use super::buffers::upload_geo_hi;
 use super::compile::{GROUND_CAST_B, PROOF_OVER_BUDGET, Parallel, Sheets, Texts, formula_bin, geo_bindings, prep_threads};
 use super::dispatch::sum_unsure_groups;
 use super::prep::{Inbox, Received, Workers, compiling, receive};
-use super::{MOVING_ROUNDS, PREP_THREADS, Passes};
+use super::{MOVING_ROUNDS, PREP_THREADS, Passes, ROUNDS_SEEN, RoundsUsed};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::mpsc::{RecvError, TryRecvError};
@@ -148,7 +148,11 @@ fn opengl_makes_shaders_on_the_asking_thread() {
         eprintln!("SKIPPED: no OpenGL here");
         return;
     };
-    let (device, _queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_limits: adapter.limits(), ..Default::default() })).unwrap();
+    // (A driver can offer OpenGL and then lose every device it is asked for.)
+    let Ok((device, _queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_limits: adapter.limits(), ..Default::default() })) else {
+        eprintln!("SKIPPED: OpenGL gives no device here");
+        return;
+    };
     let here = std::thread::current().id();
     let ran = std::sync::Mutex::new(Vec::new());
     let mut par = Parallel::new();
@@ -259,7 +263,11 @@ fn a_model_of_paint_alone_makes_no_formula_pass() {
     let passes = Passes::new_for(&device, &queue, &s, &tables, 64 * 64, false, crate::shapes::March::Sampling).unwrap();
     assert!(!passes.formula_pass(), "no formula pass for a model of paint alone");
     assert_eq!((passes.formula_groups(), passes.march(), passes.most_pixels()), (0, None, None));
-    assert_eq!(passes.passes_made(), 4 + 3, "{}", passes.passes_made());
+    // (The eye's, the lamp's and the moving eye's; the two shades' and the picture's. Nothing is clear, so the clear walls'
+    // waits for a ghost.)
+    assert_eq!((passes.passes_made(), passes.walk[0].1.sheets.get().is_none()), (3 + 3, true));
+    passes.make_sheets();
+    assert!(passes.walk[0].1.sheets.get().is_some());
 }
 
 #[test]
@@ -386,8 +394,8 @@ fn native_scalar_passes_use_one_register_column_per_lane() {
 fn every_shader_pass_stays_within_8_storage_buffers_per_stage() {
     use crate::compiled::{Changing, Step};
     use crate::frame::{
-        Build, Switches, compiled_for, first_hit, lit_changing_for_hi, lit_changing_with, lit_formula_march_hi, lit_moving_hi, lit_moving_with, lit_parked_hi, lit_parked_with,
-        lit_passes_hi, lit_sheets, shade_text,
+        Build, SheetsOf, Switches, compiled_for, first_hit, lit_changing_for_hi, lit_changing_with, lit_formula_march_hi, lit_moving_hi, lit_moving_with, lit_parked_hi,
+        lit_parked_with, lit_passes_hi, lit_sheets, shade_text,
     };
     use crate::interp::Text;
     use crate::shapes::{Cross, Moving, MovingPart};
@@ -493,7 +501,7 @@ fn every_shader_pass_stays_within_8_storage_buffers_per_stage() {
             // (The clear walls with a clear part's paint alone, and with every formula marched: at rest and moving.)
             for (moving, marches) in [(false, false), (false, true), (true, false), (true, true)] {
                 let b = Build::new(false, geo_hi);
-                check(&format!("sheets:moving={moving}:marches={marches}:{march:?}:hi={geo_hi}"), &lit_sheets(b, moving, Some(&compiled_wgsl), march, marches));
+                check(&format!("sheets:moving={moving}:marches={marches}:{march:?}:hi={geo_hi}"), &lit_sheets(b, moving, Some(&compiled_wgsl), march, marches, SheetsOf::Every));
             }
             for stage in [0, 1] {
                 check(&format!("fmarch:{march:?}:s{stage}:hi={geo_hi}"), &lit_formula_march_hi(false, geo_hi, &compiled_wgsl, march, stage));
@@ -513,6 +521,12 @@ fn every_shader_pass_stays_within_8_storage_buffers_per_stage() {
             for (name, own) in [("sheets", include_str!("sheets.wgsl")), ("ao", include_str!("ao.wgsl"))] {
                 check(&format!("interp:moving {name}:{wide:?}:hi={geo_hi}"), &lit_moving_hi(false, geo_hi, own, Some(interp), Cross::Sampling));
             }
+            for moving in [false, true] {
+                check(
+                    &format!("interp:sheets left:moving={moving}:{wide:?}:hi={geo_hi}"),
+                    &lit_sheets(Build::new(false, geo_hi), moving, Some(interp), Cross::Sampling, true, SheetsOf::Left),
+                );
+            }
             check(&format!("interp:fmarch:{wide:?}:hi={geo_hi}"), &lit_formula_march_hi(false, geo_hi, interp, Cross::Sampling, 0));
         }
         for stats in [false, true] {
@@ -529,7 +543,8 @@ fn every_shader_pass_stays_within_8_storage_buffers_per_stage() {
             check(&format!("first_hit:{at}"), &first_hit(&Switches { stats: true, entry: true, fused, geo_hi, ops_reg64, fast_f32, ..Default::default() }));
         }
         for moving in [false, true] {
-            check(&format!("sheets:moving={moving}:hi={geo_hi}"), &lit_sheets(Build::new(true, geo_hi), moving, None, Cross::Proof, false));
+            check(&format!("sheets:moving={moving}:hi={geo_hi}"), &lit_sheets(Build::new(true, geo_hi), moving, None, Cross::Proof, false, SheetsOf::Every));
+            check(&format!("sheets as fitted:moving={moving}:hi={geo_hi}"), &lit_sheets(Build::new(true, geo_hi), moving, None, Cross::Sampling, false, SheetsOf::Fitted));
         }
         let s = Switches { entry: true, changing: true, geo_hi, ..Default::default() };
         check(
@@ -538,7 +553,9 @@ fn every_shader_pass_stays_within_8_storage_buffers_per_stage() {
         );
     }
     check("web ao filter", include_str!("../../web/src/ao_filter.wgsl"));
+    assert_eq!(check("instance eye update", include_str!("eye_update.wgsl")), 2);
     check("the guesses from the picture before", include_str!("reproj_seed.wgsl"));
+    check("web guesses", &crate::frame::cut(include_str!("reproj_seed.wgsl"), &["//W:"]));
     // The window's composites, with the rigid motion of each body: image, seen, kept,
     // selected, veil, motion; the browser's compute pass writes no storage from a fragment.
     assert_eq!(check("the window picture", include_str!("../viewer/show.wgsl")), 6);
@@ -563,15 +580,18 @@ fn every_shader_pass_stays_within_8_storage_buffers_per_stage() {
 #[test]
 fn geometry_reads_stay_exact_across_chunk_boundaries() {
     use crate::frame::{self, GEO_BANK0_MAX_WORDS, GEO_TEX_LAYER_WORDS, GEO_TEX_WIDTH};
+    const CAP: u32 = 16_777_216;
     use crate::lit::shots;
 
     // 1. Verify split calculation never exceeds 64 MiB Bank 0 or device binding cap, even at 512 MiB+!
     let words_512mib = (512usize << 20) / 4;
-    let split_128 = frame::geo_split_words(words_512mib, 128 << 20, GEO_BANK0_MAX_WORDS);
-    assert_eq!(split_128, GEO_BANK0_MAX_WORDS);
+    let split_128 = frame::geo_split_words(words_512mib, 128 << 20, CAP);
+    assert_eq!(split_128, CAP);
     assert!(split_128 as u64 * 4 <= 64 << 20);
-    let split_32 = frame::geo_split_words(words_512mib, 32 << 20, GEO_BANK0_MAX_WORDS);
+    let split_32 = frame::geo_split_words(words_512mib, 32 << 20, CAP);
     assert_eq!(split_32 as u64 * 4, 32 << 20);
+    // A device that binds it all has no second bank.
+    assert_eq!(frame::geo_split_words(words_512mib, 2 << 30, GEO_BANK0_MAX_WORDS) as usize, words_512mib);
     // Verify >128 MiB virtual word offset maps cleanly within texture array bounds.
     let virt_200mib_word: u32 = (200u32 << 20) / 4;
     let hi = virt_200mib_word - split_128;
@@ -701,6 +721,21 @@ fn geometry_reads_stay_exact_across_chunk_boundaries() {
     assert_eq!(img_whole, img_split, "chunked rendering with 16-word Bank 0 must be bit-identical to unchunked");
 }
 
+/// The most formula rounds any picture of the last half second took, and one to spare; all of them after one cut short, which
+/// a lamp's says by its count alone.
+#[test]
+fn a_moving_picture_runs_the_rounds_the_last_ones_took() {
+    let settled = |used: [u32; 2]| (0..ROUNDS_SEEN).fold(RoundsUsed::ALL, |r, _| r.after(used));
+    let r = settled([2, 0]);
+    assert_eq!(r.most, [3, 1]);
+    assert_eq!((r.after([3, 1]).most, r.after([3, 1]).after([1, 0]).most), ([4, 2], [4, 2]));
+    // (One more than it ran: rays still on their way.)
+    assert!(r.short([4, 0]) && r.short([2, 2]) && !r.short([3, 1]) && !RoundsUsed::ALL.short([9, 9]));
+    assert_eq!(r.after([2, 2]), RoundsUsed::ALL);
+    assert_eq!(RoundsUsed::ALL.after([2, 0]).most, [MOVING_ROUNDS; 2]);
+    assert_eq!(settled([9, 8]).most, [MOVING_ROUNDS; 2]);
+}
+
 #[test]
 fn moving_lamp_parked_and_inside_belt_invariants_hold() {
     assert_eq!(MOVING_ROUNDS, 8);
@@ -713,5 +748,5 @@ fn moving_lamp_parked_and_inside_belt_invariants_hold() {
 
     let eye = crate::frame::lit_parked(false, &crate::frame::eye_text());
     assert!(eye.contains("(!EYE_RAY || came_in > 0.0)"));
-    assert!(eye.contains("const F_KMOST: u32 = 31u;"));
+    assert!(eye.contains(&format!("const F_KMOST: u32 = {}u;", super::buffers::BOXES_PER_SLOT)));
 }

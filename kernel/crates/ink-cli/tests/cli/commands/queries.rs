@@ -49,7 +49,8 @@ fn an_option_a_command_does_not_read_or_reads_once_given_twice_or_a_stray_argume
     let cases: &[(&[&str], &str, Option<&str>)] = &[
         (&["require", &moving, "--tspan", "0:1"], "unknown option --tspan for 'require'", Some("did you mean '--t-span'?")),
         (&["require", &moving, "--params", "r=2"], "unknown option --params for 'require'", Some("did you mean '--param'?")),
-        (&["std", "extra"], "unexpected argument 'extra'", Some("ink std --section NAME")),
+        (&["std", "model.ink"], "unexpected argument 'model.ink'", Some("ink std NAME")),
+        (&["std", "nosuch"], "std has no section or definition called 'nosuch'", Some("ink std --contents")),
         (&["spec", "model.ink"], "unexpected argument 'model.ink'", Some("ink spec --section NAME; use ink check FILE")),
         (&["help", "--typo"], "unknown option --typo for 'help'", Some("'help' takes no options")),
         (&["help", "requir"], "no command 'requir'", Some("did you mean 'require'?")),
@@ -64,15 +65,12 @@ fn an_option_a_command_does_not_read_or_reads_once_given_twice_or_a_stray_argume
         (&["require", &moving, "--timeout", "5mm"], "--timeout takes a time", None),
         (&["spec", "--section", "nosuch"], "no section of the reference is called 'nosuch'", Some("ink spec --contents")),
         (&["check", &moving, "--res", "1"], "unknown option --res for 'check'", Some("--res is an option of")),
-        (&["require", &moving, "--json"], "unknown option --json for 'require'", Some("'require' returns JSON by default. Omit --json")),
-        (&["interfere", &sphere, "--json"], "unknown option --json for 'interfere'", Some("'interfere' returns JSON by default. Omit --json")),
-        (&["spec", "--json"], "unknown option --json for 'spec'", Some("--json is an option of doctor, not of 'spec'")),
         (&["require", &moving, &sphere], &format!("unexpected argument '{sphere}'"), Some("usage: ink require")),
         (&["render", &sphere, "--out", &jpg], "render writes a PNG", None),
         (&["mesh", &sphere, "--accuracy", "nan"], "--accuracy must be 0 (uniform) or positive", None),
         (&["mesh", &sphere, "-o", "a.stl", "--out", "b.stl"], "--out takes one value, given 2: 'a.stl', 'b.stl'", Some("a call per value")),
         (
-            &["render", &sphere, "--target", "a", "--target", "b"],
+            &["check", &sphere, "--target", "a", "--target", "b"],
             "--target takes one value, given 2",
             Some("only --param and --keys repeat, and check's --name, require's --name, render's --hide"),
         ),
@@ -81,6 +79,10 @@ fn an_option_a_command_does_not_read_or_reads_once_given_twice_or_a_stray_argume
         refused(args, says, *hint);
     }
     refused(&["check", &moving, "--name", "lat"], "no def named 'lat'", None);
+    // A plugin prints JSON only when asked, so callers ask here too.
+    for asked in [vec!["require", &moving, "--json"], vec!["bounds", &sphere, "--json"]] {
+        assert!(ink(&asked)["error"].is_null(), "{asked:?} is what it prints anyway");
+    }
     let stl = s.path("short.stl");
     let d = ink(["mesh", &sphere, "--res", "2", "-o", &stl]);
     assert!(d["out"] == stl.as_str() && std::fs::metadata(&stl).is_ok_and(|m| m.len() > 84), "{}", pretty(&d));
@@ -107,6 +109,9 @@ fn a_bad_option_value_or_name_says_which_and_how_to_fix_it() {
         (&["bounds", &m, "--target", "rod"], "no body, assembly, or field def named 'rod'. Its bodies and assemblies: plate, pin", None),
         (&["check", &m, "--name", "widht"], "no def named 'widht'", Some("did you mean 'width'?")),
         (&["check", &m, "--name", "width"], "no def named 'width'", Some("'width' is a param, not a def")),
+        (&["check", &m, "--name", "wid*x"], "no def's name matches 'wid*x'", Some("the nearest: width")),
+        (&["bounds", &m, "--target", "pl*x"], "nothing placed, no body and no assembly matches 'pl*x': the nearest: plate", None),
+        (&["inspect", &m, "--targets", "rod"], "no body, assembly, or field def named 'rod'. Its bodies and assemblies: plate, pin", None),
         (&["eval", &m, "--points", "[[0,0,0],[1,2]]"], "--points must be [x,y,z]", Some("point 1 (from 0) is [1,2]")),
         (&["eval", &m, "--points", "[1,\"bad\",3]"], "--points must be [x,y,z]", Some("coordinate 1 (from 0) is \"bad\"")),
         (&["eval", &m, "--points", "[1,2]"], "--points must be [x,y,z]", Some("got 2 elements ([1,2])")),
@@ -324,6 +329,16 @@ fn a_curved_bodys_volume_estimate_is_close() {
 }
 
 #[test]
+fn estimated_dimensions_bound_only_the_field_as_drawn() {
+    let dir = Scratch::new("field-volume");
+    let m = dir.model("block.ink", r#"(import "std") (body block (shape (tag "estimated: feature stock" (box 10 20 30))))"#);
+    let d = ink(["mass", &m]);
+    let v = &d["targets"][0]["volume"];
+    assert!(v.get("bounds").is_none(), "{d}");
+    assert!(num(&v["field_bounds"][0]) <= 6000.0 && num(&v["field_bounds"][1]) >= 6000.0, "{d}");
+}
+
+#[test]
 fn published_mass_is_exact_when_inertia_is_requested() {
     let dir = Scratch::new("published-mass-inertia");
     let m = dir.model(
@@ -359,18 +374,728 @@ fn published_density_carries_the_known_bodys_mass_bounds() {
     assert!(lo <= estimate && estimate <= hi && plug.get("spread").is_none(), "{plug}");
 }
 
+/// A 250 mm rail at `--param deep=350`: a mass that reads `deep`, however it was chosen as the file loaded, is the
+/// mass there; one that does not scales from the 250 mm it is published for, though the load built the shape.
+#[test]
+fn a_published_mass_follows_what_chose_it_at_load() {
+    let dir = Scratch::new("published-chosen");
+    let (long, rail) = ("(if (> deep 300) 530g 380g)", "(body rail (shape (box deep 10 10)))");
+    let slide = |mass: &str| format!("(assembly root (attr mass {mass}) (instance a rail))");
+    let built = "(body rail (shape (box (if (> deep 300) 350 250) 10 10)))";
+    for (text, expected) in [
+        (format!("{rail} {}", slide(long)), 530.0),
+        (format!("{rail} (def ms (vec 380g 530g)) (def k (if (> deep 300) 1 0)) {}", slide("(nth ms k)")), 530.0),
+        (format!("{rail} (let ((m {long})) {})", slide("m")), 530.0),
+        (format!("(body (rail (m 1g)) (shape (box deep 10 10)) (attr mass m)) (assembly root (instance a (rail {long})))"), 530.0),
+        (format!("{rail} (assembly (slide (m 1g)) (attr mass m) (instance a rail)) (assembly root (instance s (slide {long})))"), 530.0),
+        (format!("{rail} {}", slide("380g")), 532.0),
+        (format!("{built} {}", slide("380g")), 532.0),
+        (format!("{built} {}", slide(long)), 530.0),
+    ] {
+        let m = dir.model("chosen.ink", &format!("(import \"std\") (param deep 250) {text}"));
+        let d = ink(["mass", &m, "--param", "deep=350"]);
+        assert!((num(&d["total"]["mass"]) - expected).abs() < 1e-6, "{text}: {d}");
+    }
+}
+
+/// What a part weighs does not turn on which of two alike is placed first, on an override nothing of it reads, or on
+/// another definition's part that stands in its place as published. Two params that made it together are both kept.
+#[test]
+fn a_published_mass_is_the_same_whoever_else_is_placed_or_overridden() {
+    let dir = Scratch::new("published-alike");
+    let (rail, size) = ("(body (rail (l 100) (m 1g)) (shape (box l 10 10)) (attr mass m)", "(if (> deep 300) 350 250)");
+    let both = |a: &str, b: &str| format!("(assembly root (instance a {a}) (instance b {b} (at (move 0 50 0))))");
+    let pick = "(body (rail (l 100)) (shape (box l 10 10)) (attr mass (if (> l 300) 53g 38g)))";
+    let (one, other) = ("(rail 250)", format!("(rail {size})"));
+    let deeper = format!("{rail} (attr mass-params (data deep 500))) (assembly (slide (l 100)) (instance r (rail l 38g)))");
+    let (held, picked) = ("(slide 250)", format!("(slide {size})"));
+    let slide = "(param zz 1) (body (rail (l 100)) (shape (box l 10 10))) (assembly (slide (m 10g) (l 100)) (attr mass m) (instance a (rail l)))
+                 (assembly root (instance s (slide (if (> deep 300) 12g 10g) 200)))";
+    let swapped = "(body (r0 (l 100) (m 1g)) (shape (box l 10 10)) (attr mass m)) (body (r1 (l 100) (m 1g)) (shape (box l 20 10)) (attr mass m))
+                   (assembly root (for k (vec (if (> deep 300) 1 0)) (instance a (r$k (if (> deep 300) 140 120) 5g))))";
+    let grid = "(param nx 2) (param ny 2) (param w 10)
+                (for i (range nx) (for j (range ny) (body p-$i-$j (shape (box w 10 (len (range w)))) (attr mass 5g))))
+                (assembly root (for i (range nx) (for j (range ny) (instance p-$i-$j p-$i-$j (at (move (* 60 i) (* 30 j) 0))))))";
+    for (text, params, expected) in [
+        (format!("{pick} {}", both(one, &other)), &[][..], 190.0),
+        (format!("{pick} {}", both(&other, one)), &[], 190.0),
+        (format!("{deeper} {}", both(held, &picked)), &[], 38.0 + 38.0 * 250.0 / 350.0),
+        (format!("{deeper} {}", both(&picked, held)), &[], 38.0 + 38.0 * 250.0 / 350.0),
+        (slide.into(), &[], 20.0),
+        (slide.into(), &["zz=2"], 20.0),
+        // As if the file said 280: picked, it is the definition's mass still, 38 g at 100 mm.
+        (format!("{pick} (assembly root (instance a {other}))"), &["deep=280"], 95.0),
+    ] {
+        let m = dir.model("alike.ink", &format!("(import \"std\") (param deep 250) {text}"));
+        let d = ink(["mass", &m].into_iter().chain(params.iter().flat_map(|p| ["--param", p])));
+        assert!((num(&d["total"]["mass"]) - expected).abs() < 1e-6, "{params:?} {text}: {d}");
+    }
+    // What an override made is in no file as published, so the size its mass is for is not known. Its twins' says
+    // nothing of it: a row weighed 80, 80 and 120 g where each was 80.
+    let shelves = |size: &str| {
+        format!(
+            "(param n 2) (for i (range n) (body shelf-$i (shape (box 100 50 (if (> n 2) {size} 150))) (attr mass 120g)))
+             (assembly root (for i (range n) (instance s-$i shelf-$i (at (move 0 0 (* 400 i))))))"
+        )
+    };
+    for (text, params, part, names) in [
+        (swapped.into(), &["deep=350"][..], "root/a", "with deep as the file has it no such part is made"),
+        (grid.into(), &["nx=3", "ny=3", "w=20"], "root/p-2-0", "(attr mass-params (data nx VALUE ny VALUE w VALUE))"),
+        (shelves("100"), &["n=3"], "root/s-2", "it is 120 g here, and with n as the file has it no such part is made"),
+        (shelves("200"), &["n=3"], "root/s-2", "(attr mass-params (data n VALUE))"),
+    ] {
+        let m = dir.model("alike.ink", &format!("(import \"std\") (param deep 250) {text}"));
+        let args = ["mass", &m].into_iter().chain(params.iter().flat_map(|p| ["--param", p]));
+        // Of one part alone it is the whole answer.
+        let d = if part == "root/a" { ink_err(args) } else { ink(args) };
+        assert!(d["total"]["mass"].is_null(), "{text}: {d}");
+        let said = d.to_string();
+        assert!(said.contains(part) && said.contains(names), "{part} {text}: {d}");
+    }
+}
+
+/// An assembly built again with its mass as it was weighs the sizes made for that build at its definition's density, and
+/// what holds it has the rest.
+#[test]
+fn an_assembly_built_again_with_the_same_mass_weighs_what_was_made_for_it() {
+    let dir = Scratch::new("published-again");
+    let rail = "(param deep 250) (body (rail (l 100)) (shape (box l 10 10)))";
+    let sized = "(assembly (slide (d 50)) (attr mass 38g) (instance a (rail d)))";
+    let outer = "(assembly root (attr mass 300g) (instance s (slide 200)) (instance p rail (at (move 0 40 0))))";
+    let read = "(assembly (slide (h 0)) (attr mass 30g) (instance a (rail (if (> deep 300) 350 250)) (at (move h 0 0))))";
+    let beside = "(assembly root (attr mass 100g) (instance s (slide 5)) (instance p rail (at (move 0 40 0))))";
+    let row = "(assembly root (for i (range 3) (instance s-$i (slide (* 50 (+ i 2)) i) (at (move 0 (* 20 i) 0)))))";
+    let moved = sized.replace("(d 50)", "(d 50) (h 0)").replace("(rail d)", "(rail (+ d 50))");
+    for (text, params, part, expected) in [
+        (format!("{sized} {outer}"), &[][..], "root/s/a", 152.0),
+        (format!("{sized} {outer}"), &[], "root/p", 148.0),
+        (format!("{read} {beside}"), &["deep=251"], "root/s/a", 30.0),
+        (format!("{read} {beside}"), &["deep=251"], "root/p", 70.0),
+        (format!("{read} (assembly root (instance s (slide 5)))"), &["deep=251"], "root/s/a", 30.0),
+        (format!("{moved} {row}"), &[], "root/s-0/a", 57.0),
+        (format!("{moved} {row}"), &[], "root/s-2/a", 95.0),
+    ] {
+        let m = dir.model("again.ink", &format!("(import \"std\") {rail} {text}"));
+        let d = ink(["mass", &m].into_iter().chain(params.iter().flat_map(|p| ["--param", p])));
+        let t = d["targets"].as_array().unwrap().iter().find(|t| t["target"] == part).unwrap_or_else(|| panic!("{part}: {d}"));
+        assert!((num(&t["mass"]) - expected).abs() < 1e-6, "{part} {params:?} {text}: {d}");
+    }
+}
+
+#[test]
+fn each_assembly_that_states_a_mass_over_one_body_weighs_what_it_states() {
+    let dir = Scratch::new("published-twice");
+    let a = "(assembly A (attr mass 38g) (instance a rail))";
+    let b = "(assembly B (attr mass 50g) (instance a rail))";
+    for order in [format!("{a} {b}"), format!("{b} {a}")] {
+        let parts = format!(r#"(import "std") (body rail (shape (box 100 10 10))) {order}"#);
+        let m = dir.model("twice.ink", &format!("{parts} (assembly root (instance b B))"));
+        let d = ink(["mass", &m]);
+        assert_eq!(num(&d["total"]["mass"]), 50.0, "{d}");
+        assert!(d.get("warnings").is_none(), "{d}");
+
+        // The exact same shape and transform can have distinct weights. Even by-body must
+        // identify the placement, and the containing assembly must subtract both shares.
+        let m = dir.model(
+            "both.ink",
+            &format!(
+                "{parts}
+            (assembly pair (instance a A) (instance b B))
+            (body cap (shape (box 10 10 10)))
+            (assembly root (attr mass 100g) (instance p pair) (instance c cap (at (move 0 40 0))))
+            (require light (integral root/p (by-body root/p density) < 87g))
+            (require heavy (integral root/p (attr density) > 89g))"
+            ),
+        );
+        let d = ink(["mass", &m]);
+        for (index, (target, mass)) in [("root/p/a/a", 38.0), ("root/p/b/a", 50.0), ("root/c", 12.0)].into_iter().enumerate() {
+            assert!((num(&d["targets"][index]["mass"]) - mass).abs() < 1e-8, "{d}");
+            let one = ink(["mass", &m, "--target", target]);
+            assert!((num(&one["total"]["mass"]) - mass).abs() < 1e-8, "{one}");
+        }
+        let claims = ink(["require", &m]);
+        assert_eq!(claims["counts"]["no"], 2, "{claims}");
+        let bare = dir.ink(["mass", &m, "--target", "rail"]).any();
+        assert!(bare["total"]["mass"].is_null() && bare["total"]["without_mass"].is_object(), "{bare}");
+    }
+}
+
+#[test]
+fn an_assembly_allocates_its_mass_across_its_own_unweighed_placements() {
+    let dir = Scratch::new("published-shares");
+    let a = "(assembly A (attr mass 38g) (instance a rail))";
+    let b = "(assembly B (attr mass 50g) (instance a rail) (instance b other (at (move 0 20 0))))";
+    for order in [format!("{a} {b}"), format!("{b} {a}")] {
+        let m = dir.model(
+            "pair.ink",
+            &format!(
+                r#"(import "std")
+            (body rail (shape (box 100 10 10))) (body other (shape (box 100 10 10)))
+            {order} (assembly root (instance b B))"#
+            ),
+        );
+        let d = ink(["mass", &m]);
+        for i in 0..2 {
+            assert!((num(&d["targets"][i]["mass"]) - 25.0).abs() < 1e-8, "{d}");
+        }
+    }
+}
+
+#[test]
+fn a_part_imported_at_another_size_does_not_keep_its_files_weight() {
+    let dir = Scratch::new("published-import");
+    dir.model("rail.ink", r#"(import "std") (param l 100) (body rail (shape (box l 10 10)) (attr mass 38g))"#);
+    let m = dir.model("longer.ink", r#"(import "rail.ink" (l 250)) (assembly root (instance a rail))"#);
+    let d = dir.ink(["mass", &m]).ok();
+    assert!((num(&d["total"]["mass"]) - 95.0).abs() < 1e-8, "{d}");
+    let d = dir.ink(["mass", &m, "--param", "l=200"]).ok();
+    assert!((num(&d["total"]["mass"]) - 76.0).abs() < 1e-8, "{d}");
+
+    // The size may choose geometry while loading. Both copies keep the file's own
+    // reference, even when the unit used to set a length differs from that in the file.
+    for (shape, mass, config, expected) in [
+        ("l", "38g", "", 95.0),
+        ("(if (> l 15cm) 250mm 100mm)", "38g", "", 95.0),
+        ("l", "(if (> l 15cm) 53g 38g)", "", 53.0),
+        ("l", "38g", "(attr mass-params (data l 50))", 190.0),
+    ] {
+        dir.model(
+            "stock.ink",
+            &format!(
+                r#"(import "std") (param l 10cm)
+            (body rail (shape (box {shape} 10 10)))
+            (assembly root (attr mass {mass}) {config} (instance a rail))"#
+            ),
+        );
+        let m = dir.model(
+            "rails.ink",
+            r#"(import "stock.ink" as long (l 250mm))
+            (import "stock.ink" as standard) (assembly root (instance a long.root) (instance b standard.root))"#,
+        );
+        let d = dir.ink(["mass", &m]).ok();
+        assert!((num(&d["targets"][0]["mass"]) - expected).abs() < 1e-8, "{d}");
+        let standard = if config.is_empty() { 38.0 } else { 76.0 };
+        assert!((num(&d["targets"][1]["mass"]) - standard).abs() < 1e-8, "{d}");
+    }
+}
+
+#[test]
+fn a_param_that_only_poses_a_part_leaves_its_weight() {
+    let dir = Scratch::new("published-pose");
+    // A moving part and an envelope that draws only the exposed length.
+    for rod in [
+        "(body rod (shape (box 50 10 10)) (attr mass 38g)) (assembly root (instance r rod (at (move out 0 0))))",
+        r#"(body rod (shape (box (+ 50 out) 10 10)) (attr mass 38g) (attr mass-params (data out "pose")))"#,
+    ] {
+        let m = dir.model("rod.ink", &format!(r#"(import "std") (param out 0) {rod}"#));
+        let d = ink(["mass", &m, "--param", "out=50"]);
+        assert_eq!(num(&d["total"]["mass"]), 38.0, "{d}");
+        let m = dir.model("pose.ink", r#"(import "rod.ink" (out 50)) (assembly placed (instance a rod))"#);
+        let d = dir.ink(["mass", &m, "--target", "placed"]).ok();
+        assert_eq!(num(&d["total"]["mass"]), 38.0, "{d}");
+    }
+    // This input alone describes a longer solid. It cannot establish that material is
+    // hidden inside a case. State the assumption and how to declare the envelope.
+    let m = dir.model("rod.ink", r#"(import "std") (param out 0) (body rod (shape (box (+ 50 out) 10 10)) (attr mass 38g))"#);
+    let d = ink(["mass", &m, "--param", "out=50"]);
+    assert!((num(&d["total"]["mass"]) - 76.0).abs() < 1e-8, "{d}");
+    assert!(d["warnings"][0].as_str().is_some_and(|w| w.contains(r#"(data out "pose")"#)), "{d}");
+}
+
+#[test]
+fn a_published_share_follows_the_same_solid_but_not_a_resize_or_an_ambiguous_source() {
+    let dir = Scratch::new("specialized-share");
+    for (also, args, expected) in [("", "30", Some(10.0)), ("", "30 20", None), ("", r#"30 10 "brass""#, None), ("(assembly other (attr mass 12g) (instance p plate))", "30", None)]
+    {
+        let m = dir.model(
+            "stage.ink",
+            &format!(
+                r#"(import "std")
+                (body base (shape (box 10 10 10)))
+                (body (plate (angle 0) (width 10) (grade "foam")) (shape (box width 10 10)) (attr setting angle) (attr material (data name grade)))
+                (assembly weighted (attr mass 10g) (instance b base) (instance p plate))
+                {also}
+                (assembly root (instance b base) (instance p (plate {args}) (at (move 20 0 0))))"#
+            ),
+        );
+        let d = dir.ink(["mass", &m, "--target", "root"]).any();
+        assert!(d.get("error").is_none(), "{d}");
+        assert_eq!(d["total"]["mass"].as_f64(), expected, "{d}");
+    }
+}
+
+#[test]
+fn a_published_weight_follows_declared_pose_arguments_but_still_checks_size() {
+    let dir = Scratch::new("pose-argument");
+    dir.model("spec.json", r#"{"mpn":"slider","mass-g":5,"source-fields":{"mass-g":{"source":"drawing"}}}"#);
+    for (args, height, material, verdict) in [
+        ("10", "10", "", "yes"),
+        ("radius 1cm", "10", "", "yes"),
+        ("radius", "radius", "", "not settled"),
+        ("radius", "10", r#"(attr material (data name (if (< radius 15) "foam" "brass")))"#, "not settled"),
+        ("10 20mm", "10", "", "not settled"),
+    ] {
+        let m = dir.model(
+            "slider.ink",
+            &format!(
+                r#"(import "std") (def spec (read-json "spec.json")) (param radius 20)
+                (body (rod (out 0) (width 10mm)) (shape (box (+ 10 out) width {height}))
+                  {material} (attr rating (if (< radius 15) 1 2))
+                  (attr mass (* 1g (get spec "mass-g"))) (attr mass-params (data out "pose")))
+                (assembly root (instance r (rod {args})))
+                (require light (integral root (attr density) < 6g))"#
+            ),
+        );
+        let d = dir.ink(["require", &m, "--param", "radius=10"]).ok();
+        assert_eq!(d["requirements"][0]["verdict"], verdict, "{d}");
+        assert_eq!(d["warnings"].to_string().contains("unverified"), verdict == "not settled", "{d}");
+    }
+    let m = dir.model(
+        "indirect.ink",
+        r#"(import "std") (def spec (read-json "spec.json")) (param size "short")
+        (body blank (shape (box (if (== size "long") 200 100) 10 10)))
+        (body rail (shape (shape-of blank)) (attr mass (* 1g (get spec "mass-g"))))
+        (assembly root (instance bar rail))
+        (require light (integral root (attr density) < 6g))"#,
+    );
+    let d = dir.ink(["require", &m, "--param", "size=long"]).ok();
+    assert_eq!(d["requirements"][0]["verdict"], "not settled", "{d}");
+    assert!(d["warnings"].to_string().contains("unverified"), "{d}");
+}
+
+#[test]
+fn a_product_weight_at_a_changed_setting_is_an_estimate_until_the_setting_is_explained() {
+    let dir = Scratch::new("product-mass");
+    dir.model("spec.json", r#"{"mpn":"slider","mass-g":38,"source-fields":{"mass-g":{"source":"drawing"}}}"#);
+    for (extra, expected, verdict) in [("", 38.0, "not settled"), (r#"(attr mass-params (data travel "pose"))"#, 38.0, "yes"), ("(attr mass-params (data travel 5))", 76.0, "no")] {
+        let m = dir.model(
+            "slider.ink",
+            &format!(
+                r#"(import "std") (param travel 5)
+            (def record (read-json "spec.json")) (def grams (get record "mass-g"))
+            (body rod (shape (box (+ 45 travel) 10 10)))
+            (assembly root (attr mass (* 1g grams)) {extra} (instance r rod))
+            (require light (integral root (attr density) < 50g))"#
+            ),
+        );
+        let d = ink(["mass", &m, "--param", "travel=55"]);
+        assert!((num(&d["total"]["mass"]) - expected).abs() < 1e-8, "{d}");
+        let claims = ink(["require", &m, "--param", "travel=55"]);
+        assert_eq!(claims["requirements"][0]["verdict"], verdict, "{claims}");
+        if extra.is_empty() {
+            assert!(d["warnings"].to_string().contains("unverified") && d["targets"][0]["mass_bounds"].is_null(), "{d}");
+            let check = ink(["check", &m, "--param", "travel=55"]);
+            let mass = &check["assemblies"][0]["mass"];
+            assert!(mass["met"].is_null() && mass["why"].to_string().contains("unverified"), "{check}");
+        }
+    }
+}
+
+#[test]
+fn changing_another_size_does_not_reuse_a_products_weight_as_verified() {
+    let dir = Scratch::new("rebuilt-product");
+    dir.model("spec.json", r#"{"mpn":"slider","mass-g":38,"source-fields":{"mass-g":{"source":"drawing"}},"mass-params":{}}"#);
+    let mass = r#"(attr mass (* 1g (get spec "mass-g")))"#;
+    let drive = dir.model(
+        "drive.ink",
+        &format!(
+            r#"(import "std") (def spec (read-json "spec.json"))
+        (body (rotor (volts 24)) (shape (box 10 20 30)) (attr voltage volts))
+        (assembly (drive (angle 0) (volts 24)) {mass} (instance r (rotor volts) (at (rot-z angle))))
+        (assembly root (instance p (drive 30 48)))
+        (require light (integral root (attr density) < 25g))"#
+        ),
+    );
+    let claims = ink(["require", &drive]);
+    assert_eq!(claims["requirements"][0]["verdict"], "no", "{claims}");
+    dir.model("child.ink", r#"(import "std") (param l 100) (body rail (shape (box l 10 10)))"#);
+    let size = format!(r#"(param size "short") (body rail (shape (box (if (== size "long") 200 100) 10 10)) {mass})"#);
+    dir.model("text.ink", &format!(r#"(import "std") (def spec (read-json "spec.json")) {size}"#));
+    for (part, args) in [
+        (format!(r#"(import "child.ink" as p) (assembly root {mass} (instance r p.rail))"#), &["--param", "p.l=200"][..]),
+        (format!(r#"(param n 100) (import "child.ink" as p (l n)) (assembly root {mass} (instance r p.rail))"#), &["--param", "n=200"][..]),
+        (format!("{size} (assembly root (instance r rail))"), &["--param", "size=long"][..]),
+        (r#"(import "text.ink" as p (size "long")) (assembly root (instance r p.rail))"#.to_string(), &[][..]),
+        (
+            format!(
+                r#"(param travel 0) (param l 100)
+            (body rod (shape (box (+ l travel) 10 10)) {mass} (attr mass-params (data travel "pose")))
+            (assembly root (instance r rod))"#
+            ),
+            &["--param", "l=50"][..],
+        ),
+        (format!("(body (rod (l 100)) (shape (box l 10 10)) {mass}) (assembly root (instance r (rod 50)))"), &[]),
+        (format!("(body (rod (l 100)) (shape (box l 10 10))) (assembly (slide (l 100)) {mass} (instance r (rod l))) (assembly root (instance p (slide 50)))"), &[]),
+    ] {
+        let m = dir.model(
+            "slider.ink",
+            &format!(
+                r#"(import "std") (def spec (read-json "spec.json")) {part}
+            (require light (integral root (attr density) < 25g))"#
+            ),
+        );
+        let claims = dir.ink([&["require", &m][..], args].concat()).ok();
+        assert_eq!(claims["requirements"][0]["verdict"], "not settled", "{claims}");
+        assert!(claims["warnings"].to_string().contains("unverified"), "{claims}");
+    }
+}
+
+/// A drive turned, or built at another current, makes its output again: the same solid, whose polygon has an allowance of its own
+/// each time it is made. The product is the one the maker weighed. One made another size is not.
+#[test]
+fn a_product_built_again_with_the_same_solids_keeps_its_makers_weight() {
+    let dir = Scratch::new("same-product");
+    dir.model("spec.json", r#"{"mpn":"servo","mass-g":38,"source-fields":{"mass-g":{"source":"drawing"}}}"#);
+    dir.model(
+        "servo.ink",
+        r#"(import "std") (def spec (read-json "spec.json"))
+        (fn star (r) (polygon (map (lambda (k) (let ((a (* k (/ pi 12))) (q (if (== (- k (* 2 (floor (/ k 2)))) 0) r (* 0.8 r)))) (vec (* q (cos a)) (* q (sin a))))) (range 24))))
+        (body case (shape (box 20 20 20)))
+        (body (output (amps 1) (r 5)) (shape (extrude-z (star r) 10 20)) (attr current amps))
+        (assembly (drive (angle 0) (amps 1) (r 5)) (attr mass (* 1g (get spec "mass-g")))
+          (instance case case) (instance output (output amps r) (at (rot-z angle))) (instance output-2 (output amps r) (at (rot-z angle) (rot-x 180))))
+        (assembly root (instance d drive))"#,
+    );
+    for (built, same) in [("(m.drive 30)", true), ("(m.drive 0 0.5)", true), ("(m.drive 30 0.5)", true), ("(m.drive 0 1 6)", false)] {
+        let m = dir.model("machine.ink", &format!(r#"(import "std") (import "servo.ink" as m) (assembly root (instance s {built}))"#));
+        let d = ink(["mass", &m]);
+        assert!((num(&d["total"]["mass"]) - 38.0).abs() < 1e-8, "{built}: {d}");
+        assert_eq!(d["targets"].as_array().unwrap().iter().all(|t| t["mass_bounds"].is_array()), same, "{built}: {d}");
+        assert_eq!(d.to_string().contains("unverified"), !same, "{built}: {d}");
+    }
+}
+
+#[test]
+fn a_stock_slide_takes_its_published_weight_at_the_explicit_catalog_length() {
+    let dir = Scratch::new("stock-slide");
+    dir.model("spec.json", r#"{"mpn":"slide","mass-g":380,"source-fields":{"mass-g":{"source":"drawing"}}}"#);
+    let length = "(param length 250)";
+    let rail = "(shape (box l 20 20))";
+    let selected = r#"(param size "short") (param length (if (== size "long") 600 250))"#;
+    let grade = r#"(shape (box 250 20 20)) (attr material (data name l))"#;
+    // Even an identical number can produce a different solid when an expression differentiates it.
+    let derivative = "(shape (box (+ 100 (* 100 (diff l length))) 20 20))";
+    for (param, shape, settings, call, stock) in [
+        (length, rail, "", "(s.slide 250)", true),
+        ("(param length 250mm)", rail, "", "(s.slide 25cm)", true),
+        (length, rail, "", "(s.slide 249)", false),
+        (length, rail, "", "(s.slide 250.000000000000001)", false),
+        (length, rail, "", "(s.slide 250) (swap inner cut)", false),
+        (length, "(shape (box l 20 20)) (attr density 3.8g/cm3)", "", "(s.slide 250) (swap inner cut)", false),
+        (selected, rail, r#"(size "long")"#, "(s.slide 600)", false),
+        (length, derivative, "", "(s.slide 250)", false),
+        (r#"(param length "foam")"#, grade, "", r#"(s.slide "brass")"#, false),
+    ] {
+        dir.model(
+            "slide.ink",
+            &format!(
+                r#"(import "std") (def spec (read-json "spec.json")) {param}
+            (body (rail (l length)) {shape})
+            (assembly (slide (l length)) (attr mass (* 1g (get spec "mass-g"))) (instance inner (rail l)))"#
+            ),
+        );
+        let m = dir.model(
+            "machine.ink",
+            &format!(
+                r#"(import "std") (import "slide.ink" as s {settings})
+            (body cut (shape (box 200 20 20))) (assembly root (instance slide {call}))"#
+            ),
+        );
+        let d = ink(["mass", &m, "--target", "root"]);
+        assert!(d["targets"][0]["mass"].is_number(), "{call}: {d}");
+        assert_eq!(d["targets"][0]["mass_bounds"].is_array(), stock, "{call}: {d}");
+        assert_eq!(d["warnings"].to_string().contains("unverified"), !stock, "{call}: {d}");
+    }
+}
+
+#[test]
+fn an_independent_weight_equal_to_catalog_stock_weighs_the_finished_parts() {
+    let dir = Scratch::new("finished-weight");
+    dir.model("spec.json", r#"{"mass-g":10,"source-fields":{"mass-g":{"source":"drawing"}}}"#);
+    // Both calls produce the same field and units at the same source location.
+    // Only the cited one still needs a weight for the changed product.
+    let (catalog, independent) = ("(grams listed)", "(grams 10)");
+    for (first, second, assumed) in [(catalog, independent, 1), (independent, catalog, 0)] {
+        let m = dir.model(
+            "kit.ink",
+            &format!(
+                r#"(import "std")
+            (def listed (get (read-json "spec.json") "mass-g"))
+            (fn grams (v) (* 1g v))
+            (body case (shape (box 10 10 10)))
+            (body lid (shape (box 10 10 10)))
+            (body light (shape (box 10 10 10)) (attr density 2g/cm3))
+            (body heavy (shape (box 10 10 10)) (attr density 9g/cm3))
+            (assembly (kit (w (grams listed))) (attr mass w) (instance base case) (instance lid lid (at (move 20 0 0))))
+            (assembly root
+              (instance a (kit {first}) (swap base light))
+              (instance b (kit {second}) (at (move 50 0 0)) (swap base light))
+              (instance c (kit 10g) (at (move 100 0 0)) (swap base heavy)))
+            (require a (integral root/a (attr density) < 8g))
+            (require b (integral root/b (attr density) < 8g))
+            (require counterweight (integral root/c (attr density) > 12g))"#
+            ),
+        );
+        let d = ink(["mass", &m]);
+        let targets = d["targets"].as_array().unwrap();
+        assert_eq!(targets.len(), 6, "{d}");
+        for (t, want) in targets.iter().zip([2., 8., 2., 8., 9., 1.]) {
+            assert!((num(&t["mass"]) - want).abs() < 1e-8, "{d}");
+        }
+        let claims = ink(["require", &m]);
+        let r = &claims["requirements"];
+        assert_eq!(r[assumed]["verdict"], "no", "{claims}");
+        assert_eq!(r[1 - assumed]["verdict"], "not settled", "{claims}");
+        assert_eq!(r[2]["verdict"], "no", "{claims}");
+    }
+
+    // With no new weight, a cut made from ordinary stock retains its density.
+    // With an explicit weight, it is a new allocation, even with the same default.
+    let m = dir.model(
+        "stock.ink",
+        r#"(import "std")
+        (body bar (shape (box 10 10 10)))
+        (body half (shape (box 5 10 10)))
+        (assembly (kit (weight 10g)) (attr mass weight) (instance base bar))
+        (assembly root (instance a kit (swap base half)) (instance b (kit 10g) (swap base half)))"#,
+    );
+    let d = ink(["mass", &m]);
+    assert!((num(&d["targets"][0]["mass"]) - 5.).abs() < 1e-8 && (num(&d["targets"][1]["mass"]) - 10.).abs() < 1e-8, "{d}");
+}
+
+#[test]
+fn a_swap_that_leaves_no_share_keeps_the_material_and_flags_the_unused_total() {
+    let dir = Scratch::new("unused-weight");
+    let m = dir.model(
+        "kit.ink",
+        r#"(import "std")
+        (body base (shape (box 10 10 10)))
+        (body replacement (shape (box 10 10 10)) (attr density 2g/cm3))
+        (assembly kit (attr mass 10g) (instance base base))
+        (assembly root (instance a kit (swap base replacement)))
+        (assembly pair (instance kit root) (instance extra replacement (at (move 20 0 0))))
+        (require limit (integral root (attr density) < 8g))
+        (require part (integral root/a/base (attr density) < 3g))
+        (require kits (integral root/* (attr density) < 8g))
+        (require kept (integral (shape-of pair (except pair/extra)) (by-body pair density) < 8g))
+        (require other (integral (shape-of pair (except pair/kit)) (by-body pair density) < 3g))"#,
+    );
+    let d = ink(["mass", &m, "--target", "root"]);
+    assert!((num(&d["total"]["mass"]) - 2.).abs() < 1e-8 && d["warnings"].to_string().contains("root/a"), "{d}");
+    let proof = dir.ink(["check", &m, "--stage", "proof", "--require-proven"]).ok();
+    assert_eq!(proof["verdict"], "incomplete", "{proof}");
+    let r = &proof["checks"]["requirements"]["requirements"];
+    for i in [0, 2, 3] {
+        assert!(r[i]["estimated"].to_string().contains("unused") && r[i]["proven"] == false, "{proof}");
+    }
+    assert!(r[1]["proven"] == true && r[4]["proven"] == true, "{proof}");
+}
+
+#[test]
+fn a_copy_follows_the_part_that_supplied_its_density_even_after_an_equal_literal() {
+    let dir = Scratch::new("copied-weight");
+    let m = dir.model(
+        "copy.ink",
+        r#"(import "std")
+        (body stock (shape (box 20 20 20)) (attr density 2g/cm3))
+        (body insert (shape (box 10 10 10)) (attr density 2g/cm3))
+        (assembly die (attr mass 10g) (instance i insert))
+        (fn rho (n) (* 1g/cm3 n))
+        (body (copy (r 3g/cm3)) (shape (shape-of die)) (attr density r))
+        (body drilled (shape (subtract (shape-of stock) (shape-of die))) (attr density (attr-of stock density)))
+        (assembly root (instance a (copy (rho 2))) (instance b (copy (rho (/ (attr-of insert density) 1g/cm3)))))
+        (body second (shape (shape-of root/b)) (attr density (attr-of insert density)))
+        (require stated (integral root/a (attr density) < 8g))
+        (require copied (integral root/b (attr density) < 8g))
+        (require cut (integral drilled (attr density) < 15g))
+        (require nested (integral second (attr density) < 8g))
+        (require via-copy (integral (shape-of die) (by-body root/b density) < 8g))"#,
+    );
+    let d = ink(["require", &m]);
+    let r = &d["requirements"];
+    assert!(r[0]["proven"] == true && r[2]["proven"] == true, "{d}");
+    for i in [1, 3, 4] {
+        assert!(r[i]["estimated"].to_string().contains("unused"), "{d}");
+    }
+}
+
+#[test]
+fn a_stated_mass_that_weighs_nothing_is_said_with_the_answer() {
+    let dir = Scratch::new("published-unused");
+    let m = dir.model(
+        "unused.ink",
+        r#"(import "std") (body rail (shape (box 100 10 10))) (assembly A (attr mass 38g) (instance a rail))
+           (assembly B (attr mass 50g) (instance a A)) (assembly root (instance b B))"#,
+    );
+    let d = ink(["mass", &m]);
+    assert!(d["warnings"][0].as_str().is_some_and(|w| w.contains("assembly 'B' gives no body a density")), "{d}");
+}
+
+#[test]
+fn optional_body_refusal_does_not_contradict_itself() {
+    let dir = Scratch::new("published-optional");
+    let m = dir.model(
+        "opt.ink",
+        r#"(import "std") (param lid 0)
+           (body rail (shape (box 40 20 50)) (attr density 0.1g/cm3))
+           (body cap (shape (box 30 30 50)))
+           (assembly root (attr mass 300g) (instance r rail)
+             (for k (range (if (> lid 0) 1 0)) (instance c cap (at (move 60 0 0)))))"#,
+    );
+    let d = ink(["mass", &m, "--param", "lid=1"]);
+    assert!(d["total"]["mass"].is_null(), "{d}");
+    let said = d.to_string();
+    assert!(!said.contains("its mass is 300 g"), "self-contradictory refusal: {d}");
+    assert!(said.contains("no unweighed body is placed there") && said.contains("(attr mass-params (data lid VALUE))"), "{d}");
+}
+
+/// `(attr mass M)` is a part's as it was published, and `ink mass` may weigh it otherwise: 5 g says nothing of the same
+/// bar twice as long, of a part with no volume, or of one denser than any material. No claim is decided on it, however it
+/// is read, and each says what to ask; the parts themselves may be made by it.
+#[test]
+fn no_claim_is_decided_on_a_stated_mass() {
+    let s = Scratch::new("stated-mass-read");
+    let bar = |l: &str| format!("(body (b (l 10)) (shape (box l 10 10)) (attr mass 5g)) (assembly root (instance a (b {l})))");
+    let of = "(attr-of root/a mass)";
+    let ask = |name: &str, model: &str, claims: &str, args: &[&str]| {
+        let m = s.model(&format!("{name}.ink"), &format!("(import \"std\")\n{model}\n{claims}"));
+        let r = s.ink([&["require", &m][..], args].concat()).ok();
+        // A total that weighs nothing is said with the claims, as `ink mass` says it.
+        assert_eq!(r["warnings"], s.ink([&["mass", &m][..], args].concat()).any()["warnings"], "{}", pretty(&r));
+        r
+    };
+    let reads = [
+        "(require c (mean root (attr mass) < 6g))".to_string(),
+        "(require c (mean root (by-body root mass) < 6g))".into(),
+        "(require c (integral root (attr mass) > 100g))".into(),
+        format!("(require c (value {of} < 6g))"),
+        format!("(require c (value 6g > {of}))"),
+        format!("(def m {of}) (def n (* 1 m)) (require c (value n < 6g))"),
+        format!("(param m {of}) (require c (value m < 6g))"),
+        format!("(def ok (if (< {of} 6g) 1 0)) (require c (value ok > 0))"),
+        format!("(require c (value (if (> {of} 6g) 0 1) > 0))"),
+        format!("(def word (if (< {of} 6g) \"light\" \"heavy\")) (def ok (if (== word \"light\") 1 0)) (require c (value ok > 0))"),
+        format!("(def spec (data m (/ {of} 1g))) (require c (value (get spec \"m\") < 6))"),
+        format!("(def n (len (range (floor (/ {of} 1g))))) (require c (value n < 6))"),
+        format!("(fn weight () {of}) (require c (value (weight) < 6g))"),
+        format!("(def s (if (< {of} 6g) (box 1 1 1) (box 9 9 9))) (require c (volume s < 2))"),
+    ];
+    for (k, (claim, l)) in reads.iter().flat_map(|c| [(c, "20"), (c, "10")]).enumerate() {
+        let r = ask(&format!("read-{k}"), &bar(l), claim, &[]);
+        let c = &r["requirements"][0];
+        assert_eq!(c["verdict"], "not settled", "{claim}: {}", pretty(&r));
+        assert!(c.to_string().contains("(attr density) OP LIMIT"), "{claim}: {}", pretty(&r));
+    }
+    // The weight, by the same table as `ink mass`.
+    let yes_no = |name: &str, model: &str, claims: &str, args: &[&str], yes: u64, no: u64| {
+        let r = ask(name, model, claims, args);
+        let count = |k: &str| r["counts"][k].as_u64().unwrap_or(0);
+        assert_eq!((count("yes"), count("no")), (yes, no), "{name}: {}", pretty(&r));
+    };
+    let weighs = "(require over (integral root (attr density) > 9.9g)) (require under (integral root (attr density) < 10.1g)) (require light (integral root (attr density) < 6g))";
+    yes_no("bar", &bar("20"), weighs, &[], 2, 1);
+    // A part made by what another states: its size, its density and its own mass, whatever that other weighs.
+    for (name, c) in [
+        ("shape", "(shape (box (* 2mm (attr-of b mass)) 10 10)) (attr density 10g/cm3)"),
+        ("density", "(shape (box 20 10 10)) (attr density (/ (attr-of b mass) 1cm3))"),
+        ("mass", "(shape (box 20 10 10)) (attr mass (* 2 (attr-of b mass)))"),
+        ("choice", "(shape (box (if (< (attr-of b mass) 6g) 20 40) 10 10)) (attr density 5g/cm3)"),
+    ] {
+        let model = format!("(param l 10) (body b (shape (box l 10 10)) (attr mass 5g)) (body c {c}) (assembly root (instance c c))");
+        yes_no(name, &model, weighs, &["--param", "l=20"], 2, 1);
+        let mass = num(&s.ink(["mass", &s.path(&format!("{name}.ink")), "--param", "l=20"]).ok()["total"]["mass"]);
+        assert!((mass - 10.0).abs() < 1e-9, "{name}: {mass}");
+    }
+    // One part inside another: each is weighed whole, as `ink mass` weighs it, whatever else reads the same densities.
+    let nested = "(body h (shape (box 20 20 20)) (attr density 2.7g/cm3) (attr stock 1)) (body p (shape (box 16 16 16)) (attr mass 32g) (attr stock 0.001))
+(assembly pair (instance h h) (instance p p)) (assembly root (instance a pair))
+(def rho (by-body root density)) (def rho2 (by-body pair density)) (def unused (by-body root stock))";
+    let claims = "(require own (integral root (attr density) < 45g)) (require by (integral root (by-body root density) < 45g))
+(require named (integral root rho < 45g)) (require other (integral pair rho2 < 45g))";
+    yes_no("nested", nested, claims, &[], 0, 4);
+    // A field written out by hand is no `by-body`, even where one is the same field.
+    let hand = "(def hand (select (- (shape-of root/a/p) (shape-of root/a/h)) 0.001 1))";
+    yes_no("hand", &format!("{nested} {hand}"), "(require hand (integral root/a/p hand > 1000))", &[], 1, 0);
+}
+
+#[test]
+fn a_copy_of_a_stated_mass_is_still_only_a_statement() {
+    let s = Scratch::new("copied-mass");
+    // The default and the copy are the very same number. Only one reads what the bar states.
+    let m = s.model(
+        "copy.ink",
+        r#"(import "std") (param l 10) (def own 5g)
+        (body bar (shape (box l 10 10)) (attr mass own))
+        (assembly root (instance a bar))
+        (def saved (attr-of root/a mass))
+        (body (memo (w own)) (shape (box 10 10 10))
+            (attr copied (attr-of root/a mass)) (attr formula (* 1 saved)) (attr passed w)
+            (attr density (/ w 1cm3)))
+        (body second (shape (box 1 1 1)) (attr copy (attr-of memo copied)))
+        (assembly marks (instance line (memo saved)) (instance clean (memo own)))
+        (body (relay (cb (let ((held saved)) (lambda () held)))) (shape (box 1 1 1)) (attr copy (cb)))
+        (param trial 4g (cases (attr-of memo copied)))
+        (require selected (value trial < 6g))
+        (require callback (value (attr-of relay copy) < 6g))
+        (require copy (value (attr-of second copy) < 6g))
+        (require bound (value 6g > (attr-of marks/line formula)))
+        (require arg (value (attr-of marks/line passed) < 6g))
+        (require field (mean marks/line (attr copied) < 6g))
+        (require by (mean marks/line (by-body marks/line passed) < 6g))
+        (require literal (value (attr-of marks/clean passed) < 6g))
+        (require other (mean marks/clean (attr passed) < 6g))
+        (def weights (by-body marks passed saved))
+        (require subset (mean marks/clean weights < 6g))
+        (require full (mean marks weights < 6g))
+        (param nominal saved)
+        (body tag (shape (box 10 10 10)) (attr density (/ nominal 1cm3)))
+        (require measured (integral tag (attr density) < 6g))
+        (require stated (integral tag (attr density) <= nominal))
+        (require made (integral marks/line (attr density) < 6g))
+        (require explicit (integral marks/line (attr-of marks/line density) < 6g))
+        (require weighed (integral root (attr density) < 6g))"#,
+    );
+    let r = s.ink(["require", &m, "--param", "l=20"]).ok();
+    let claims = r["requirements"].as_array().unwrap();
+    let claim = |name: &str| claims.iter().find(|c| c["name"] == name).unwrap();
+    for name in ["copy", "bound", "arg", "field", "by", "callback", "selected", "full", "stated"] {
+        let c = claim(name);
+        assert_eq!(c["verdict"], "not settled", "{c}");
+        assert!(c["unavailable"].as_str().unwrap().contains("(integral root/a (attr density)"), "{c}");
+    }
+    assert_eq!(claim("selected")["at_values_result"]["status"], "holds");
+    for name in ["literal", "other", "made", "explicit", "subset", "measured"] {
+        assert_eq!(claim(name)["verdict"], "yes", "{}", claim(name));
+    }
+    assert_eq!(claim("weighed")["verdict"], "no", "{}", claim("weighed"));
+}
+
 #[test]
 fn published_inner_mass_only_cancels_over_the_same_bodies_at_the_same_size() {
     let dir = Scratch::new("nested-mass");
     let configuration = dir.model("wide.json", r#"{"w":20}"#);
+    // The part file publishes the weight of the pair. Taking just one of its bodies
+    // into another design retains its share, without counting the full pair.
+    let pair = r#"(import "std") (param w 10)
+        (body a (shape (box w 2 2))) (body b (shape (box 10 2 2)))
+        (assembly pair (attr mass 0.020g) (instance a a) (instance b b (at (move 0 10 0))))"#;
+    dir.model("pair.ink", pair);
+    // Within one file the two sibling assemblies assign the same bare body independently.
+    let local = dir.model(
+        "local.ink",
+        &format!(
+            "{pair} (body extra (shape (box 2 2 2)))
+        (assembly outer (attr mass 0.050g) (instance a a) (instance p extra (at (move 0 20 0))))"
+        ),
+    );
+    let d = ink(["mass", &local, "--target", "outer/p"]);
+    assert!((num(&d["total"]["mass"]) - 0.050 * 8.0 / (40.0 + 8.0)).abs() < 1e-9, "{d}");
     let model = |children: &str, config: &str| {
         dir.model(
             "nested.ink",
             &format!(
                 r#"
-        (import "std") (param w 10)
-        (body a (shape (box w 2 2))) (body b (shape (box 10 2 2))) (body extra (shape (box 2 2 2)))
-        (assembly pair (attr mass 0.020g) (instance a a) (instance b b (at (move 0 10 0))))
+        (import "std") (import "pair.ink") (body extra (shape (box 2 2 2)))
         (assembly outer (attr mass 0.050g) {config} {children} (instance p extra (at (move 0 20 0))))"#
             ),
         )
@@ -511,6 +1236,165 @@ fn a_mass_key_no_target_has_is_refused() {
     let d = ink(["mass", &sphere, "--res", "2", "--keys", "volume"]);
     let t = &d["targets"][0];
     assert!(t["target"].is_string() && t["volume"].is_object() && t.get("mass").is_none(), "{}", pretty(&d));
+}
+
+#[test]
+fn a_density_limit_keeps_the_model_result_and_qualifies_the_product() {
+    let dir = Scratch::new("weigh-product");
+    // Same density as the literal below. The sensor's mass includes a lead absent from the drawing.
+    dir.model("sensor.json", r#"{"mpn":"P","mass-g":5.1,"electrical":{"termination":"2 m PVC lead"}}"#);
+    let m = dir.model(
+        "slide.ink",
+        r#"(import "std") (t-span 0 1s)
+        (body sensor (shape (box 10 10 10)) (attr density 5g/cm3) (attr spec (read-json "sensor.json")))
+        (assembly root (instance s sensor (at (move (* 20mm/s t) 0 0))))
+        (def field (by-body root density))
+        (param copied (attr-of root/s density))
+        (require limit (integral root (attr density) < 5.05g))
+        (require named (integral root field < 5.05g))
+        (require via-param (integral root copied < 5.05g))
+        (require center (mean root z (weight (attr density)) < 10mm))
+        (require math (integral root 5g/cm3 < 5.05g))"#,
+    );
+    let r = dir.ink(["require", &m]).ok();
+    assert_eq!(r["verdict"], "passed_on_estimates", "{r}");
+    for c in r["requirements"].as_array().unwrap() {
+        if c["name"] == "math" {
+            assert_eq!(c["strength"], "proven", "{c}");
+        } else {
+            let note = c["estimated"].to_string();
+            assert!(c["strength"] == "estimated" && note.contains("5.1 g") && note.contains("2 m PVC lead"), "{c}");
+        }
+    }
+    let proof = dir.ink(["check", &m, "--stage", "proof", "--require-proven"]).ok();
+    assert_eq!(proof["verdict"], "incomplete", "{proof}");
+    assert!(proof["blockers"].to_string().contains("limit"), "{proof}");
+}
+
+#[test]
+fn a_products_other_bodies_only_count_when_weighed_with_it() {
+    let dir = Scratch::new("partial-weight");
+    dir.model("part.json", r#"{"mass-g":7,"source-fields":{"mass-g":{"source":"drawing"}},"geometry":{"offset":0}}"#);
+    let m = dir.model(
+        "assembly.ink",
+        r#"(import "std") (param offset 0)
+        (body part (shape (move (box 10 10 10) offset 0 0)) (attr spec (read-json "part.json")) (attr density 5g/cm3))
+        (body spare (shape (box 10 10 10)))
+        (assembly root (instance a part) (instance b spare (at (move 40 0 0))) (attr mass 7g))
+        (def field (shape-of root/a))
+        (body copy (shape (shape-of part)) (attr density (attr-of part density)))
+        (require copied (integral copy (attr density) < 6g))
+        (require partial (integral root/a (attr density) < 6g))
+        (require named (integral field (by-body root/a density) < 6g))
+        (require bare (integral (shape-of part) (attr-of part density) < 6g))
+        (require whole (integral root (attr density) < 8g))"#,
+    );
+    let r = dir.ink(["require", &m, "--param", "offset=1"]).ok();
+    for c in r["requirements"].as_array().unwrap() {
+        assert_eq!(c["estimated"].to_string().contains("7 g"), c["name"] != "whole", "{c}");
+        assert_eq!(c["status"], "holds", "{c}");
+    }
+}
+
+#[test]
+fn a_material_part_and_a_cut_from_it_do_not_share_a_catalog_weight() {
+    let dir = Scratch::new("cut-product");
+    dir.model("bar.json", r#"{"mpn":"B","mass-g":6,"source-fields":{"mass-g":{"source":"drawing"}},"mass-params":{"size":10}}"#);
+    dir.model("bar.ink", r#"(import "std") (def record (read-json "bar.json")) (param size 5) (body bar (shape (box size 10 10)) (attr material "aluminum-6061"))"#);
+    let m = dir.model(
+        "use.ink",
+        r#"(import "std") (import "bar.ink" as cut) (import "bar.ink" as full (size 10))
+        (assembly root (instance c cut.bar) (instance f full.bar (at (move 20 0 0))))
+        (require cut-ok (integral root/c (attr density) < 1.5g))
+        (require as-sold (integral root/f (attr density) < 3g))
+        (require material (integral root/f (get (material (attr-of root/f material)) "density") < 3g))
+        (require both (integral root (attr density) < 5g))"#,
+    );
+    let d = dir.ink(["mass", &m, "--keys", "mass"]).ok();
+    assert!(d["total"]["mass_scope"].to_string().contains("6 g") && d["targets"][0].get("mass_scope").is_none(), "{d}");
+    let r = dir.ink(["require", &m]).ok();
+    for c in r["requirements"].as_array().unwrap() {
+        let cut = c["name"] == "cut-ok";
+        assert_eq!(c["proven"], cut, "{c}");
+        assert!(c["value_bounds"].is_array() && c["status"] == "holds", "{c}");
+    }
+}
+
+#[test]
+fn omitted_cable_or_leads_is_reported_by_ink_mass() {
+    let dir = Scratch::new("omitted-leads");
+    // 1. Head-only published mass below record's full cabled mass (like EVC001).
+    dir.model("head.json", r#"{"mass-g": 74.9, "electrical": {"cable-length-mm": 2000}, "estimated": {"leads": "2 m PUR cable omitted."}}"#);
+    let m1 = dir.model(
+        "head.ink",
+        r#"(import "std")
+(def spec (read-json "head.json"))
+(body conn (shape (box 10 10 20)) (attr mass 20.7g) (attr spec spec))
+(assembly root (instance conn conn))"#,
+    );
+    let d1 = ink(["mass", &m1, "--keys", "mass"]);
+    let omit1 = d1["targets"][0]["omits"].as_str().expect("target reports omitted cable even with --keys");
+    assert!(omit1.contains("2 m cable") && omit1.contains("20.7 g") && omit1.contains("74.9 g"), "{omit1}");
+    assert!(d1["total"]["omits"].as_array().is_some_and(|a| a.len() == 1 && a[0].as_str().unwrap().contains("74.9 g")), "{}", pretty(&d1));
+
+    // 2. Density-weighed body with unrouted `(leads ...)` and no `mass-g`; stays silent once routed with `(supplied)`.
+    let m2 = dir.model(
+        "unrouted.ink",
+        r#"(import "std")
+(body sensor (shape (box 10 10 10)) (attr density 2g/cm3)
+  (port cable (at (move 0 0 5)) (pins a) (leads (pvc-wire 24) 2000mm "red")))
+(assembly root (instance s sensor))"#,
+    );
+    let d2 = ink(["mass", &m2]);
+    let omit2 = d2["targets"][0]["omits"].as_str().expect("unrouted leads reported");
+    assert!(omit2.contains("2 m leads on port 'cable'"), "{omit2}");
+
+    let wired = r#"(import "std")
+(body sensor (shape (box-bounds -5 5 -5 5 -5 5)) (attr density 2g/cm3)
+  (port cable (at (move 0 0 5)) (pins a) (lead 2) (leads (pvc-wire 24) 200mm "red")))
+(body lug (shape (box-bounds -5 5 -5 5 -5 5)) (attr density 2g/cm3)
+  (port p (at (rot-x 180) (move 0 0 -5)) (pins a) (lead 2)))
+(assembly root
+  (instance s sensor)
+  (instance l lug (at (move 0 0 80)))
+  (wiring w (wire lead s/cable/a l/p/a (supplied))))"#;
+    let m2_wired = dir.model("routed.ink", wired);
+    let d2w = ink(["mass", &m2_wired]);
+    assert!(d2w["total"].get("omits").is_none(), "routed supplied leads are weighed, so no omission: {}", pretty(&d2w));
+
+    assert!(d2w["total"].get("mass_scope").is_none(), "{}", pretty(&d2w));
+    let sensor = ink(["mass", &m2_wired, "--target", "root/s"]);
+    assert!(sensor["total"]["mass_scope"].to_string().contains("200 mm leads"), "{sensor}");
+
+    let partial = dir.model("partial.ink", &wired.replace("(pins a)", "(pins a b) (pitch 2mm)").replace("\"red\"", "\"red\" \"black\""));
+    let only_one = ink(["mass", &partial]);
+    assert!(only_one["total"]["omits"].to_string().contains("200 mm leads on cable/b"), "{only_one}");
+
+    // 3. Published mass matching full cabled record weight (ordinary motor with leads) stays silent.
+    dir.model("full.json", r#"{"mass-g": 150, "electrical": {"lead-length-mm": 300}}"#);
+    let m3 = dir.model(
+        "full.ink",
+        r#"(import "std")
+(def spec (read-json "full.json"))
+(body motor (shape (box 20 20 30)) (attr mass 150g) (attr spec spec)
+  (port coils (at (move 0 0 15)) (pins a) (leads (pvc-wire 24) 300mm "red")))
+(assembly root (instance m motor))"#,
+    );
+    let d3 = ink(["mass", &m3]);
+    assert!(d3["total"].get("omits").is_none() && d3["targets"][0].get("omits").is_none(), "{}", pretty(&d3));
+
+    // 4. Published mass that explicitly excludes leads (like T-MOTOR MN2212 or Victor SPX).
+    dir.model("nol.json", r#"{"mass-g": 54, "estimated": {"leads": "T-MOTOR publishes 54 g without cable (65 g with cable)."}}"#);
+    let m4 = dir.model(
+        "nol.ink",
+        r#"(import "std")
+(def spec (read-json "nol.json"))
+(body motor (shape (box 20 20 20)) (attr mass 54g) (attr spec spec))
+(assembly root (instance m motor))"#,
+    );
+    let d4 = ink(["mass", &m4]);
+    let omit4 = d4["targets"][0]["omits"].as_str().expect("mass without cable reported");
+    assert!(omit4.contains("without cable"), "{omit4}");
 }
 
 const ARM: [&str; 8] = ["slice", "", "--target", "bracket", "--axis", "z", "--at", "42"];
@@ -734,7 +1618,7 @@ fn components_count_solids_even_of_a_sheet_thinner_than_its_sizes_res() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to the void count"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to the void count")]
 fn faces_meeting_flush_are_no_surface_to_a_void_count() {
     let s = Scratch::new("flush-voids");
     let m = s.model(
@@ -785,6 +1669,25 @@ fn missing_commands_point_to_the_build_that_provides_them() {
     for topic in ["cnc", "staged-access"] {
         let help = s.ink(["help", topic]).text();
         assert!(help.contains("Requires the verify plugin, available at https://inkbuild.com."), "{help}");
+    }
+    for (cmd, action, plugin, spaced) in [
+        ("verify.dfm", "dfm", "verify", "ink verify dfm"),
+        ("verify.wall", "wall", "verify", "ink verify wall"),
+        ("verify.fastener-fit", "fastener-fit", "verify", "ink verify fastener-fit"),
+        ("step.export", "export", "step", "ink step export"),
+    ] {
+        let d = s.ink([cmd]).err();
+        let hint = d["error"]["hint"].as_str().unwrap();
+        assert!(
+            d["error"]["message"] == format!("unknown command '{cmd}'")
+                && hint.contains(&format!("requires the {plugin} plugin, available at https://inkbuild.com."))
+                && hint.contains(&format!("If it provides `{action}`, use `{spaced}`.")),
+            "{d}"
+        );
+    }
+    for bad in ["frobnicate.bar", "check.xyz", "slice.export", "render.export", "verify.--help"] {
+        let d = s.ink([bad]).err();
+        assert!(d["error"]["message"] == format!("unknown command '{bad}'") && d["error"]["hint"].as_str().unwrap().starts_with("commands:"), "{d}");
     }
 }
 
@@ -852,8 +1755,24 @@ fn ray_gives_the_fields_its_help_lists() {
     let help = Ink::new(["help"]).text();
     let line = help.lines().find(|l| l.trim_start().starts_with("ray ")).expect("ray in help");
     let fields: Vec<&str> = line.rsplit(':').next().unwrap().trim_end().trim_end_matches('.').split(',').map(str::trim).collect();
-    let d = ink(["ray", &sphere(), "--from", "[0,0,50]", "--dir", "[0,0,-1]"]);
-    assert!(fields.len() == 3 && fields.iter().all(|f| d["nearest"].get(*f).is_some()), "{line}: {}", pretty(&d["nearest"]));
+    let m = sphere();
+    let d = ink(["ray", &m, "--from", "[0,0,50]", "--dir", "[0,0,-1]"]);
+    assert!(fields.len() == 3 && fields.iter().all(|f| f.strip_prefix("nearest.").is_some_and(|k| d["nearest"].get(k).is_some())), "{line}: {}", pretty(&d["nearest"]));
+    let picked = ink(["ray", &m, "--from", "[0,0,50]", "--dir", "[0,0,-1]", "--keys", &fields.join(",")]);
+    for f in &fields {
+        let k = f.strip_prefix("nearest.").unwrap();
+        assert_eq!(picked["nearest"][k], d["nearest"][k], "{f}");
+    }
+}
+
+#[test]
+fn ray_accepts_bare_triples_like_eval() {
+    let m = sphere();
+    let expected = ink(["ray", &m, "--from", "[-50,0,0]", "--dir", "[1,0,0]"]);
+    assert_eq!(ink(["ray", &m, "--from", "-50,0,0", "--dir", "1,0,0"])["nearest"], expected["nearest"]);
+    for bad in ["1,0", "1,0,0,0", "1,0,NaN", "0,0,0"] {
+        ink_err(["ray", &m, "--from", "[-50,0,0]", "--dir", bad]);
+    }
 }
 
 #[test]
@@ -866,6 +1785,8 @@ fn a_ray_from_inside_says_so_at_its_origin() {
     let d = ink(["ray", &m, "--from", "[-10,0,0]", "--dir", "[1,0,0]"]);
     let h = &d["nearest"];
     assert!((num(&h["t"]) - 8.0).abs() < 1e-6 && (num(&h["normal"][0]) + 1.0).abs() < 1e-6 && h.get("starts_inside").is_none(), "{}", pretty(&d));
+    // A coarser look finds the same surface as exactly.
+    assert_eq!(ink(["ray", &m, "--from", "[-10,0,0]", "--dir", "[1,0,0]", "--accuracy", "0.001"])["nearest"], *h);
 }
 
 #[test]
@@ -938,6 +1859,8 @@ fn ray_misses_never_hide_a_typo_in_a_hit_column() {
     let m = s.model("box.ink", "(import \"std\") (body b (shape (box 4 6 8)))");
     let typo = s.ink(["ray", &m, "--from", "[0,0,50]", "--dir", "[0,0,1]", "--keys", "nearest.tt"]).err();
     assert!(typo["error"]["hint"].as_str().is_some_and(|h| h.contains("nearest.t")), "{}", pretty(&typo));
+    let bare = s.ink(["ray", &m, "--from", "[0,0,50]", "--dir", "[0,0,1]", "--keys", "point"]).err();
+    assert!(bare["error"]["message"] == "--keys: no record has 'point'" && bare["error"]["hint"].as_str().is_some_and(|h| h.contains("nearest.point")), "{}", pretty(&bare));
     for rays in ["[]", "[[[0,0,50],[0,0,1]]]", "[[[0,0,50],[0,0,1]],[[10,0,50],[0,0,1]]]", "[[[-10,0,0],[1,0,0]],[[0,0,50],[0,0,1]]]"] {
         for key in ["nearest.bogus", "nearest.t,nearest.bogus", "nearest.t,nearest.t.sub", "nearest.normal.x", "nearest."] {
             let d = s.ink(["ray", &m, "--rays", rays, "--keys", key]).err();
@@ -1026,9 +1949,33 @@ fn check_press_brake_reports_the_native_sheet_once() {
         "bracket.ink",
         r#"(import "std")
         (def S (sheet (rect-2d 80 40) (vec) 1.6002 0.4 (vec (sheet-bend (vec 0 20) (vec 0 -20) -90 0.9906))))
-        (body bracket (shape (sheet-folded S)))
+        (body bracket (shape (sheet-folded S)) (attr material "aluminum-5052"))
         (body flat (shape (sheet-flat S)) (mark bend (sheet-bend-lines S)))"#,
     );
+    // The sheet states OSH Cut's stock, so its tooling judges it. The generic least radius, one thickness, does not
+    // hold there. A sheet of another alloy, or a caller who asks for the generic rules, still gets them.
+    let auto = ink(["check", &m]);
+    assert_eq!(auto["press_brake"]["parts"]["bracket"]["rules"], "OSH Cut 5052-H32 0.063 in");
+    assert_eq!(auto["coverage"]["manufacturing"]["state"], "passed", "{}", pretty(&auto));
+    let source = std::fs::read_to_string(&m).unwrap();
+    // Drawn tighter than that tooling forms, the finding names the radius to use, not only the generic least.
+    let tight = s.model("tight.ink", &source.replace("0.9906", "0.6"));
+    assert!(brake_detail(&ink(["check", &tight])).ends_with("OSH Cut 5052-H32 0.063 in tooling forms 0.9906 mm"), "{}", brake_detail(&ink(["check", &tight])));
+    // A steel part on the same sheet keeps the generic rules, whichever comes first.
+    let both = s.model("both.ink", &format!("{source}\n(body plate (shape (sheet-folded S)) (attr material \"steel\"))"));
+    let both = ink(["check", &both]);
+    let rules = |part: &str| both["press_brake"]["parts"][part]["rules"].clone();
+    assert_eq!((rules("bracket"), rules("plate")), (json!("OSH Cut 5052-H32 0.063 in"), json!("generic air bending")), "{}", pretty(&both));
+    assert_eq!(both["coverage"]["manufacturing"]["state"], "failed");
+    // The flat, drawn first and with no material, does not speak for the part.
+    let flat = s.model("flat.ink", &source.replace("(body bracket ", "(body blank (shape (sheet-flat S)))\n(body bracket ").replace("aluminum-5052", "aluminum-5052-h32-sheet"));
+    let flat = ink(["check", &flat]);
+    assert_eq!(flat["press_brake"]["parts"]["bracket"]["rules"], "OSH Cut 5052-H32 0.063 in", "{}", pretty(&flat));
+    let steel = s.model("steel.ink", &source.replace("aluminum-5052", "steel"));
+    for generic in [ink(["check", &m, "--brake-profile", "standard"]), ink(["check", &steel])] {
+        assert_eq!(generic["press_brake"]["parts"]["bracket"]["rules"], "generic air bending");
+        assert_eq!(generic["coverage"]["manufacturing"]["state"], "failed", "{}", pretty(&generic));
+    }
     let d = ink(["check", &m, "--brake-profile", "oshcut-5052", "--die-opening", "10"]);
     let parts = &d["press_brake"]["parts"];
     assert_eq!(parts.as_object().unwrap().len(), 1);
@@ -1069,7 +2016,7 @@ fn check_press_brake_names_the_segmented_punch_for_a_perpendicular_wall() {
     }
 }
 
-/// A plain `ink check` answers for the bends of each native sheet it reports. A blank with chamfered corners,
+/// A plain `ink check` answers for the bends of each native sheet it reports. A blank with chamfered or rounded corners,
 /// its outline given by name, is planned as one written in place is. A blank the planner cannot read has no
 /// plan, which is no pass: the verdict and the manufacturing coverage both stay open. A finding fails both.
 #[test]
@@ -1093,12 +2040,15 @@ fn check_press_brake_is_no_pass_without_a_verified_plan() {
     };
     let brake = |d: &Value| d["blockers"].as_array().unwrap().iter().find(|b| b["check"] == "press_brake").map(|b| b["reason"].clone());
 
-    let (d, code) = sheet(chamfered, clear);
-    let part = &d["press_brake"]["parts"]["bracket"];
-    assert!(part["issues"] == json!([]) && part["steps"].as_array().is_some_and(|s| s.len() == 1), "{}", pretty(part));
-    assert!(d["verdict"] == "passed" && d["coverage"]["manufacturing"] == json!({"state": "passed", "reason": "press_brake"}) && code == Some(0), "{}", pretty(&d));
+    for outline in [chamfered, "(move (rounded-rect-2d 90 120 6) 45 60 0)"] {
+        let (d, code) = sheet(outline, clear);
+        let part = &d["press_brake"]["parts"]["bracket"];
+        assert!(part["issues"] == json!([]) && part["steps"].as_array().is_some_and(|s| s.len() == 1), "{}", pretty(part));
+        assert!(d["verdict"] == "passed" && d["coverage"]["manufacturing"] == json!({"state": "passed", "reason": "press_brake"}) && code == Some(0), "{}", pretty(&d));
+    }
 
-    let (d, code) = sheet("(move (rounded-rect-2d 90 120 6) 45 60 0)", clear);
+    // One diagonal chamfer mixed with three circular corners still has no verified split.
+    let (d, code) = sheet("(polygon (vec (vec 4 0) (vec 90 0 0 6) (vec 90 120 0 6) (vec 0 120 0 6) (vec 0 4)))", clear);
     let part = &d["press_brake"]["parts"]["bracket"];
     assert!(part["steps"] == json!([]) && part["issues"][0].as_str().is_some_and(|i| i.starts_with("Unverified:")), "{}", pretty(part));
     assert!(d["verdict"] == "incomplete" && brake(&d) == Some(json!("unknown")) && code == Some(3), "{}", pretty(&d));
@@ -1281,4 +2231,97 @@ fn check_reports_canonical_units_on_numeric_defs() {
     assert!(find("weird").get("unit").is_none());
     let drive = d["assemblies"][0]["instances"][0]["joint"]["value"].as_f64().unwrap();
     assert!((drive - 20.0 * 30.0_f64.to_radians().cos()).abs() < 1e-6, "{drive}");
+}
+
+/// A value that is refused has no number behind it: each of these once gave one, or a picture, and said nothing of it.
+#[test]
+fn a_refused_target_is_said_by_every_command_and_the_others_still_answered() {
+    let s = Scratch::new("refused-target");
+    let model = |shape: &str, at: &str, density: &str| {
+        format!(
+            "(import \"std\")\n(t-span 0 1s)\n(param w 5)\n(def no (estimate-when 0 0 \"stop unavailable\"))\n(def yes (estimate-when 1 1 \"never said\"))\n\
+             (body bad (shape {shape}) (attr density {density}))\n(body good (shape (box (+ 1 yes) 2 2)) (attr density 1g/cm3))\n\
+             (assembly root (instance b bad (at (move {at} 0 0))) (instance g good (at (move (+ 5 (/ t 1s)) 0 0))))\n"
+        )
+    };
+    let out = |name: &str| s.path(name);
+    let (stl, tmf, glb, png, dxf) = (out("a.stl"), out("a.3mf"), out("a.glb"), out("a.png"), out("a.dxf"));
+    // Each command, and what of its answer is of all the targets together.
+    let asks: Vec<(Vec<&str>, &str)> = vec![
+        (vec!["bounds"], "/union"),
+        (vec!["mass"], "/total/mass"),
+        (vec!["eval", "--points", "[[0,0,0]]"], ""),
+        (vec!["ray", "--from", "[-10,0,0]", "--dir", "[1,0,0]"], "/nearest"),
+        (vec!["slice", "--axis", "z", "--at", "0", "--res", "0.2", "--out", &dxf], "/area"),
+        (vec!["mesh", "--res", "0.3", "--out", &stl], ""),
+        (vec!["mesh", "--res", "0.3", "--out", &tmf], ""),
+        (vec!["mesh", "--res", "0.3", "--out", &glb], ""),
+        (vec!["render", "--res", "0.3", "--size", "64", "--out", &png], ""),
+        (vec!["components", "--res", "0.3"], ""),
+        (vec!["print-check", "--res", "0.3"], "/printable"),
+        (vec!["inspect", "--bounds"], "/targets/0/union"),
+    ];
+    let shapes = [
+        ("select", model("(select no (box 3 2 2) (box 2 2 2))", "0", "1g/cm3")),
+        ("size", model("(box (+ 2 no) 2 2)", "0", "1g/cm3")),
+        ("union", model("(min (box 2 2 2) (move (box (+ 1 no) 1 1) 0 3 0))", "0", "1g/cm3")),
+        ("place", model("(box 2 2 2)", "no", "1g/cm3")),
+        ("place, moving", model("(box 2 2 2)", "(+ no (/ t 1s))", "1g/cm3")),
+        ("upstream", model("(box (estimate-when 2 (> (+ 1 no) 0) \"downstream\") 2 2)", "0", "1g/cm3")),
+    ];
+    for (what, text) in &shapes {
+        let m = s.model("refused.ink", text);
+        for (ask, whole) in &asks {
+            let args = |more: &[&'static str]| -> Vec<String> { [ask[0], &m].iter().chain(&ask[1..]).chain(more).map(|x| x.to_string()).collect() };
+            let d = ink(args(&[]));
+            let gone = &d["not_available"];
+            assert!(gone.as_array().is_some_and(|g| g.len() == 1) && gone[0]["target"] == "root/b" && gone[0]["reason"] == "stop unavailable", "{what}, {ask:?}: {}", pretty(&d));
+            assert!(d.pointer(whole).is_some_and(|v| whole.is_empty() || v.is_null()), "{what}, {ask:?}: {whole} of what is not all there: {}", pretty(&d));
+            // What is left out of a file is said in the file, which goes on without this answer.
+            if let Some((_, out)) = ask.iter().zip(&ask[1..]).find(|(o, _)| **o == "--out") {
+                let bytes = std::fs::read(out).unwrap();
+                match out.rsplit('.').next().unwrap() {
+                    "png" => assert!(d["height"].as_u64() > d["width"].as_u64(), "{what}: no strip under the picture: {}", pretty(&d)),
+                    "3mf" => assert!(super::zip::entries(&bytes).iter().any(|(_, f)| String::from_utf8_lossy(f).contains("Not shown: b (no answer")), "{what}"),
+                    _ => assert!(String::from_utf8_lossy(&bytes).contains("Not shown: b (no answer"), "{what}, {ask:?}"),
+                }
+            }
+            assert!(ask[0] == "render" || d.to_string().contains("root/g"), "{what}, {ask:?}: the other target's answer: {}", pretty(&d));
+            if !matches!(ask[0], "inspect" | "render") {
+                let alone = ink_err(args(&["--target", "root/b"]));
+                assert_eq!(alone["error"]["message"], "'root/b' is not available: stop unavailable", "{what}, {ask:?}");
+            }
+        }
+        let apart = ink_err(["distance", &m, "root/b", "root/g"]);
+        assert_eq!(apart["error"]["message"], "'root/b' is not available: stop unavailable", "{what}");
+        let hidden = ink(["render", &m, "--hide", "b", "--res", "0.3", "--size", "64", "--out", &png]);
+        assert!(hidden["not_available"].is_null() && hidden["height"] == 64, "{what}: a part not drawn");
+        assert_eq!(ink(["render", &m, "--no-note", "--res", "0.3", "--size", "64", "--out", &png])["height"], 64, "{what}");
+    }
+    // One that applies is there for every command, not only for the first that thought to ask.
+    let given = s.model("given.ink", &model("(box 2 2 2)", "(estimate-when -10 1 \"\")", "(estimate-when 1g/cm3 1 \"\")"));
+    assert!((num(&ink(["bounds", &given])["targets"][0]["max"][0]) + 9.0).abs() < 0.2);
+    assert!((num(&ink(["mass", &given])["targets"][0]["center_of_mass"][0]) + 10.0).abs() < 1e-3);
+    assert!((num(&ink(["distance", &given, "root/b", "root/g"])["distance"]["upper_witness"]) - 13.0).abs() < 1e-3);
+    let instance = |m: &str| ink(["check", m])["assemblies"][0]["instances"][0].clone();
+    assert_eq!(instance(&given)["translation"][0], -10.0);
+    let unplaced = instance(&s.model("place.ink", &shapes[3].1));
+    assert!(unplaced["translation"][0].is_null() && unplaced["not_available"] == "stop unavailable", "{unplaced}");
+    let frames = &ink(["check", &s.path("place.ink"), "--stage", "edit", "--deadline-ms", "60000"])["checks"]["frames"];
+    assert!(frames["verdict"] == "unknown" && frames["not_available"][0]["target"] == "root/b", "{frames}");
+    // Refused only later: a picture of now has it, an animation cannot.
+    let late = s.model("late.ink", &model("(box 2 2 2)", "(+ (/ t 1s) (estimate-when 0 (< (/ t 1s) 0.55) \"stop unavailable\"))", "1g/cm3"));
+    assert!(ink(["render", &late, "--res", "0.3", "--size", "64", "--out", &png])["not_available"].is_null());
+    assert_eq!(ink(["mesh", &late, "--res", "0.3", "--out", &glb])["not_available"][0]["reason"], "at t = 0.55: stop unavailable");
+    assert!(String::from_utf8_lossy(&std::fs::read(&glb).unwrap()).contains("Not shown: b (no answer over the motion)"));
+    let swells = s.model("swells.ink", &model("(box (+ 2 (/ t 1s) (estimate-when 0 (< (/ t 1s) 0.55) \"stop unavailable\")) 2 2)", "0", "1g/cm3"));
+    assert_eq!(ink(["mesh", &swells, "--res", "0.3", "--out", &glb])["not_available"][0]["target"], "root/b");
+    // A branch not taken is not read, and a density only by what weighs.
+    for (what, text) in [("branch", model("(select (- w 3) (box (+ 2 no) 2 2) (box 2 2 2))", "0", "1g/cm3")), ("density", model("(box 2 2 2)", "0", "(+ 1g/cm3 (* 1g/cm3 no))"))] {
+        let m = s.model("unread.ink", &text);
+        for (ask, _) in asks.iter().filter(|(ask, _)| what == "branch" || ask[0] != "mass") {
+            let d = ink([ask[0], &m].iter().chain(&ask[1..]));
+            assert!(d["not_available"].is_null() && !d.to_string().contains("stop unavailable"), "{what}, {ask:?}: {}", pretty(&d));
+        }
+    }
 }

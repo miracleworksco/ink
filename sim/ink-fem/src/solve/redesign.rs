@@ -195,7 +195,8 @@ fn lent_energies(model: &Model, sys: &System, x: &[f64], turns: &[Option<Vec<f64
                 gap = v3::sub(gap, v3::scale(m.at(at), *q));
             }
         }
-        let traction = |d: usize| (0..24).map(|j| l.pf[d * 24 + j] * x[lender.nodes[j / 3] as usize * 3 + j % 3]).sum::<f64>();
+        let pf = l.pf(3, 24);
+        let traction = |d: usize| (0..24).map(|j| pf[d * 24 + j] * x[lender.nodes[j / 3] as usize * 3 + j % 3]).sum::<f64>();
         let work = -model.lent_scale(sys, l) * l.w * (0..3).map(|d| gap[d] * traction(d)).sum::<f64>();
         // The two transposed terms give 2 * work; each multiplier differentiates half their geometric mean.
         energy[from] += work / piece.mult;

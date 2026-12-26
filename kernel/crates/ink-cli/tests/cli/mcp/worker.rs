@@ -99,9 +99,13 @@ fn mcp_a_call_on_the_worker_is_cancelled_stopped_and_crashes_as_its_own_process_
     srv.send(json!({"method": "notifications/cancelled", "params": {"requestId": 1}}));
     let gone = until(|| (!srv.calls_with("mcp-worker").contains(&first)).then_some(()));
     assert!(gone.is_some() && srv.rpc(3, "ping", json!({}))["id"] == 3, "a cancelled call's worker is killed, and the call not answered");
-    let (err, c) = srv.answer(4, json!({"command": "check", "file": shelf}));
-    let second = worker_of(&srv);
-    assert!(!err && c["ok"] == true && second.is_some_and(|p| p != first), "the next call starts another worker: {first} then {second:?}");
+    // A call that comes before the cancelled one has let go of its worker is answered in a process of its own.
+    let second = until(|| {
+        let (err, c) = srv.answer(4, json!({"command": "check", "file": shelf}));
+        assert!(!err && c["ok"] == true, "a call after a cancelled one is answered: {}", pretty(&c));
+        worker_of(&srv)
+    });
+    assert!(second.is_some_and(|p| p != first), "the calls after it start another worker: {first} then {second:?}");
     let stopped = srv.rpc(5, "tools/call", json!({"name": "ink", "arguments": {"command": "check", "file": never, "timeout_s": 2}}));
     let t = stopped["result"]["content"][0]["text"].as_str().unwrap_or("");
     assert!(

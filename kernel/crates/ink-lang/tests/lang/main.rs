@@ -9,6 +9,7 @@ mod loose_stopped;
 mod stopped_boxes;
 mod stopped_placement;
 mod symmetry;
+mod wires_out_of_time;
 
 /// Whether `test` (its path in this binary) has just run in a process of its own, and passed there. False in that
 /// process, which runs it alone.

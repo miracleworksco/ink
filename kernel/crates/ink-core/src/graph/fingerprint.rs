@@ -95,6 +95,10 @@ impl Graph {
         }
         let mut f = Fingerprint::default();
         match self.nodes[id as usize] {
+            Node::Const(v) if self.var_mask[id as usize] & super::WRITTEN != 0 => {
+                let (_, n, d) = Self::written_as(v, self.stands_for(id).expect("a constant"));
+                f.word(17).f64(v).key(n as u128).key(d as u128)
+            }
             Node::Const(v) => f.word(1).f64(v),
             Node::Var(Var::Param(k)) => f.word(2).f64(params.get(k as usize).copied().unwrap_or(f64::NAN)),
             Node::Var(v) => f.word(3).word(match v {

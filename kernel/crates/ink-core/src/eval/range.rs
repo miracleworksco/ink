@@ -2,6 +2,7 @@
 //! enclosure in its slot.
 
 mod clamped;
+mod far;
 mod ins;
 #[cfg(test)]
 mod tests;
@@ -14,6 +15,7 @@ use crate::graph::{BinOp, UnOp, Var, bin_f64, un_f64};
 use crate::interval::{self, I};
 use crate::tape::{Op, Tape};
 pub use clamped::{eval_interval_clamped, eval_interval_clamped_ssa, eval_interval_clamped_while, eval_interval_rounded_while};
+pub use far::{Rates, Rays, eval_interval_rounded_far};
 use ins::interval_ins_nonfixed;
 pub(super) use ins::{fixed_in, interval_ins, interval_ins_live, remainder_within_slot, unit_remainder_within};
 
@@ -81,15 +83,12 @@ fn tighten_rotation(tape: &Tape, i: usize, v: I, rot_tight: &[I]) -> I {
 }
 
 pub fn eval_interval(tape: &Tape, ctx: &Ctx, b: [I; 3], choices: Option<&mut [u8]>) -> I {
-    thread_local! {
-        static SLOTS: std::cell::Cell<Vec<I>> = const { std::cell::Cell::new(Vec::new()) };
-    }
     with_slots(&SLOTS, |slots| eval_interval_in(tape, ctx, b, choices, slots))
 }
 
 /// `f` on the slots kept in `kept` between calls, kept again unless past 1 MB.
 #[inline(always)]
-fn with_slots(kept: &'static std::thread::LocalKey<std::cell::Cell<Vec<I>>>, f: impl FnOnce(&mut Vec<I>) -> I) -> I {
+fn with_slots<R>(kept: &'static std::thread::LocalKey<std::cell::Cell<Vec<I>>>, f: impl FnOnce(&mut Vec<I>) -> R) -> R {
     let mut slots = kept.with(std::cell::Cell::take);
     let out = f(&mut slots);
     if slots.capacity() * size_of::<I>() <= 1 << 20 {
@@ -102,12 +101,19 @@ fn with_slots(kept: &'static std::thread::LocalKey<std::cell::Cell<Vec<I>>>, f: 
 /// result straddles zero on a finite non-point affine-eligible box, tightens with first-order
 /// affine arithmetic to break wrapping on rotated geometry.
 pub fn eval_interval_sign(tape: &Tape, ctx: &Ctx, b: [I; 3]) -> I {
+    sign_from_plain(tape, ctx, b, None)
+}
+
+pub(crate) fn sign_from_plain(tape: &Tape, ctx: &Ctx, b: [I; 3], plain: Option<I>) -> I {
     thread_local! {
         static SLOTS: std::cell::Cell<Vec<I>> = const { std::cell::Cell::new(Vec::new()) };
     }
     with_slots(&SLOTS, |slots| {
-        let out = eval_interval_plain_in(tape, ctx, b, None, slots);
+        let out = plain.unwrap_or_else(|| eval_interval_plain_in(tape, ctx, b, None, slots));
         if out.lo <= 0.0 && out.hi >= 0.0 && tape.affine_eligible() && b.iter().all(|i| i.is_finite()) && b.iter().any(|i| i.lo < i.hi) {
+            if slots.len() < tape.nslots {
+                slots.resize(tape.nslots, I::point(0.));
+            }
             return interval::meet(out, super::affine::eval_interval_affine(tape, ctx, b, None, slots));
         }
         out
@@ -115,6 +121,7 @@ pub fn eval_interval_sign(tape: &Tape, ctx: &Ctx, b: [I; 3]) -> I {
 }
 
 thread_local! {
+    static SLOTS: std::cell::Cell<Vec<I>> = const { std::cell::Cell::new(Vec::new()) };
     static FLOATS_SCRATCH: std::cell::Cell<(Vec<I>, Vec<u8>, Vec<usize>)> = const { std::cell::Cell::new((Vec::new(), Vec::new(), Vec::new())) };
 }
 
@@ -316,6 +323,42 @@ pub fn eval_interval_in(tape: &Tape, ctx: &Ctx, b: [I; 3], mut choices: Option<&
 
 /// Plain interval evaluation (without affine forms), recording branch choices if provided.
 pub fn eval_interval_plain_in(tape: &Tape, ctx: &Ctx, b: [I; 3], choices: Option<&mut [u8]>, s: &mut Vec<I>) -> I {
+    plain_bounds(tape, ctx, b, choices, s).0
+}
+
+/// For a moving obstacle, first try the plain bound. Where it cannot
+/// show a cell empty, use the bound from one run over the scope.
+pub fn obstacle_bounds<'a>(tape: &'a Tape, ctx: &'a Ctx) -> impl Fn([I; 3]) -> I + 'a {
+    let both = obstacle_ranges(tape, ctx);
+    move |b| both(b).0
+}
+
+/// Keep the plain bound for the sign test, even when motion calls for a different enclosure.
+pub(crate) fn obstacle_ranges<'a>(tape: &'a Tape, ctx: &'a Ctx) -> impl Fn([I; 3]) -> (I, I) + 'a {
+    // A held field has no inputs left to differentiate. Scope::step
+    // then runs interval_ins once, exactly the first pass of plain_bounds
+    // before any forks, except for rotations and extra slot identities.
+    let same = ctx.t_span.is_some()
+        && tape.rotations.is_empty()
+        && tape.apart.is_empty()
+        && tape.remainders.is_empty()
+        && tape.forms.is_empty()
+        && tape.slopes.is_empty()
+        && !tape.ssa.iter().any(|i| matches!(i.op, Op::Var(Var::T | Var::Param(_))));
+    move |b| {
+        if !same {
+            let v = eval_interval(tape, ctx, b, None);
+            return (if ctx.t_span.is_some() && !(v.lo > 0.) { super::eval_interval_scope_once(tape, ctx, b) } else { v }, v);
+        }
+        with_slots(&SLOTS, |s| {
+            let (v, first) = plain_bounds(tape, ctx, b, None, s);
+            (if v.lo > 0. { v } else { first }, v)
+        })
+    }
+}
+
+/// The ordinary bound and the one before following both sides of a jump.
+fn plain_bounds(tape: &Tape, ctx: &Ctx, b: [I; 3], choices: Option<&mut [u8]>, s: &mut Vec<I>) -> (I, I) {
     thread_local! {
         static PLAIN_SCRATCH: std::cell::Cell<(Vec<u8>, Vec<usize>)> = const { std::cell::Cell::new((Vec::new(), Vec::new())) };
     }
@@ -341,7 +384,8 @@ pub fn eval_interval_plain_in(tape: &Tape, ctx: &Ctx, b: [I; 3], choices: Option
                 }
             }
         }
-        return s[tape.out_slot()];
+        let v = s[tape.out_slot()];
+        return (v, v);
     }
     let (mut own, mut straddled) = PLAIN_SCRATCH.with(std::cell::Cell::take);
     straddled.clear();
@@ -369,8 +413,9 @@ pub fn eval_interval_plain_in(tape: &Tape, ctx: &Ctx, b: [I; 3], choices: Option
         i = j + 1;
     }
     plain_run(tape, ctx, b, i, n, s, &mut slopes, &mut frames, Some(&mut *ch), &rot_tight);
+    let first = s[tape.out_slot()];
     let out = if straddled.is_empty() {
-        s[tape.out_slot()]
+        first
     } else {
         let live = tape.live(ch);
         if !straddled.iter().any(|&j| {
@@ -379,7 +424,7 @@ pub fn eval_interval_plain_in(tape: &Tape, ctx: &Ctx, b: [I; 3], choices: Option
                 r > j && r < n
             }
         }) {
-            s[tape.out_slot()]
+            first
         } else {
             let mask: &[bool] = if tape.forked_steps() <= 2 * n as u64 { &[] } else { &live };
             forked_now(tape, ctx, b, Some(ch), s, &mut slopes, &mut frames, mask, &rot_tight)
@@ -391,7 +436,7 @@ pub fn eval_interval_plain_in(tape: &Tape, ctx: &Ctx, b: [I; 3], choices: Option
     if own.capacity() <= 65536 && straddled.capacity() <= 4096 {
         PLAIN_SCRATCH.with(|c| c.set((own, straddled)));
     }
-    out
+    (out, first)
 }
 
 #[allow(clippy::too_many_arguments)]

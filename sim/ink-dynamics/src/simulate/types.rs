@@ -15,6 +15,7 @@ pub struct Springs {
     pub still: Option<f64>,
 }
 
+#[derive(Clone)]
 pub struct Following {
     pub path: String,
     pub turn: bool,
@@ -25,6 +26,7 @@ pub struct Following {
     pub effort: Option<f64>,
 }
 
+#[derive(Clone)]
 pub struct Ringing {
     pub from: f64,
     pub amplitude: f64,
@@ -60,6 +62,17 @@ pub struct Layout {
     pub nr: usize,
     pub gyration: Vec<f64>,
     pub own: Vec<f64>,
+    /// Whether each stepped released joint turns.
+    pub turn: Vec<bool>,
+    /// The group of each released joint, where every motion that carries them is written (`Model::sprung_groups`): empty
+    /// where one is simulated, and all are one.
+    pub group: Vec<usize>,
+    /// The released joints not followed, each kept where it is written and said why: they, and what moves with them,
+    /// gave way (`Simulation::rest`).
+    pub left: Vec<(usize, String)>,
+    /// The joint whose springs hold no rest to start from, though each is pulled no further than it bears, and why: its
+    /// part starts to fall.
+    pub falls: Option<(usize, String)>,
 }
 
 impl Layout {
@@ -67,8 +80,27 @@ impl Layout {
         self.ns + self.w.len()
     }
 
+    /// The furthest any sprung joint of each stepped row's group has given until now, at what it moves: `before`, and in `y`.
+    /// What a joint of another group does is no part of how finely this one is followed.
+    pub(super) fn furthest(&self, before: &[f64], y: &[f64]) -> Vec<f64> {
+        let group = |k: usize| k.checked_sub(self.ns).and_then(|w| self.group.get(self.w[w]));
+        let of = |k: usize| (self.ns..self.n()).filter(move |&i| k < self.ns || group(i) == group(k)).map(|i| self.gyration[i] * y[i].abs());
+        before.iter().enumerate().map(|(k, b)| of(k).fold(*b, f64::max)).collect()
+    }
+
     pub(super) fn of(model: &Model) -> Layout {
         let (ns, nr) = (model.simulated.len(), model.released().len());
-        Layout { ns, w: (0..nr).collect(), y: Vec::new(), nr, gyration: vec![1.0; ns + nr], own: vec![1.0; ns + nr] }
+        Layout {
+            ns,
+            w: (0..nr).collect(),
+            y: Vec::new(),
+            nr,
+            gyration: vec![1.0; ns + nr],
+            own: vec![1.0; ns + nr],
+            turn: model.released().iter().map(|r| r.1).collect(),
+            group: Vec::new(),
+            left: Vec::new(),
+            falls: None,
+        }
     }
 }

@@ -6,6 +6,21 @@ use ink_core::interval::{div_o, mul_o};
 use ink_core::sign::inside;
 
 impl Support<'_> {
+    /// A material point of the box, its middle or a corner, whose segment along `d` comes farther than `delta` from any
+    /// material within `reach`: no search can show that all of them are held up along it.
+    pub(in crate::query::print) fn falls_short(&self, d: V3, reach: f64) -> bool {
+        let Self { f_b, f, ctx, b, bed_lo, delta } = *self;
+        std::iter::once(b.map(|x| x.mid())).chain(box_corners(b)).filter(|&p| inside(eval_point(f_b, ctx, p))).any(|p| {
+            let reach = reach.min(p[2] - bed_lo - delta);
+            reach > 0.0
+                && (1..=16).rev().any(|i| {
+                    let s = reach * f64::from(i) / 16.0;
+                    let q: V3 = std::array::from_fn(|k| p[k] + s * d[k]);
+                    q[2] - bed_lo > delta && !inside(eval_point(f, ctx, q)) && eval_interval(f, ctx, grow_box(q.map(I::point), delta), None).none_inside()
+                })
+        })
+    }
+
     /// dist(p + s d, M) <= delta for every p in b and s; `exact` iff zero tolerance was used.
     pub(in crate::query::print) fn prove_segment(&self, d: V3, s_lo: f64, mut s_hi: f64, start_in_s: bool, depth: u32, nodes: &mut usize) -> Option<bool> {
         let Self { f_b, f, ctx, b, bed_lo, delta } = *self;
@@ -77,6 +92,9 @@ impl Support<'_> {
         }
         if d[0] == 0.0 && d[1] == 0.0 && depth == 0 {
             if start_in_s && s_lo == 0.0 {
+                if self.falls_short(d, s_hi) {
+                    return None;
+                }
                 let base = MapP::sweep([0.0; 3], 0.0, 0.0).with_fixed(2, I::point(0.0));
                 if let Some(r) = self.cond_vertical_column(base, s_hi, &[]) {
                     return Some(r == 0.0 && !clipped_with_tol);
@@ -165,10 +183,9 @@ impl Support<'_> {
             let b_above = raise_floor(b, z_floor_tol);
             let e0_tol = clamp_z(sweep_box(b_above, d, I::new(s_lo, s_hi), [0.0; 3]), z_floor_tol);
             let f_b_above = if start_in_s && s_lo == 0.0 && (d[0] != 0.0 || d[1] != 0.0) { Some(signed(f_b, ctx, b_above)) } else { None };
-            for (v_idx, v) in shifts.into_iter().enumerate() {
-                if !(norm(v) <= delta) {
-                    continue;
-                }
+            shifts.retain(|&v| norm(v) <= delta);
+            // The cheap proof for each of them, before the search for any.
+            for &v in &shifts {
                 let ev = clamp_z(shift_box(e0_tol, v), bed_lo);
                 if eval_interval(f, ctx, ev, None).all_inside() {
                     return Some(false);
@@ -183,13 +200,12 @@ impl Support<'_> {
                     {
                         return Some(false);
                     }
-                    if v_idx < 3
-                        && let Some(ref f_b) = f_b_above
-                        && mvf_segment_sliced(f_b, f, ctx, b_above, d, v, z_floor_tol, 0.0, s_hi, 0, &mut 128)
-                    {
-                        return Some(false);
-                    }
                 }
+            }
+            if let Some(f_b) = &f_b_above
+                && shifts.iter().take(3).any(|&v| mvf_segment_sliced(f_b, f, ctx, b_above, d, v, z_floor_tol, 0.0, s_hi, 0, &mut 128))
+            {
+                return Some(false);
             }
         }
 
@@ -300,9 +316,12 @@ fn mvf_segment_sliced(f_b: &Arc<Tape>, f: &Arc<Tape>, ctx: &Ctx, b_above: [I; 3]
         for pt in box_corners(b_slice) {
             let fpt = eval_point(f_b, ctx, pt);
             if inside(fpt) {
-                let qpt = [pt[0] + b_s * d[0] + v[0], pt[1] + b_s * d[1] + v[1], pt[2] + b_s * d[2] + v[2]];
-                if qpt[2] > z_bed_q && eval_point(f, ctx, qpt) >= 0.0 {
-                    return false;
+                for part in [1.0, 0.5, 0.0, 0.25, 0.75] {
+                    let s = a + part * (b_s - a);
+                    let qpt = [pt[0] + s * d[0] + v[0], pt[1] + s * d[1] + v[1], pt[2] + s * d[2] + v[2]];
+                    if qpt[2] > z_bed_q && eval_point(f, ctx, qpt) >= 0.0 {
+                        return false;
+                    }
                 }
             }
         }

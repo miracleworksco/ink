@@ -23,6 +23,7 @@ test('focus and a preset fit the long side of a rod initially seen end-on, even 
   const rod = { bounds_lo: [-100, -1, -1], bounds_hi: [100, 1, 1] };
   p.state = {
     bundle: { manifest: { instances: [{ body: 0, path: 'rod' }], bodies: [rod] } },
+    instances: [{ body: 0 }], drawnAs: (i: number) => [i],
     shown: [0], xf: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0],
   };
   p.setCameraPose([500, 0, 0], [0, 0, 0], false);
@@ -136,4 +137,25 @@ test('destroy lets the device and the canvas go at once', () => {
   p.context = { unconfigure: () => gone.push('canvas') };
   p.destroy();
   expect(gone.sort()).toEqual(['canvas', 'device']);
+});
+
+test("the view is the whole model from a fit to the next move, a preset's or someone's own", () => {
+  const { p } = recordingPlayer();
+  p.state = { drawnBounds: () => [[0, 0, 0], [30, 20, 10]] };
+  expect(p.showsWhole()).toBe(false);
+  p.fitView(true, true);
+  // On its way there too, and as the room around the picture changes.
+  p.glide(0.01);
+  p.setFitInsets({ left: 0.3 });
+  expect(p.showsWhole()).toBe(true);
+  const onTheWay = p.getCameraState();
+  p.glide(10);
+  expect(p.showsWhole()).toBe(true);
+  for (const move of [() => p.orbit(20, 5), () => p.pan(20, 5), () => p.setView('top', false), () => p.setCameraPose([9, 9, 9], [0, 0, 0], false)]) {
+    p.fitView(true, false);
+    move();
+    expect(p.showsWhole()).toBe(false);
+  }
+  p.restoreCameraState(onTheWay);
+  expect(p.showsWhole()).toBe(true);
 });

@@ -104,10 +104,27 @@ finer accuracy). **not available** means nothing in the design can
 answer the claim as written (no part states that rating, say): rewrite
 it.
 
-`ink require` exits 0 when every answer is yes (`all_yes`), 3 when any
-is not, and 1 on an error. Each claim's row also carries the prover's
-own word, `status`: holds, fails or unknown, the words `ink interfere`
-uses for each pair of parts.
+Each claim's row also carries the prover's own word, `status`: holds,
+fails or unknown, the words `ink interfere` uses for each pair of parts.
+
+**Exit codes follow the verdict.**
+
+| Asked | 0 | 3 | 1 |
+|---|---|---|---|
+| for proof: `check` with `--stage proof`, `--cable-clearance`, `--brake-profile` or `--die-opening`, `require`, `interfere`, `print-check`, `verify` | `passed`, `passed_on_estimates` or `nothing_to_check` | `failed` or `incomplete` | an error |
+| how work stands: `check`, `check --stage edit`, `inspect` | it could answer | some targets are `not_available` | an error |
+| any other command | it could answer | some targets are `not_available` | an error |
+
+`passed` means proven. Where some yes is only an estimate (a strength, a
+motor's load), the verdict is `passed_on_estimates` and `estimated_yes` names
+each: read its value and band before you rely on it. One
+that leaves something out (a part with no rating, one value of `t`) is
+`incomplete`.
+With `--require-proven` an estimate does not count, nothing to prove is
+`incomplete`, and `check` and `inspect` exit by their verdict too. What is
+only not settled about the wiring fails no run: `wiring_not_proven_safe`
+says it, and `all_yes` is still false. A wiring claim that says no fails.
+`ink interfere` never takes an estimate for a proof.
 
 ### Check an assembly
 
@@ -116,8 +133,20 @@ two parts overlap at any moment of the motion (`t-span`), whether a part is
 left loose, whether your requirements hold and, on inkbuild.com, whether the
 screws hold. `blockers` says what is wrong and where. `not_checked` names
 the questions it leaves (how it goes together, making it, strength, what to
-buy), with the command for each that one settles. A design is checked when
-both are dealt with.
+buy), with the command for each that one settles, every motor that no
+requirement holds to its speed and torque, and what the design never
+states: what moves or holds a joint, its travel and speed, whether one
+that names its feet stands, and ratings nobody asks. The proof fails
+where the motion asks such a motor for more than its maker says it
+gives; where it does not, it says what the motor has in hand at its peak
+load, on an estimate, or why it cannot tell. Whether a motor stays cool
+is a requirement to write. `headline`, beside the verdict, names what was
+not looked at. A design is checked when both are dealt with.
+
+In a file with several assemblies, `--target NAME` asks it of one. `covered`
+says which, whether anything is left open in it, and what of the file was not
+checked. Such an answer is never `passed` and exits 3: it is of a part of the
+file. The file's requirements are all asked either way.
 
 `ink interfere` and `ink require` ask its two slow parts alone, while you
 fix one. If [`auto_fastener_contact_pairs`](IR.md#interference) is positive,
@@ -296,7 +325,14 @@ fastener loops:
 
 ### Wiring
 
-Put a port at each end, then say how the wires lie. `wire-bundle` and
+Let each part say where its pins are and what they do, `(port ...)`, and the
+assembly what is wired to what, `(wiring ...)`. Ink hangs every wire from hold to
+hold, round all the parts, gives each its place in the ties, and looks for faults
+in the circuit. `ink spec --section Wiring` begins with a supply, a switch, a lamp
+and a fan, whole, and `ink spec --section Ports` says what a part can say of its
+pins. [A wired control box](../demos/control-box.ink) is a bigger one.
+
+For one cable by itself, put a port at each end and say how it lies. `wire-bundle` and
 `ribbon-cable` hold them to a route clear of the parts. `settle-wires` lets
 them go, and finds where they come to rest:
 
@@ -318,10 +354,6 @@ clear of the parts. One too short is refused, naming the shortest that lays
 out. A port on a part that moves takes its cable with it, proven clear and in
 one length over every moment. A ribbon in a tight box folds like a flat flex,
 with `(folded 1mm)`.
-
-In a machine a wire is clamped on its way: write each `hold` among its
-options, and Ink settles it from hold to hold and finds every wire its place
-there. [A wired control box](../demos/control-box.ink) shows it whole.
 
 All of it is in the reference: `ink spec --section "Routed wiring"` for
 routes, bought lengths, folds and moving ports, `ink spec --section

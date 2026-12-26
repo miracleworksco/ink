@@ -121,7 +121,7 @@ static GAUGE_AND_SWEEP: LazyLock<Registry> = LazyLock::new(|| ink::registry_with
 #[track_caller]
 fn model(reg: &'static Registry, src: &str, name: &str) -> ModelView {
     let d = Doc::load_str_in(reg, src, name, Path::new(ROOT), &[]).unwrap();
-    let (ctx, _) = d.ctx_at(&[], 0.0).unwrap();
+    let ctx = d.pose(&[], 0.0).unwrap().each(&d, &[]).0;
     ModelView::new(d, ctx)
 }
 

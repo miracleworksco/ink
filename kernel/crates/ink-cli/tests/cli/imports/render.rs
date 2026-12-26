@@ -164,7 +164,7 @@ fn render_writes_a_png_size_across_and_says_what_res_it_meshed_at() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to how ink render picks what to draw"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to how ink render picks what to draw")]
 fn render_without_a_target_or_root_draws_the_first_assembly_no_other_places() {
     let s = Scratch::new("render-lamp");
     let d = s.ink(["render", &root("examples/desk-lamp.ink"), "--out", &s.path("lamp.png"), "--size", "128"]).ok();
@@ -278,7 +278,7 @@ fn render_transmission_reveals_a_part_inside_a_lid_and_follows_its_instance() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to ink render's thin-wall warning"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to ink render's thin-wall warning")]
 fn render_warns_where_walls_thinner_than_res_fall_between_samples() {
     let s = Scratch::new("render-thin");
     let thin = s.model("thin.ink", "(import \"std\")\n(body cup (shape (subtract (cylinder-z 40 60) (move (cylinder-z 39.6 60) 0 0 1))))\n");
@@ -353,7 +353,7 @@ fn render_meshes_a_body_by_its_box_and_a_glb_by_its_surface() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to ink render or its mesh res"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to ink render or its mesh res")]
 fn a_picture_draws_a_thin_wall_seen_face_on() {
     let s = Scratch::new("render-cup");
     let cup = s.model("cup.ink", "(import \"std\")\n(body cup (shape (subtract (cylinder-z 40 60) (move (cylinder-z 39.6 60) 0 0 1))))\n");

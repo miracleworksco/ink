@@ -3,7 +3,7 @@ use super::bodies::{Source, dummy_tape};
 use super::cache::{self, Fitted, Keyed};
 use super::cells::refused_formulas;
 use super::{FIT_VERSION, FitNow, OpenCtx, OpenProgress, OpenStage, V, assembly_fit_mm};
-use crate::scene::{Anchor, Body, Dump, GeoPatch, Instance, Scene};
+use crate::scene::{Anchor, Atom, Body, Cell, Dump, GeoPatch, Instance, Program, Scene};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -61,45 +61,15 @@ fn body_cell(lo: V, hi: V, top: f64) -> f64 {
     (long / BODY_CELLS).log2().floor().exp2().clamp(top / 2.0, top)
 }
 
-/// Lightweight 1-box AABB fitted `Dump` used as a temporary preview proxy for still bodies
-/// awaiting background fitting (0 formulas, 6 axis-aligned planes, 1 cell).
-fn proxy_box_dump(lo: V, hi: V) -> Dump {
-    let b_lo = lo.map(|v| v as f32);
-    let b_hi = hi.map(|v| v as f32);
-    if (0..3).any(|a| !b_lo[a].is_finite() || !b_hi[a].is_finite() || b_hi[a] <= b_lo[a]) {
-        return Dump { lo: b_lo, hi: b_hi, bodies: vec![Body { start: 0, count: 0, full: 0, lo: b_lo, hi: b_hi }], ..Dump::default() };
-    }
-    let span: V = std::array::from_fn(|a| hi[a] - lo[a]);
-    let max_span = span[0].max(span[1]).max(span[2]);
-    let pad = |a: usize| (1e-3 * max_span).min(0.25 * span[a]);
-    let plo: V = std::array::from_fn(|a| lo[a] + pad(a));
-    let phi: V = std::array::from_fn(|a| hi[a] - pad(a));
-    let quads = vec![
-        crate::scene::Quad { c: [-phi[0], 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] },
-        crate::scene::Quad { c: [plo[0], -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] },
-        crate::scene::Quad { c: [-phi[1], 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] },
-        crate::scene::Quad { c: [plo[1], 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] },
-        crate::scene::Quad { c: [-phi[2], 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] },
-        crate::scene::Quad { c: [plo[2], 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] },
-    ];
-    let atoms = (0..6).map(|p| crate::scene::Atom { p, q: -1, k: 0.0 }).collect();
-    let atom_idx = vec![0, 1, 2, 3, 4, 5];
-    // 6-atom truth table: inside iff all 6 half-space planes are negative (bits == 63 -> byte 8 bit 7).
-    let ops = vec![255, 0, 0, 0, 0, 0, 0, 0, 0x80];
-    let programs = vec![crate::scene::Program { offset: 0, count: 9, slots: 0, root: 0, qoffset: 0, qcount: 6, closed: 3 }];
-    let cells = vec![crate::scene::Cell { lo: b_lo, hi: b_hi, program: 0, lipschitz: 1.0 }];
-    let body = Body { start: 0, count: 1, full: 0, lo: b_lo, hi: b_hi };
-    Dump { lo: b_lo, hi: b_hi, cell: 0.0, compiled: HashMap::new(), bodies: vec![body], instances: Vec::new(), cells, programs, quads, atoms, atom_idx, ops }
-}
-
 pub(super) fn proxy_key(b: &Source) -> cache::Key {
     Keyed::new("proxy").f64s(&b.lo).f64s(&b.hi).done()
 }
 
+/// What a picture draws of a body not worked out yet: nothing, for the box of its bounds would pass for its shape.
 pub(super) fn proxy_fitted(b: &Source) -> (Arc<Fitted>, cache::Key) {
-    let store = proxy_box_dump(b.lo, b.hi);
-    let boxes = store.cells.len();
-    (Arc::new(Fitted { store: Box::new(store), boxes, refused: 0, formulas: None }), proxy_key(b))
+    let (lo, hi) = (b.lo.map(|v| v as f32), b.hi.map(|v| v as f32));
+    let store = Dump { lo, hi, bodies: vec![Body { start: 0, count: 0, full: 0, lo, hi }], ..Dump::default() };
+    (Arc::new(Fitted { store: Box::new(store), boxes: 0, refused: 0, formulas: None }), proxy_key(b))
 }
 
 /// A still body's fit: the steps it is fitted from (`whole`, its tape lowered), what the kernel
@@ -162,7 +132,10 @@ impl FitPassResult {
     }
 }
 
-/// A group of just-fitted, paintless bodies. Formulas and paint need new
+/// The most words a picture is filled in to, 128 MiB: what every browser's GPU binds at once, so that each takes the patches.
+const MOST_FILLED: usize = 1 << 25;
+
+/// A group of just-fitted bodies, as boxes alone. Refused boxes' formulas need new
 /// tables and are installed with the final scene.
 pub struct Batch<'a> {
     layout: &'a Dump,
@@ -170,18 +143,24 @@ pub struct Batch<'a> {
 }
 
 impl Batch<'_> {
-    /// Append what fits the scene's growth limit. A failed patch leaves the
-    /// scene intact. Any bodies left out still arrive with the final scene.
+    /// Append what the scene has room for, however small it was: until the last of them it is a picture filling in, and
+    /// all they leave unread is what stood in for them. A failed patch leaves the scene intact. Any bodies left out
+    /// still arrive with the final scene. (Its bounds stay: `layout` is of it at rest, and it may play by now.)
     pub fn append(self, scene: &mut Scene, keys: &mut cache::BodyKeys) -> Option<GeoPatch> {
         let mut stores = vec![None; self.layout.bodies.len()];
         let mut changed = Vec::new();
-        for (i, _, f) in &self.ready {
+        // (Not again what it is drawn by, as a stand-in kept from the open before; and the least first, to leave out the largest.)
+        let mut ready: Vec<_> = self.ready.into_iter().filter(|(i, key, _)| keys.bodies[*i] != Some((*key, true))).collect();
+        ready.sort_by_key(|(.., f)| f.store.cells.len());
+        for (i, _, f) in &ready {
             stores[*i] = Some(&*f.store);
             changed.push(*i);
         }
+        let bounds = (scene.lo, scene.hi);
         while !changed.is_empty() {
-            if let Ok(patch) = scene.patch(self.layout, &stores, &changed, Anchor::Block(3)) {
-                for (i, key, _) in &self.ready[..changed.len()] {
+            if let Ok(patch) = scene.patch_within(self.layout, &stores, &changed, Anchor::Block(3), (f64::INFINITY, MOST_FILLED)) {
+                (scene.lo, scene.hi) = bounds;
+                for (i, key, _) in &ready[..changed.len()] {
                     keys.bodies[*i] = Some((*key, true));
                 }
                 return Some(patch);
@@ -203,8 +182,23 @@ pub(super) enum Updates<'a> {
 }
 
 /// How long after the first picture, or the last handed over, what is fitted since is: half as long
-/// again each time, and never less than this many times what handing over the last one took.
+/// again each time, and never less than this many times what handing over the last one took, up to
+/// `LAST_UPDATE` (one that waited on a driver new to its shaders took none of the fits' threads).
 const FIRST_UPDATE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// No fit is done by the first update (in tests alone, where all would be).
+#[cfg(test)]
+pub(super) static UPDATE_AT_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn first_update() -> std::time::Duration {
+    #[cfg(test)]
+    if UPDATE_AT_ONCE.load(Ordering::Relaxed) {
+        return std::time::Duration::ZERO;
+    }
+    FIRST_UPDATE
+}
+
+const LAST_UPDATE: std::time::Duration = std::time::Duration::from_secs(2);
 const UPDATE_SHARE: u32 = 4;
 
 /// Where the eye is, for the bodies largest on screen to be fitted first: a viewer moves it as it
@@ -297,9 +291,18 @@ impl Fitting<'_> {
         crate::fit::guess_cells(b.lo, b.hi, body_cell(b.lo, b.hi, self.mm))
     }
 
-    fn cut(&self, i: usize, cell: f64, o: &crate::fit::Options, late: &crate::fit::Late, memo: &crate::fit::Memo) -> Option<crate::fit::BodyIn> {
+    fn fit(&self, i: usize, cell: f64, o: &crate::fit::Options, late: &crate::fit::Late, memo: &crate::fit::Memo) -> Option<crate::fit::Stored> {
         let (k, b) = self.body(i);
-        crate::fit::body_until_lowered(&b.name, &b.tape, self.lowered[k].clone(), &self.cx.ctx0, b.lo, b.hi, cell, o, Some(late), memo)
+        let steps = self.lowered[k].clone().unwrap_or_else(|| Arc::new(crate::fit::lowered(&b.tape, &self.cx.ctx0)));
+        crate::fit::fit_body(&crate::fit::Source { steps, lo: b.lo, hi: b.hi }, cell, o, late, memo)
+    }
+
+    fn stand_in_key(&self, i: usize) -> cache::Key {
+        Keyed::new("stand-in").bytes(&self.misses[i].0).done()
+    }
+
+    fn kept_stand_in(&self, i: usize) -> Option<Arc<Fitted>> {
+        self.cx.cache.and_then(|c| c.stand_in(&self.stand_in_key(i), self.cx.generation.unwrap()))
     }
 
     /// What stands in for each of `which` until it is fitted: a fit of it in cells `ROUGH` times as
@@ -308,10 +311,16 @@ impl Fitting<'_> {
     /// is never marched for a picture that is replaced in seconds. Kept in memory: a save, or the
     /// fit after the first picture, draws the same.
     fn stand_ins(&self, which: &[usize]) -> Result<Vec<(usize, cache::Key, Arc<Fitted>)>, String> {
+        if which.is_empty() {
+            return Ok(Vec::new());
+        }
         const ROUGH: f64 = 2.0;
-        const CELLS: f64 = 8192.0;
-        let key = |i: usize| Keyed::new("stand-in").bytes(&self.misses[i].0).done();
-        let kept = |i: usize| self.cx.cache.and_then(|c| c.stand_in(&key(i), self.cx.generation.unwrap()));
+        // A body's boxes at most, about: fewer of each where there are many bodies, each less of the picture.
+        const EACH: [f64; 2] = [2048.0, 8192.0];
+        const ALL: f64 = 262_144.0;
+        let most = (ALL / which.len().max(1) as f64).clamp(EACH[0], EACH[1]);
+        let key = |i: usize| self.stand_in_key(i);
+        let kept = |i: usize| self.kept_stand_in(i);
         let (mut out, mut make) = (Vec::with_capacity(which.len()), Vec::new());
         for &i in which {
             match kept(i) {
@@ -326,10 +335,10 @@ impl Fitting<'_> {
         let cut = |i: usize| {
             let b = self.body(i).1;
             let mut cell = ROUGH * body_cell(b.lo, b.hi, self.mm);
-            while crate::fit::guess_cells(b.lo, b.hi, cell) > CELLS {
+            while crate::fit::guess_cells(b.lo, b.hi, cell) > most {
                 cell *= 2.0;
             }
-            self.cut(i, cell, &o, &late, &memo)
+            self.fit(i, cell, &o, &late, &memo)
         };
         let done = |i: usize, s: crate::fit::Stored| {
             let f = Arc::new(Fitted { store: Box::new(s.store), boxes: s.boxes, refused: 0, formulas: None });
@@ -338,13 +347,47 @@ impl Fitting<'_> {
             }
             made.lock().unwrap().push((i, key(i), f));
         };
-        crate::fit::fit_each(make.len(), &|| left.lock().unwrap().pop(), &cut, &o, &late, &memo, &done);
+        crate::fit::fit_each(make.len(), &|| left.lock().unwrap().pop(), &cut, &o, &late, &done);
         self.cx.check()?;
         out.append(&mut made.into_inner().unwrap());
         self.cx.phase.mark("stand-ins");
         self.cx.phase.note(|| format!("stand-ins: {} made, {} kept", make.len(), which.len() - make.len()));
         Ok(out)
     }
+}
+
+/// `exact` with each box it refused drawn as `rough`, the same body's stand-in, has it there: boxes alone.
+pub(super) fn filled(exact: &Fitted, rough: &Fitted) -> Fitted {
+    let (e, r) = (&*exact.store, &*rough.store);
+    let refused = |d: &Dump, c: &Cell| d.programs[c.program as usize].closed != 3;
+    let mut d = Dump { lo: e.lo, hi: e.hi, cell: e.cell, compiled: HashMap::new(), ..Dump::default() };
+    (d.programs, d.quads, d.atoms, d.atom_idx, d.ops) = (e.programs.clone(), e.quads.clone(), e.atoms.clone(), e.atom_idx.clone(), e.ops.clone());
+    let (quads, atoms, idx, ops) = (d.quads.len() as i32, d.atoms.len() as u32, d.atom_idx.len() as i32, d.ops.len() as i32);
+    let programs = d.programs.len() as u32;
+    d.quads.extend_from_slice(&r.quads);
+    d.atoms.extend(r.atoms.iter().map(|a| Atom { p: if a.p < 0 { a.p } else { a.p + quads }, q: if a.q < 0 { a.q } else { a.q + quads }, k: a.k }));
+    d.atom_idx.extend(r.atom_idx.iter().map(|a| a + atoms));
+    d.ops.extend_from_slice(&r.ops);
+    d.programs.extend(r.programs.iter().map(|p| Program { offset: p.offset + ops, qoffset: p.qoffset + idx, ..*p }));
+    // (Its boxes by where they start: those a gap can meet start no further before it than the widest is wide.)
+    let mut near: Vec<&Cell> = r.cells.iter().filter(|q| !refused(r, q)).collect();
+    near.sort_by(|a, b| a.lo[0].total_cmp(&b.lo[0]));
+    let widest = near.iter().map(|q| q.hi[0] - q.lo[0]).fold(0.0, f32::max);
+    for c in &e.cells {
+        if !refused(e, c) {
+            d.cells.push(*c);
+            continue;
+        }
+        let from = near.partition_point(|q| q.lo[0] < c.lo[0] - 1.001 * widest);
+        for q in near[from..].iter().take_while(|q| q.lo[0] < c.hi[0]) {
+            let (lo, hi): ([f32; 3], [f32; 3]) = (std::array::from_fn(|a| c.lo[a].max(q.lo[a])), std::array::from_fn(|a| c.hi[a].min(q.hi[a])));
+            if (0..3).all(|a| lo[a] < hi[a]) {
+                d.cells.push(Cell { lo, hi, program: q.program + programs, lipschitz: q.lipschitz });
+            }
+        }
+    }
+    d.bodies = vec![Body { count: d.cells.len() as u32, ..e.bodies[0] }];
+    Fitted { boxes: d.cells.len(), store: Box::new(d), refused: 0, formulas: None }
 }
 
 /// The threads a fit after the first picture runs on: all but two of the machine's, each giving way
@@ -486,8 +529,7 @@ pub(super) fn fit_bodies(
             order.sort_by(|&x, &y| guess(y).total_cmp(&guess(x)));
         } else if deadline.is_none() && cancel.is_none() {
             // Unlimited, non-cancellable cold fit: schedule largest bodies first (LPT) so peak
-            // `BodyIn` buffers run while accumulated `Dump` output is still small, cutting both
-            // peak RSS and tail wait.
+            // fits are held while little is stored yet, cutting both peak RSS and tail wait.
             order.sort_by(|&x, &y| guess(x).total_cmp(&guess(y)));
         } else {
             // Bounded/cancellable full refit: fit clear bodies first, then heaviest GPU-cost
@@ -498,13 +540,25 @@ pub(super) fn fit_bodies(
                 cx.cmp(&cy).then_with(|| sx.total_cmp(&sy)).then_with(|| gx.total_cmp(&gy))
             });
         }
-        // The next is the last of what is left. While an eye is known, it is the one that makes most
-        // of the picture right for its work: a big plain panel, then a screw, then a lofted duct.
+        // The next is the last of what is left. Where a picture is up, it is the one that makes most
+        // of it right for its work: a big plain panel, then a screw, then a lofted duct. As the eye
+        // sees them where it is known, else (an app's) by how large they are.
+        let work: Vec<f64> = (0..misses.len()).map(|i| guess(i) * body_steps[misses[i].1[0]].max(1) as f64).collect();
         let seen: Vec<(f64, Copies)> = match &o.eye {
-            Some(_) if updates.is_some() => misses.iter().enumerate().map(|(i, m)| (guess(i) * body_steps[m.1[0]].max(1) as f64, copies(&m.1, bodies, instances))).collect(),
+            Some(_) if updates.is_some() => (0..misses.len()).map(|i| (work[i], copies(&misses[i].1, bodies, instances))).collect(),
             _ => Vec::new(),
         };
+        let patches = matches!(updates, Some(Updates::Patches(..)));
+        if patches {
+            let worth: Vec<f64> = (0..misses.len()).map(|i| copies(&misses[i].1, bodies, instances).iter().map(|c| c.2).sum::<f64>() / work[i]).collect();
+            order.sort_by(|&x, &y| worth[x].total_cmp(&worth[y]));
+        }
+        // An app's picture lacks these: what is not fitted by its first update is then given its shape roughly, what
+        // shows most of it first. (One of no boxes, a shape the kernel cannot bound, waits for its fit.)
+        let mut lacking = if patches { order.clone() } else { Vec::new() };
         let left = Mutex::new(order);
+        // The heaviest left, one at a time beside those: last and alone, it would hold up the whole.
+        let heavy = Mutex::new(None);
         #[cfg(test)]
         let (stop, kept) = (StoppedAt::default(), || compiled_done.load(Ordering::SeqCst) - counts.reused);
         let next = || {
@@ -514,8 +568,14 @@ pub(super) fn fit_bodies(
                 let worth = |&i: &usize| on_screen(&seen[i].1, &s) / seen[i].0;
                 left.iter().map(worth).enumerate().max_by(|(_, x), (_, y)| x.total_cmp(y))
             });
+            let mut heavy = heavy.lock().unwrap();
             let next = match best {
                 Some((at, _)) => Some(left.swap_remove(at)),
+                None if patches && heavy.is_none() => {
+                    let at = (0..left.len()).max_by(|&x, &y| work[left[x]].total_cmp(&work[left[y]]));
+                    *heavy = at.map(|at| left.remove(at));
+                    *heavy
+                }
                 None => left.pop(),
             };
             #[cfg(test)]
@@ -532,7 +592,7 @@ pub(super) fn fit_bodies(
                 return None;
             }
             let b = fitting.body(i).1;
-            fitting.cut(i, body_cell(b.lo, b.hi, fit_mm), &fit_o, &late, &memo)
+            fitting.fit(i, body_cell(b.lo, b.hi, fit_mm), &fit_o, &late, &memo)
         };
         compiled_done.store(counts.reused, Ordering::Relaxed);
         if let Some(cb) = on_progress
@@ -545,6 +605,7 @@ pub(super) fn fit_bodies(
         // A body done: its refused boxes' formulas made, and kept, at once: an open stopped a moment
         // later, or a process that ends, loses the bodies on their way alone.
         let done = |tx: &mpsc::Sender<(usize, Arc<Fitted>)>, i: usize, mut s: crate::fit::Stored| {
+            heavy.lock().unwrap().take_if(|h| *h == i);
             let (key, ks) = &misses[i];
             let formulas = match s.refused {
                 0 => None,
@@ -577,16 +638,16 @@ pub(super) fn fit_bodies(
         if matches!(updates, Some(Updates::Models(_))) {
             stand_in(&waiting.iter().copied().collect::<Vec<_>>(), &mut fitted, &mut fit_keys, &mut rough)?;
         }
-        let mut held: Vec<(usize, Arc<Fitted>)> = Vec::new();
         std::thread::scope(|s| -> Result<(), String> {
-            let run = |tx| crate::fit::fit_each(misses.len(), &next, &cut, &fit_o, &late, &memo, &|i, s| done(&tx, i, s));
+            let run = |tx| crate::fit::fit_each(misses.len(), &next, &cut, &fit_o, &late, &|i, s| done(&tx, i, s));
             let on_pool = updates.is_some();
             std::thread::Builder::new()
                 .name("ink-fit".into())
                 .spawn_scoped(s, move || if on_pool { background().install(|| run(tx)) } else { run(tx) })
                 .map_err(|e| format!("a thread to fit on: {e}"))?;
             let mut fresh: Vec<(usize, Arc<Fitted>)> = Vec::new();
-            let (mut wait, mut since) = (FIRST_UPDATE, Instant::now());
+            let (mut wait, mut since) = (first_update(), Instant::now());
+            let mut exact = vec![false; if patches { bodies.len() } else { 0 }];
             // (Patches are cheap: an app is given one for every so many bodies too.)
             let many = if matches!(updates, Some(Updates::Patches(..))) { misses.len().div_ceil(8).max(32) } else { usize::MAX };
             loop {
@@ -597,12 +658,6 @@ pub(super) fn fit_bodies(
                 let ended = matches!(got, Err(mpsc::RecvTimeoutError::Disconnected));
                 if let Ok((i, f)) = got {
                     waiting.remove(&i);
-                    // (A body with refused boxes brings formulas a scene on its way has no shaders for:
-                    // 19 of them took 19 s to make, with the fits running. It is shown with the last.)
-                    if f.refused > 0 && updates.is_some() {
-                        held.push((i, f));
-                        continue;
-                    }
                     for &k in &misses[i].1 {
                         (fitted[k], fit_keys[k], rough[k]) = (Some(f.clone()), Some(misses[i].0), false);
                     }
@@ -611,16 +666,25 @@ pub(super) fn fit_bodies(
                         continue;
                     }
                 }
-                // The last is the caller's to show, but not where it waits on shaders.
-                if ended && (held.is_empty() || !matches!(updates, Some(Updates::Models(_)))) {
+                // The last is the caller's to show, and an app's too: its paints may take far longer than the shapes did.
+                if ended && (!patches || fresh.is_empty()) {
                     return Ok(());
                 }
                 let began = Instant::now();
                 if !fresh.is_empty() && !cx.stopped() {
                     let sent = match updates.as_mut().unwrap() {
                         Updates::Patches(layout, publish) => {
-                            let ready = fresh.drain(..).flat_map(|(i, f)| misses[i].1.iter().map(move |&k| (k, misses[i].0, f.clone())));
-                            let ready: Vec<_> = ready.filter(|r| bodies[r.0].paint.is_empty()).collect();
+                            // (A refused box wants its formula, which a patch has no room for: till the last it is drawn as the
+                            // body's stand-in is there. One with no stand-in to speak of waits for the last.)
+                            let gaps: Vec<usize> = fresh.iter().filter(|(_, f)| f.refused > 0).map(|(i, _)| *i).collect();
+                            let fill: HashMap<usize, Arc<Fitted>> = fitting.stand_ins(&gaps)?.into_iter().filter(|(.., f)| f.boxes > 0).map(|(i, _, f)| (i, f)).collect();
+                            let whole = |(i, f): (usize, Arc<Fitted>)| match f.refused {
+                                0 => Some((i, misses[i].0, f)),
+                                _ => fill.get(&i).map(|rough| (i, Keyed::new("filled").bytes(&misses[i].0).done(), Arc::new(filled(&f, rough)))),
+                            };
+                            let ready: Vec<(usize, cache::Key, Arc<Fitted>)> = fresh.par_drain(..).filter_map(whole).collect();
+                            let ready: Vec<_> = ready.into_iter().flat_map(|(i, key, f)| misses[i].1.iter().map(move |&k| (k, key, f.clone()))).collect();
+                            ready.iter().for_each(|r| exact[r.0] = true);
                             if ready.is_empty() { Ok(()) } else { publish(PreviewFrame::Fitted(Batch { layout, ready })) }
                         }
                         Updates::Models(publish) => publish(
@@ -632,7 +696,7 @@ pub(super) fn fit_bodies(
                                 unfit: Vec::new(),
                                 fit_mm,
                                 fit_s: began_fit.elapsed().as_secs_f64(),
-                                fit_later: waiting.iter().chain(held.iter().map(|(i, _)| i)).map(|&i| misses[i].1.len()).sum(),
+                                fit_later: waiting.iter().map(|&i| misses[i].1.len()).sum(),
                                 rough: rough.clone(),
                                 counts,
                                 compiled_done: AtomicUsize::new(compiled_done.load(Ordering::Relaxed)),
@@ -644,28 +708,45 @@ pub(super) fn fit_bodies(
                         late.stop();
                         return Err(e);
                     }
-                    wait = (wait + wait / 2).max(UPDATE_SHARE * began.elapsed());
+                    wait = (wait + wait / 2).max(UPDATE_SHARE * began.elapsed()).min(LAST_UPDATE);
                 }
                 if ended {
                     return Ok(());
                 }
+                while let (Some(Updates::Patches(layout, publish)), false, false) = (&mut updates, lacking.is_empty(), cx.stopped()) {
+                    let some = lacking.split_off(lacking.len().saturating_sub(misses.len().div_ceil(4).max(64)));
+                    let some: Vec<usize> = some.into_iter().filter(|&i| misses[i].1.iter().any(|&k| !exact[k])).collect();
+                    let made = fitting.stand_ins(&some);
+                    let ready = made.map(|m| {
+                        m.into_iter()
+                            .filter(|(.., f)| f.boxes > 0)
+                            .flat_map(|(i, key, f)| misses[i].1.iter().filter(|&&k| !exact[k]).map(|&k| (k, key, f.clone())).collect::<Vec<_>>())
+                            .collect()
+                    });
+                    if let Err(e) = ready.and_then(|ready| publish(PreviewFrame::Fitted(Batch { layout, ready }))) {
+                        late.stop();
+                        return Err(e);
+                    }
+                }
                 since = Instant::now();
             }
         })?;
-        for (i, f) in held {
-            for &k in &misses[i].1 {
-                (fitted[k], fit_keys[k], rough[k]) = (Some(f.clone()), Some(misses[i].0), false);
-            }
-        }
         cx.phase.mark("fit stream");
         // Those left: what the budget did not reach.
         let waiting: Vec<usize> = waiting.into_iter().collect();
         let n: usize = waiting.iter().map(|&i| misses[i].1.len()).sum();
         cx.check()?;
         if is_preview {
-            for &k in waiting.iter().flat_map(|&i| &misses[i].1) {
-                let (f, key) = proxy_fitted(&bodies[k]);
-                (fitted[k], fit_keys[k]) = (Some(f), Some(key));
+            if o.over_whole {
+                fitting.stand_ins(&waiting)?;
+            }
+            // (By the shape an open before made it, where there is one: an edit does not take away the parts beside it.)
+            for &i in &waiting {
+                let kept = fitting.kept_stand_in(i).filter(|f| f.boxes > 0);
+                for &k in &misses[i].1 {
+                    let (f, key) = kept.clone().map_or_else(|| proxy_fitted(&bodies[k]), |f| (f, fitting.stand_in_key(i)));
+                    (fitted[k], fit_keys[k]) = (Some(f), Some(key));
+                }
             }
             (fit_later, counts.made) = (n, counts.made - n);
         } else if !waiting.is_empty() {

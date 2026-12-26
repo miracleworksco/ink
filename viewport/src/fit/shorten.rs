@@ -1,319 +1,173 @@
-//! A formula shortened for a box: each min, max and select the box decides replaced by the
-//! operand it takes, and what nothing reads left out.
+//! A formula shortened for a box: each min, max and select the box decides (`model::bound`)
+//! replaced by the operand it takes, and what nothing reads left out.
 
 use super::Step;
-use super::rounded;
-use crate::compiled::{BINARY, UNARY};
-use ink_core::interval::{self, I};
-#[cfg(test)]
-use std::borrow::Cow;
+use super::model::{self, Model, Take};
 
-pub fn shorten(ssa: &[Step], lo: [f32; 3], hi: [f32; 3]) -> Option<Vec<Step>> {
-    let mut out = Vec::new();
-    match shorten_into(ssa, lo, hi, false, &mut out)? {
-        (_, true) => Some(out),
-        (s, false) => Some(s.to_vec()),
-    }
-}
+type Box3 = ([f32; 3], [f32; 3]);
 
-/// What `shorten` reads and marks, kept by each thread: a cut shortens a formula for every box
-/// fitted above the cell, and each cell's, and most take nothing away.
+/// The last formula bounded, over `LANES` boxes, and what shortening it reads and marks.
 #[derive(Default)]
-struct Marks {
-    take: Vec<u8>,
-    v: Vec<I>,
+pub struct Bounds {
+    models: Vec<Model>,
+    takes: Vec<Take>,
+    /// The formula's steps, 0 before one is bounded.
+    len: usize,
     need: Vec<bool>,
-    rep: Vec<u32>,
+    at: Vec<u32>,
 }
 
-/// `f` over this thread's `Marks` (a spare's where they are lent already).
-fn with_marks<R>(f: impl FnOnce(&mut Marks) -> R) -> R {
-    thread_local! {
-        static MARKS: std::cell::RefCell<Marks> = std::cell::RefCell::new(Marks::default());
+impl Bounds {
+    /// Bounds the formula over each of `boxes`, `LANES` at most.
+    pub(super) fn over(&mut self, ssa: &[Step], boxes: &[Box3]) {
+        let of = |l: usize| boxes[l.min(boxes.len() - 1)];
+        let (lo, hi) = (std::array::from_fn(|l| of(l).0), std::array::from_fn(|l| of(l).1));
+        model::bound(ssa, &lo, &hi, &mut self.models, &mut self.takes);
+        self.len = ssa.len();
     }
-    MARKS.with(|m| {
-        let (mut spare, mut lent) = (Marks::default(), m.try_borrow_mut());
-        f(lent.as_deref_mut().unwrap_or(&mut spare))
-    })
-}
 
-/// The formula over the box with each min, max and select it decides there replaced by the
-/// operand it takes, and what nothing reads left out; the formula itself where that is all of
-/// it. None where the box holds no surface.
-#[cfg(test)]
-pub fn shorten_cow<'a>(ssa: &'a [Step], lo: [f32; 3], hi: [f32; 3]) -> Option<Cow<'a, [Step]>> {
-    let mut out = Vec::new();
-    let shortened = shorten_into(ssa, lo, hi, false, &mut out)?.1;
-    Some(if shortened { Cow::Owned(out) } else { Cow::Borrowed(ssa) })
-}
+    /// Whether box `l` may hold the surface.
+    pub(super) fn straddles(&self, l: usize) -> bool {
+        let root = &self.models[self.len - 1];
+        !(root.lo[l] > 0.0 || root.hi[l] < 0.0)
+    }
 
-/// Zero-allocation `shorten`: writes the shortened steps into `out` when shortened (returning
-/// `Some((&out[..], true))`), or returns `Some((ssa, false))` without touching `out` when nothing
-/// was decided. When `compacted` is true, `ssa` is known to contain no unreachable steps, so an
-/// undecided pass returns immediately without scanning backwards.
-pub fn shorten_into<'a>(ssa: &'a [Step], lo: [f32; 3], hi: [f32; 3], compacted: bool, out: &'a mut Vec<Step>) -> Option<(&'a [Step], bool)> {
-    with_marks(|m| shorten_in(ssa, lo.map(f64::from), hi.map(f64::from), compacted, m, out))
-}
-
-/// How many steps `shorten` keeps over the box (0 where it holds no surface).
-pub(super) fn shorten_len(ssa: &[Step], lo: [f32; 3], hi: [f32; 3]) -> usize {
-    with_marks(|m| {
-        let bx = [I::new(lo[0] as f64, hi[0] as f64), I::new(lo[1] as f64, hi[1] as f64), I::new(lo[2] as f64, hi[2] as f64)];
-        let (root, taken) = eval_shorten_steps(ssa, bx, &mut m.v, &mut m.take);
-        if root.lo > 0.0 || root.hi < 0.0 {
-            return 0;
-        }
-        if !taken {
-            return ssa.len();
-        }
-        mark_needed(ssa, &m.take, true, &mut m.need)
-    })
-}
-
-/// Marks in `need` each step the root reads, through the operand each decided step takes
-/// (`take`, where `taken`); the count of those not decided.
-fn mark_needed(ssa: &[Step], take: &[u8], taken: bool, need: &mut Vec<bool>) -> usize {
-    let n = ssa.len();
-    need.clear();
-    need.resize(n, false);
-    need[n - 1] = true;
-    let mut kept = 0;
-    for k in (0..n).rev() {
-        if !need[k] {
-            continue;
-        }
-        let (x, t) = (ssa[k], if taken { take[k] } else { 0 });
-        kept += (t == 0) as usize;
-        if x.op >= 5 && (t == 0 || t == 1) {
-            need[x.a as usize] = true;
-        }
-        if x.op >= 15 && (t == 0 || t == 2) {
-            need[x.b as usize] = true;
-        }
-        if x.op == 24 && (t == 0 || t == 3) {
-            need[x.c as usize] = true;
-        }
-    }
-    kept
-}
-
-/// The rules a pass bounds sqrt, square, plus, minus, times and quotient by: the kernel's, or
-/// the FMA-rounded ones that give the same bounds (`rounded`).
-trait Rules {
-    fn sqrt(a: I) -> I;
-    fn square(a: I) -> I;
-    fn add(a: I, b: I) -> I;
-    fn sub(a: I, b: I) -> I;
-    fn mul(a: I, b: I) -> I;
-    fn div(a: I, b: I) -> I;
-}
-
-struct Kernel;
-
-impl Rules for Kernel {
-    #[inline(always)]
-    fn sqrt(a: I) -> I {
-        interval::un(UNARY[2], a)
-    }
-    #[inline(always)]
-    fn square(a: I) -> I {
-        interval::un(UNARY[3], a)
-    }
-    #[inline(always)]
-    fn add(a: I, b: I) -> I {
-        interval::add_o(a, b)
-    }
-    #[inline(always)]
-    fn sub(a: I, b: I) -> I {
-        interval::sub_o(a, b)
-    }
-    #[inline(always)]
-    fn mul(a: I, b: I) -> I {
-        interval::mul_o(a, b)
-    }
-    #[inline(always)]
-    fn div(a: I, b: I) -> I {
-        interval::div_o(a, b)
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-struct Fma;
-
-#[cfg(target_arch = "x86_64")]
-impl Rules for Fma {
-    #[inline(always)]
-    fn sqrt(a: I) -> I {
-        rounded::sqrt(a)
-    }
-    #[inline(always)]
-    fn square(a: I) -> I {
-        rounded::square(a)
-    }
-    #[inline(always)]
-    fn add(a: I, b: I) -> I {
-        rounded::add(a, b)
-    }
-    #[inline(always)]
-    fn sub(a: I, b: I) -> I {
-        rounded::sub(a, b)
-    }
-    #[inline(always)]
-    fn mul(a: I, b: I) -> I {
-        rounded::mul(a, b)
-    }
-    #[inline(always)]
-    fn div(a: I, b: I) -> I {
-        rounded::div(a, b)
-    }
-}
-
-#[inline]
-fn eval_shorten_steps(ssa: &[Step], bx: [I; 3], v: &mut Vec<I>, take: &mut Vec<u8>) -> (I, bool) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("fma") {
-            // SAFETY: CPU support for `fma` was checked immediately above.
-            return unsafe { eval_shorten_steps_fma(ssa, bx, v, take) };
-        }
-    }
-    eval_shorten_steps_by::<Kernel>(ssa, bx, v, take)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "fma")]
-unsafe fn eval_shorten_steps_fma(ssa: &[Step], bx: [I; 3], v: &mut Vec<I>, take: &mut Vec<u8>) -> (I, bool) {
-    eval_shorten_steps_by::<Fma>(ssa, bx, v, take)
-}
-
-/// Each step's bound over the box (`v`), and which operand each min, max and select it decides
-/// takes (`take`: 1, 2 or 3, where any is taken); the root's bound and whether any was.
-#[inline(always)]
-fn eval_shorten_steps_by<R: Rules>(ssa: &[Step], bx: [I; 3], v: &mut Vec<I>, take: &mut Vec<u8>) -> (I, bool) {
-    let n = ssa.len();
-    if v.len() < n {
-        v.resize(n, I::point(0.0));
-    }
-    let vs = &mut v[..n];
-    let mut taken = false;
-    macro_rules! mark_take {
-        ($k:expr, $val:expr) => {{
-            if !taken {
-                take.clear();
-                take.resize(n, 0);
-                taken = true;
+    /// Marks each step the root reads in box `l`, through the operand each decided step takes; how
+    /// many of them are not decided.
+    fn mark(&mut self, ssa: &[Step], l: usize) -> usize {
+        let (n, need, takes) = (ssa.len(), &mut self.need, &self.takes[..ssa.len()]);
+        need.clear();
+        need.resize(n, false);
+        need[n - 1] = true;
+        let mut kept = 0;
+        for k in (0..n).rev() {
+            if !need[k] {
+                continue;
             }
-            take[$k] = $val;
-        }};
-    }
-    for (k, x) in ssa.iter().enumerate() {
-        let r = match x.op {
-            0 => I::point(x.v),
-            1 => bx[0],
-            2 => bx[1],
-            3 => bx[2],
-            4 => I::point(0.0),
-            5 => rounded::neg(vs[x.a as usize]),
-            6 => rounded::abs(vs[x.a as usize]),
-            7 => R::sqrt(vs[x.a as usize]),
-            8 => R::square(vs[x.a as usize]),
-            14 => {
-                let a = vs[x.a as usize];
-                I::new(a.lo.floor(), a.hi.floor())
+            let (x, t) = (ssa[k], takes[k][l]);
+            kept += (t == 0) as usize;
+            if x.op >= 5 && t <= 1 {
+                need[x.a as usize] = true;
             }
-            9..=13 => interval::un(UNARY[x.op as usize - 5], vs[x.a as usize]),
-            15 => R::add(vs[x.a as usize], vs[x.b as usize]),
-            16 => R::sub(vs[x.a as usize], vs[x.b as usize]),
-            17 => R::mul(vs[x.a as usize], vs[x.b as usize]),
-            18 => R::div(vs[x.a as usize], vs[x.b as usize]),
-            19 => {
-                let (a, b) = (vs[x.a as usize], vs[x.b as usize]);
-                if a.hi < b.lo {
-                    mark_take!(k, 1);
-                    a
-                } else if b.hi < a.lo {
-                    mark_take!(k, 2);
-                    b
-                } else {
-                    I::new(a.lo.min(b.lo), a.hi.min(b.hi))
-                }
+            if x.op >= 15 && (t == 0 || t == 2) {
+                need[x.b as usize] = true;
             }
-            20 => {
-                let (a, b) = (vs[x.a as usize], vs[x.b as usize]);
-                if a.lo > b.hi {
-                    mark_take!(k, 1);
-                    a
-                } else if b.lo > a.hi {
-                    mark_take!(k, 2);
-                    b
-                } else {
-                    I::new(a.lo.max(b.lo), a.hi.max(b.hi))
-                }
+            if x.op == 24 && (t == 0 || t == 3) {
+                need[x.c as usize] = true;
             }
-            21..=23 => interval::bin(BINARY[x.op as usize - 15], vs[x.a as usize], vs[x.b as usize]).0,
-            24 => {
-                let (c, a, b) = (vs[x.a as usize], vs[x.b as usize], vs[x.c as usize]);
-                if c.hi < 0.0 {
-                    mark_take!(k, 2);
-                    a
-                } else if c.lo >= 0.0 {
-                    mark_take!(k, 3);
-                    b
-                } else {
-                    I::new(a.lo.min(b.lo), a.hi.max(b.hi))
-                }
-            }
-            op => panic!("a step of kind {op} in a fitted body"),
-        };
-        vs[k] = r;
-    }
-    (vs[n - 1], taken)
-}
-
-fn shorten_in<'a>(ssa: &'a [Step], lo: [f64; 3], hi: [f64; 3], compacted: bool, m: &mut Marks, out: &'a mut Vec<Step>) -> Option<(&'a [Step], bool)> {
-    let n = ssa.len();
-    let bx = [I::new(lo[0], hi[0]), I::new(lo[1], hi[1]), I::new(lo[2], hi[2])];
-    let (root, taken) = eval_shorten_steps(ssa, bx, &mut m.v, &mut m.take);
-    if root.lo > 0.0 || root.hi < 0.0 {
-        return None;
-    }
-    if !taken && compacted {
-        return Some((ssa, false));
-    }
-    let Marks { take, need, rep, .. } = m;
-    let kept = mark_needed(ssa, take, taken, need);
-    if !taken && kept == n {
-        return Some((ssa, false));
-    }
-    if rep.len() < n {
-        rep.resize(n, u32::MAX);
-    }
-    out.clear();
-    out.reserve(kept);
-    for k in 0..n {
-        if !need[k] {
-            continue;
         }
-        let mut x = ssa[k];
-        if taken && take[k] != 0 {
-            rep[k] = rep[match take[k] {
+        kept
+    }
+
+    /// The formula as box `l` has it, into `out`; not (false) where that leaves out fewer than
+    /// `least` steps.
+    pub(super) fn shorten(&mut self, ssa: &[Step], l: usize, least: usize, out: &mut Vec<Step>) -> bool {
+        let (n, kept) = (ssa.len(), self.mark(ssa, l));
+        if n - kept < least {
+            return false;
+        }
+        let (at, takes, need) = (&mut self.at, &self.takes[..n], &self.need[..n]);
+        at.clear();
+        at.resize(n, u32::MAX);
+        out.clear();
+        out.reserve(kept);
+        for k in (0..n).filter(|&k| need[k]) {
+            let mut x = ssa[k];
+            let took = match takes[k][l] {
                 1 => x.a,
                 2 => x.b,
-                _ => x.c,
-            } as usize];
-            continue;
+                3 => x.c,
+                _ => {
+                    if x.op >= 5 {
+                        x.a = at[x.a as usize];
+                    }
+                    if x.op >= 15 {
+                        x.b = at[x.b as usize];
+                    }
+                    if x.op == 24 {
+                        x.c = at[x.c as usize];
+                    }
+                    at[k] = out.len() as u32;
+                    out.push(x);
+                    continue;
+                }
+            };
+            at[k] = at[took as usize];
         }
-        if x.op >= 5 {
-            x.a = rep[x.a as usize];
-        }
-        if x.op >= 15 {
-            x.b = rep[x.b as usize];
-        }
-        if x.op == 24 {
-            x.c = rep[x.c as usize];
-        }
-        rep[k] = out.len() as u32;
-        out.push(x);
+        true
     }
-    Some((out.as_slice(), true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::model::LANES;
+    use super::*;
+
+    /// Over boxes all about it, a formula tightened is the formula, and one of none has no surface there.
+    #[test]
+    fn a_formula_tightened_for_a_box_is_the_formula_in_it() {
+        let s = |op: u8, a: u32, b: u32, c: u32, v: f64| Step { op, a, b, c, v };
+        let ssa = [
+            s(1, 0, 0, 0, 0.0),
+            s(2, 0, 0, 0, 0.0),
+            s(3, 0, 0, 0, 0.0),
+            s(0, 0, 0, 0, 1.3),
+            s(8, 0, 0, 0, 0.0),
+            s(8, 1, 0, 0, 0.0),
+            s(15, 4, 5, 0, 0.0),
+            s(7, 6, 0, 0, 0.0),   // 7: r
+            s(16, 7, 3, 0, 0.0),  // 8: r - 1.3
+            s(18, 1, 7, 0, 0.0),  // 9: y / r, by what varies
+            s(17, 9, 2, 0, 0.0),  // 10: z y / r
+            s(11, 10, 0, 0, 0.0), // 11: its sine
+            s(20, 8, 11, 0, 0.0), // 12: the greater
+            s(5, 7, 0, 0, 0.0),
+            s(18, 2, 13, 0, 0.0), // 14: z / -r, by what is below zero
+            s(19, 12, 14, 0, 0.0),
+            s(16, 0, 1, 0, 0.0),
+            s(24, 16, 15, 12, 0.0), // 17: x < y
+            s(6, 2, 0, 0, 0.0),
+            s(16, 18, 3, 0, 0.0),
+            s(20, 17, 19, 0, 0.0),
+        ];
+        let value = |ssa: &[Step], p: [f64; 3]| {
+            let mut v: Vec<f64> = Vec::new();
+            for x in ssa {
+                v.push(match x.op {
+                    0 => x.v,
+                    1..=3 => p[x.op as usize - 1],
+                    _ => crate::compiled::value_of(x.op as u32, v[x.a as usize], v[x.b as usize], v[x.c as usize]),
+                });
+            }
+            *v.last().unwrap()
+        };
+        let mut seed = 1u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as f64 / (1u64 << 31) as f64
+        };
+        let (mut none, mut shorter, mut out, mut bounds) = (0, 0, Vec::new(), Bounds::default());
+        for _ in 0..1000 {
+            let boxes: [Box3; LANES] = std::array::from_fn(|_| {
+                let side = (0.02 + 0.6 * next()) as f32;
+                let lo: [f32; 3] = std::array::from_fn(|_| (3.6 * next() - 1.8) as f32);
+                (lo, lo.map(|v| v + side))
+            });
+            bounds.over(&ssa, &boxes);
+            for (l, (lo, hi)) in boxes.into_iter().enumerate() {
+                let points: Vec<[f64; 3]> = (0..64).map(|n| std::array::from_fn(|a| lo[a] as f64 + (hi[a] - lo[a]) as f64 * ((n >> (2 * a)) & 3) as f64 / 3.0)).collect();
+                let was: Vec<f64> = points.iter().map(|&p| value(&ssa, p)).collect();
+                if !bounds.straddles(l) {
+                    assert!(was.iter().all(|v| *v > 0.0) || was.iter().all(|v| *v < 0.0), "a surface in {lo:?} {hi:?}: {was:?}");
+                    none += 1;
+                } else if bounds.shorten(&ssa, l, 1, &mut out) {
+                    shorter += 1;
+                    for (p, w) in points.iter().zip(&was) {
+                        assert_eq!(value(&out, *p), *w, "at {p:?} of {lo:?} {hi:?}");
+                    }
+                }
+            }
+        }
+        assert!(none > 1000 && shorter > 500, "{none} empty, {shorter} shorter");
+    }
 }

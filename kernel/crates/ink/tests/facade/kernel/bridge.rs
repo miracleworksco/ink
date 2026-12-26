@@ -53,7 +53,7 @@ fn unbridged_tilted() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to the bridge check (std's unbridged) or to the bounds it reads"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to the bridge check (std's unbridged) or to the bounds it reads")]
 fn unbridged_tilted_steep_roof_is_no_failure() {
     for angle in [45, 50, 60] {
         let shape = format!(
@@ -77,7 +77,7 @@ fn unbridged_along_reads_every_direction_for_a_failure() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to the bridge check (std's unbridged) or to the bounds it reads"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to the bridge check (std's unbridged) or to the bounds it reads")]
 fn unbridged_oblique_slot() {
     let shape = "(def slot (max (slab-x -9 9) (- (abs (- z (+ 12 (* x (tan (deg->rad 33)))))) 0.06)))
         (def part (rotate-z (subtract (move (box 24 3 24) 0 0 12) slot) 23))";
@@ -85,7 +85,7 @@ fn unbridged_oblique_slot() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to the bridge check (std's unbridged) or to the bounds it reads"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to the bridge check (std's unbridged) or to the bounds it reads")]
 fn unbridged_thin_roof() {
     let shape = "(def walls (min (move (box 2 12 4.98) -5 0 2.49) (move (box 2 12 4.98) 5 0 2.49)))
         (def part (min walls (move (box 12 12 0.04) 0 0 5.02)))";
@@ -93,7 +93,7 @@ fn unbridged_thin_roof() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to the bridge check (std's unbridged) or to the bounds it reads"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to the bridge check (std's unbridged) or to the bounds it reads")]
 fn unbridged_strip_between_walls() {
     let shape = "(def walls (min (move (box 2 22 8) -1.3 0 4) (move (box 2 22 8) 1.3 0 4)))
         (def part (min walls (move (box 0.4 20 0.8) 0 0 5.4) (move (box 3 1 6) 0 -10 3)))";
@@ -167,7 +167,7 @@ fn unbridged_hanging_fins() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to the bridge check (std's unbridged) or to the bounds it reads"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to the bridge check (std's unbridged) or to the bounds it reads")]
 fn unbridged_sliced_bearing() {
     let beam = "(def beam (min (move (box 2 12 5.1) -5 0 2.55) (move (box 2 12 5.1) 5 0 2.55) (move (box 12 12 0.8) 0 0 5.4)))";
     let wide_cut = format!("{beam} (def part (subtract beam (move (box 3 14 0.15) 5 0 4.999)))");
@@ -202,7 +202,7 @@ fn unbridged_teardrop_hole() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to the bridge check (std's unbridged) or to the bounds it reads"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to the bridge check (std's unbridged) or to the bounds it reads")]
 fn unbridged_teardrop_past_angle() {
     let part = teardrop_hole(35);
     assert_ne!(check_bridge(&part, 0.05), ink::claims::Status::Holds);
@@ -217,7 +217,7 @@ fn unbridged_floating_block() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to the bridge check (std's unbridged) or to the bounds it reads"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to the bridge check (std's unbridged) or to the bounds it reads")]
 fn unbridged_cone_undersides() {
     let cone = |angle: u32| format!("(def part (max (slab-z 0 12) (- (len2 x y) (+ 8 (* z (tan (deg->rad {angle})))))))");
     assert_eq!(check_bridge(&cone(40), 0.05), ink::claims::Status::Holds);
@@ -225,7 +225,7 @@ fn unbridged_cone_undersides() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to the bridge check (std's unbridged) or to the bounds it reads"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to the bridge check (std's unbridged) or to the bounds it reads")]
 fn unbridged_rounded_undersides() {
     let fillet = "(def part (max (slab-z 0 12) (slab-y -4 4) (- (abs x) (+ 5 (sqrt (- 100 (square (max 0 (- 6 z)))))))))";
     assert_eq!(check_bridge(fillet, 0.05), ink::claims::Status::Holds);
@@ -233,7 +233,7 @@ fn unbridged_rounded_undersides() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to the bridge check (std's unbridged) or to the bounds it reads"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to the bridge check (std's unbridged) or to the bounds it reads")]
 fn unbridged_round_flank_witnesses() {
     for (radius, accuracy) in [(4, 0.005), (15, 0.05)] {
         let size = 2 * radius + 12;
@@ -271,7 +271,7 @@ fn unbridged_thin_plate_at_short_height() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to the bridge check (std's unbridged) or to the bounds it reads"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to the bridge check (std's unbridged) or to the bounds it reads")]
 fn unbridged_shelf_joint() {
     for (width, y, expected) in [(5.125, 4.4375, ink::claims::Status::Holds), (5.0, 4.5, ink::claims::Status::Holds), (4.875, 4.5625, ink::claims::Status::Unknown)] {
         let part = format!(
@@ -284,7 +284,7 @@ fn unbridged_shelf_joint() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to the bridge check (std's unbridged) or to the bounds it reads"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to the bridge check (std's unbridged) or to the bounds it reads")]
 fn unbridged_rectangular_bearing_edges() {
     use ink::claims::Status::Holds;
     let narrow = "(def part (min (move (box 2 10 5.125) -5 0 2.5625) (move (box 2 10 5.125) 5 0 2.5625) (move (box 12 12 1) 0 0 5.5)))";
@@ -363,7 +363,7 @@ fn unbridged_slanted_bearings() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to the bridge check (std's unbridged) or to the bounds it reads"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to the bridge check (std's unbridged) or to the bounds it reads")]
 fn unbridged_slanted_bearings_at_every_angle() {
     slanted_bearings(|k, a| !every_run(k, a), false);
 }
@@ -413,7 +413,7 @@ fn unbridged_turned_along_its_turn() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to the bridge check (std's unbridged) or to the bounds it reads"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to the bridge check (std's unbridged) or to the bounds it reads")]
 fn unbridged_turned_along_its_turn_at_every_angle() {
     turned_along_its_turn(|k, a, c| !turned_everyday(k, a, c), false);
 }
@@ -494,7 +494,7 @@ fn unbridged_slanted_never_holds_past_tolerance() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to the bridge check (std's unbridged) or to the bounds it reads"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to the bridge check (std's unbridged) or to the bounds it reads")]
 fn unbridged_slanted_never_holds_past_tolerance_at_every_angle() {
     slanted_never_holds(|k, a| !never_holds_everyday(k, a), false);
 }

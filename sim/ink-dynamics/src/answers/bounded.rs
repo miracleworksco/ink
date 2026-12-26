@@ -31,13 +31,34 @@ pub(super) fn every_moment_inside(m: &mut Model, a: usize, span: (f64, f64), n: 
             m.move_source(j, -by);
         }
     }
+    for (i, far) in m.unknown_sources() {
+        let had = m.weigh(i, far);
+        for &t in times.iter().step_by(13) {
+            let e = m.at_once(t).effort[a];
+            for (s, (b, mass)) in holding(t) {
+                assert!(b.lo - mass <= e && e <= b.hi + mass, "body {i} at {far:?}: t {t} in {s:?}: {e} outside {b:?} +- {mass}");
+            }
+        }
+        m.weigh(i, had);
+    }
     past_range(m, a, &steps) / peak
 }
 
+/// A step no longer than a branch's flip is found to is bounded over both sides of it, and rounding may put both its ends
+/// on one: its moments are taken from as much again to either side.
 pub(super) fn past_range(m: &Model, a: usize, steps: &[(f64, f64)]) -> f64 {
+    let (from, to) = (steps[0].0, steps[steps.len() - 1].1);
     let past = |&s: &(f64, f64)| {
         let b = m.effort_bound(a, s).unwrap().0;
-        let e: Vec<f64> = step_moments(s, 16).map(|t| m.at_once(t).effort[a]).collect();
+        let e: Vec<f64> = step_moments(
+            match s.1 - s.0 {
+                w if w <= 1.1e-12 * (to - from) => ((s.0 - w).max(from), (s.1 + w).min(to)),
+                _ => s,
+            },
+            16,
+        )
+        .map(|t| m.at_once(t).effort[a])
+        .collect();
         let (lo, hi) = (e.iter().copied().fold(f64::INFINITY, f64::min), e.iter().copied().fold(f64::NEG_INFINITY, f64::max));
         (lo - b.lo).max(b.hi - hi)
     };
@@ -75,6 +96,32 @@ fn a_tilted_pendulum_and_a_spinning_crank_are_inside_their_bounds() {
     let quarters: Vec<_> = steps.iter().flat_map(|&s| even(s, 4)).collect();
     let (whole, quartered) = (past_range(&m, 0, &steps), past_range(&m, 0, &quarters));
     assert!(quartered < whole / 3.0, "quartered, its bounds reach {quartered} past its range, whole {whole}");
+}
+
+/// A disc with a hole whose centre and inertia are known to no nearer than a measure, one far more than its own here: on a shaft an arm
+/// swings, and driven through a mesh that loses by the load on its shaft. Each place it may be is within the bound.
+#[test]
+fn a_spinning_bodys_departure_within_its_measure_is_inside_its_bounds() {
+    let disc = "(body disc (shape (subtract (cylinder-z 40 10) (move (cylinder-z 1 20) 20 0 0))) (attr density 7.8g/cm3))";
+    let swung = format!(
+        r#"(import "std") (gravity 1m/s2 -9.81m/s2 2m/s2) (t-span 0 1s) {disc}
+        (body arm (shape (move (box 100 10 6) 50 0 0)) (attr density 2.7g/cm3) (frame tip (at (move 100 0 0) (rot-y 60))))
+        (assembly (rig (q 0) (a 0))
+          (instance k arm (at) (turn z q) (effort-limits -9000N*mm 9000N*mm))
+          (instance d disc (frame-of k tip) (turn z a) (effort-limits -9000N*mm 9000N*mm)))
+        (assembly root (instance r (rig (* 40 (sin (* 180deg/s t))) (* 3000 (/ t 1s) (/ t 1s)))))"#
+    );
+    let geared = super::bounded_couplings::gears("0.4", "(* 360 (/ t 1s))", "3000", 9000.0)
+        .replace("(body arm", &format!("{disc} (body arm"))
+        .replace("(instance arm arm)", "(instance arm arm) (instance d disc (at (move 0 0 30)))");
+    for (src, label, drives) in [(swung, "root/r/d", 2), (geared, "root/g/o/d", 1)] {
+        let mut m = model(&src);
+        m.unknow(label, [2e3, 2e5]);
+        assert_eq!(m.unknown_sources().len(), 6);
+        for a in 0..drives {
+            every_moment_inside(&mut m, a, (0.0, 1.0), 600);
+        }
+    }
 }
 
 #[test]
@@ -233,7 +280,7 @@ fn assert_hidden_spike_caught(tight: &Model, even: &Steps, min_mid_margin: f64, 
 fn a_bump_between_the_moments_read_is_caught() {
     let src =
         |limit: &str| block_axis(&format!("-{limit}N {limit}N"), "", "0", "(load push root/m/c (force (* 1N (+ 10 (* 5 (exp (neg (square (/ (- t 0.3141s) 0.0002s))))))) 0 0))");
-    let even = Steps { ends: (0..=16).map(|k| k as f64 / 16.0).collect(), unchecked: Vec::new(), loose: Vec::new(), basis: String::new() };
+    let even = Steps { ends: (0..=16).map(|k| k as f64 / 16.0).collect(), unchecked: Vec::new(), loose: Vec::new(), strays: Vec::new(), basis: String::new() };
     assert_hidden_spike_caught(&model(&src("14")), &even, 3.9, 0.3141, 0.0002, "bump");
     let wide = model(&src("16"));
     let plan = wide.bounded(0).unwrap();
@@ -259,7 +306,7 @@ fn a_bump_past_limits_eased_by_their_accuracy_is_caught() {
 #[test]
 fn an_acceleration_pulse_between_the_moments_read_is_caught() {
     let src = |limit: &str| block_axis(&format!("-{limit}N {limit}N"), "(def u (/ (- t 0.3141s) 0.0002s))", "(* 0.0016 (- (* u (atan2 u 1)) (* 0.5 (ln (+ 1 (square u))))))", "");
-    let even = Steps { ends: (0..=16).map(|k| k as f64 / 16.0).collect(), unchecked: Vec::new(), loose: Vec::new(), basis: String::new() };
+    let even = Steps { ends: (0..=16).map(|k| k as f64 / 16.0).collect(), unchecked: Vec::new(), loose: Vec::new(), strays: Vec::new(), basis: String::new() };
     assert_hidden_spike_caught(&model(&src("35")), &even, 30.0, 0.3141, 0.0002, "pulse");
     assert_eq!(claims(&src("35"))[0].1, Status::Fails);
     let c = claims(&src("45"));

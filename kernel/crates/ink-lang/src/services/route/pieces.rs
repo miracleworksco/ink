@@ -281,8 +281,8 @@ impl Doc {
             let mut solid = self.piece_solid(p, radius);
             let Way::Line(a, b) = p.way else {
                 // Two arcs that meet share a disc of zeros inside the wire. Its ball, already inside it, keeps the field
-                // negative across the joint. A line beside one already does this.
-                if matches!(parts[i.checked_sub(1).unwrap_or(parts.len() - 1)].way, Way::Turn { .. }) {
+                // negative across the joint. A line beside one already does this, and a free end is cut square.
+                if i > 0 && matches!(parts[i - 1].way, Way::Turn { .. }) {
                     let start = self.piece_start(p);
                     let off = self.each(BinOp::Sub, here, start);
                     let off = self.norm_of(off);

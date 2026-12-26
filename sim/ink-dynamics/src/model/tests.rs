@@ -44,7 +44,7 @@ fn a_stopped_measure_refuses_the_model_and_spinning_inertia() {
     let m = spin.moments_checked(shape, None, None, true).unwrap().unwrap();
     let axis = ([0.0; 3], [0.0, 0.0, 1.0]);
     // The off-axis hole's inertia search has not run, though the whole body's has.
-    let cut = ink_core::symmetry::nearly_about(&mut spin.doc.g, shape, 2).unwrap().cut.unwrap();
+    let cut = ink_core::symmetry::nearly_about(&mut spin.doc.g, shape, 2, [0.0; 3]).unwrap().cut.unwrap();
     assert_ne!(cut, shape);
 
     ink_kernel::stop::at(1.0);
@@ -53,6 +53,45 @@ fn a_stopped_measure_refuses_the_model_and_spinning_inertia() {
     let e = super::Model::compile(&mut build, "root", [0.0, 0.0, -9.81], &[], false).err().expect("stopped inertia must refuse the model");
     assert_eq!(e.open, Some(Open::Stopped), "{}", e.message);
     assert!(e.message.contains("inertia") && !e.message.contains("not proven bounded"), "{}", e.message);
+}
+
+/// A groove turned round a wheel takes from the lug across it what it takes from the wheel. By hand: past the wheel's 20 mm
+/// the lug's first moment is (729 x 6 - 400 x 6 + 18) / 2 = 996 mm^3 for each mm of its height, and the groove leaves 16 of 20.
+#[test]
+fn a_groove_takes_from_the_lug_it_crosses() {
+    let src = r#"(import "std") (gravity 0 0 0) (t-span 0 1s)
+        (body wheel (attr density 7.8g/cm3)
+          (shape (subtract (min (cylinder-z 20 20) (move (box 10 6 20) 22 0 0)) (subtract (cylinder-z 100 4) (cylinder-z 18 5)))))
+        (assembly (spin (a 0)) (instance w wheel (at) (turn z a) (effort-limits -1N*m 1N*m)))
+        (assembly root (instance s (spin (* 360deg (/ t 1s)))))"#;
+    let doc = crate::tests::doc_in(src, "groove.ink");
+    let m = crate::build(&doc.reloader().unwrap(), "root", [0.0; 3], 0.0, &[], true).unwrap();
+    let b = &m.bodies[0];
+    let (first, by_hand) = (b.mass * b.center[0], 996.0 * 16.0 * 7.8e-3);
+    assert!((first - by_hand).abs() < 2e-3 * by_hand && b.unknown[0] < 2e-3 * by_hand, "{first} g mm, by hand {by_hand}, within {:?}", b.unknown);
+}
+
+/// A crank's bar and pin, weighed as a round core and the rest: a core beside the shaft moves the centre by what its mass is off
+/// by, and a given mass moves it by how that is shared between them. By hand, 10 mm of a 2 mm pin at 22 mm, and the bar's own.
+#[test]
+fn a_cranks_imbalance_is_known_to_its_masses_errors() {
+    let pin = std::f64::consts::PI * 4.0 * 10.0;
+    for (bar, at) in [("(box 80 30 10)", 0.0), ("(move (box 80 30 10) 9 0 0)", 9.0), ("(move (cylinder-z 23 10) 9 0 0)", 9.0)] {
+        let whole = if bar.contains("box") { 24000.0 } else { std::f64::consts::PI * 5290.0 };
+        for mass in ["density 7.8g/cm3".to_string(), format!("mass {}g", 7.8e-3 * (whole + pin))] {
+            let src = format!(
+                r#"(import "std") (gravity 0 0 0) (t-span 0 1s)
+                (body crank (attr {mass}) (shape (min {bar} (move (cylinder-z 2 10) 22 0 10))))
+                (assembly (spin (a 0)) (instance c crank (at) (turn z a) (effort-limits -1N*m 1N*m)))
+                (assembly root (instance s (spin (* 360deg (/ t 1s)))))"#
+            );
+            let doc = crate::tests::doc_in(&src, "crank.ink");
+            let m = crate::build(&doc.reloader().unwrap(), "root", [0.0; 3], 0.0, &[], true).unwrap();
+            let (b, by_hand) = (&m.bodies[0], 7.8e-3 * (pin * 22.0 + whole * at));
+            let off = (b.mass * b.center[0] - by_hand).abs();
+            assert!(off <= b.unknown[0] + 1e-9 * by_hand && b.unknown[0] < 2e-2 * by_hand, "{bar}, {mass}: {off} g mm from {by_hand}, within {:?}", b.unknown);
+        }
+    }
 }
 
 #[test]
@@ -425,8 +464,7 @@ fn power_enters_by_the_signs_not_their_product_at_a_subnormal_rate() {
     for held in [-0.49, -0.51848037] {
         assert!(enters(held, rate) && !leaves(held, rate), "{held}");
         assert!(leaves(-held, rate) && !enters(-held, rate), "{held}");
-        let site =
-            super::Site { held, held_roundoff: 0.0, rate, eff: 0.5, worst: 1.0, weights: vec![1.0], gain: Vec::new(), total: held, shared: false, unfed: 0.0, stage: 0, lin: None };
+        let site = super::Site { held, held_roundoff: 0.0, rate, eff: 0.5, worst: 1.0, weights: vec![1.0], gain: Vec::new(), total: held, stage: 0, lin: None };
         let (x, _) = losses(&[site], &[held]).unwrap();
         assert_eq!(x[0], held, "{held}: (1 - e) / e of what enters");
     }

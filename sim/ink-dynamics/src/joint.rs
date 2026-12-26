@@ -16,18 +16,22 @@ pub struct EffortLimits {
     pub claimed: bool,
 }
 
+ink_core::saved! {
 #[derive(Clone)]
 pub struct Stiffness {
     pub k: NodeId,
     pub site: String,
 }
+}
 
-struct KeptEffort {
+ink_core::saved! {
+pub(crate) struct KeptEffort {
     declared_at: String,
     lo: NodeId,
     hi: NodeId,
     accuracy: Option<f64>,
     claimed: bool,
+}
 }
 
 pub fn effort(j: &Joint) -> Option<EffortLimits> {

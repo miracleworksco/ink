@@ -99,6 +99,17 @@ export interface GeoWrite {
   bytes: Uint8Array<ArrayBuffer>;
 }
 
+/** Every byte of `base` written once: `over`'s, in turn and apart, in its own bytes' place. */
+export function writesOver(base: Uint8Array<ArrayBuffer>, over: readonly GeoWrite[]): GeoWrite[] {
+  const writes: GeoWrite[] = [];
+  let at = 0;
+  for (const w of over) {
+    writes.push({ at, bytes: base.subarray(at, w.at) }, w);
+    at = w.at + w.bytes.length;
+  }
+  return [...writes, { at, bytes: base.subarray(at) }];
+}
+
 /**
  * The `254` DAGs at byte offsets `offs` from `opsStart` (scene.rs `patch_ops`) rewritten in place in
  * `bytes`, a copy of geo from byte `from` (`rewriteOpsBlobReg64`; one already `253` is left).

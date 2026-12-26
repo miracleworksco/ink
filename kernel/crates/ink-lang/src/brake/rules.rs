@@ -76,6 +76,8 @@ impl std::fmt::Display for CutClearance {
 #[derive(Clone, Debug)]
 pub struct Rules {
     pub name: &'static str,
+    /// No shop was named, so a sheet that states exactly a known shop's stock names it: see `for_stock`.
+    pub by_stock: bool,
     /// V-die opening / T. Material must reach V/2 from the bend line on both
     /// sides, abreast of the whole bend, or the part drops into the die.
     pub opening_ratio: f64,
@@ -106,6 +108,7 @@ impl Default for Rules {
     fn default() -> Rules {
         Rules {
             name: "generic air bending",
+            by_stock: true,
             opening_ratio: 8.0,
             opening_mm: None,
             thickness: None,
@@ -133,9 +136,10 @@ impl Rules {
 
     fn profile(name: &str) -> Result<Self, String> {
         match name {
-            "standard" => Ok(Self::default()),
+            "auto" => Ok(Self::default()),
+            "standard" => Ok(Self { by_stock: false, ..Self::default() }),
             "oshcut-5052" => Ok(Self::oshcut_5052_063()),
-            _ => Err("--brake-profile expects standard or oshcut-5052".into()),
+            _ => Err("--brake-profile expects auto, standard or oshcut-5052".into()),
         }
     }
 
@@ -148,6 +152,7 @@ impl Rules {
     pub fn oshcut_5052_063() -> Rules {
         Rules {
             name: "OSH Cut 5052-H32 0.063 in",
+            by_stock: false,
             thickness: Some(1.6002),
             inside_radius: Some(0.9906),
             k_factor: Some(0.4),
@@ -157,6 +162,25 @@ impl Rules {
             ..Rules::default()
         }
     }
+
+    /// The shop whose alloy, gauge, tooling radius and K-factor a sheet states, every one of them. Its tooling
+    /// is measured on that stock, so it says what the brake forms where a generic ratio of T only guesses.
+    pub fn for_stock(material: Option<&str>, report: &Report) -> Option<Rules> {
+        let near = |have: f64, want: Option<f64>, tol: f64| want.is_some_and(|want| (have - want).abs() <= tol);
+        Self::for_gauge(material, report.thickness_mm)
+            .filter(|shop| report.bends.iter().all(|b| near(b.inside_radius_mm, shop.inside_radius, STOCK_TOL) && near(b.k_factor, shop.k_factor, 1e-6)))
+    }
+
+    /// The known shop that stocks this alloy at this gauge, whatever the bends.
+    pub fn for_gauge(material: Option<&str>, thickness: f64) -> Option<Rules> {
+        let shop = Self::oshcut_5052_063();
+        (material.is_some_and(shop_alloy) && shop.thickness.is_some_and(|t| (thickness - t).abs() <= STOCK_TOL)).then_some(shop)
+    }
+}
+
+/// Whether a known shop's profile is for this material, however its grade was written.
+pub fn shop_alloy(material: &str) -> bool {
+    matches!(crate::materials::spelled(material), Some("aluminum-5052" | "aluminum-5052-h32-sheet"))
 }
 
 const STOCK_TOL: f64 = 1e-3;
@@ -211,13 +235,13 @@ fn local(o: [f64; 2], e: [f64; 2], f: [f64; 2], p: [f64; 2]) -> [f64; 2] {
 }
 
 /// Design findings as display lines, and the cutout clearances among them as typed records.
-pub(super) fn check(g: &Graph, ctx: &Ctx, sheet: &[Value], rules: &Rules, report: &Report) -> (Vec<String>, Vec<CutClearance>) {
+pub(super) fn check(g: &Graph, ctx: &Ctx, sheet: &[Value], rules: &Rules, report: &Report, flat: &super::tree::Outline) -> (Vec<String>, Vec<CutClearance>) {
     let mut cuts = Vec::new();
-    let out = check_into(g, ctx, sheet, rules, report, &mut cuts);
+    let out = check_into(g, ctx, sheet, rules, report, &mut cuts, flat);
     (out, cuts)
 }
 
-fn check_into(g: &Graph, ctx: &Ctx, sheet: &[Value], rules: &Rules, report: &Report, cuts: &mut Vec<CutClearance>) -> Vec<String> {
+fn check_into(g: &Graph, ctx: &Ctx, sheet: &[Value], rules: &Rules, report: &Report, cuts: &mut Vec<CutClearance>, flat: &super::tree::Outline) -> Vec<String> {
     let mut out = Vec::new();
     if [rules.hole_clearance, rules.slot_clearance, rules.min_radius_ratio, rules.relief_width, rules.relief_depth].iter().any(|x| !x.is_finite() || *x < 0.)
         || [rules.thickness, rules.inside_radius, rules.k_factor].into_iter().flatten().any(|x| !x.is_finite() || x < 0.)
@@ -265,6 +289,7 @@ fn check_into(g: &Graph, ctx: &Ctx, sheet: &[Value], rules: &Rules, report: &Rep
         return out;
     }
     let eps = th / 100.0;
+    let rounds = &flat.rounds;
     let opening = rules.opening_mm.unwrap_or(rules.opening_ratio * th);
     let mut lines = Vec::new();
     for row in rows.iter().filter(|r| r.angle_deg.abs() <= 180.0 && r.inside_radius_mm > 0.0) {
@@ -347,14 +372,25 @@ fn check_into(g: &Graph, ctx: &Ctx, sheet: &[Value], rules: &Rules, report: &Rep
         // need is exact for the unbent sheet. What a leg needs as it draws in through the stroke is more
         // (`sweep::support_least`), and the planner holds each stroke to it.
         for sgn in [-1.0, 1.0] {
-            let reach = |d: f64| probe.material(&line.strip(if sgn > 0.0 { [0.0, d] } else { [-d, 0.0] }), &skip, eps);
+            // The probe steps in by eps at the ends. On a circular
+            // corner that can overstate the flange by sqrt(2 r eps).
+            let reach = |d: f64| {
+                let across = if sgn > 0.0 { [0.0, d] } else { [-d, 0.0] };
+                if !rounds.is_empty()
+                    && let Shape::Rect(band) = line.rect([line.lo, line.hi], across)
+                    && let Some(p) = super::tree::missing(rounds, band)
+                {
+                    return Found::Fails(p);
+                }
+                probe.material(&line.strip(across), &skip, eps)
+            };
             match reach(opening / 2.0) {
                 Found::Holds => {}
                 Found::Unknown(p) => out.push(format!("Unverified: die support of bend {id} near ({:.2}, {:.2}) is unresolved", p[0], p[1])),
                 Found::Fails(p) => {
                     let (mut ok, mut bad) = (0.0, opening / 2.0);
                     for _ in 0..32 {
-                        if bad - ok <= eps {
+                        if bad - ok <= if rounds.is_empty() { eps } else { eps.min(0.001) } {
                             break;
                         }
                         let m = 0.5 * (ok + bad);
@@ -696,7 +732,7 @@ mod tests {
             bends: super::super::section::bends(&doc.g, &ctx, rows).unwrap(),
             ..Report::default()
         };
-        check(&doc.g, &ctx, s, rules, &report).0
+        check(&doc.g, &ctx, s, rules, &report, &crate::brake::tree::Outline::new(&doc.g, &ctx, s, None)).0
     }
 
     fn sheet(outline: &str, holes: &str, k: &str, bends: &str) -> String {
@@ -810,7 +846,7 @@ mod tests {
             bends: super::super::section::bends(&doc.g, &ctx, rows).unwrap(),
             ..Report::default()
         };
-        let (lines, cuts) = check(&doc.g, &ctx, s, &rules, &report);
+        let (lines, cuts) = check(&doc.g, &ctx, s, &rules, &report, &crate::brake::tree::Outline::new(&doc.g, &ctx, s, None));
         let [cut] = &cuts[..] else { panic!("{cuts:?}") };
         assert_eq!((cut.kind, cut.cut, cut.bend, cut.required_t), (CutKind::Slot, 1, 1, 4.0));
         // Unrounded: the slot sits 5 mm past the zone, up to the hole bound's resolution.

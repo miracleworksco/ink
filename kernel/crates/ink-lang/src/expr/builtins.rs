@@ -1,26 +1,22 @@
 use super::*;
 
 impl Doc {
-    // A negative literal sqrt normally folds to 0, and a finite-input literal
-    // overflow/pole (e.g. `(exp 1000)`, `(ln 0)`, `(pow 0 -1)`) folds to the
-    // very same `±inf` node as a written `inf`. Keep their operation until the
-    // construction pose decides which select arms are live. Ordinary field
-    // evaluation stays unchanged.
+    // A written root of a negative keeps its operation: 0 in a field, it is no
+    // number to place or compare by. For a construction, so does a finite-input
+    // literal overflow/pole (e.g. `(exp 1000)`, `(ln 0)`, `(pow 0 -1)`), which
+    // folds to the very same `±inf` node as a written `inf`, until the pose
+    // decides which select arms are live.
     #[inline]
     fn unary_field(&mut self, op: UnOp, arg: NodeId) -> NodeId {
-        if self.construction_active() {
-            if op == UnOp::Sqrt {
-                let strict = std::mem::replace(&mut self.g.strict, true);
-                let out = self.g.un(op, arg);
-                self.g.strict = strict;
-                return out;
-            }
-            if let Some(v) = self.g.constant_value(arg)
-                && v.is_finite()
-                && !ink_core::graph::un_f64(op, v).is_finite()
-            {
-                return self.g.un_real(op, arg);
-            }
+        if op == UnOp::Sqrt {
+            return self.strictly(|me| me.g.un(op, arg));
+        }
+        if self.construction_active()
+            && let Some(v) = self.g.constant_value(arg)
+            && v.is_finite()
+            && !ink_core::graph::un_f64(op, v).is_finite()
+        {
+            return self.g.un_real(op, arg);
         }
         self.g.un(op, arg)
     }
@@ -150,6 +146,12 @@ impl Doc {
                 self.apply_builtin(name, vec![v0, v1, v2], at)
             }
             (Builtin::Select, [c, a, b_arg]) => {
+                if let Some((op, _)) = c.head_args().filter(|(h, _)| is_comparison(h) && self.scoped(h).is_none()) {
+                    let hint = format!(
+                        "(if {c} {a} {b_arg}) chooses as the model loads; to follow a field, a param or t, give select a number that goes below 0: (select (- p 5) A B) is A where p < 5"
+                    );
+                    return Err(self.err_hint(c, format!("select takes its first value where its condition is below 0, and ({op} ...) is 1 or 0, never below"), Some(hint)));
+                }
                 let (v0, v1, v2) = (self.eval(c, env)?, self.eval(a, env)?, self.eval(b_arg, env)?);
                 if let (Value::Field(f0, None), Value::Field(f1, None), Value::Field(f2, None)) = (&v0, &v1, &v2) {
                     return Ok(Value::Field(self.g.select(*f0, *f1, *f2), None));
@@ -176,7 +178,7 @@ impl Doc {
     }
 
     pub(super) fn call_form(&mut self, name: &str, args: Vec<Value>, at: &Sexp) -> R<Value> {
-        let sx = |k| Sexp { k, line: at.line, col: at.col };
+        let sx = |k| Sexp::new(k, at.line, at.col);
         let mut items = vec![sx(SK::BuiltIn(name.to_string()))];
         let mut env: Env = Vec::with_capacity(args.len());
         for (i, v) in args.into_iter().enumerate() {

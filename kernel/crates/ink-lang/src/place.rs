@@ -9,7 +9,28 @@ struct JointLimit<'a> {
     quantity: Option<Quantity>,
 }
 
+/// Whether `name` is a pin, PORT/PIN, of the port whose frame is `frame`.
+fn pin_of(name: &str, frame: &str) -> bool {
+    name.strip_prefix(frame).is_some_and(|pin| pin.starts_with('/'))
+}
+
 impl Doc {
+    fn motor_speed(&self, child: &str, lo: NodeId, hi: NodeId) -> Option<(f64, motor::Tolerance)> {
+        // Only the drive declared with this rotor owns its motor rating.
+        // A separate design may set an independent limit at the same rpm.
+        let body = self.body(child)?;
+        if body.scope.file != self.scope.file {
+            return None;
+        }
+        let (_, Value::Data(spec)) = body.attrs.iter().find(|(key, _)| key == "spec")? else { return None };
+        let m = &spec.value()["motor"];
+        let rpm = m["free-speed-rpm"].as_f64()?;
+        if self.g.constant_value(lo)? != -rpm * 6. || self.g.constant_value(hi)? != rpm * 6. {
+            return None;
+        }
+        Some((rpm, motor::Tolerance::read(m, "free-speed-rpm")?))
+    }
+
     pub(super) fn instance_placement(
         &mut self,
         c: &Sexp,
@@ -49,9 +70,11 @@ impl Doc {
                         Some("z") => 2,
                         _ => return Err(self.err(a, format!("the axis of {} must be x, y or z: an axis of the frame WHERE places the instance at", m.sym().unwrap()))),
                     };
-                    let mut value = self.eval(v, &mut self.arg_env())?;
+                    let since = self.g.nodes.len();
+                    let mut value = self.strictly(|me| me.eval(v, &mut me.arg_env()))?;
                     self.drives(&mut value, v, head == Some("turn"))?;
                     let drive = self.as_field(value, v)?;
+                    self.g.read_as_numbers(&[drive], since);
                     if self.g.depends_on_spatial(drive) {
                         return Err(self.err(v, "placements cannot depend on x, y or z"));
                     }
@@ -121,9 +144,7 @@ impl Doc {
         }
         let mut at = self.identity();
         if let Some((n, x)) = &cframe {
-            let frames = self.frames_of(child);
-            let Some((_, f)) = frames.iter().find(|(m, _)| m == n) else { return Err(self.err(x, Self::no_frame(child, n, &frames))) };
-            let f = *f;
+            let f = self.named_frame(child, n).map_err(|m| self.err(x, m))?;
             let inv = self.inverse(&f);
             let m = self.g.constant(-1.0);
             let mut flip = self.identity();
@@ -166,8 +187,22 @@ impl Doc {
                             }
                             let (a, b) = (self.g.bin_real(BinOp::Sub, v, lo), self.g.bin_real(BinOp::Sub, hi, v));
                             let claim = Claim::Value(self.g.min(a, b), Cmp::Ge, 0.0);
-                            let text = format!("{lt} <= {vt} <= {ht}, as value = min({vt} - {lt}, {ht} - {vt}) >= 0");
-                            let terms = vec![(term.into(), v), ("lo".into(), lo), ("hi".into(), hi)];
+                            let mut text = format!("{lt} <= {vt} <= {ht}, as value = min({vt} - {lt}, {ht} - {vt}) >= 0");
+                            let mut terms = vec![(term.into(), v), ("lo".into(), lo), ("hi".into(), hi)];
+                            if kind == "speed-limits"
+                                && turn
+                                && bound.written[1].1.sym() == Some("free-speed")
+                                && let Some((rpm, tolerance)) = self.motor_speed(child, lo, hi)
+                            {
+                                text.push_str(&format!(" {}", tolerance.describe(rpm, "rpm")));
+                                // Keep the spread in the assertion (and its proof cache key).
+                                match tolerance {
+                                    motor::Tolerance::Spread(p) => terms.push(("speed spread (%)".into(), self.g.constant(p))),
+                                    motor::Tolerance::Minimum => terms.push(("minimum rpm".into(), self.g.constant(rpm))),
+                                    motor::Tolerance::Maximum => terms.push(("maximum rpm".into(), self.g.constant(rpm))),
+                                    motor::Tolerance::Typical => terms.push(("typical rpm".into(), self.g.constant(rpm))),
+                                }
+                            }
                             self.asserts.push(AssertDef {
                                 name: format!("{kind}:{asm}/{iname}"),
                                 claim,
@@ -277,7 +312,7 @@ impl Doc {
         if bound.is_some()
             && let Some(b) = &self.building
             && self.local_assembly.as_deref() != Some(b.asm.name.as_str())
-            && (b.asm.instances.iter().any(|i| i.name == first) || b.later.iter().any(|n| n == first))
+            && b.instance_names.contains_key(first)
         {
             return Err(format!(
                 "ambiguous frame: '{first}' names both '{child}' in this file and an instance of '{}'. Pass the frame as an argument: read (frame-of {path}{}) in the assembly for the instance, or in a top-level def for the file's frame, or rename instance '{first}'",
@@ -288,7 +323,8 @@ impl Doc {
         if let Some(owner) = self.local_assembly.as_deref() {
             let building = self.building.as_ref().filter(|b| b.asm.name == owner);
             let asm = building.map(|b| &b.asm).or_else(|| self.assembly(owner)).ok_or_else(|| format!("the local frames of '{owner}' are still being built"))?;
-            if let Some(i) = asm.instances.iter().find(|i| i.name == first) {
+            let instance = building.map_or_else(|| asm.instances.iter().find(|i| i.name == first), |b| b.instance(first));
+            if let Some(i) = instance {
                 if self.own_frame {
                     return Err(format!(
                         "a relation end's FRAME is in its part's own coordinates, but (frame-of {path} ...) is in assembly '{}''s. Name a frame the part declares, (PART NAME), or write one, (PART (at ...))",
@@ -298,7 +334,7 @@ impl Doc {
                 (xf, child) = (i.at, i.child.clone());
                 on = building.is_some();
                 visible = true;
-            } else if building.is_some_and(|b| b.later.iter().any(|l| l == first)) {
+            } else if building.is_some_and(|b| b.instance_names.contains_key(first)) {
                 return Err(format!("'{first}' is placed later in '{owner}': move its clause above this one"));
             }
         }
@@ -320,8 +356,8 @@ impl Doc {
             xf = self.compose(&at, &xf);
             child = c;
         }
-        let (reads, rests) =
-            name.and_then(|n| self.assembly(&child)?.frame_on.iter().find(|(f, ..)| f == n).map(|(_, reads, _, on)| (reads.clone(), on.clone()))).unwrap_or_default();
+        let rests = name.and_then(|n| self.assembly(&child)?.frame_on.iter().find(|(f, ..)| f == n || pin_of(n, f)).map(|(.., on)| on.clone())).unwrap_or_default();
+        let reads = name.map_or(Vec::new(), |n| self.placed_on(&child, n));
         if on {
             let read = match reads.is_empty() {
                 true => vec![path.to_string()],
@@ -350,24 +386,51 @@ impl Doc {
                 .collect()
         };
         let Some(name) = name else { return Ok((xf, rests)) };
-        let rests = if self.assembly(&child).is_some_and(|a| a.mixed_frames.iter().any(|f| f == name)) { crate::value::with_outer(&rests, cur) } else { rests };
-        let frames = self.frames_of(&child);
-        match frames.iter().find(|(n, _)| n == name) {
-            Some((_, f)) => Ok((self.compose(f, &xf), rests)),
-            None => Err(Self::no_frame(&child, name, &frames)),
+        let rests = if self.assembly(&child).is_some_and(|a| a.mixed_frames.iter().any(|f| f == name || pin_of(name, f))) { crate::value::with_outer(&rests, cur) } else { rests };
+        let f = self.named_frame(&child, name)?;
+        Ok((self.compose(&f, &xf), rests))
+    }
+
+    /// The parts inside `child` that a frame of it, or PORT/PIN, is written on, by name through every part between. A pin may be
+    /// written on another than its port.
+    fn placed_on(&self, child: &str, name: &str) -> Vec<String> {
+        let Some(asm) = self.assembly(child) else { return Vec::new() };
+        let pin = name.split_once('/').and_then(|(port, pin)| asm.ports.port(port)?.pins.iter().find(|p| p.name == pin));
+        match pin.map(|p| (&p.of, &p.on)) {
+            Some((Some((of, its)), _)) => {
+                let inside = of.split('/').try_fold(child, |c, step| Some(self.assembly(c)?.instances.iter().find(|i| i.name == step)?.child.as_str()));
+                let deeper = inside.map_or(Vec::new(), |inside| self.placed_on(inside, its));
+                if deeper.is_empty() { vec![of.clone()] } else { deeper.iter().map(|d| format!("{of}/{d}")).collect() }
+            }
+            Some((None, Some(on))) => vec![on.clone()],
+            _ => asm.frame_on.iter().find(|(f, ..)| f == name || pin_of(name, f)).map_or(Vec::new(), |(_, reads, ..)| reads.clone()),
         }
     }
 
-    pub(super) fn frames_of(&self, child: &str) -> Vec<(String, Xf)> {
-        self.body(child).map(|b| b.frames.clone()).or(self.assembly(child).map(|a| a.frames.clone())).unwrap_or_default()
+    /// What the body or assembly `child` says of its places: its frames, and its ports, each a frame too.
+    pub(super) fn part_places(&self, child: &str) -> Option<(&[(String, Xf)], &Ports)> {
+        self.body(child).map(|b| (&b.frames[..], &*b.ports)).or(self.assembly(child).map(|a| (&a.frames[..], &*a.ports)))
     }
 
-    pub(super) fn no_frame(child: &str, name: &str, frames: &[(String, Xf)]) -> String {
+    /// The frame `name` of a body or assembly, or PORT/PIN of one of its ports.
+    pub(super) fn frame_in(&self, child: &str, name: &str) -> Result<Xf, String> {
+        let (frames, ports) = self.part_places(child).unwrap_or((&[], ports::NONE));
+        if let Some((_, f)) = frames.iter().find(|(n, _)| n == name) {
+            return Ok(*f);
+        }
+        if let Some((port, pin)) = name.split_once('/')
+            && let Some(port) = ports.port(port)
+        {
+            let names = port.pins.iter().map(|p| p.name.as_str());
+            return port.pins.iter().find(|p| p.name == pin).map(|p| p.at).ok_or_else(|| format!("'{child}' has no pin '{name}'. {}", choices(pin, "Its pins", names)));
+        }
         if frames.is_empty() {
-            return format!("'{child}' has no frame '{name}' (it declares none). Add (frame {name} F) to it, or place it by WHERE alone");
+            return Err(format!("'{child}' has no frame '{name}' (it declares none). Add (frame {name} F) to it, or place it by WHERE alone"));
         }
         let names: Vec<&str> = frames.iter().map(|(n, _)| n.as_str()).collect();
-        format!("'{child}' has no frame '{name}'. Its frames: {}", names.join(", "))
+        let pins: Vec<String> = ports.ports.iter().flat_map(|p| p.pins.iter().map(|pin| format!("{}/{}", p.name, pin.name))).collect();
+        let pins = if pins.is_empty() { String::new() } else { format!(". The pins of its ports: {}", pins.join(", ")) };
+        Err(format!("'{child}' has no frame '{name}'. Its frames: {}{pins}", names.join(", ")))
     }
 
     pub fn inverse(&mut self, a: &Xf) -> Xf {

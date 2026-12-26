@@ -31,7 +31,7 @@ fn a_fractional_clamped_stroke_has_continuous_speed() {
     let tape = Tape::new(&g, speed);
     let ctx = Ctx::new(0.0, vec![]);
     for span in [(0.5828857421875, 0.58349609375), (1.2493896484375, 1.25), (1.2493896484375, 1.2506103515625)] {
-        assert!(continuous(&tape, &ctx, span).is_some(), "{span:?}");
+        assert!(time_continuity(&tape, &ctx, span).is_ok(), "{span:?}");
     }
 }
 
@@ -46,7 +46,7 @@ fn a_fractional_select_clamp_is_continuous() {
     let clamped = g.select(cond, t, third);
     let tape = Tape::new(&g, clamped);
     let ctx = Ctx::new(0.0, vec![]);
-    assert!(continuous(&tape, &ctx, (0.33, 0.34)).is_some());
+    assert!(time_continuity(&tape, &ctx, (0.33, 0.34)).is_ok());
 }
 
 /// A box the regional identities read. Chosen with every nonzero
@@ -497,4 +497,96 @@ fn meet_refuses_abs_through_a_cancelled_form() {
     let right = g.un(UnOp::Abs, ny);
     let s = g.select(t, left, right);
     assert!(!meet_of(s, &g));
+}
+
+#[test]
+fn a_jump_is_local_to_the_span_crossing_it() {
+    let mut g = Graph::new();
+    let t = g.var(Var::T);
+    let zero = g.constant(0.0);
+    let one = g.constant(1.0);
+    let jump = g.select(t, zero, one);
+    let tape = Tape::new(&g, jump);
+    let ctx = Ctx::new(0.0, vec![]);
+    assert_eq!(time_continuity(&tape, &ctx, (-1.0, 1.0)), Err(ContinuityError::Unknown));
+    assert_eq!(time_continuity(&tape, &ctx, (0.5, 1.0)), Ok(()));
+    let condition = g.sub(t, one);
+    let skips_jump = g.select(condition, t, jump);
+    assert_eq!(time_continuity(&Tape::new(&g, skips_jump), &ctx, (-0.5, 0.5)), Ok(()));
+}
+
+#[test]
+fn an_unsupported_branch_does_not_rule_out_the_other_branch() {
+    let mut g = Graph::new();
+    let t = g.var(Var::T);
+    let exp = g.un(UnOp::Exp, t);
+    let jump = g.select(t, exp, t);
+    let tape = Tape::new(&g, jump);
+    let ctx = Ctx::new(0.0, vec![]);
+    assert_eq!(time_continuity(&tape, &ctx, (-1.0, -0.5)), Err(ContinuityError::Unknown));
+    assert_eq!(time_continuity(&tape, &ctx, (0.5, 1.0)), Ok(()));
+}
+
+#[test]
+fn a_select_must_read_its_condition() {
+    let mut g = Graph::new();
+    let t = g.var(Var::T);
+    let one = g.constant(1.0);
+    let condition = g.un(UnOp::Ln, t);
+    let choice = g.select(condition, one, t);
+    assert_eq!(time_continuity(&Tape::new(&g, choice), &Ctx::new(0.0, vec![]), (0.5, 1.5)), Err(ContinuityError::Unsupported));
+}
+
+#[test]
+fn a_continuous_quotient_can_need_a_smaller_span() {
+    let mut g = Graph::new();
+    let t = g.var(Var::T);
+    let one = g.constant(1.0);
+    let divisor = g.bin(BinOp::Max, t, one);
+    let quotient = g.bin(BinOp::Div, t, divisor);
+    let tape = Tape::new(&g, quotient);
+    let ctx = Ctx::new(0.0, vec![]);
+    assert_eq!(time_continuity(&tape, &ctx, (0.0, 2.0)), Err(ContinuityError::Unknown));
+    assert_eq!(time_continuity(&tape, &ctx, (0.0, 0.5)), Ok(()));
+}
+
+#[test]
+fn constant_logs_and_exponentials_are_supported() {
+    let mut g = Graph::new();
+    let t = g.var(Var::T);
+    let two = g.constant(2.0);
+    for op in [UnOp::Ln, UnOp::Exp] {
+        let constant = g.un(op, two);
+        let drive = g.mul(t, constant);
+        assert_eq!(time_continuity(&Tape::new(&g, drive), &Ctx::new(0.0, vec![]), (0.0, 1.0)), Ok(()));
+    }
+}
+
+/// cos(1.1 min(t, 4)) has no exact number where it is held, and is held at what it comes to. Held at another moment's, it jumps.
+#[test]
+fn a_cosine_held_where_it_comes_to_is_continuous() {
+    let mut g = Graph::new();
+    let t = g.var(Var::T);
+    let (rate, four, other) = (g.constant(1.1), g.constant(4.0), g.constant(4.29));
+    let cosine = |g: &mut Graph, x| {
+        let angle = g.mul(rate, x);
+        g.un(UnOp::Cos, angle)
+    };
+    let clamped = g.bin(BinOp::Min, t, four);
+    let past = g.sub(t, four);
+    let picked = g.select(past, t, four);
+    let (runs, stops) = (cosine(&mut g, t), g.constant(-0.3));
+    let holds = [cosine(&mut g, clamped), cosine(&mut g, picked)];
+    let held = cosine(&mut g, other);
+    let jumps = [g.select(past, runs, stops), g.select(past, runs, held)];
+    let ctx = Ctx::new(0.0, vec![]);
+    let near = 4.0f64.next_down().next_down();
+    for span in [(3.5, 4.0), (3.5, 4.5), (near, 4.0), (4.0, 4.5)] {
+        for hold in holds {
+            assert_eq!(time_continuity(&Tape::new(&g, hold), &ctx, span), Ok(()), "{span:?}");
+        }
+        for jump in jumps.into_iter().filter(|_| span.0 < 4.0) {
+            assert_eq!(time_continuity(&Tape::new(&g, jump), &ctx, span), Err(ContinuityError::Unknown), "{span:?}");
+        }
+    }
 }

@@ -1,6 +1,16 @@
 use super::*;
 
 fn headline(node: &Node, placement_said: &str) -> String {
+    let base = rating_summary(node, placement_said);
+    let detail = |n: &Node| matches!(n.kind, Kind::Factored).then(|| n.fact.notes.first()).flatten().cloned();
+    let notes = detail(node).into_iter().chain(node.under.iter().filter_map(|u| match u {
+        Under::Fact(n) if n.fact.held == node.fact.held => detail(n),
+        _ => None,
+    }));
+    notes.fold(base, |s, note| format!("{s}. {note}"))
+}
+
+fn rating_summary(node: &Node, placement_said: &str) -> String {
     let Some(covered) = &node.covered else { return String::new() };
     let fact = &node.fact;
     if fact.held.is_some_and(|v| v.open()) {
@@ -16,6 +26,7 @@ fn headline(node: &Node, placement_said: &str) -> String {
             Some(leaf) => {
                 let why = leaf.fact.held.map(|v| v.to_string()).unwrap_or_default();
                 let why = why.split_once(": ").map_or(why.as_str(), |(_, why)| why);
+                let why = leaf.warnings.first().map_or(why, String::as_str);
                 // Only what the design can state has a line to write: a part's record that stops short has none.
                 let writable = matches!(leaf.fact.held, Some(Verdict::NotAvailable(ink_claims::Unavailable::NoSource) | Verdict::NotSettled(ink_claims::Unsettled::Lacks)));
                 format!(
@@ -132,14 +143,24 @@ fn counterexample(row: &J) -> Option<(String, bool, Option<&str>)> {
     }
     // A bare measurement, such as a grid estimate, belongs beside its
     // uncertainty in the normal readout. It doesn't locate a counterexample.
-    if parts.is_empty() {
+    let terms = &p["terms"];
+    let travel = if let Some(room) = terms["on-thread"].as_f64().filter(|v| *v < 0.) {
+        Some(format!("nut extends {} mm past the thread", -room))
+    } else if let Some(room) = terms["on-rail"].as_f64().filter(|v| *v < 0.) {
+        Some(format!("carriage extends {} mm past the rail", -room))
+    } else {
+        terms["nut-skew"].as_f64().map(|mm| format!("nut is tilted across the screw by {mm} mm from end to end"))
+    };
+    if parts.is_empty() && travel.is_none() {
         return None;
     }
     // A bound that varies with the inputs changes the quantity being
     // measured. Keep its explanation with the number in every client.
     let mut note = None;
     if let Some(x) = p["value"].as_f64() {
-        if p["gap"].is_number() {
+        if let Some(detail) = travel {
+            parts.push(detail);
+        } else if p["gap"].is_number() {
             parts.push(format!("minimum separation ≤ {x} mm"));
         } else {
             note = p["note"].as_str();
@@ -158,12 +179,18 @@ fn counterexample(row: &J) -> Option<(String, bool, Option<&str>)> {
     Some((parts.join(", "), on_inputs, note))
 }
 
+pub(super) fn lacks(fact: &Fact) -> J {
+    fact.lacks.iter().map(|l| json!({"figure": l.figure, "of": l.of})).collect()
+}
+
 pub(super) fn row(node: &Node, placement_said: &str) -> J {
     let fact = &node.fact;
     let mut r = json!({"name": node.asked.what});
-    if node.covered.is_some() {
+    if node.covered.is_some() || matches!(node.kind, Kind::Factored) {
         let said = said_first(node).unwrap_or_default();
         r["headline"] = json!(format!("{said}{}", headline(node, placement_said)));
+    } else if node.proof.is_some() && !fact.left_out.is_empty() {
+        r["headline"] = json!(format!("{} — {}", said_first(node).unwrap_or_default(), fact.left_out.join(". ")));
     }
     if !node.asked.on.is_empty() {
         r["on"] = json!(node.asked.on);
@@ -205,6 +232,9 @@ pub(super) fn row(node: &Node, placement_said: &str) -> J {
     }
     if !fact.from.is_empty() {
         r["from"] = json!(fact.from);
+    }
+    if !fact.lacks.is_empty() {
+        r["lacks"] = lacks(fact);
     }
     for (key, lines) in [("warnings", &node.warnings), ("notes", &fact.notes), ("left_out", &fact.left_out)] {
         if !lines.is_empty() {
@@ -254,6 +284,7 @@ pub(super) fn row(node: &Node, placement_said: &str) -> J {
     }
     match node.kind {
         Kind::Ordered => r["at_most"] = json!(true),
+        Kind::Factored => r["factored"] = json!(true),
         Kind::Ratings => r["ratings"] = json!(node.under.len()),
         Kind::Used => {}
     }
@@ -267,7 +298,11 @@ pub(super) fn row(node: &Node, placement_said: &str) -> J {
     r
 }
 
-pub(super) fn words(text: &mut String, node: &Node, depth: usize, said: &mut std::collections::HashSet<String>, placement_said: &str) {
+fn node_open(node: &Node) -> bool {
+    node.fact.held.is_some_and(Verdict::open)
+}
+
+pub(super) fn words(text: &mut String, node: &Node, depth: usize, said: &mut std::collections::HashSet<String>, placement_said: &str, all: bool) {
     let (pad, fact) = ("  ".repeat(depth), &node.fact);
     let mut line = format!("{pad}{}{}: ", node.lead, node.asked);
     line += &match (said_first(node), fact.value) {
@@ -278,7 +313,11 @@ pub(super) fn words(text: &mut String, node: &Node, depth: usize, said: &mut std
     if let Some((low, high)) = fact.band
         && fact.value.is_none_or(|v| number(low, "") != number(v, "") || number(high, "") != number(v, ""))
     {
-        line += &format!(", between {} and {}", number(low, ""), number(high, &fact.unit));
+        if high == f64::INFINITY && low.is_finite() {
+            line += ", no upper bound stated";
+        } else {
+            line += &format!(", between {} and {}", number(low, ""), number(high, &fact.unit));
+        }
     }
     line += &strength(fact).map(|s| format!(", {s}")).unwrap_or_default();
     let example = node.proof.as_ref().and_then(counterexample);
@@ -299,10 +338,26 @@ pub(super) fn words(text: &mut String, node: &Node, depth: usize, said: &mut std
         }
     }
     line += &headline(node, placement_said);
+    if matches!(node.kind, Kind::Factored)
+        && let Some(note) = fact.notes.first()
+    {
+        said.insert(format!("note: {note}"));
+    }
     if !fact.from.is_empty() {
         line += &format!("  ({})", fact.from);
     }
+    if node.proof.is_some() {
+        for omitted in &fact.left_out {
+            line += &format!(" — {omitted}");
+            said.insert(format!("left out: {omitted}"));
+        }
+    }
     *text += &format!("{line}\n");
+    if let Some(setup) = node.proof.as_ref().and_then(|p| p["setup"].as_str()) {
+        for part in setup.lines() {
+            *text += &format!("{pad}  {part}\n");
+        }
+    }
     if (node.under.is_empty() || !matches!(node.kind, Kind::Ratings)) && !said.insert(format!("fact: {}", node.asked)) {
         fact.notes.iter().filter(|l| l.starts_with("at t = ")).for_each(|l| *text += &format!("{pad}  note: {l}\n"));
         if !node.under.is_empty() {
@@ -362,7 +417,9 @@ pub(super) fn words(text: &mut String, node: &Node, depth: usize, said: &mut std
         );
     }
     node.warnings.iter().for_each(|l| *text += &format!("{pad}  warning: {l}\n"));
-    for l in node.proof.as_ref().and_then(|p| p["warnings"].as_array()).into_iter().flatten().filter_map(J::as_str) {
+    // What the answer rests on and nothing declares is said here as it is in JSON.
+    let said_by_proof = ["warnings", "notes"].map(|k| node.proof.as_ref().and_then(|p| p[k].as_array()));
+    for l in said_by_proof.into_iter().flatten().flatten().filter_map(J::as_str).filter(|l| !fact.notes.iter().any(|x| x == l)) {
         *text += &format!("{pad}  note: {l}\n");
     }
     let proof = node.proof.as_ref().filter(|p| p["value"].is_null());
@@ -377,21 +434,19 @@ pub(super) fn words(text: &mut String, node: &Node, depth: usize, said: &mut std
         *text += &format!("{pad}  note: {why}\n");
     }
     for (what, lines) in [("note", &fact.notes), ("left out", &fact.left_out)] {
-        let alike = |l: &str| l.chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).collect::<String>();
-        let mut groups: Vec<(String, &String, usize)> = vec![];
-        for l in lines.iter().filter(|l| l.starts_with("at t = ") || Some(l.as_str()) == why || said.insert(format!("{what}: {l}"))) {
-            match groups.iter_mut().find(|(key, ..)| *key == alike(l)) {
-                Some((_, _, more)) => *more += 1,
-                None => groups.push((alike(l), l, 0)),
+        let mut unique = std::collections::HashSet::new();
+        for l in lines.iter().filter(|l| unique.insert(*l)) {
+            if node.asked.what.starts_with("wiring:") || l.starts_with("at t = ") || Some(l.as_str()) == why || said.insert(format!("{what}: {l}")) {
+                *text += &format!("{pad}  {what}: {l}\n");
             }
-        }
-        for (_, l, more) in groups {
-            let more = if more > 0 { format!("  (and {more} more like it, with other numbers)") } else { String::new() };
-            *text += &format!("{pad}  {what}: {l}{more}\n");
         }
     }
     match node.kind {
-        Kind::Ratings => *text += &format!("{pad}  the {} rating{} its parts carry, each checked:\n", node.under.len(), if node.under.len() == 1 { "" } else { "s" }),
+        Kind::Ratings => {
+            let open = node.under.iter().filter(|u| !all && matches!(u, Under::Fact(n) if node_open(n))).count();
+            let told = if open > 0 { format!("; the {open} with no answer are told above, under OPEN") } else { String::new() };
+            *text += &format!("{pad}  the {} rating{} its parts carry, each checked{told}:\n", node.under.len(), if node.under.len() == 1 { "" } else { "s" });
+        }
         Kind::Used if !node.terms.is_empty() => {
             let terms: Vec<_> = node
                 .terms
@@ -405,13 +460,15 @@ pub(super) fn words(text: &mut String, node: &Node, depth: usize, said: &mut std
         }
         _ => {}
     }
+    let rated = &node.kind;
     for (i, under) in node.under.iter().enumerate() {
         if i > 0 && matches!(node.kind, Kind::Ordered) {
             *text += &format!("{pad}  at most\n");
         }
         match under {
             Under::Number(x, unit) => *text += &format!("{pad}  {}\n", number(*x, unit)),
-            Under::Fact(node) => words(text, node, depth + 1, said, placement_said),
+            Under::Fact(node) if !all && matches!(rated, Kind::Ratings) && node_open(node) => {}
+            Under::Fact(node) => words(text, node, depth + 1, said, placement_said, all),
         }
     }
 }

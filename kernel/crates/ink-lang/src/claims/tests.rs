@@ -1,4 +1,4 @@
-use super::sig;
+use super::{sig, sig_down, sig_up};
 
 #[test]
 fn three_grids_moving_apart_give_no_grid_error_but_within_their_noise() {
@@ -54,8 +54,11 @@ fn resolved_at(values: [f64; 3], read: Option<crate::ext::ReadError>, band: Opti
             resolves: share * most,
             unbounded: Some(crate::ext::NOT_CLASSIFIED.to_string()),
             extent: None,
+            widely: None,
+            round: None,
             read_error: read,
             proven: false,
+            setup: None,
             held: None,
             band: band.map(|(low, high)| crate::ext::Band { low, high, parts: vec![], basis: String::new(), narrows: vec![] }),
         })
@@ -161,14 +164,15 @@ fn an_infinite_value_has_no_grid_error_where_grids_agree_and_any_where_not() {
 
 #[test]
 fn a_read_error_widens_a_finite_value_and_leaves_an_infinite_one() {
-    use super::{ReadError, spread};
-    let inf = f64::INFINITY;
+    use super::{GridError, ReadError, spread};
+    let (inf, both) = (f64::INFINITY, GridError::either_way);
     let read = Some(ReadError { below: Some(0.5), above: Some(0.1), proven: false, how: "" });
-    assert_eq!(spread(inf, 0.4, read), (inf, inf));
-    assert_eq!(spread(-inf, 0.4, read), (-inf, -inf));
-    assert_eq!(spread(20.0, 1.0, read), (9.0, 23.0));
+    assert_eq!(spread(inf, both(0.4), read), (inf, inf));
+    assert_eq!(spread(-inf, both(0.4), read), (-inf, -inf));
+    assert_eq!(spread(20.0, both(1.0), read), (9.0, 23.0));
     let proven = Some(ReadError { below: None, above: Some(0.0), proven: true, how: "" });
-    assert_eq!(spread(20.0, 1.0, proven), (19.0, 21.0));
+    assert_eq!(spread(20.0, both(1.0), proven), (19.0, 21.0));
+    assert_eq!(spread(20.0, GridError { under: 1.0, over: inf }, proven), (19.0, inf));
 }
 
 #[test]
@@ -228,7 +232,7 @@ fn generalized_richardson_runs_on_omitted_contribution_values() {
     // Ratios 2:4 on the omitted values: the generalized formula gives ≈ 0.80, not uniform-ratio 0.20.
     // (The outward Taylor enclosure may sit a few parts in 1e4 above 0.80 — still a sound upper bound.)
     let refs: [&_; 3] = [&g[0], &g[1], &g[2]];
-    let ladder = super::Ladder::of(refs, 2.0, || Some((0.0_f64, "a dial's own rule"))).unwrap();
+    let ladder = super::Ladder::of(refs, 2.0, || Some((0.0_f64, "a dial's own rule")), || None).unwrap();
     let (e, _) = ladder.excluded_error("tip");
     assert!((0.80..0.80 * 1.001).contains(&e), "excluded error on uneven ratios: {e}");
 }
@@ -421,4 +425,23 @@ fn sol_r6_slightly_uneven_finest_ladder_stays_infinite_and_difference_subtracts_
 fn claim_numbers_keep_four_significant_figures() {
     let said: Vec<String> = [1.0549064e-5, 1.7266e-4, 3.7413581, 4211.3, 123456.7, -0.25, 0.0, f64::INFINITY].map(sig).to_vec();
     assert_eq!(said, ["1.055e-5", "1.727e-4", "3.741", "4211", "123500", "-0.25", "0", "unbounded"]);
+}
+
+/// "At least" never says more than was found, nor "at most" less, and a number of four digits or fewer is itself.
+#[test]
+fn a_bound_is_rounded_away_from_what_it_bounds() {
+    let said = |x: f64| [sig_down(x), sig(x), sig_up(x)];
+    assert_eq!(said(0.125899998), ["0.1258", "0.1259", "0.1259"]);
+    assert_eq!(said(0.99999999522), ["0.9999", "1", "1"]);
+    assert_eq!(said(-0.12344), ["-0.1235", "-0.1234", "-0.1234"]);
+    assert_eq!(said(123456.0), ["123400", "123500", "123500"]);
+    assert_eq!(said(4.375f64.next_down()), ["4.375"; 3]);
+    for x in [0.1, 0.3, 2.0, 0.0125, 1e-5, 4.35, 1234.0] {
+        assert_eq!(said(x), [sig(x), sig(x), sig(x)]);
+    }
+    for k in 1..2000 {
+        let x = (0.7310585786300049 * k as f64 % 20.0 - 10.0).exp2();
+        let [low, _, high] = said(x).map(|s| s.parse::<f64>().unwrap());
+        assert!(low <= x * (1.0 + 1e-12) && x <= high * (1.0 + 1e-12) && high - low <= 1.001e-3 * x, "{x}: {low} to {high}");
+    }
 }

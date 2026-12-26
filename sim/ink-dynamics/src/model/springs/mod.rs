@@ -1,5 +1,9 @@
+mod speed;
 #[cfg(test)]
 mod tests;
+
+pub use speed::Give;
+pub(super) use speed::{Riding, Swing, lean};
 
 use super::*;
 
@@ -8,6 +12,9 @@ pub(crate) struct Sprung {
     pub turn: bool,
     axis: usize,
     frame: [Num; 12],
+    base: Placement,
+    /// The released joints that carry this one.
+    on: Vec<usize>,
     drive: [Num; 3],
     solved: [bool; 3],
     along: Vec<(usize, Num)>,
@@ -39,6 +46,7 @@ pub struct At {
     pub kj: Vec<f64>,
     pub drive: Vec<[f64; 3]>,
     pub mass: Vec<f64>,
+    pub give: Give,
 }
 
 pub(crate) const HELD: f64 = 1e-6;
@@ -82,6 +90,12 @@ impl At {
             }
         }
         out
+    }
+
+    /// What the released joint `j` needs more for a unit of `i`'s give, held still (N/mm, N, or N mm).
+    pub(crate) fn lean(&self, j: usize, i: usize) -> f64 {
+        let rows = self.give.place.len().checked_sub(self.kj.len());
+        rows.map_or(0.0, |q| 1e-6 * self.give.place[q + j][i])
     }
 
     pub fn stiffness(&self, d: &[f64]) -> Vec<Vec<f64>> {
@@ -182,6 +196,82 @@ pub(crate) fn released(items: &[ink_lang::Item], relations: &[crate::coupling::R
     Ok(out)
 }
 
+/// Do not simulate or try to trace every way give could travel. A stiff
+/// coupling may join whole assemblies, including joints below its ends.
+pub(crate) fn spring_motion(doc: &mut ink_lang::Doc, target: &str) -> Option<ink_lang::SpringMotion> {
+    if !doc.forms::<crate::Springs>().any(|s| s.run) {
+        return None;
+    }
+    let mut known = ink_lang::SpringMotion { active: true, ..Default::default() };
+    let Ok(items) = doc.items(target) else { return Some(known) };
+    let relations = crate::coupling::related(doc, target);
+    let commanded: Vec<_> = doc.forms::<crate::Command>().filter(|c| c.run).map(|c| c.path.clone()).collect();
+    let coupled: Vec<_> = relations.iter().filter(|r| r.couple.is_some()).collect();
+    let release = released(&items, &relations, target, &commanded);
+    if !coupled.iter().any(|r| r.couple.as_ref().is_some_and(stiff)) && release.as_ref().is_ok_and(|j| j.is_empty()) {
+        known.active = false;
+        known.frames.extend(items.into_iter().map(|it| (it.label, String::new())));
+        return Some(known);
+    }
+    known.joints = release.unwrap_or_else(|_| {
+        items.iter().flat_map(|i| &i.links).filter(|l| l.joint.as_ref().is_some_and(|j| crate::joint::stiffness(j).is_some())).map(|l| l.path.clone()).collect()
+    });
+    let wires = doc.wires_held(target);
+    // A catalog dimension or a polygon allowance is still the same input
+    // when a joint gives. A coordinate or a solve's output need not be.
+    let independent = |k: usize| !doc.solved_params.contains(&k) && !doc.coordinate_params.iter().any(|&(_, p)| k == p) && !doc.coords.iter().any(|c| c.param == k);
+    let stationary = |n| !doc.g.depends_on_t(n) && doc.g.motion_reads(n).iter().all(|m| matches!(m, ink_core::graph::MotionRead::Param(k) if independent(*k as usize)));
+    // Flattening visits a seat before the instances placed on it. Keep
+    // assembly frames too, so a frame can name a whole carriage or a part in it.
+    let mut frames = std::collections::HashMap::from([(target.to_owned(), String::new())]);
+    for it in &items {
+        let Some((body, _)) = &it.instance else { continue };
+        // A generated belt, chain or wire can change shape. A body's arguments
+        // can carry a joint coordinate even when its commanded value is zero.
+        if it.links.is_empty()
+            || doc.body(body).is_none_or(|b| body.contains('/') && b.of.is_none())
+            || it.attrs.iter().any(|(key, _)| key == "flexible-cable")
+            || !stationary(it.shape)
+            || wires.iter().any(|w| w.bodies.iter().any(|(p, _)| p == &it.label))
+        {
+            continue;
+        }
+        let mut parent = target;
+        for link in &it.links {
+            let Some((base, name)) = link.path.rsplit_once('/') else { break };
+            let Some(assembly) = doc.assembly(parent) else { break };
+            let Some(instance) = assembly.instances.iter().find(|i| i.name == name) else { break };
+            if assembly.variable_bodies.contains(name) {
+                break;
+            }
+            parent = &instance.child;
+            if frames.contains_key(&link.path) {
+                continue;
+            }
+            // In (at ... (frame-of p)) the offsets are local. A step after
+            // the frame acts in the outer coordinates and need not ride p.
+            let carrier = match (&link.on[..], &link.reads[..]) {
+                ([], []) if link.joint.is_some() || link.at.r.iter().flatten().chain(&link.at.t).all(|&n| stationary(n)) => base.to_owned(),
+                ([on], [read]) if on.up == 0 && on.path == *read && !assembly.mixed_placements.contains(name) => format!("{base}/{read}"),
+                _ => break,
+            };
+            let Some(frame) = frames.get(&carrier) else { break };
+            let frame = if link.joint.is_some() {
+                link.path.clone()
+            } else if frame.is_empty() && coupled.iter().any(|r| r.a == link.path || r.b == link.path) {
+                break;
+            } else {
+                frame.clone()
+            };
+            frames.insert(link.path.clone(), frame);
+        }
+        if let Some(frame) = frames.get(&it.label) {
+            known.frames.insert(it.label.clone(), frame.clone());
+        }
+    }
+    Some(known)
+}
+
 impl Model {
     pub(crate) fn compile_springs(v: &mut ModelView, target: &str, gravity: [f64; 3]) -> Result<Model, InkError> {
         let items = v.doc.items(target).map_err(InkError::msg)?;
@@ -207,11 +297,14 @@ impl Model {
                     })
                     .collect();
                 let stiffness = crate::joint::stiffness(j).map(|s| (Num::of(&d.g, s.k), s.site.clone()));
+                let base = kinematics::placement(d, &frame, &(0..eps.len()).collect::<Vec<_>>(), eps);
                 sprung.push(Sprung {
                     path: p.clone(),
                     turn: j.turn,
                     axis: j.axis,
                     frame: nums(&d.g, &frame),
+                    base,
+                    on: Vec::new(),
                     drive: [j.drive, rate, acc].map(|n| Num::of(&d.g, n)),
                     solved: [false; 3],
                     along,
@@ -235,8 +328,14 @@ impl Model {
         for b in &mut model.bodies {
             b.released = carriers(&b.label);
         }
+        for (i, j) in sprung.iter_mut().enumerate() {
+            j.on = carriers(&j.path).into_iter().filter(|&k| k != i).collect();
+        }
         for l in &mut model.loads {
             l.released = carriers(&l.path);
+            // In an assembly's own axes, it turns with the assembly, and its point with the part, or where it stays, the assembly.
+            let within = carriers(&l.within);
+            l.leans = l.released.iter().map(|&i| (i, !l.stays || within.contains(&i), within.contains(&i))).collect();
         }
         let mut read: Vec<NodeId> = joints.iter().filter(|(p, _)| released.contains(p)).filter_map(|(_, j)| crate::joint::stiffness(j).map(|s| s.k)).collect();
         let mut lines = Vec::new();
@@ -349,10 +448,10 @@ impl Model {
             .collect()
     }
 
-    pub(crate) fn springs_at(&self, ctx: &Ctx, frames: &[(V3, V3, bool)], mass: Vec<f64>) -> At {
+    pub(crate) fn springs_at(&self, ctx: &Ctx, frames: &[(V3, V3, bool)], mass: Vec<f64>, give: Give) -> At {
         let s = self.springs.as_ref().expect("a model with springs");
         let nr = s.joints.len();
-        let mut at = At { g: Vec::new(), kl: Vec::new(), t0: Vec::new(), kj: vec![0.0; nr], drive: Vec::new(), mass };
+        let mut at = At { g: Vec::new(), kl: Vec::new(), t0: Vec::new(), kj: vec![0.0; nr], drive: Vec::new(), mass, give };
         for l in &s.lines {
             let p: V3 = l.p.each_ref().map(|e| e.at(ctx));
             let u: V3 = l.u.each_ref().map(|e| e.at(ctx));
@@ -416,8 +515,30 @@ impl Model {
         self.springs.as_ref().map_or_else(Vec::new, |s| s.joints.iter().map(|j| (j.path.as_str(), j.turn)).collect())
     }
 
+    /// The group of each released joint: two of one group carry a body, bear a load or stretch a line between them, or
+    /// one carries the other. What one of two groups does asks nothing of the other's springs, their motion being written.
+    pub(crate) fn sprung_groups(&self) -> Vec<usize> {
+        let Some(s) = &self.springs else { return Vec::new() };
+        let mut group: Vec<usize> = (0..s.joints.len()).collect();
+        let mut join = |all: &[usize]| {
+            for w in all.windows(2) {
+                let (from, to) = (group[w[0]], group[w[1]]);
+                group.iter_mut().filter(|g| **g == from).for_each(|g| *g = to);
+            }
+        };
+        self.bodies.iter().for_each(|b| join(&b.released));
+        s.joints.iter().enumerate().for_each(|(i, j)| join(&[&[i], &j.on[..]].concat()));
+        s.lines.iter().for_each(|l| join(&l.ends.concat()));
+        self.loads.iter().for_each(|l| join(&l.released));
+        group
+    }
+
     pub fn spring_lines(&self) -> Vec<(&str, &str)> {
         self.springs.as_ref().map_or_else(Vec::new, |s| s.lines.iter().map(|l| (l.name.as_str(), l.site.as_str())).collect())
+    }
+
+    pub(crate) fn line_carriers(&self, l: usize) -> Vec<usize> {
+        self.springs.as_ref().map_or_else(Vec::new, |s| s.lines[l].ends.concat())
     }
 
     pub fn released_stiffness(&self, j: usize) -> f64 {

@@ -1,8 +1,37 @@
 use super::*;
 
+/// The least span holding these.
+fn hull(spans: impl IntoIterator<Item = Option<(f64, f64)>>) -> Option<(f64, f64)> {
+    spans.into_iter().flatten().reduce(|(a, b), (c, d)| (a.min(c), b.max(d)))
+}
+
 impl Doc {
     pub fn span_of(&self, scope: Scope) -> Option<(f64, f64)> {
         self.files[scope.file as usize].span.or(self.t_span)
+    }
+
+    /// The motion a claim is asked over: that of its file, and of what Ink claims of a unit placed in this machine, the
+    /// machine's, which is how long it runs there.
+    pub(crate) fn claim_span(&self) -> impl Fn(&AssertDef) -> Option<(f64, f64)> + use<> {
+        let (asks, over) = (self.asked_of_file(), self.t_span);
+        let spans: Vec<_> = self.files.iter().map(|f| f.span.or(over)).collect();
+        move |x| over.filter(|_| asks(x)).or(spans[x.scope.file as usize])
+    }
+
+    /// The motion that what is bounded as a file loads is to hold over: the least span holding its own, those of what it
+    /// has imported (a pair is asked over them all, `spans_hull`) and, where it is stated by then, the machine's.
+    pub(crate) fn span_here(&self) -> Option<(f64, f64)> {
+        let file = &self.files[self.running.last().copied().unwrap_or(self.scope.file) as usize];
+        hull([file.span, file.imported_span, self.t_span])
+    }
+
+    /// File `i`, read now or before, is one the file at hand imports.
+    pub(crate) fn imports_span_of(&mut self, i: usize) {
+        let (me, from) = (self.scope.file, &self.files[i]);
+        let span = hull([self.files[me as usize].imported_span, from.span, from.imported_span]);
+        if span.is_some() {
+            self.file_mut(me).imported_span = span;
+        }
     }
 
     pub fn import_spans(&self) -> impl Iterator<Item = (&str, Option<&str>, (f64, f64))> {
@@ -10,15 +39,36 @@ impl Doc {
     }
 
     pub fn spans_hull(&self) -> Option<(f64, f64)> {
-        self.files.iter().filter_map(|f| f.span).chain(self.t_span).reduce(|(a, b), (c, d)| (a.min(c), b.max(d)))
+        hull(self.files.iter().map(|f| f.span).chain([self.t_span]))
     }
 
     pub fn is_own(&self, a: &AssertDef) -> bool {
         a.scope.file == 1
     }
 
+    /// What `ink require FILE` asks without `--imports`: the file's own claims, and those Ink makes itself
+    /// (`KIND:ASSEMBLY/...`) of an imported unit the design places. That unit's drives and wires are this machine's.
+    pub fn asked_of_file(&self) -> impl Fn(&AssertDef) -> bool + use<> {
+        let mut placed = std::collections::HashSet::new();
+        let mut next: Vec<&str> = self.default_target_name().into_iter().collect();
+        while let Some(a) = next.pop().and_then(|n| self.assembly(n)) {
+            if placed.insert(a.name.clone()) {
+                next.extend(a.instances.iter().map(|i| i.child.as_str()).filter(|n| self.assembly(n).is_some()));
+            }
+        }
+        move |x| {
+            let made_of = || x.name.split_once(':').filter(|(kind, _)| !kind.contains('.')).map(|(_, on)| on);
+            x.scope.file == 1 || made_of().is_some_and(|on| on.match_indices('/').any(|(k, _)| placed.contains(&on[..k])))
+        }
+    }
+
     pub fn is_own_file(&self, file: &str) -> bool {
         file == &*self.file
+    }
+
+    /// The file a body is written in. One made with arguments has the file that asked for it as its own `file`.
+    pub fn home_of<'a>(&'a self, body: &'a Body) -> &'a str {
+        self.files.get(body.scope.file as usize).map_or(&*body.file, |f| &*f.name)
     }
 
     pub fn written_in(&self, name: &str) -> Option<&str> {
@@ -39,6 +89,11 @@ impl Doc {
         self.param_said.get(&k).map(|s| s.unit).or_else(|| self.params.get(k).and_then(|p| self.param_requirements.get(&p.name)?.bound_unit))
     }
 
+    /// Whether `--param` refuses this one a number with no unit, for its default is written in another than Ink's own.
+    pub fn param_wants_unit(&self, k: usize) -> bool {
+        self.params.get(k).is_some_and(|p| self.param_requirements.contains_key(&p.name))
+    }
+
     pub fn param_unit(&self, name: &str) -> Option<&'static units::Unit> {
         self.param_unit_at(self.param_index(name)?)
     }
@@ -56,6 +111,13 @@ impl Doc {
 
     pub fn body_record(&self, body: &Body) -> Option<&serde_json::Value> {
         self.record_of(body.scope)
+    }
+
+    /// The member's own import path, including virtual members of a family.
+    pub fn record_path(&self, body: &Body) -> Option<std::path::PathBuf> {
+        self.body_record(body)?;
+        let file = self.files.get(body.scope.file as usize)?;
+        Some(file.dir_canon.join(format!("{}.ink", file.stem.as_deref()?)))
     }
 
     pub fn record_of(&self, scope: Scope) -> Option<&serde_json::Value> {
@@ -201,7 +263,8 @@ impl Doc {
             let said = if let Value::Field(_, s) = &v { s.clone() } else { None };
             let f = d.as_field(v, e)?;
             let value = d.g.as_const(f).filter(|x| x.is_finite()).ok_or_else(|| d.err(e, "a tolerance's ends must be constant finite numbers"))?;
-            let end = TolEnd { value, said, line: e.line, col: e.col };
+            let exact = d.g.real_value(f).and_then(|r| r.ratio);
+            let end = TolEnd { value, exact, said, line: e.line, col: e.col };
             if let Some(rule) = rule {
                 end.check(rule, name).map_err(|m| d.err(e, m))?;
             }
@@ -225,12 +288,15 @@ impl Doc {
             if given.iter().any(|(g, _)| g.name == n) {
                 return Err(self.err(name, format!("'{n}' is given twice")));
             }
-            let v = self.eval(value, &mut Vec::new())?;
-            let (x, text, said, tol, ends, requirement) = if let Value::Str(t) = v {
+            let (v, read) = self.reading(|me| me.eval(value, &mut Vec::new()));
+            let v = v?;
+            let live = if let Value::Field(f, _) = v { self.params_read(&[f]) } else { Vec::new() };
+            let reads = load_reads::both(&read, &load_reads::set(live.into_iter().map(load_reads::Read::Param)));
+            let (x, exact, text, said, tol, ends, requirement) = if let Value::Str(t) = v {
                 if !tol.is_empty() {
                     return Err(self.err(c, format!("'{n}' is given text, which takes no tolerance")));
                 }
-                (f64::NAN, Some(t.into()), None, None, Vec::new(), None)
+                (f64::NAN, None, Some(t.into()), None, None, Vec::new(), None)
             } else {
                 let said = if let Value::Field(_, s) = &v { s.clone() } else { None };
                 let f = self.as_field(v, value)?;
@@ -243,9 +309,9 @@ impl Doc {
                     Some(t) => self.tol(&n, t, said.as_deref(), requirement.as_ref(), usage).map(|(b, u)| (Some(b), u))?,
                     None => (None, Vec::new()),
                 };
-                (x, None, said, tol, ends, requirement)
+                (x, self.g.real_value(f).and_then(|r| r.ratio), None, said, tol, ends, requirement)
             };
-            given.push((ImportValue { name: n, value: x, text, said, tol, file: self.file.clone(), line: value.line, col: value.col, ends, requirement }, c.clone()));
+            given.push((ImportValue { name: n, value: x, exact, text, said, tol, file: self.file.clone(), line: value.line, col: value.col, ends, requirement, reads }, c.clone()));
         }
         Ok(given)
     }

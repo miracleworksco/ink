@@ -1,6 +1,6 @@
 //! The parts catalog where none is installed: each part a model names is asked of the catalog's
 //! server (`INK_PARTS_URL`, ink.parts) with all it loads, and kept (`INK_CATALOG_CACHE`,
-//! ~/.ink/catalog). Files are kept from a server, so each name is checked here (`name`).
+//! ~/.ink/catalog, in the folder of this Ink's catalog: `CATALOG`). Files are kept from a server, so each name is checked here (`name`).
 //!
 //! What is kept is in generations, folders numbered in turn: each holds parts of one state of the
 //! server's catalog, whole, and a file once in it never changes. When the server's catalog does,
@@ -20,6 +20,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const SERVER: &str = "https://ink.parts";
+/// Which of the server's catalogs this Ink reads, for parts and for search, and the folder what it sends is kept
+/// in. A new one when an older Ink cannot read what the catalog says: each then has a catalog and a folder of its own.
+pub const CATALOG: &str = "v2";
 /// Beside the generations: which is read, what is in it, of which catalog, and (when it was
 /// written) when the server last said that catalog is still its own.
 const KEPT: &str = "on-demand.json";
@@ -82,14 +85,17 @@ pub(super) fn kept_dir() -> Option<PathBuf> {
     if dir.join("parts").exists() {
         return None;
     }
+    let dir = dir.join(CATALOG);
     let made = dir.ancestors().find_map(|a| Some((a, a.canonicalize().ok()?)));
     Some(made.map_or_else(|| dir.clone(), |(a, real)| dir.strip_prefix(a).ok().filter(|r| !r.as_os_str().is_empty()).map_or_else(|| real.clone(), |r| real.join(r))))
 }
 
 /// Whether `dir` holds parts kept from a server, not an installed catalog: a few parts of the
-/// catalog, which a search must not take for all of it.
+/// catalog, which a search must not take for all of it, and maybe an older Ink's. By a link it is the same.
 pub fn is_kept(dir: &Path) -> bool {
-    dir.join(KEPT).is_file() || dir.parent().is_some_and(|d| generation(d, dir).is_some() && d.join(KEPT).is_file())
+    let kept =
+        |dir: &Path| dir.join(KEPT).is_file() || dir.join(CATALOG).join(KEPT).is_file() || dir.parent().is_some_and(|d| generation(d, dir).is_some() && d.join(KEPT).is_file());
+    kept(dir) || dir.canonicalize().is_ok_and(|d| kept(&d)) || dir.join("parts").canonicalize().is_ok_and(|parts| parts.parent().is_some_and(kept))
 }
 
 /// The generation of `dir`, the kept parts, that `path` is in: its folder.
@@ -129,6 +135,12 @@ fn has(at: &Path) -> bool {
 
 fn fresh(dir: &Path) -> bool {
     dir.join(KEPT).metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age < FRESH))
+}
+
+/// Where parts are kept that a load reading them would ask the server about again. One that started past where it
+/// read them (`warm::stored`) would not: it would have them as they were for good.
+pub fn asks_again_of() -> Option<PathBuf> {
+    kept_dir().filter(|dir| !fresh(dir) && catalog_server().is_some())
 }
 
 /// Names the catalog parts `forms`, a file's, imports, until they are named anew: gives those before.
@@ -451,11 +463,17 @@ pub fn search_catalog_server(query: &[(&str, &str)]) -> Option<Result<serde_json
     let server = catalog_server()?;
     Some(get(&server, "search", query, None).and_then(|(status, body)| {
         let j: Option<serde_json::Value> = serde_json::from_slice(&body).ok();
-        j.filter(|j| matches!(status, 200 | 400) && j.is_object()).ok_or_else(|| refused(&server, status, None))
+        match j {
+            Some(j) if matches!(status, 200 | 400) && j.is_object() => Ok(j),
+            j => Err(refused(&server, status, j.as_ref())),
+        }
     }))
 }
 
 fn refused(server: &str, status: u16, body: Option<&serde_json::Value>) -> String {
+    if status == 404 {
+        return format!("the parts service for this version of Ink is not reachable: {server} has no catalog {CATALOG}");
+    }
     match body.and_then(|b| b["error"]["message"].as_str()) {
         Some(m) => format!("{server}: {m}"),
         None => format!("{server} answered {status}, not as a parts catalog does"),
@@ -463,7 +481,7 @@ fn refused(server: &str, status: u16, body: Option<&serde_json::Value>) -> Strin
 }
 
 fn get(server: &str, what: &str, query: &[(&str, &str)], same: Option<&str>) -> Result<(u16, Vec<u8>), String> {
-    let mut url = format!("{server}/_/catalog/v1/{what}");
+    let mut url = format!("{server}/_/catalog/{CATALOG}/{what}");
     for (i, (k, v)) in query.iter().enumerate() {
         url += &format!("{}{k}=", if i == 0 { '?' } else { '&' });
         for b in v.bytes() {

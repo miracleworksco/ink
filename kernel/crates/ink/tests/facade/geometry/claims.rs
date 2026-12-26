@@ -194,7 +194,7 @@ fn integral_and_mean_claims_say_what_they_cannot_answer() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to integral claims over ranged params or t"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to integral claims over ranged params or t")]
 fn integral_claims_split_their_scope() {
     use ink::claims::{ClaimOptions, Evidence, Status::*, run_asserts};
     let src = "(import \"std\")\n(param off 0 (tol 0 4))\n(body b (shape (move (box 10 10 10) (+ 5 off) 0 0)))\n\
@@ -282,7 +282,7 @@ fn rigid_measures_read_real_numbers_finite_terms_and_bounded_shapes() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to integrals over moving bodies or placements"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to integrals over moving bodies or placements")]
 fn integrals_over_moving_bodies_are_taken_in_their_frames() {
     use ink::claims::{ClaimOptions, Evidence, Status::*, run_asserts};
     let src = "(import \"std\")\n\

@@ -54,6 +54,11 @@ pub struct Viewed {
     /// The farthest a vertex at res moved from the result (<= tol).
     pub moved: f64,
     pub unresolved: Unresolved,
+    /// How far these triangles lie from the field, where an export measured it. Kept in the same file as the triangles
+    /// it was measured of, under the key they are made by (the field, its inputs, box, res, tolerance and this code),
+    /// so it is never read back for others. In the body's own frame: a placement adds its own error (`Meshed::off`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deviation: Option<crate::simplify::Deviation>,
     #[serde(skip)]
     pub cached: bool,
 }
@@ -115,16 +120,23 @@ pub fn mesh_with(
     if let Some(v) = key.and_then(|k| ink_kernel::cache::load::<Viewed>(KIND, k)) {
         HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         ink_kernel::cache::served();
-        let v = Viewed { cached: true, ..v };
-        let dev = measure.then(|| {
+        let mut v = Viewed { cached: true, ..v };
+        // Made for what measures nothing (`ink print-check`), it is measured once and kept from then on.
+        let mut dev = v.deviation.filter(|_| measure);
+        if measure && dev.is_none() {
             let local = Local::new(tape, &ctx, lo, 8.0 * v.res).with_bounds(hi);
             let step = if v.tol > 0.0 { v.tol } else { v.res / 30.0 } / 4.0;
-            crate::simplify::deviation_local(&local, &v.mesh(), v.res, step, 2.0 * v.res)
-        });
+            dev = Some(crate::simplify::deviation_local(&local, &v.mesh(), v.res, step, 2.0 * v.res));
+            v.deviation = dev.filter(|d| d.is_finite());
+            if let Some(k) = key.filter(|_| v.deviation.is_some()) {
+                ink_kernel::cache::store(KIND, k, &v);
+            }
+        }
         return (v, dev);
     }
     MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let (v, _, dev) = made_with(tape, paint, &ctx, lo, hi, how, want_normals, want_paint_at, measure, None);
+    let (mut v, _, dev) = made_with(tape, paint, &ctx, lo, hi, how, want_normals, want_paint_at, measure, None);
+    v.deviation = dev.filter(|d| d.is_finite());
     ink_kernel::cache::computed();
     if let Some(k) = key {
         ink_kernel::cache::store(KIND, k, &v);
@@ -277,6 +289,7 @@ fn made_with(
         field_work: (local.work() - work0) + (local.blocks_work() - blocks0),
         moved,
         unresolved,
+        deviation: None,
         cached: false,
     };
     (v, reads, deviation)

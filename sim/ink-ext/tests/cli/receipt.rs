@@ -146,7 +146,13 @@ fn set_up_as_solved(setup: &Value, solved: &Value) {
         assert_eq!(setup["reactions"], solved["reactions"], "{}", both());
     }
     let fixes = setup["fixes"].as_array().unwrap();
-    let reactions = solved["reactions"].as_array().unwrap();
+    let reactions = if solved["results"]["modes"].is_array() {
+        assert!(solved.get("reactions").is_none() && solved.get("equilibrium_imbalance").is_none(), "{}", both());
+        assert_eq!(setup["fixes"], solved["fixes"]);
+        solved["fixes"].as_array().unwrap()
+    } else {
+        solved["reactions"].as_array().unwrap()
+    };
     assert_eq!(fixes.len(), reactions.len(), "{}", both());
     for (f, r) in fixes.iter().zip(reactions) {
         let keys: Vec<&String> = f.as_object().unwrap().keys().collect();
@@ -183,6 +189,9 @@ fn a_setup_alone_lands_the_loads_and_fixes_the_solve_does_and_solves_nothing() {
         set_up_as_solved(&setup, &solved);
         assert_eq!(setup["sources"], check["sources"], "{study}");
         if study == "shake" {
+            let probe = ink(&["solve", &f, "--study", study, "--points", "[[2,0,0]]"]).ok();
+            let probe = pretty(&probe["probes"]);
+            assert!(probe.contains("mode_1_relative_motion") && !probe.contains("displacement_mm") && !probe.contains("stress_mpa"), "{probe}");
             let modes = ink(&["solve", &f, "--study", study, "--setup"]).ok();
             assert!(modes.get("reactions").is_none() && modes["fixes"].is_array(), "a mode shape's reactions are no forces: {}", pretty(&modes));
         } else {

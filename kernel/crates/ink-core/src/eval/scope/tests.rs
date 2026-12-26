@@ -482,3 +482,94 @@ fn parameter_moves_a_continuous_switch_through_space() {
         }
     }
 }
+
+#[test]
+fn a_spatial_promise_keeps_both_sides_of_a_jump() {
+    // Two moving faces driven by the same sawtooth overlap just before
+    // t = 1/3. The midpoint of this interval is on the other side.
+    let mut g = Graph::new();
+    let (t, x) = (g.var(Var::Param(0)), g.var(Var::X));
+    let (one, two, three, twelve, width) = (g.constant(1.0), g.constant(2.0), g.constant(3.0), g.constant(12.0), g.constant(6.625));
+    let time = g.mul(three, t);
+    let step = g.un(UnOp::Floor, time);
+    let phase = g.sub(time, step);
+    let left = g.mul(three, phase);
+    let right = g.mul(two, phase);
+    let right = g.sub(twelve, right);
+    let right = g.add(right, t);
+    // The moving face has a slope bound in its own frame and in the world.
+    let face = g.lipschitz(x, one);
+    let dx = g.sub(x, left);
+    let a = g.replace(face, &[(x, dx)].into());
+    let a = g.lipschitz(a, one);
+    let a = g.sub(a, width);
+    let b = g.sub(right, x);
+    let b = g.sub(b, one);
+    let f = g.max(a, b);
+    let tape = Tape::new(&g, f);
+    let at = [9.5, 0.0, 0.0];
+    let value = eval_point(&tape, &Ctx::new(0.0, vec![0.33]), at);
+    assert!(value < 0.0);
+    let bound = eval_interval_scope(&tape, &over_p0((0.25, 0.5)), at.map(I::point), None);
+    assert!(bound.lo <= value && value <= bound.hi, "{bound:?} misses {value}");
+}
+
+#[test]
+fn a_remainder_continued_across_its_jump_can_exceed_one() {
+    // At negative u, u - frac(frac(u)) is -1. Extending that side
+    // to the positive midpoint takes the inner fraction above one.
+    let mut g = Graph::new();
+    let (x, u) = (g.var(Var::X), g.var(Var::Param(0)));
+    let mut f = u;
+    for _ in 0..2 {
+        let floor = g.un(UnOp::Floor, f);
+        f = g.sub(f, floor);
+    }
+    let offset = g.sub(u, f);
+    let phase = g.add(x, offset);
+    let wave = g.un(UnOp::Sin, phase);
+    let tape = Tape::new(&g, wave);
+    let at = [1.1865234375, 0., 0.];
+    let ctx = over_p0((-0.0625, 0.1875));
+    let v = eval_interval_scope(&tape, &ctx, at.map(I::point), None);
+    let y = eval_point(&tape, &Ctx::new(0., vec![-0.0625]), at);
+    assert!(v.contains(y), "{v:?} misses {y}");
+}
+
+#[test]
+fn sampled_points_stay_inside_forked_bounds() {
+    let mut next = crate::eval::gradient_tests::random();
+    for case in 0..1024 {
+        let mut g = Graph::new();
+        let time = case % 2 == 0;
+        let u = g.var(if time { Var::T } else { Var::Param(0) });
+        let x = g.var(Var::X);
+        let one = g.constant(1.0);
+        let mut f = u;
+        for _ in 0..1 + next() % 3 {
+            let scale = g.constant([1., 2., -1., 0.5][next() as usize % 4]);
+            f = g.mul(f, scale);
+            let step = g.un(UnOp::Floor, f);
+            f = g.sub(f, step);
+        }
+        let offset = g.sub(u, f);
+        let phase = g.add(x, offset);
+        let wave = g.un(UnOp::Sin, phase);
+        let wave = if next().is_multiple_of(2) { g.lipschitz(wave, one) } else { wave };
+        let other = g.sub(f, x);
+        let field = match next() % 3 {
+            0 => g.max(wave, other),
+            1 => g.min(wave, other),
+            _ => wave,
+        };
+        let tape = Tape::new(&g, field);
+        let span = (-((1 + next() % 8) as f64) / 16., (1 + next() % 8) as f64 / 16.);
+        let ctx = if time { over_t(span) } else { over_p0(span) };
+        let at = [(next() % 4096) as f64 / 1024. - 2., 0., 0.];
+        let bound = eval_interval_scope(&tape, &ctx, at.map(I::point), None);
+        for u in [span.0, span.0 / 2., 0., span.1 / 2., span.1] {
+            let v = eval_point(&tape, &Ctx::new(u, vec![u]), at);
+            assert!(bound.contains(v), "case {case}, u={u}: {bound:?} misses {v}");
+        }
+    }
+}

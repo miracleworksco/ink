@@ -211,9 +211,10 @@ impl Form {
     }
     pub fn bits(&self) -> [u64; 21] {
         let mut b = [0u64; 21];
-        for i in 0..10 {
-            b[i] = self.p[i].to_bits();
-            b[10 + i] = self.q[i].to_bits();
+        b[..10].copy_from_slice(&self.p.map(f64::to_bits));
+        // In p + k*sqrt(q), only a zero multiplier makes q irrelevant.
+        if self.k != 0.0 {
+            b[10..20].copy_from_slice(&self.q.map(f64::to_bits));
         }
         b[20] = self.k.to_bits();
         b

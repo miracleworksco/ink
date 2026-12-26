@@ -5,7 +5,7 @@
 import { depthOf, getLensScale, pixelHit, poseAxes, type Pose, type SceneState, type V3 } from '../nav';
 import { CLEAR_WGSL, REPROJ_SEED_WGSL, liveWgsl } from '../shaders';
 import { STUDIO_PRESETS, StudioEnv } from '../studio';
-import { openDevice, probeFma } from '../device';
+import { openDevice, probeFma, sharesPaint } from '../device';
 import { displayPipelines } from '../display';
 import { FrameEncoder, SETTLE_DELAY_MS } from '../frame';
 import {
@@ -19,9 +19,10 @@ import {
   readHit,
   rowRuns,
 } from '../layout';
-import { baseShaders } from '../shader_plan';
+import { baseShaders, firstShaders } from '../shader_plan';
 import { PipelineCache } from '../pipelines';
 import { PlayerScene } from './load';
+import { occurrences } from './parts';
 import {
   AUTO_START,
   AutoQuality,
@@ -59,46 +60,114 @@ export interface VisibleRows {
 
 const MAX_VISIBLE_ROWS = 64;
 
+/** All a player draws with but its canvas and its model. */
+interface Ready {
+  device: GPUDevice;
+  lost: boolean;
+  format: GPUTextureFormat;
+  fused: boolean;
+  studio: StudioEnv;
+  composite: Promise<GPUComputePipeline>;
+  blitPipe: GPURenderPipeline;
+  seedPipe: GPUComputePipeline;
+  cache: PipelineCache;
+  /** What the shaders made ahead of any use wait for, each. */
+  rest: () => Promise<unknown>;
+}
+
+async function makeReady(): Promise<Ready> {
+  const device = await openDevice();
+  return readyOn(device).catch((e) => {
+    device.destroy();
+    throw e;
+  });
+}
+
+async function readyOn(device: GPUDevice): Promise<Ready> {
+  const format = navigator.gpu.getPreferredCanvasFormat();
+  // (Everything a first picture needs at once; AO's filters and the arrows' pipelines when first asked for.)
+  const cache = new PipelineCache(device, new Map());
+  const display = displayPipelines(device, cache, format);
+  // (Made in 0.8 s by an RTX 3080, and waited for by the first picture alone: the model is asked for beside it.)
+  const composite = display.composite();
+  composite.catch(() => {});
+  const [fused, studio, seedPipe, blitPipe] = await Promise.all([
+    // (Nearly every machine's: a formula or two in it, and paint. Their text is the same whatever the model.)
+    probeFma(device).then((fma) => {
+      const { scene, shade } = baseShaders(fma).single;
+      const { eye, eyeAgain } = scene(true);
+      for (const j of [eye, eyeAgain!, shade(true)(false)]) cache.compute(j.label, j.entry, j.code).catch(() => {});
+      return fma;
+    }),
+    StudioEnv.create(device, 0),
+    device.createComputePipelineAsync({
+      label: 'reproj-seed',
+      layout: 'auto',
+      compute: { module: cache.module('reproj-seed', REPROJ_SEED_WGSL), entryPoint: 'seed' },
+    }),
+    display.blit(),
+    // Scene-independent clear passes overlap with StudioEnv + probeFma so first loadBundle hits cache.
+    ...(['clear_frame', 'clear_left', 'clear_fatom', 'clear_painted'] as const).map((entry) =>
+      cache.compute(entry, entry, liveWgsl(CLEAR_WGSL, entry)).catch(() => null),
+    ),
+  ]);
+  const ready: Ready = { device, lost: false, format, fused, studio, composite, blitPipe, seedPipe, cache, rest: async () => {} };
+  device.lost.then(() => (ready.lost = true));
+  return ready;
+}
+
+/** The next player's, made before there is one (`WebGpuPlayer.prepare`). */
+let prepared: Promise<Ready> | null = null;
+
 /** A WebGPU viewport of an Ink scene: loads bundles and deltas, and does what the user asks of the picture. */
 export class WebGpuPlayer extends PlayerScene {
   /** This player moves parts by `PartOverride.transform` (SE(3) deltas), refitting rather than rebuilding. */
   readonly supportsTransformOverrides = true as const;
   private onErrorCb?: (message: string) => void;
+  private onUndrawnCb?: (paths: string[]) => void;
+  private undrawn: string[] = [];
+
+  /**
+   * Makes ahead what the next player draws with, so its model is all it waits for: called where one is likely to be
+   * opened. The browser keeps what it makes of a shader, so later ones take little.
+   */
+  static async prepare(): Promise<void> {
+    const ahead = (prepared ??= makeReady());
+    try {
+      const ready = await ahead;
+      const { cache, fused, device } = ready;
+      device.lost.then(() => {
+        if (prepared === ahead) prepared = null;
+      });
+      // (Not the library's: the first time each has a core to itself for a second or two, beside whatever is opened then.)
+      await cache.warmBase(firstShaders(fused, sharesPaint(device)), () => ready.rest());
+    } catch (e) {
+      if (prepared === ahead) prepared = null;
+      throw e;
+    }
+  }
 
   static async create(
     canvas: HTMLCanvasElement,
-    options?: { onError?: (message: string) => void },
+    options?: { onError?: (message: string) => void; onUndrawn?: (paths: string[]) => void },
   ): Promise<WebGpuPlayer> {
-    const { device, context, format } = await openDevice(canvas);
-    // (Everything a first picture needs at once; AO's filters and the arrows' pipelines when first asked for.)
-    const modules = new Map<string, GPUShaderModule>();
-    const cache = new PipelineCache(device, modules);
-    const display = displayPipelines(device, cache, format);
-    const [fused, studio, seedPipe, dispPipe, blitPipe] = await Promise.all([
-      probeFma(device),
-      StudioEnv.create(device, 0),
-      device.createComputePipelineAsync({
-        label: 'reproj-seed',
-        layout: 'auto',
-        compute: { module: cache.module('reproj-seed', REPROJ_SEED_WGSL), entryPoint: 'seed' },
-      }),
-      display.composite(),
-      display.blit(),
-      // Scene-independent clear passes overlap with StudioEnv + probeFma so first loadBundle hits cache.
-      ...(['clear_frame', 'clear_left', 'clear_fatom', 'clear_painted'] as const).map((entry) =>
-        cache.compute(entry, entry, liveWgsl(CLEAR_WGSL, entry)).catch(() => null),
-      ),
-    ]);
-
-    // Defer speculative base-library warmup briefly so an immediate warm-cache `loadBundle`
-    // doesn't race 4 already-launched warmup shader compiles on the GPU driver. Once triggered,
-    // `warmBase` respects `pauseWarm()`/`resumeWarm()` during active scene loads and upgrades.
-    const player = new WebGpuPlayer(canvas, device, context, format, fused, studio, dispPipe, blitPipe, seedPipe, cache);
-    player.warmTimer = setTimeout(() => {
-      player.warmTimer = null;
-      if (!player.destroyed) void cache.warmBase(baseShaders(fused).jobs);
-    }, 400);
+    const ahead = prepared;
+    prepared = null;
+    const early = await ahead?.catch(() => null);
+    const ready = early && !early.lost ? early : await makeReady();
+    const { device, format, fused, studio, composite, blitPipe, seedPipe, cache } = ready;
+    const context = canvas.getContext('webgpu');
+    if (!context) {
+      device.destroy();
+      throw new Error('Failed to create WebGPU canvas context.');
+    }
+    context.configure({ device, format, alphaMode: 'opaque' });
+    const player = new WebGpuPlayer(canvas, device, context, format, fused, studio, composite, blitPipe, seedPipe, cache);
+    // (Till there is a model to turn, its first picture waits for them.)
+    ready.rest = async () => player.hasLoadedOnce && player.allIn(() => player.destroyed);
+    player.warmLibrary = () => void cache.warmBase(baseShaders(fused).jobs, ready.rest);
     player.onErrorCb = options?.onError;
+    player.onUndrawnCb = options?.onUndrawn;
     device.addEventListener('uncapturederror', (ev) => {
       const msg = ev.error?.message || String(ev.error);
       player.handleUncapturedGpuError(msg);
@@ -111,6 +180,14 @@ export class WebGpuPlayer extends PlayerScene {
       }
     });
     return player;
+  }
+
+  protected override setUndrawn(instances: number[]): void {
+    const all = this.state?.bundle.manifest.instances;
+    const paths = [...new Set(instances.flatMap((i) => all?.[i]?.path ?? []))];
+    if (paths.join('\n') === this.undrawn.join('\n')) return;
+    this.undrawn = paths;
+    this.onUndrawnCb?.(paths);
   }
 
   /**
@@ -192,7 +269,12 @@ export class WebGpuPlayer extends PlayerScene {
     if (this.inFlight) await this.notInFlight();
     // A queued inspection may just have restored the live camera. Never
     // export its temporary texture while that redraw is still due.
-    if (this.dirty && !(await this.step(0))) throw new Error('Picture is not ready.');
+    this.holdFrame = true;
+    try {
+      if (this.dirty && !(await this.step(0))) throw new Error('Picture is not ready.');
+    } finally {
+      this.holdFrame = false;
+    }
     const d = this.display;
     if (this.destroyed || !this.state || !d.shownTex) throw new Error('No displayed picture.');
     const enc = this.device.createCommandEncoder({ label: 'snapshot-present' });
@@ -207,10 +289,12 @@ export class WebGpuPlayer extends PlayerScene {
     if (this.destroyed || !this.state) throw new Error('No scene is currently loaded in the viewport.');
     const prevAutoLoop = this.autoLoop;
     this.autoLoop = false;
+    this.holdFrame = true;
     try {
       // (The picture taken is the compiled passes': still to be made, they are waited for, and begun
       // by the asking, not drawn around: the interpreter's has no sample to take.)
       if (this.bgUpgrading) await this.compileReady;
+      await this.latesUsed();
       if (this.inFlight) await this.notInFlight();
       await this.flushPendingWork();
       await this.waitNoIdlePending();
@@ -221,6 +305,8 @@ export class WebGpuPlayer extends PlayerScene {
       for (let attempt = 0; attempt < 4 && (this.dirty || this.restSample === 0 || !d.dispTex || this.renderW === 0 || this.renderH === 0); attempt++) {
         await this.waitNoIdlePending();
         if (this.destroyed || !this.state) throw new Error('Viewport was destroyed before capture.');
+        // (The quality may have moved meanwhile, to one that casts shadows.)
+        await this.latesUsed();
         this.dirty = true;
         this.restSample = 0;
         await this.step(0);
@@ -234,6 +320,7 @@ export class WebGpuPlayer extends PlayerScene {
       return await d.snapshot(hiRes ? d.hiResTexSize[0] : this.dispW, hiRes ? d.hiResTexSize[1] : this.dispH, options);
     } finally {
       this.autoLoop = prevAutoLoop;
+      this.holdFrame = false;
     }
   }
 
@@ -254,10 +341,22 @@ export class WebGpuPlayer extends PlayerScene {
     this.histValid = false;
     // (The eye's passes made without LOD proxies: made again with them, the scene reloaded as it is.)
     if (next !== 'auto' && !this.eyeLod && this.state) {
-      void this.loadBundle(this.state.bundle, { preserveCamera: true, revision: this.bundleRevision ?? undefined }).catch((e) => console.warn('[setLod]', e));
+      void this.reloadForLod().catch((e) => console.warn('[setLod]', e));
       return;
     }
     this.markDirty(false);
+  }
+
+  private async reloadForLod(): Promise<void> {
+    while (this.lodMode !== 'auto' && !this.eyeLod && this.state) {
+      const state = this.state;
+      const b = await this.readLoadedBundle().catch((e) => {
+        // (A delta came while it was read: read again. A scene still loading takes the LOD asked for itself.)
+        if (this.state === state) throw e;
+        return null;
+      });
+      if (b) return this.loadBundle(b.bundle, { preserveCamera: true, revision: b.revision ?? undefined });
+    }
   }
 
   getLod(): number | 'auto' {
@@ -281,23 +380,19 @@ export class WebGpuPlayer extends PlayerScene {
     return this.setStudio(this.presetIndex + 1);
   }
 
-  private warmTimer: ReturnType<typeof setTimeout> | null = null;
-
   destroy(): void {
     this.destroyed = true;
-    if (this.warmTimer !== null) {
-      clearTimeout(this.warmTimer);
-      this.warmTimer = null;
-    }
+    this.warmLibrary = null;
     this.generation++;
     this.endInFlight();
     this.wakeIdleDone();
     this.pendingWork = [];
     this.restStatPending = [];
+    this.resetEye();
     this.pipes.clear();
     for (const b of [this.camBuf, this.layBuf, this.litBuf, this.roundBuf, this.flayBuf, this.fargsBuf, this.statBuf, this.statRead, this.movingStatRead, ...this.restStatRead]) b.destroy();
     for (const b of [this.aoFilters, this.display, this.simOverlay]) b.destroy();
-    for (const b of [this.geoBuf, this.geoHiTex, this.tablesBuf, this.instBuf, this.gbuf, this.veilBuf, this.imageBuf, this.todoBuf, this.leftBuf, this.fmemBuf, this.fatomBuf]) b?.destroy();
+    for (const b of [this.geoBuf, this.geoHiTex, this.tablesBuf, this.instBuf, this.gbuf, this.veilBuf, this.imageBuf, this.todoBuf, this.leftBuf, this.fmemBuf, this.fatomBuf, this.liveBuf]) b?.destroy();
     for (const b of [this.selectedBuf, this.motionBuf, this.arrows, this.seedTex?.tex, this.seedCamBuf, this.studio.texture, this.ground, this.timer]) b?.destroy();
     // (The device is this player's alone: its memory goes now, not when it is collected, and the
     // canvas lets it go for another context.)
@@ -397,7 +492,7 @@ export class WebGpuPlayer extends PlayerScene {
         return null;
       }
       if (this.stale(gen) || this.state !== state || this.pickEpoch !== epoch) return null;
-      return location(rowRuns(staging.getMappedRange(), w, rows.length, instance, (i) => Boolean(state.overrides.get(i)?.ghost)));
+      return location(rowRuns(staging.getMappedRange(), w, rows.length, instance, (i) => Boolean(state.overrides.get(i)?.ghost), (i) => state.partOf(i)));
     } finally {
       staging.destroy();
       backup?.destroy();
@@ -438,12 +533,12 @@ export class WebGpuPlayer extends PlayerScene {
     const passes = this.passes;
     enc.copyBufferToBuffer(this.gbuf!, row * w * GBUF_BYTES, backup, 0, w * GBUF_BYTES);
     enc.copyBufferToBuffer(this.veilBuf!, row * w * VEIL_BYTES, backup, w * GBUF_BYTES, w * VEIL_BYTES);
-    this.device.queue.writeBuffer(this.roundBuf, 0, packRound(row, 1));
+    this.device.queue.writeBuffer(this.roundBuf, 0, packRound(row, 1, undefined, this.allHere(false)));
     enc.clearBuffer(this.leftBuf!, 0, LEFT_BYTES);
     if (passes.formula && this.fatomBuf) enc.clearBuffer(this.fatomBuf, 0, FORMULA_CTL_BYTES);
     const fe = new FrameEncoder(this.timer, this.fargsBuf, false);
     fe.pass(enc, passes.eye!, Math.ceil(w / 8), 1);
-    if (passes.formula && this.fcap >= w) fe.formulaRounds(enc, passes, false, FORMULA_ROUNDS);
+    if (passes.formula && this.fcap >= w) fe.formulaRounds(enc, passes, false, Math.max(FORMULA_ROUNDS, this.eyeRounds));
     this.encodeSheets(fe, enc, false);
   }
 
@@ -454,12 +549,16 @@ export class WebGpuPlayer extends PlayerScene {
   }
 
   /**
-   * What the picture last drawn shows at `u`, `v` (0..1 from its top left): the instance (-1: none)
-   * and the point of it, of the scene `state`; null where unfinished or the player changed.
+   * What the picture last drawn shows at `u`, `v` (0..1 from its top left): the instance (-1: none),
+   * which of its pieces is `drawn` there, and the point of it, of the scene `state`; null where unfinished or the player changed.
    * `exact` traces the row again where LOD proxies drew it; one a native tile was drawn over always
    * is. All it encodes is submitted before it first waits, so frames may be drawn meanwhile.
    */
-  private async readPicture(u: number, v: number, exact: boolean): Promise<{ inst: number; point: V3; state: SceneState } | null> {
+  private async readPicture(u: number, v: number, exact: boolean): Promise<{ inst: number; drawn: number; point: V3; state: SceneState } | null> {
+    const state = this.gbufState;
+    const retrace = exact ? this.gbufInexact() : this.hiResGbufDirty;
+    // A delta replaces the geometry before its first picture. Only exact pixels can still be read then.
+    if (!state || (retrace && (state !== this.state || !this.canRetrace()))) return null;
     const gen = this.generation;
     const w = this.renderW;
     const h = this.renderH;
@@ -481,9 +580,6 @@ export class WebGpuPlayer extends PlayerScene {
       // If the displayed G-buffer used hierarchical LOD proxies or was overwritten by a native 5K tile,
       // back up row `py`, re-trace row `py` with exact full-frame camera and lodRad = 0, copy pixel `idx`,
       // and restore row `py` so picking returns exact geometry without mutating the displayed G-buffer.
-      // Sampled gbuf pixels belong to `gbufState` unless `retraceRow` re-traces against live `this.state`.
-      const retrace = (exact ? this.gbufInexact() : this.hiResGbufDirty) && this.canRetrace();
-      const state = retrace ? this.state! : (this.gbufState ?? this.state!);
       if (retrace) {
         if (this.hiResGbufDirty) this.writeFrameCam(pose, w, h, aspect, jx, jy);
         rowBackup = this.rowBackup(w, 'pick-row-backup');
@@ -500,7 +596,7 @@ export class WebGpuPlayer extends PlayerScene {
       }
       if (this.stale(gen) || !this.state) return null;
       const hit = readHit(staging.getMappedRange(), (i) => Boolean(state.overrides.get(i)?.ghost));
-      return hit && { inst: hit.inst, point: pixelHit(pose, px + 0.5 + jx, py + 0.5 + jy, w, h, aspect, hit.t, orthoDistance), state };
+      return hit && { inst: hit.inst < 0 ? hit.inst : state.partOf(hit.inst), drawn: hit.inst, point: pixelHit(pose, px + 0.5 + jx, py + 0.5 + jy, w, h, aspect, hit.t, orthoDistance), state };
     } finally {
       staging.destroy();
       rowBackup?.destroy();
@@ -513,7 +609,7 @@ export class WebGpuPlayer extends PlayerScene {
    */
   async pick(clientX: number, clientY: number): Promise<PickResult | 'busy' | null> {
     if (this.inFlight && !(await this.finishClickedFrame())) return 'busy';
-    if (!this.state || !this.gbuf || !this.veilBuf || this.renderW === 0 || this.pickPending || this.inFlight || this.destroyed) return 'busy';
+    if (!this.state || !this.gbufState || !this.gbuf || !this.veilBuf || this.renderW === 0 || this.pickPending || this.inFlight || this.destroyed) return 'busy';
     this.pickPending = true;
     try {
       const rect = this.canvas.getBoundingClientRect();
@@ -532,8 +628,8 @@ export class WebGpuPlayer extends PlayerScene {
       if (this.state !== hit.state) {
         const hitPath = hitInstMeta?.path;
         if (!hitPath) return 'busy';
-        const remapped = this.state.bundle.manifest.instances.findIndex((i) => i.path === hitPath);
-        if (remapped < 0) {
+        const [remapped] = this.resolveOccurrences(occurrences(hit.state, [hit.inst]));
+        if (remapped === undefined) {
           this.selectInstances([]);
           return null;
         }
@@ -557,8 +653,19 @@ export class WebGpuPlayer extends PlayerScene {
     if (!at?.unread || !this.state || this.gbufState !== this.state || !this.gbuf || !this.veilBuf || this.renderW === 0) return;
     at.unread = false;
     if (this.hiResGbufDirty && !this.canRetrace()) return;
+    const xf = this.prevXf;
+    const time = this.prevCam?.time ?? this.time;
+    const slice = this.lastRenderSlice;
     void this.readPicture(at.u, at.v, false).then((hit) => {
-      if (hit && hit.inst >= 0 && this.zoomAt === at) this.zoomOnto(at, depthOf(this.pose, hit.point));
+      if (!hit || hit.inst < 0 || hit.state !== this.state || this.zoomAt !== at) return;
+      const depth = depthOf(this.pose, hit.point);
+      if (!(depth > 0 && depth < Infinity)) return;
+      // The first hand move can change a carried wire's base placement before this read completes.
+      if (this.orbitZoomSurface && (xf || !hit.state.hasTransformOverrides())) {
+        const placement = (xf ?? hit.state.baseXf).slice(hit.drawn * 12, hit.drawn * 12 + 12);
+        at.surface = { inst: hit.drawn, xf: placement, time, slice };
+      }
+      this.zoomOnto(at, depth);
     });
   }
 

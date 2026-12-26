@@ -1,11 +1,12 @@
 use super::*;
 
+use load_reads::{ReadSet, both};
 use sexp::LoopBinding;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-fn interpolate(s: &str, bindings: &[LoopBinding], hidden: &[String], budget: &mut SubstBudget<'_>) -> Result<String, String> {
+fn interpolate(s: &str, bindings: &[LoopBinding], hidden: &[String], budget: &mut SubstBudget<'_>) -> Result<(String, ReadSet), String> {
     budget.text(s.len())?;
-    let mut out = String::new();
+    let (mut out, mut reads) = (String::new(), None);
     let mut rest = s;
     while let Some((prefix, tail)) = rest.split_once('$') {
         out.push_str(prefix);
@@ -17,6 +18,7 @@ fn interpolate(s: &str, bindings: &[LoopBinding], hidden: &[String], budget: &mu
         {
             budget.text(b.text.len())?;
             out.push_str(&b.text);
+            reads = both(&reads, &b.value.reads);
             rest = &tail[b.name.len()..];
         } else {
             out.push('$');
@@ -24,7 +26,7 @@ fn interpolate(s: &str, bindings: &[LoopBinding], hidden: &[String], budget: &mu
         }
     }
     out.push_str(rest);
-    Ok(out)
+    Ok((out, reads))
 }
 
 /// Bounds structural `(for ...)` / `(let ...)` expansion against accidental or adversarial blowup.
@@ -91,7 +93,7 @@ impl SubstBudget<'_> {
 }
 
 /// The heads whose first argument is a name, or a keyword, when a bare word.
-const NAMED: &[&str] = &["def", "fn", "param", "body", "assembly", "frame", "attr", "instance", "require", "mark", "turn", "slide"];
+const NAMED: &[&str] = &["def", "fn", "param", "body", "assembly", "frame", "port", "attr", "instance", "require", "mark", "turn", "slide"];
 
 impl Loop<'_> {
     fn value(&self, s: &str) -> Option<&LoopBinding> {
@@ -103,7 +105,12 @@ impl Loop<'_> {
     }
 
     fn at(e: &Sexp, k: SK) -> Sexp {
-        Sexp { k, line: e.line, col: e.col }
+        Self::read(e, k, None)
+    }
+
+    /// `k` where `e` stood, with what the loop's values in it read, over what `e` did.
+    fn read(e: &Sexp, k: SK, reads: ReadSet) -> Sexp {
+        Sexp { k, line: e.line, col: e.col, reads: both(&e.reads, &reads) }
     }
 
     /// A word that names: only its `$var` are replaced.
@@ -111,7 +118,8 @@ impl Loop<'_> {
         match &e.k {
             SK::Sym(s) if s.contains('$') => {
                 budget.take(depth)?;
-                Ok(Self::at(e, SK::Sym(interpolate(s, self.bindings, &self.hidden, budget)?)))
+                let (s, reads) = interpolate(s, self.bindings, &self.hidden, budget)?;
+                Ok(Self::read(e, SK::Sym(s), reads))
             }
             SK::Sym(_) => {
                 budget.take(depth)?;
@@ -139,16 +147,23 @@ impl Loop<'_> {
 
     fn sub(&self, e: &Sexp, budget: &mut SubstBudget<'_>, depth: usize) -> Result<Sexp, String> {
         budget.take(depth)?;
+        let mut reads = None;
+        let mut text = |s: &str, budget: &mut SubstBudget<'_>| {
+            let (s, read) = interpolate(s, self.bindings, &self.hidden, budget)?;
+            reads = read;
+            Ok::<_, String>(s)
+        };
         let k = match &e.k {
             SK::Sym(s) => match self.value(s) {
                 Some(b) => {
                     budget.count_tree(&b.value, depth)?;
+                    reads = b.value.reads.clone();
                     budget.copy(&b.value.k)?
                 }
-                None if s.contains('$') => SK::Sym(interpolate(s, self.bindings, &self.hidden, budget)?),
+                None if s.contains('$') => SK::Sym(text(s, budget)?),
                 None => budget.copy(&e.k)?,
             },
-            SK::Str(s) if s.contains('$') => SK::Str(interpolate(s, self.bindings, &self.hidden, budget)?),
+            SK::Str(s) if s.contains('$') => SK::Str(text(s, budget)?),
             SK::List(items) if for_parts(e).is_some() => {
                 let mut items = items.to_vec();
                 // A loop already given an enclosing one's bindings (a structural let's body) keeps them, under ours.
@@ -162,10 +177,15 @@ impl Loop<'_> {
                 items[2] = self.sub(&items[2], budget, depth + 1)?;
                 SK::List(items.into())
             }
-            SK::List(items) => SK::List(self.list(items, budget, depth + 1)?.into()),
+            SK::List(items) => {
+                let items = self.list(items, budget, depth + 1)?;
+                // Its words may name what they read (a function, a file), and are not evaluated themselves.
+                reads = items.iter().filter(|x| x.list().is_none()).fold(None, |r, x| both(&r, &x.reads));
+                SK::List(items.into())
+            }
             _ => budget.copy(&e.k)?,
         };
-        Ok(Self::at(e, k))
+        Ok(Self::read(e, k, reads))
     }
 
     /// A corner tuple, whose every word is a value.
@@ -307,13 +327,16 @@ pub(super) fn is_let(it: &Sexp) -> bool {
 }
 
 impl Doc {
-    pub(super) fn for_made(&mut self, at: &Sexp, body: &[Sexp], outer: &[LoopBinding], var: &str, value: Sexp, text: String) -> R<Vec<Sexp>> {
+    /// Each form reads what `count` did, which says how often it is made.
+    pub(super) fn for_made(&mut self, at: &Sexp, body: &[Sexp], outer: &[LoopBinding], var: &str, (value, text): (Sexp, String), count: &ReadSet) -> R<Vec<Sexp>> {
         self.charge_expand(at, body.len().max(1))?;
+        let listed = both(&at.reads, count);
         let mut bindings = outer.to_vec();
         bindings.push(LoopBinding { name: var.to_string(), value, text });
         let mut out = Vec::with_capacity(body.len());
         for b in body {
-            out.push(self.substitute(b, &bindings, at)?);
+            let made = self.substitute(b, &bindings, at)?;
+            out.push(Sexp { reads: both(&made.reads, &listed), ..made });
         }
         Ok(out)
     }
@@ -353,24 +376,31 @@ impl Doc {
                 out.push(it.clone());
                 continue;
             };
-            let (var, values) = self.for_values_in(var, list, env)?;
-            for (val, text) in values {
-                let made = self.for_made(it, body, outer, &var, val, text)?;
+            let (var, values, count) = self.for_values_in(var, list, env)?;
+            for value in values {
+                let made = self.for_made(it, body, outer, &var, value, &count)?;
                 out.extend(self.expand_for_in(&made, env)?);
             }
         }
         Ok(out)
     }
 
-    pub(super) fn for_values_in(&mut self, var: &Sexp, list: &Sexp, env: &mut Env) -> R<(String, Vec<(Sexp, String)>)> {
+    /// The loop's variable, its values, and what says how many there are.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn for_values_in(&mut self, var: &Sexp, list: &Sexp, env: &mut Env) -> R<(String, Vec<(Sexp, String)>, ReadSet)> {
         let usage = "usage: (for var list form ...): repeats the forms for each element, with var and $var in names replaced";
         let var = var.sym().ok_or_else(|| self.err_hint(var, "for needs a variable name", Some(usage.into())))?.to_string();
-        let values = match self.eval_expanded(list, env)? {
-            Value::Vec(v) => v,
-            v => Arc::new(vec![v]),
-        };
-        let literals = values.iter().map(|v| self.literal(v, list)).collect::<R<Vec<_>>>()?;
-        Ok((var, literals))
+        let (literals, reads) = self.reading(|me| {
+            let values = match me.eval_expanded(list, env)? {
+                Value::Vec(v) => v,
+                v => Arc::new(vec![v]),
+            };
+            values.iter().map(|v| me.literal(v, list)).collect::<R<Vec<_>>>()
+        });
+        let literals = literals?.into_iter().map(|(v, text)| (Sexp { reads: reads.clone(), ..v }, text)).collect();
+        // A list written out has as many as are written, whatever they are.
+        let written = list.head_args().is_some_and(|(h, _)| h == "vec");
+        Ok((var, literals, reads.filter(|_| !written)))
     }
 
     /// A structural let's clauses, each name standing for its value as a loop's variable does: a load-time
@@ -397,9 +427,12 @@ impl Doc {
             let v = self.substitute(v, &bindings, b)?;
             // A value not known until its clause runs (a frame-of an instance these clauses place) stands as its
             // expression too, any error it makes raised where it is used.
-            let val = self.eval_expanded(&v, env);
+            let (val, reads) = self.reading(|me| me.eval_expanded(&v, env));
             let (value, text) = match &val {
-                Ok(x) if self.load_literal(x, &v)? => self.literal(x, &v)?,
+                Ok(x) if self.load_literal(x, &v)? => {
+                    let (value, text) = self.literal(x, &v)?;
+                    (Sexp { reads, ..value }, text)
+                }
                 _ => (v, format!("${n}")),
             };
             if let Ok(x) = val {
@@ -410,7 +443,8 @@ impl Doc {
         self.charge_expand(it, body.len().max(1))?;
         let mut out = Vec::with_capacity(body.len());
         for c in body {
-            out.push(self.substitute(c, &bindings, it)?);
+            let made = self.substitute(c, &bindings, it)?;
+            out.push(Sexp { reads: both(&made.reads, &it.reads), ..made });
         }
         Ok(out)
     }
@@ -435,7 +469,7 @@ impl Doc {
     fn literal(&mut self, v: &Value, at: &Sexp) -> R<(Sexp, String)> {
         self.spend(1, at)?;
         self.text_expanded(std::mem::size_of::<Sexp>(), at)?;
-        let mk = |k: SK| Sexp { k, line: at.line, col: at.col };
+        let mk = |k: SK| Sexp::new(k, at.line, at.col);
         Ok(match v {
             Value::Field(f, said) => {
                 let x = match self.g.as_const(*f) {
@@ -490,6 +524,10 @@ impl Doc {
                 let [ps, body] = args else { return Err(self.err(e, "usage: (lambda (arg ...) body)")) };
                 let (params, rest) = self.arg_names(ps, "lambda")?;
                 self.env_copied(env, e)?;
+                // It holds the arguments of what is being built, whose names are no longer theirs where it is called.
+                for (_, reads) in self.args.iter().zip(&self.load_reads.args).filter(|((n, _), r)| r.is_some() && load_reads::mentions(body, n)) {
+                    self.load_reads.note_set(reads.as_ref());
+                }
                 return Ok(Value::Fn(Callable::Closure(Arc::new(Closure {
                     params,
                     rest,
@@ -628,7 +666,7 @@ impl Doc {
             }
             "if" => {
                 let [c, a, b] = args else { return Err(self.err(e, "usage: (if constant-condition then else)")) };
-                let cf = self.field(c, env)?;
+                let cf = self.number(c, env)?;
                 let Some(cv) = self.load_number(c, cf)? else {
                     return Err(self.err_hint(
                         c,
@@ -646,6 +684,7 @@ impl Doc {
                 let [p] = args else { return Err(self.err(e, "usage: (read-json \"file.json\")")) };
                 let SK::Str(rel) = &p.k else { return Err(self.err(p, "read-json path must be a string")) };
                 let path = self.find(p, rel)?;
+                self.record_import(rel, &path);
                 let key = canonical(&path);
                 let data = match self.json.get(&key).cloned() {
                     Some(d) => {
@@ -713,6 +752,15 @@ impl Doc {
                     let keys = obj.keys();
                     return Err(self.err_hint(k, format!("no key '{key}'"), Some(format!("its keys: {}", keys.join(", ")))));
                 };
+                if key == "density" {
+                    self.load_reads.note([load_reads::Read::Density]);
+                }
+                if key == "mass-g"
+                    && let Some(grams) = v.value().as_f64()
+                    && obj.get("source-fields").and_then(|s| s.get("mass-g")).is_some_and(|citation| !citation.value().is_null())
+                {
+                    self.load_reads.note([load_reads::Read::ProductMass(grams.to_bits())]);
+                }
                 let v = self.json_value(&v, e)?;
                 return Ok(self.typical_strength(&obj, &key, v));
             }
@@ -801,57 +849,40 @@ fn json_hashes(path: &Path, bytes: &[u8]) -> (u128, u128) {
 
 fn read_json_cached(path: &Path) -> Result<(Arc<[u8]>, crate::Data, u128, u128), JsonReadErr> {
     use std::sync::Mutex;
-    #[cfg(unix)]
-    type Stamp = (u64, std::time::SystemTime, i64, i64);
-    #[cfg(not(unix))]
-    type Stamp = (u64, std::time::SystemTime);
-    #[cfg(unix)]
-    type Id = (u64, u64);
-    #[cfg(not(unix))]
-    type Id = PathBuf;
-    type Entry = (Stamp, Arc<[u8]>, crate::Data, u128, HashMap<String, u128>);
+    /// By its real path: its stamp, what it held and that parsed, its content key, and its source key by each label.
+    type Entry = (Option<load::Stamp>, Arc<[u8]>, crate::Data, u128, HashMap<String, u128>);
     const MAX_KEPT: usize = 4096;
-    static KEPT: Mutex<Option<HashMap<Id, Entry>>> = Mutex::new(None);
+    static KEPT: Mutex<Option<HashMap<PathBuf, Entry>>> = Mutex::new(None);
 
-    let meta = std::fs::metadata(path).map_err(JsonReadErr::Io)?;
-    #[cfg(unix)]
-    let (id, stamp): (Id, Stamp) = {
-        use std::os::unix::fs::MetadataExt;
-        ((meta.dev(), meta.ino()), (meta.len(), meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.ctime(), meta.ctime_nsec()))
-    };
-    #[cfg(not(unix))]
-    let (id, stamp): (Id, Stamp) = (canonical(path), (meta.len(), meta.modified().unwrap_or(std::time::UNIX_EPOCH)));
+    let (now, id) = (load::stamp(path).map_err(JsonReadErr::Io)?, canonical(path));
     let label = crate::load::source_name(path);
-    {
-        let mut guard = KEPT.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((s, bytes, data, ck, fps)) = guard.as_mut().and_then(|m| m.get_mut(&id))
-            && *s == stamp
-        {
-            let sf = *fps.entry(label.clone()).or_insert_with(|| {
-                let mut fp = graph::Fingerprint::default();
-                fp.str(&label).word(bytes.len() as u64).raw(bytes);
-                fp.value()
-            });
-            return Ok((bytes.clone(), data.clone(), *ck, sf));
-        }
+    let kept = |same: &dyn Fn(&Entry) -> bool| {
+        let mut all = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = all.as_mut().and_then(|m| m.get_mut(&id)).filter(|e| same(e))?;
+        entry.0 = now;
+        let (_, bytes, data, content, sources) = entry;
+        let source = *sources.entry(label.clone()).or_insert_with(|| {
+            let mut fp = graph::Fingerprint::default();
+            fp.str(&label).word(bytes.len() as u64).raw(bytes);
+            fp.value()
+        });
+        Some((bytes.clone(), data.clone(), *content, source))
+    };
+    if let Some(known) = kept(&|e| now.is_some() && e.0 == now) {
+        return Ok(known);
     }
-    let raw = load::read_file(path).map_err(JsonReadErr::Io)?;
-    let bytes: Arc<[u8]> = Arc::from(raw);
+    let bytes: Arc<[u8]> = load::read_file(path).map_err(JsonReadErr::Io)?.into();
+    // Touched, or with no stamp to tell: what the same bytes parsed to.
+    if let Some(known) = kept(&|e| e.1 == bytes) {
+        return Ok(known);
+    }
     let data = crate::Data::from_json_bytes(bytes.clone()).map_err(|e| JsonReadErr::Parse(bytes.to_vec(), e))?;
-    let (ck, sf) = json_hashes(path, &bytes);
-    let mut guard = KEPT.lock().unwrap_or_else(|e| e.into_inner());
-    let map = guard.get_or_insert_with(HashMap::new);
-    if let Some((s, kept_bytes, kept_data, kept_ck, fps)) = map.get_mut(&id)
-        && *s == stamp
-    {
-        let sf = *fps.entry(label).or_insert(sf);
-        return Ok((kept_bytes.clone(), kept_data.clone(), *kept_ck, sf));
+    let (content, source) = json_hashes(path, &bytes);
+    let mut all = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.get_or_insert_with(HashMap::new);
+    if all.len() >= MAX_KEPT {
+        all.clear();
     }
-    if map.len() >= MAX_KEPT {
-        map.clear();
-    }
-    let mut fps = HashMap::new();
-    fps.insert(label, sf);
-    map.insert(id, (stamp, bytes.clone(), data.clone(), ck, fps));
-    Ok((bytes, data, ck, sf))
+    all.insert(id, (now, bytes.clone(), data.clone(), content, HashMap::from([(label, source)])));
+    Ok((bytes, data, content, source))
 }

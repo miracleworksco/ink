@@ -17,7 +17,7 @@ import {
   type V3,
 } from '../nav';
 import { CAP, VIEW_PRESETS, capSpeeds, type SpaceMouseAction, type ViewPresetName } from '../spacemouse';
-import { Renderer, type ZoomAnchor } from '../renderer';
+import { Renderer, type ZoomAnchor, type ZoomSurface } from '../renderer';
 
 /** A zoom's gesture lasts this long after its last event, and while the pointer stays within so many CSS pixels. */
 const ZOOM_GESTURE_MS = 200;
@@ -28,11 +28,27 @@ function sameFraming(a: Framing, b: Framing): boolean {
     a.eye.every((v, i) => v === b.eye[i] && a.center[i] === b.center[i]);
 }
 
+export interface CameraState {
+  orthographic?: boolean;
+  eye: V3;
+  center: V3;
+  yaw: number;
+  pitch: number;
+  radius: number;
+  time: number;
+  /** It shows the whole model as fitted, or was on its way there (`showsWhole`). */
+  whole?: boolean;
+}
+
 /** The camera the user drives (`Renderer` glides it each frame: `glide`). */
 export abstract class PlayerCamera extends Renderer {
+  /** In close-ups, keep the surface just zoomed into still when the next orbit starts. */
+  orbitZoomSurface = false;
   private capRotate = true;
   private capActive = false;
   private lastView: Framing | null = null;
+  /** The whole model as last fitted. */
+  protected whole?: Framing;
   protected fitInsets: FitInsets = {};
 
   setOrthographic(enabled: boolean): void {
@@ -96,7 +112,13 @@ export abstract class PlayerCamera extends Renderer {
     const [yaw, pitch] = view ? this.presetAngles(view) : home ? VIEW_PRESETS.iso : [this.pose.yaw, this.pose.pitch];
     const [lo, hi] = this.state.drawnBounds();
     const fitted = fitPose(lo, hi, this.aspect(), yaw, pitch, this.fitInsets);
-    this.flyTo({ ...fitted.pose, center: fitted.center, radius: fitted.radius }, animate);
+    this.whole = { ...fitted.pose, center: fitted.center, radius: fitted.radius };
+    this.flyTo(this.whole, animate);
+  }
+
+  /** Whether the camera is at the last fit of the whole model, or on its way there: anywhere else is someone's own view. */
+  showsWhole(): boolean {
+    return !!this.whole && sameFraming(this.whole, this.fly?.to ?? { ...this.pose, center: this.center, radius: this.radius });
   }
 
   setView(preset: ViewPresetName | { yaw: number; pitch: number }, animate = true): void {
@@ -112,7 +134,7 @@ export abstract class PlayerCamera extends Renderer {
     this.lastView = this.fly?.to ?? target;
   }
 
-  getCameraState(): { orthographic?: boolean; eye: V3; center: V3; yaw: number; pitch: number; radius: number; time: number } {
+  getCameraState(): CameraState {
     return {
       orthographic: this.orthographic,
       eye: [...this.pose.eye] as V3,
@@ -121,15 +143,21 @@ export abstract class PlayerCamera extends Renderer {
       pitch: this.pose.pitch,
       radius: this.radius,
       time: this.time,
+      whole: this.showsWhole(),
     };
   }
 
-  restoreCameraState(saved: { eye: V3; center: V3; yaw: number; pitch: number; radius: number; time: number }): void {
+  protected placeCamera(at: CameraState): void {
+    this.center = [...at.center] as V3;
+    this.radius = at.radius;
+    this.pose = { eye: [...at.eye] as V3, yaw: at.yaw, pitch: at.pitch };
+    this.whole = at.whole ? { ...this.pose, center: this.center, radius: this.radius } : undefined;
+  }
+
+  restoreCameraState(saved: CameraState): void {
     this.stopGlide();
     this.capActive = false;
-    this.center = [...saved.center] as V3;
-    this.radius = saved.radius;
-    this.pose = { eye: [...saved.eye] as V3, yaw: saved.yaw, pitch: saved.pitch };
+    this.placeCamera(saved);
     if (saved.time !== this.time) {
       this.setTime(saved.time);
     }
@@ -158,8 +186,9 @@ export abstract class PlayerCamera extends Renderer {
     const lo: V3 = [Infinity, Infinity, Infinity];
     const hi: V3 = [-Infinity, -Infinity, -Infinity];
     for (const idx of indices) {
-      const inst = m.instances[idx];
-      if (inst) growByCorners(xf, idx * 12, m.bodies[this.state.shown[inst.body]], lo, hi);
+      for (const i of m.instances[idx] ? this.state.drawnAs(idx) : []) {
+        growByCorners(xf, i * 12, m.bodies[this.state.shown[this.state.instances[i].body]], lo, hi);
+      }
     }
     if (!Number.isFinite(lo[0]) || !Number.isFinite(hi[0])) return false;
     // Fit in the destination view. A rod seen end-on needs more room side-on.
@@ -169,7 +198,18 @@ export abstract class PlayerCamera extends Renderer {
     return true;
   }
 
+  /** Whether the surface zoomed onto is still where it was read: not reloaded, moved, reshaped, hidden or cut anew since. */
+  private zoomSurfaceStays(on: ZoomSurface | undefined): boolean {
+    const { state } = this;
+    if (!on || !state || on.slice !== this.slicePlane || state.overrides.get(on.inst)?.hidden) return false;
+    if (on.time !== this.time && (state.deformingInstances()?.[on.inst] ?? 1)) return false;
+    return on.xf.every((v, k) => v === state.xf[on.inst * 12 + k]);
+  }
+
   orbit(dx: number, dy: number, pivot?: V3): void {
+    if (!pivot && this.orbitZoomSurface && this.zoomAt?.inward && this.zoomSurfaceStays(this.zoomAt.surface)) {
+      this.center = [...this.zoomAt.point];
+    }
     this.stopGlide();
     this.pose = orbitPose(this.pose, pivot ?? this.center, dx, dy);
     this.markDirty('drag');
@@ -200,6 +240,7 @@ export abstract class PlayerCamera extends Renderer {
     if (!Number.isFinite(notches) || notches === 0) return;
     this.fly = null;
     this.aimZoom(clientX, clientY);
+    if (this.zoomAt) this.zoomAt.inward = notches > 0;
     this.zoomLeft += notches * Math.log(1 - 0.2);
     this.markDirty(true);
   }
@@ -233,7 +274,6 @@ export abstract class PlayerCamera extends Renderer {
 
   /** The zoom under way kept about the surface `depth` ahead of the eye under its pointer. */
   protected zoomOnto(at: ZoomAnchor, depth: number): void {
-    if (!(depth > 0 && depth < Infinity)) return;
     at.point = pointAtDepth(this.pose, at.u, at.v, this.aspect(), depth);
     // The target scales with the zoom. Where it is at quite another depth than the surface, turning
     // and panning would soon be about nothing seen: it goes to that depth, in place in the picture.

@@ -50,6 +50,8 @@ pub(super) struct Study<'a> {
     pub(super) distributing: Vec<bool>,
     pub(super) timed: Vec<bool>,
     held_t: AtomicU64,
+    first_temperature: std::sync::OnceLock<f64>,
+    pub(super) thermal_drive: std::sync::atomic::AtomicBool,
 }
 
 impl<'a> Study<'a> {
@@ -166,6 +168,8 @@ impl<'a> Study<'a> {
             distributing,
             timed,
             held_t,
+            first_temperature: Default::default(),
+            thermal_drive: Default::default(),
         })
     }
 

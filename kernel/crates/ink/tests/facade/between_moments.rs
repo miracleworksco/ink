@@ -162,7 +162,7 @@ fn a_belt_routed_from_two_drives_is_proven_beside_what_it_passes_and_a_pin_its_t
 }
 
 #[test]
-#[ignore = "slow: owed for a change to belts, the period reader or claims over a motion"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to belts, the period reader or claims over a motion")]
 fn a_belt_routed_from_two_drives_is_proven_on_the_wheel_its_teeth_turn_and_never_on_one_that_stands() {
     let wheel = &route("between-route-wheel", &["wheel"])[0].1;
     assert!(proven(wheel), "{wheel:?}");
@@ -175,7 +175,7 @@ fn a_belt_routed_from_two_drives_is_proven_on_the_wheel_its_teeth_turn_and_never
 }
 
 #[test]
-#[ignore = "slow: owed for a change to blends, turn symmetry or claims over a motion"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to blends, turn symmetry or claims over a motion")]
 fn the_fans_impeller_is_proven_clear_of_its_blended_frame() {
     let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../demos/fan-120.ink")).unwrap();
     // 2 pi / 21 and 2 pi / 25 as floats overrun the circle: each member is asked of

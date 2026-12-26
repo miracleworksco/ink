@@ -151,7 +151,17 @@ fn a_cross_section_holds_only_in_the_scope_it_was_proven_in() {
     let f = b.bin(BinOp::Sub, f, p);
     let tape = Arc::new(b.tape(f));
     let region = [I::new(1.0, 2.0), I::new(0.1, 0.2), I::new(0.0, 1.0)];
-    let q = Empty { tol: 0.0, region, asked: region, loose: Default::default(), t_band: None, read: [true; 3], finest: 0.01, sections: Default::default() };
+    let q = Empty {
+        tol: 0.0,
+        region,
+        asked: region,
+        loose: Default::default(),
+        t_band: None,
+        read: [true; 3],
+        finest: 0.01,
+        sections: Default::default(),
+        room: crate::memory::Held::new,
+    };
     assert!(q.by_section(&tape, &Arc::new(Ctx::new(0.0, vec![0.0])), region));
     let other = Arc::new(Ctx::new(0.0, vec![0.4]));
     assert!(eval_point(&tape, &other, [1.5, 0.15, 0.5158627587152768]) < 0.0);
@@ -515,7 +525,17 @@ fn boxes_waiting_share_their_parents_tapes() {
     let tape = Arc::new(b.tape(f));
     let (lo, hi) = ([-0.5, -0.5, -0.5], [7.5, 7.5, 1.5]);
     let region = std::array::from_fn(|k| I::new(lo[k], hi[k]));
-    let q = Empty { tol: 0.01, region, asked: region, loose: Default::default(), t_band: None, read: [true; 3], finest: 0.01, sections: Default::default() };
+    let q = Empty {
+        tol: 0.01,
+        region,
+        asked: region,
+        loose: Default::default(),
+        t_band: None,
+        read: [true; 3],
+        finest: 0.01,
+        sections: Default::default(),
+        room: crate::memory::Held::new,
+    };
     let root = search::Node { b: lattice(lo, hi, 0.01).unwrap(), ctx: Arc::new(Ctx::new(0.0, vec![])), state: (Kept::of(&tape), Kept::of(&tape), None) };
     let mut s = search::Search::new(&q, vec![root], search::Precision::holds(0.015));
     for _ in 0..20 {
@@ -524,23 +544,64 @@ fn boxes_waiting_share_their_parents_tapes() {
         }
     }
     let left: Vec<_> = s.left().collect();
-    let held: std::collections::HashSet<*const Tape> = left.iter().map(|n| n.state.0.held()).collect();
+    let held: std::collections::HashSet<*const Tape> = left.iter().map(|n| Arc::as_ptr(&n.state.0.tape())).collect();
     assert!(left.len() > 500 && 3 * held.len() < 2 * left.len(), "{} boxes hold {} tapes", left.len(), held.len());
 }
 
+/// Where there is no room to keep what each box cut down, it is cut again as it was, over the box it was cut over and not the
+/// part of it that is left to look at: the search goes on as it would have. Two shapes with nothing in them: of the first,
+/// what is left of a box leaves out where its second term rises.
 #[test]
-fn a_kept_tape_is_made_when_read() {
+fn a_search_with_no_room_answers_as_one_with_room() {
     use crate::test_fields::B;
     let mut b = B::new();
-    let (u, v) = (b.cuboid([0.0; 3], [1.0; 3]), b.cuboid([3.0, 0.0, 0.0], [1.0; 3]));
-    let f = b.bin(ink_core::graph::BinOp::Min, u, v);
+    let (x, y) = (b.v(Var::X), b.v(Var::Y));
+    let [half, one, bow, near, two, three, eight, far, steep] = [0.5, 1.0, 1.6, 1.5, 2.0, 3.0, 8.0, 9.5, 20.0].map(|v| b.c(v));
+    let hump = |b: &mut B, y: NodeId| {
+        let rest = b.bin(BinOp::Sub, one, y);
+        let hump = b.bin(BinOp::Mul, y, rest);
+        b.bin(BinOp::Mul, bow, hump)
+    };
+    // max(1 + max(-(x - 2)^2, 3x - 9.5), 1.5 - x - hump(y)), y in [0, 1]
+    let away = b.bin(BinOp::Sub, x, two);
+    let away = b.un(UnOp::Square, away);
+    let away = b.un(UnOp::Neg, away);
+    let rise = b.bin(BinOp::Mul, three, x);
+    let rise = b.bin(BinOp::Sub, rise, far);
+    let most = b.bin(BinOp::Max, away, rise);
+    let first = b.bin(BinOp::Add, most, one);
+    let (left, h) = (b.bin(BinOp::Sub, near, x), hump(&mut b, y));
+    let left = b.bin(BinOp::Sub, left, h);
+    let within = b.slab(y, 0.5, 0.5);
+    let first = b.max3(first, left, within);
+    // 0.5 - hump(y - 8), y in [8, 9]
+    let up = b.bin(BinOp::Sub, y, eight);
+    let h = hump(&mut b, up);
+    let left = b.bin(BinOp::Sub, half, h);
+    let within = b.slab(up, 0.5, 0.5);
+    let within = b.bin(BinOp::Mul, steep, within);
+    let long = b.slab(x, 2.0, 2.0);
+    let second = b.max3(within, left, long);
+    let f = b.bin(BinOp::Min, first, second);
     let tape = Arc::new(b.tape(f));
-    let mut ch = vec![BOTH; tape.len()];
-    eval_interval(&tape, &Ctx::new(0.0, vec![]), [I::new(-1.0, 1.0); 3], Some(&mut ch));
-    let k = Kept::after(&tape, vec![ch]);
-    let c = k.clone();
-    assert!(std::ptr::eq(c.held(), Arc::as_ptr(&tape)), "made as cloned");
-    assert!(c.tape().len() < tape.len() && std::ptr::eq(k.held(), Arc::as_ptr(&c.tape())), "made once, shared");
+    let (lo, hi) = ([0.0; 3], [4.0, 9.0, 1.0]);
+    let region = std::array::from_fn(|k| I::new(lo[k], hi[k]));
+    for tol in [0.0, 0.01] {
+        let told = [crate::memory::Held::new as Room, |_| None].map(|room| {
+            let q = Empty { tol, region, asked: region, loose: Default::default(), t_band: None, read: [true; 3], finest: 0.01, sections: Default::default(), room };
+            let root = search::Node { b: lattice(lo, hi, 0.01).unwrap(), ctx: Arc::new(Ctx::new(0.0, vec![])), state: (Kept::of(&tape), Kept::of(&tape), None) };
+            let mut s = search::Search::new(&q, vec![root], search::Precision::holds(0.015));
+            let end = (0..64).find_map(|_| s.round(&q, BOXES));
+            let end = match end {
+                Some(search::Outcome::Proven) => "clear".to_string(),
+                Some(search::Outcome::Found(at)) => format!("{at:?}"),
+                _ => "open".to_string(),
+            };
+            (end, format!("{:?}", s.left().map(|n| (n.b, n.state.0.tape().len())).collect::<Vec<_>>()))
+        });
+        assert_eq!(told[0].0, "clear");
+        assert_eq!(told[0], told[1], "{tol}");
+    }
 }
 
 #[test]
@@ -591,7 +652,17 @@ fn a_step_a_ranged_param_moves_is_halved_where_its_seam_reaches() {
     let whole = (0.0, 0.25);
     let halved = |travel: f64, step: Step| -> Vec<(f64, (f64, f64))> {
         let region = [I::new(-4.0, 4.0); 3];
-        let q = Empty { tol: 0.05, region, asked: region, loose: Default::default(), t_band: None, read: [true, true, false], finest: 0.025, sections: Default::default() };
+        let q = Empty {
+            tol: 0.05,
+            region,
+            asked: region,
+            loose: Default::default(),
+            t_band: None,
+            read: [true, true, false],
+            finest: 0.025,
+            sections: Default::default(),
+            room: crate::memory::Held::new,
+        };
         let tape = field(travel, step);
         let ctx = Ctx { p_spans: ink_core::eval::ParamSpans::new([(0, whole)]), ..Ctx::new(0.0, vec![0.125]) };
         let cell = search::Node { b: [I::new(1.1, 2.1), I::new(-0.25, 0.25), I::new(-0.5, 0.5)], ctx: Arc::new(ctx.into_scope()), state: (Kept::of(&tape), Kept::of(&tape), None) };
@@ -733,7 +804,17 @@ fn a_parameter_root_keeps_priority_beside_a_finite_seam() {
     let tape = Arc::new(b.tape(field));
     let ctx = Ctx { p_spans: ink_core::eval::ParamSpans::new([(0, (0.0, 1.0))]), ..Ctx::new(0.0, vec![0.5]) }.into_scope();
     let region = [I::new(-1.0, 1.0); 3];
-    let query = Empty { tol: 0.0, region, asked: region, loose: Default::default(), t_band: None, read: tape.space_read(), finest: 0.025, sections: Default::default() };
+    let query = Empty {
+        tol: 0.0,
+        region,
+        asked: region,
+        loose: Default::default(),
+        t_band: None,
+        read: tape.space_read(),
+        finest: 0.025,
+        sections: Default::default(),
+        room: crate::memory::Held::new,
+    };
     let cell = search::Node { b: region, ctx: Arc::new(ctx), state: (Kept::of(&tape), Kept::of(&tape), None) };
     let search::Test::Open { smear, .. } = query.test(&cell) else { panic!("expected an undecided cell") };
     assert_eq!(smear.params, [(0, f64::INFINITY)]);
@@ -808,7 +889,17 @@ fn a_flat_zero_in_b_blocks_the_subset_before_select_cases() {
     let h = g.neg(left);
     let [a, b, h] = [minus, left, h].map(|f| Arc::new(Tape::new(&g, f)));
     let region = [I::new(-1.0, 1.0); 3];
-    let q = Empty { tol: 0.0, region, asked: region, loose: Default::default(), t_band: None, read: h.space_read(), finest: 0.025, sections: Default::default() };
+    let q = Empty {
+        tol: 0.0,
+        region,
+        asked: region,
+        loose: Default::default(),
+        t_band: None,
+        read: h.space_read(),
+        finest: 0.025,
+        sections: Default::default(),
+        room: crate::memory::Held::new,
+    };
     let state = (Kept::of(&h), Kept::of(&h), Some((Kept::of(&a), Kept::of(&b))));
     let cell = search::Node { b: region, state, ctx: Arc::new(Ctx::new(0.0, vec![])) };
     assert!(ink_core::eval::eval_interval_cases_none_inside(&h, &cell.ctx, region));
@@ -837,4 +928,54 @@ fn a_folded_sweep_needs_every_piece_and_one_shared_budget() {
     let proof = ask(BOXES);
     let Verdict::Disproven { params, .. } = proof.verdict else { panic!("{proof:?}") };
     assert!(matches!(params[..], [(0, t)] if (t - 23.5).abs() < 0.125), "{params:?}");
+}
+
+#[test]
+fn a_close_pass_and_a_stationary_pair_visible_only_at_midspan() {
+    use crate::test_fields::B;
+
+    // Two unit cylinders, separated along (1,1) by just over two radii.
+    // Sliding one along the tangent (1,-1) brings it closest at p = 0.
+    let mut b = B::new();
+    let (x, y, p) = (b.v(Var::X), b.v(Var::Y), b.v(Var::Param(0)));
+    let cylinder = |b: &mut B, x, y, centre| {
+        let c = b.c(centre);
+        let (u, v) = (b.bin(BinOp::Sub, x, c), b.bin(BinOp::Sub, y, c));
+        let (uu, vv) = (b.bin(BinOp::Mul, u, u), b.bin(BinOp::Mul, v, v));
+        let r2 = b.bin(BinOp::Add, uu, vv);
+        let (r, one) = (b.un(UnOp::Sqrt, r2), b.c(1.0));
+        b.bin(BinOp::Sub, r, one)
+    };
+    let fixed = cylinder(&mut b, x, y, -0.7072);
+    let (u, v) = (b.bin(BinOp::Add, x, p), b.bin(BinOp::Sub, y, p));
+    let moving = cylinder(&mut b, u, v, 0.7072);
+    let pass = b.bin(BinOp::Max, moving, fixed);
+
+    // The same two quarter points are empty if a time window just hides
+    // stationary cylinders. Splitting time would duplicate the spatial work.
+    let still = cylinder(&mut b, x, y, 0.7072);
+    let window = b.slab(p, 0.0, 0.00001);
+    let gated = b.max3(still, fixed, window);
+    // Giving the window a slight slope makes it read x too, but it still
+    // hides the same cylinders at both probes.
+    let slope = b.c(0.000001);
+    let bias = b.bin(BinOp::Mul, slope, x);
+    let tilted = b.bin(BinOp::Add, window, bias);
+    let sloping = b.max3(still, fixed, tilted);
+    let scale = b.c(0.01);
+    let slope = b.bin(BinOp::Mul, scale, p);
+    let bias = b.bin(BinOp::Mul, slope, x);
+    let rotating = b.bin(BinOp::Add, window, bias);
+    let turning = b.max3(still, fixed, rotating);
+    // A varying radius misses both samples even though the centers stay fixed.
+    let scale = b.c(0.9);
+    let distance = b.un(UnOp::Abs, p);
+    let shrink = b.bin(BinOp::Mul, scale, distance);
+    let smaller = b.bin(BinOp::Add, still, shrink);
+    let radial = b.bin(BinOp::Max, smaller, fixed);
+    let ctx = Ctx { p_spans: ink_core::eval::ParamSpans::new([(0, (-1.0, 1.0))]), ..Ctx::new(0.0, vec![0.0]) };
+    for (f, budget) in [(pass, 7000), (gated, 128), (sloping, 128), (turning, 128), (radial, 96)] {
+        let proof = prove_empty_within(&Arc::new(b.tape(f)), None, &ctx, [-1.0; 3], [1.0; 3], None, 0.00002, 0.00004, budget);
+        assert_eq!(proof.verdict, Verdict::Proven);
+    }
 }

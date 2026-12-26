@@ -13,6 +13,9 @@ pub(crate) fn assert_json(a: &AssertResult, names: &[String]) -> J {
     r["name"] = json!(a.name);
     r["claim"] = json!(a.claim);
     r["source"] = json!(a.source);
+    if let Some(setup) = &a.setup {
+        r["setup"] = json!(setup);
+    }
     if let Some(site) = &a.declared_at {
         r["declared_at"] = json!(site);
     }
@@ -69,8 +72,11 @@ const NOT_BEGUN: &str = "not checked: the call's time limit (timeout_s) had pass
 
 struct Rows<'a> {
     names: &'a [String],
+    wires: std::collections::HashSet<&'a str>,
     zones: Vec<J>,
     kinds: Vec<Option<J>>,
+    /// What to change of two that clash all the same.
+    mends: Vec<Option<String>>,
 }
 
 fn pair_json(p: &Pair, rows: &Rows) -> J {
@@ -89,7 +95,7 @@ fn pair_json(p: &Pair, rows: &Rows) -> J {
             r
         }
         Answer::Moving { check } => check_json(check, names),
-        Answer::NotBegun => json!({"status": "unknown", "accuracy": null, "hint": NOT_BEGUN}),
+        Answer::Open { .. } | Answer::NotBegun => json!({"status": "unknown", "accuracy": null, "hint": NOT_BEGUN}),
         Answer::Unsolved(why) => json!({"status": "unknown", "accuracy": null, "unavailable": why}),
     };
     if let Some(t) = p.level {
@@ -99,7 +105,8 @@ fn pair_json(p: &Pair, rows: &Rows) -> J {
             ink::claims::sig(t)
         ));
     }
-    if r["status"] == "unknown"
+    // Of two parts clear by an estimate as well: no proof says how far.
+    if (r["status"] == "unknown" || r["status"] == "holds" && r["accuracy"].is_null())
         && let Some(x) = p.near
     {
         r["seen_apart"] = n(x);
@@ -125,10 +132,31 @@ fn pair_json(p: &Pair, rows: &Rows) -> J {
     if !p.zones.is_empty() {
         f["contact_zones"] = J::Array(p.zones.iter().map(|&z| rows.zones[z].clone()).collect());
     }
+    if p.excused {
+        f["auto_fastener_contact"] = json!(true);
+    }
     if p.set_aside {
         f["contact_set_aside"] = json!(super::fastener::OTHER_THREAD);
     }
-    let kinds: Vec<J> = p.relations.iter().filter_map(|&z| rows.kinds[z].clone()).collect();
+    let mut note = None;
+    let mut kinds: Vec<J> = p.relations.iter().filter_map(|&z| rows.kinds[z].clone()).collect();
+    if r["status"] == "fails" && kinds.iter().any(|k| k["kind"] == "wired") {
+        for k in kinds.iter_mut().filter(|k| k["kind"] == "wired") {
+            if let Some(zone) = k.as_object_mut().and_then(|k| k.remove("skipped")) {
+                k["excluded_zone"] = zone;
+            }
+        }
+        note = Some(
+            "The overlap extends outside the wire’s allowed seating zone. Check the terminal and wire exit. If the screw terminal takes a fork or ring lug, use a compatible lug at that end of the wire",
+        );
+    } else if r["status"] == "fails" && p.items.iter().any(|name| rows.wires.contains(name.as_str())) {
+        note = Some("Route the wire clear of the other part or move the part");
+    }
+    // (What is known of these two before what goes for any.)
+    let mend = p.relations.iter().find_map(|&z| rows.mends[z].as_deref()).filter(|_| r["status"] == "fails");
+    if let Some(how) = mend.or(note) {
+        f["note"] = json!(how);
+    }
     if !kinds.is_empty() {
         f["relations"] = J::Array(kinds);
     }
@@ -158,16 +186,36 @@ pub(crate) fn interfere_prefetch_items(s: &mut Session, all: &[Item]) -> Vec<Ite
 }
 
 pub(crate) fn cmd_interfere(s: &mut Session, a: &Args) -> Result<J, InkError> {
-    clearance(s, a, true, &|_| {})
+    let mut out = clearance(s, a, true, &|_| {})?;
+    if let Some(springs) = s.doc.spring_motion_for(ink::lang::command::targets(a)) {
+        out["spring_motion"] = json!(springs.warning());
+    }
+    Ok(out)
 }
 
-pub(crate) fn clearance(s: &mut Session, a: &Args, full: bool, told: &dyn Fn(&J)) -> Result<J, InkError> {
-    let target = s.doc.target(a.get("target").unwrap_or("root"));
+/// The assembly whose contacts are between these targets: of several, the innermost they are all placed in.
+fn shared(targets: &[&str]) -> Result<String, InkError> {
+    let Some((first, rest)) = targets.split_first() else { return Ok("root".into()) };
+    let mut path: Vec<&str> = first.split('/').collect();
+    for t in rest {
+        let same = path.iter().zip(t.split('/')).take_while(|(a, b)| *a == b).count();
+        path.truncate(same);
+    }
+    if path.is_empty() {
+        let hint = "name each as it is placed: --target root/a,root/b".to_string();
+        return Err(InkError {
+            hint: Some(hint),
+            ..InkError::msg(format!("{} are placed in no one assembly, so nothing says where they stand to each other", targets.join(" and ")))
+        });
+    }
+    Ok(path.join("/"))
+}
+
+pub(crate) fn clearance(s: &mut Session, a: &Args, full: bool, told: &dyn Fn(J)) -> Result<J, InkError> {
+    let asked: Vec<&str> = ink::lang::command::targets(a).collect();
+    let target = s.doc.target(&shared(&asked)?);
     s.motion_over(s.doc.spans_hull())?;
-    let all = match a.get("target") {
-        Some(t) => s.doc.items(t)?,
-        None => interfere::default_items(s)?,
-    };
+    let all = if asked.is_empty() { interfere::default_items(s)? } else { ink::lang::command::items(s, a)? };
     let res = a.cell("res")?;
     let accuracy = accuracy_asked(a)?;
     let gap = a.f64("min-clearance")?;
@@ -180,9 +228,10 @@ pub(crate) fn clearance(s: &mut Session, a: &Args, full: bool, told: &dyn Fn(&J)
     if bare {
         s.doc.assemblies.iter_mut().for_each(|a| a.relations.iter_mut().for_each(|r| r.zone = None));
     }
-    let whole = a.get("target").is_none() || target.as_ref().is_some_and(|t| t.above.is_empty() && !s.doc.placed(&t.def));
+    let whole = asked.is_empty() || asked.len() == 1 && target.as_ref().is_some_and(|t| t.above.is_empty() && !s.doc.placed(&t.def));
     let loose_items = (full && whole).then(|| all.clone());
     let items = all.clone();
+    let unlaid = s.doc.wires_not_laid(&items);
     // Only prefetch parts that `interfere::plan` is guaranteed to box as `Still`: at least two
     // instances, no refused inputs, no time dependency over motion, and no speed reads that
     // `FieldMotion::of_item` could classify as `UnboundedSpeed` even at a fixed moment.
@@ -192,7 +241,7 @@ pub(crate) fn clearance(s: &mut Session, a: &Args, full: bool, told: &dyn Fn(&J)
         bound_all(s, &still);
     }
     // Record the question before refinement can narrow the session to a time slice.
-    let mut scope = json!({"instances": items.len(), "target": a.get("target"), "outside_contact_zones": !bare});
+    let mut scope = json!({"instances": items.len(), "target": (!asked.is_empty()).then(|| asked.join(",")), "outside_contact_zones": !bare});
     if let Some((start, end)) = s.motion {
         scope["t_span"] = json!([n(start), n(end)]);
     } else {
@@ -213,7 +262,9 @@ pub(crate) fn clearance(s: &mut Session, a: &Args, full: bool, told: &dyn Fn(&J)
     }
     let plan = super::fastener::plan(s, all, target.as_ref(), res, accuracy)?;
     // The progress snapshot is provisional, even when every first-pass row holds.
-    let mut out = json!({"all_pairs_proven_clear": false, "verification_scope": scope, "sources": sources, "accuracy": n(plan.accuracy), "overlap_passed": n(2.0 * plan.accuracy)});
+    let mut out = json!({"all_pairs_proven_clear": false});
+    told_unlaid(&mut out, &unlaid);
+    extend(&mut out, json!({"verification_scope": scope, "sources": sources, "accuracy": n(plan.accuracy), "overlap_passed": n(2.0 * plan.accuracy)}));
     if plan.planning_incomplete {
         out["planning_incomplete"] = json!(true);
         out["pairs"] = json!([]);
@@ -229,8 +280,10 @@ pub(crate) fn clearance(s: &mut Session, a: &Args, full: bool, told: &dyn Fn(&J)
     let names = param_names(s);
     let rows = Rows {
         names: &names,
+        wires: items.iter().filter(|i| i.attrs.iter().any(|(key, _)| key == "section-mm")).map(|i| i.label.as_str()).collect(),
         zones: plan.relations.iter().map(|r| json!([r.a, r.b])).collect(),
         kinds: plan.relations.iter().map(|r| r.kind.as_ref().map(|k| s.kind_json(k))).collect(),
+        mends: plan.relations.iter().map(|r| r.kind.as_ref()?.mend.clone()).collect(),
     };
     out["pairs_apart_by_bounding_boxes"] = json!(plan.apart);
     if !plan.unsolved_items.is_empty() {
@@ -242,31 +295,62 @@ pub(crate) fn clearance(s: &mut Session, a: &Args, full: bool, told: &dyn Fn(&J)
     if plan.boxed_apart > plan.apart {
         out["pairs_apart_by_estimated_boxes"] = json!(plan.boxed_apart - plan.apart);
     }
+    if !plan.within.is_empty() {
+        out["pairs_not_asked"] = json!(plan.within.iter().map(|w| w.1).sum::<usize>());
+        out["not_asked"] = plan
+            .within
+            .iter()
+            .map(|(path, pairs, why, claims)| {
+                let mut one = json!({"within": path, "pairs": pairs, "why": why});
+                if !claims.is_empty() {
+                    one["claimed_by"] = json!(claims);
+                }
+                one
+            })
+            .collect();
+    }
     scope_fields(&mut out, s);
     if let Some(note) = ink::claims::one_moment_note(&plan.one_moment) {
+        out["motion_at_one_pose"] = json!(true);
         out["note"] = json!(note);
     }
-    told(&out);
-    ink::claims::progress(json!({"answer": out.clone()}));
-    let related: Vec<(String, String)> = plan.relations.iter().map(|r| (r.a.clone(), r.b.clone())).collect();
+    told(out.clone());
+    if ink::progress::reporting() {
+        ink::claims::progress(json!({"answer": out}));
+    }
+    let related: Vec<ink::lang::loose::Tied> = plan.relations.iter().map(Into::into).collect();
+    let zones: Vec<Option<u32>> = plan.relations.iter().map(|r| r.zone).collect();
     let zoned: Vec<(String, String, u32)> = plan.relations.iter().filter_map(|r| Some((r.a.clone(), r.b.clone(), r.zone?))).collect();
     // Each relation with a zone, and whether it is a plain contact, which says nothing else.
     let declared: Vec<(usize, bool)> = plan.relations.iter().enumerate().filter(|(_, r)| r.zone.is_some()).map(|(k, r)| (k, r.kind.is_none())).collect();
     let row = |p: &Pair| pair_json(p, &rows);
     let asked_accuracy = plan.accuracy;
-    let apart = plan.apart;
+    // (What is not asked is told: not_asked.)
+    let apart = plan.apart + plan.within.iter().map(|w| w.1).sum::<usize>();
     let began = std::time::Instant::now();
     // A clash is said once no fastener excuses it, and each answer as it comes: a stop then leaves what was found.
-    let unasked: Vec<J> = plan.unasked().iter().map(row).collect();
+    let pairs = plan.unasked();
+    if plan.spring_unchecked > 0 {
+        out["pairs_unchecked_by_springs"] = json!(plan.spring_unchecked);
+    }
+    if plan.spring_unchecked > 0 || pairs.iter().any(|p| p.spring_motion) {
+        out["spring_motion"] = json!(ink::lang::SPRING_WARNING);
+    }
+    let unasked: Vec<J> = pairs.iter().map(row).collect();
+    drop(pairs);
+    let asked = unasked.len();
+    super::watched::at(format!("asking {asked} pairs of parts"));
     let mut fastened: Vec<super::fastener::Allowed> = Vec::new();
     let mut excused = vec![false; unasked.len()];
     let mut excuse = |s: &mut Session, rows: &mut [Option<Pair>], clashes: bool| {
-        let asked: Vec<usize> = (0..rows.len()).filter(|&k| !excused[k] && rows[k].as_ref().is_some_and(|p| !clashes || p.overlaps())).collect();
+        let asked: Vec<usize> =
+            (0..rows.len()).filter(|&k| !excused[k] && rows[k].as_ref().is_some_and(|p| !clashes || p.overlaps() || matches!(p.answer, Answer::Open { .. }))).collect();
         let mut pairs: Vec<Pair> = asked.iter().map(|&k| rows[k].take().expect("answered")).collect();
         let allowed = if bare { vec![] } else { super::fastener::exempt(s, &items, &mut pairs, asked_accuracy) };
         fastened.extend(allowed.into_iter().map(|f| super::fastener::Allowed { pair: asked[f.pair], ..f }));
         for (k, p) in asked.into_iter().zip(pairs) {
-            excused[k] = true;
+            // One still open is searched to its end, and asked again with what that finds.
+            excused[k] = !matches!(p.answer, Answer::Open { .. });
             rows[k] = Some(p);
         }
     };
@@ -282,14 +366,15 @@ pub(crate) fn clearance(s: &mut Session, a: &Args, full: bool, told: &dyn Fn(&J)
             r
         });
         finish_pairs(&mut now, so_far.collect());
-        told(&now);
+        let done = rows.iter().flatten().filter(|p| !matches!(p.answer, Answer::NotBegun | Answer::Open { .. })).count();
+        super::watched::at(format!("{done} of {asked} pairs checked, {} overlap", now["overlapping_pairs"]));
+        told(now);
     })?;
     let mut checked: Vec<Option<Pair>> = checked.into_iter().map(Some).collect();
     excuse(s, &mut checked, false);
     let checked: Vec<Pair> = checked.into_iter().flatten().collect();
     let mut pairs: Vec<J> = checked.iter().map(row).collect();
     for f in &fastened {
-        pairs[f.pair]["auto_fastener_contact"] = json!(true);
         if let Some(overlap) = f.overlap_json(&names) {
             pairs[f.pair]["allowed_overlap"] = overlap;
         }
@@ -301,11 +386,7 @@ pub(crate) fn clearance(s: &mut Session, a: &Args, full: bool, told: &dyn Fn(&J)
     if !fastened.is_empty() {
         out["auto_fastener_contact_note"] = json!(super::fastener::NOTE);
     }
-    let sliced = super::sliced::slice_undecided(s, &checked, &mut pairs, &mut |s, sl, pair| slice_one(s, &items, target.as_ref(), res, accuracy, &names, sl, pair));
-    if sliced > 0 {
-        out["sliced_pairs"] = json!(sliced);
-    }
-    let mut used = super::overlap::explain(s, &items, &checked, &mut pairs, asked_accuracy, began.elapsed().as_secs_f64(), full);
+    let mut used = super::overlap::explain(s, &items, &checked, &zones, &mut pairs, asked_accuracy, began.elapsed().as_secs_f64(), full);
     // A contact set aside is told on its pair's row.
     used.extend(checked.iter().filter(|p| p.set_aside).flat_map(|p| &p.relations));
     // A stated fit is idle only where its parts no longer meet.
@@ -317,6 +398,7 @@ pub(crate) fn clearance(s: &mut Session, a: &Args, full: bool, told: &dyn Fn(&J)
         out["contacts_holding_nothing_note"] = json!("At this moment and these values: a contact named here may be needed at others.");
     }
     let met: std::collections::HashSet<[String; 2]> = fastened.iter().map(|f| checked[f.pair].items.clone()).collect();
+    let before_gap = pairs.len();
     let spaced = match gap {
         Some(gap) => Some(spacing(s, &items, gap, &zoned, &met, &mut pairs, res, accuracy, &names)?),
         None => None,
@@ -340,6 +422,15 @@ pub(crate) fn clearance(s: &mut Session, a: &Args, full: bool, told: &dyn Fn(&J)
     if !kept.is_empty() {
         out["keepouts"] = J::Array(kept);
     }
+    // The wider gap can bring an omitted pair back as a named answer.
+    if let Some(n) = out["pairs_unchecked_by_springs"].as_u64() {
+        let named = pairs[before_gap..].iter().filter(|p| p["status"] == "unknown").count();
+        if named >= n as usize {
+            out.as_object_mut().unwrap().remove("pairs_unchecked_by_springs");
+        } else {
+            out["pairs_unchecked_by_springs"] = json!(n as usize - named);
+        }
+    }
     let deepest = pairs.iter().map(near_depth).fold(0.0, f64::max);
     finish_pairs(&mut out, pairs);
     near_note(&mut out, deepest, asked_accuracy);
@@ -347,6 +438,13 @@ pub(crate) fn clearance(s: &mut Session, a: &Args, full: bool, told: &dyn Fn(&J)
         loose_fields(&mut out, s, &items, &related);
     }
     Ok(out)
+}
+
+/// Says of an answer, before what it counts, which wires it is without.
+pub(crate) fn told_unlaid(out: &mut J, unlaid: &[ink::lang::NotLaid]) {
+    if let Some(note) = ink::lang::not_laid_note(unlaid) {
+        out["wires_not_laid"] = json!({"note": note, "wires": unlaid.iter().map(|w| &w.wire).collect::<Vec<_>>()});
+    }
 }
 
 /// Says what passes only by the accuracy: `deepest` of the pairs, and of the parts in a keep-out.
@@ -362,7 +460,7 @@ fn near_note(out: &mut J, deepest: f64, accuracy: f64) {
         "{who}, no point of it deeper than the accuracy asked: {} mm, which passes one flat face pushed {} mm into another. The deepest found is {} mm. They pass because of it: a smaller --accuracy is stricter",
         ink::claims::sig(accuracy),
         ink::claims::sig(2.0 * accuracy),
-        ink::claims::sig(deepest.max(entered))
+        ink::claims::sig_down(deepest.max(entered))
     ));
 }
 
@@ -414,7 +512,7 @@ fn spacing(
         false => meet.get(&(i, j)).cloned().unwrap_or(interfere::Ask::Everywhere),
     };
     let found = interfere::keep_apart(s, items, gap, &asked, res, accuracy)?;
-    let (mut close, mut unknown, mut level) = (0, 0, 0);
+    let (mut close, mut unknown, mut level) = (0, found.spring_unchecked, 0);
     for near in &found.near {
         let mut row = match &near.check {
             Some(check) => check_json(check, names),
@@ -431,6 +529,7 @@ fn spacing(
         let [i, j] = near.items;
         match at.get(&ordered(i, j)) {
             Some(&k) => rows[k]["clearance"] = row,
+            None if near.spring_motion => rows.push(json!({"status": "unknown", "accuracy": null, "unavailable": ink::lang::SPRING_WARNING, "pair": [items[i].label, items[j].label], "clearance": row})),
             None => rows.push(json!({"status": "holds", "accuracy": n(accuracy.unwrap_or_else(|| interfere::accuracy(s))), "note": "the parts' boxes are apart", "pair": [items[i].label, items[j].label], "clearance": row})),
         }
     }
@@ -515,39 +614,6 @@ fn kept_out(s: &mut Session, items: &[Item], k: &KeptOut, res: Option<f64>, accu
     Ok(json!({"name": k.name, "kind": k.kind, "required": n(k.gap), "status": status, "parts": in_it}))
 }
 
-/// Checks one undecided moving pair over a time sub-slice in-process (reusing the already-loaded `Session`).
-fn slice_one(
-    s: &mut Session,
-    all: &[Item],
-    target: Option<&ink::lang::Target>,
-    res: Option<f64>,
-    accuracy: Option<f64>,
-    names: &[String],
-    sl: (f64, f64),
-    pair: &[String; 2],
-) -> Option<J> {
-    if ink::stop::reached() {
-        return None;
-    }
-    let items: Vec<Item> = all.iter().filter(|it| pair.contains(&it.label)).cloned().collect();
-    if items.len() != 2 {
-        return None;
-    }
-    s.set_motion(Some(sl)).ok()?;
-    let plan = super::fastener::plan(s, items, target, res, accuracy).ok()?;
-    if plan.planning_incomplete {
-        return None;
-    }
-    let rows =
-        Rows { names, zones: plan.relations.iter().map(|r| json!([r.a, r.b])).collect(), kinds: plan.relations.iter().map(|r| r.kind.as_ref().map(|k| s.kind_json(k))).collect() };
-    let (apart, acc) = (plan.apart == 1, plan.accuracy);
-    match plan.run_ranged(s, res, &|_| None).ok()?.first() {
-        Some(p) => Some(pair_json(p, &rows)),
-        None if apart => Some(json!({"status": "holds", "accuracy": n(acc), "pair": pair, "apart": true})),
-        None => None,
-    }
-}
-
 /// Of the time left after the pairs, what the loose check may take.
 const LOOSE_SHARE: f64 = 0.9;
 
@@ -555,27 +621,101 @@ const LOOSE_SHARE: f64 = 0.9;
 /// assembly nothing places): asked after the pairs, so it takes none of their time and changes no verdict, and within
 /// `LOOSE_SHARE` of the time left, so a limit it reaches stops it alone. Where the limit comes first, or the check cannot
 /// be asked, `loose` is left out and `loose_note` says why; the pairs stand as found.
-fn loose_fields(out: &mut J, s: &mut Session, items: &[ink::lang::Item], related: &[(String, String)]) {
+fn loose_fields(out: &mut J, s: &mut Session, items: &[ink::lang::Item], related: &[ink::lang::loose::Tied]) {
     const UNCHECKED: &str = "Loose parts were not checked";
     let found = match ink::stop::reached() {
         true => Ok(None),
         false => ink::stop::within(LOOSE_SHARE, || ink::lang::loose::at_start(s, items, related, ink::lang::loose::GAP)).0,
     };
     match found {
-        Ok(Some(groups)) => {
-            if !groups.is_empty() {
+        Ok(Some(found)) => {
+            let said = found.said(ink::lang::loose::GAP);
+            if !said.is_empty() {
                 let when = if s.motion.or(s.doc.t_span).is_some() { " Checked at the start of the motion." } else { "" };
-                out["loose_note"] = json!(format!("{}{when}", ink::lang::loose::said(&groups, ink::lang::loose::GAP)));
+                out["loose_note"] = json!(format!("{said}{when}"));
             }
-            out["loose"] = json!(groups);
+            out["loose"] = json!(found.loose);
+            if !found.open.is_empty() {
+                out["loose_open"] = json!(found.open);
+            }
         }
-        Ok(None) => out["loose_note"] = json!(format!("{UNCHECKED}: the time limit came first.")),
+        Ok(None) => out["loose_note"] = json!(format!("{UNCHECKED}: {} first.", ink::stop::why())),
         Err(e) => out["loose_note"] = json!(format!("{UNCHECKED}: {}", e.message)),
     }
 }
 
 pub(crate) fn near_depth(row: &J) -> f64 {
     row["near"]["depth"].as_f64().unwrap_or(0.)
+}
+
+/// Parts seen nearer than this are said to touch, mm.
+const TOUCH: f64 = 0.05;
+
+/// The pairs that an estimate alone answers, as where a free wire hangs, in one line: what they come to by it. They stay
+/// open however often they are asked, and are none of those still undecided. Each is counted once, by what is known of
+/// it, and how near is said only of those that were looked at.
+fn by_estimate(out: &mut J, pairs: &[J]) {
+    let rows: Vec<&J> = pairs.iter().filter(|r| r["accuracy"].is_null() && matches!(r["status"].as_str(), Some("holds" | "fails"))).collect();
+    let boxed = out["pairs_apart_by_estimated_boxes"].as_u64().unwrap_or(0);
+    if rows.is_empty() && boxed == 0 {
+        return;
+    }
+    let named = |r: &J| format!("{} and {}", r["pair"][0].as_str().unwrap_or_default(), r["pair"][1].as_str().unwrap_or_default());
+    let some = |of: &[&J]| {
+        let more = if of.len() > 4 { format!(" and {} more", of.len() - 4) } else { String::new() };
+        of.iter().take(4).map(|r| named(r)).collect::<Vec<_>>().join("; ") + &more
+    };
+    let (overlap, clear): (Vec<&J>, Vec<&J>) = rows.iter().partition(|r| r["status"] == "fails");
+    // Two that the design says meet may be as near as they like.
+    let (meet, clear): (Vec<&J>, Vec<&J>) = clear.into_iter().partition(|r| r.get("contact_zones").is_some());
+    let (mut seen, unseen): (Vec<&J>, Vec<&J>) = clear.into_iter().partition(|r| r["seen_apart"].is_number());
+    let mm = |r: &J| r["seen_apart"].as_f64().unwrap_or(f64::INFINITY);
+    seen.sort_by(|a, b| mm(a).total_cmp(&mm(b)));
+    let (touch, near) = seen.split_at(seen.partition_point(|r| mm(r) < TOUCH));
+    let mut sum = json!({"pairs": rows.len(), "apart_by_boxes": boxed, "overlapping": overlap.len(), "meet_by_design": meet.len(), "touching": touch.len(), "seen_apart": near.len(), "not_measured": unseen.len()});
+    let mut said = out["wires_not_laid"]["note"].as_str().map_or(String::new(), |note| format!("{note} "));
+    said +=
+        &format!("{} pairs are answered by an estimate alone, as where a free wire hangs or a motion is simulated, and none of them is proven. By it ", rows.len() as u64 + boxed);
+    said += &match overlap.len() {
+        0 => "none overlaps".to_string(),
+        1 => format!("1 overlaps: {}", some(&overlap)),
+        n => format!("{n} overlap: {}", some(&overlap)),
+    };
+    let mut kinds = Vec::new();
+    if boxed > 0 {
+        kinds.push(format!("{boxed} apart by the boxes round them, how far was not measured"));
+    }
+    if !meet.is_empty() {
+        kinds.push(format!("{} clear but where the design says they meet", meet.len()));
+    }
+    if !touch.is_empty() {
+        kinds.push(format!("{} seen within {TOUCH} mm of touching", touch.len()));
+    }
+    if let Some(r) = near.first() {
+        (sum["nearest_mm"], sum["nearest"]) = (n(mm(r)), r["pair"].clone());
+        kinds.push(format!("{} seen {} mm apart or more, the nearest {}", near.len(), short(mm(r)), named(r)));
+    }
+    if !unseen.is_empty() {
+        sum["not_measured_pairs"] = unseen.iter().take(8).map(|r| r["pair"].clone()).collect();
+        kinds.push(format!("{} clear, how far was not measured: {}", unseen.len(), some(&unseen)));
+    }
+    if !kinds.is_empty() {
+        said += &format!(". {}: {}", if overlap.is_empty() { "They are" } else { "The others are" }, kinds.join("; "));
+    }
+    // A part's own estimate says what would settle it.
+    let whys = rows.iter().flat_map(|r| r["estimated"].as_array().into_iter().flatten()).filter_map(|why| why.as_str()?.strip_prefix("feature "));
+    let whys: std::collections::BTreeSet<&str> = whys.collect();
+    if !whys.is_empty() {
+        let more = if whys.len() > 3 { format!("; and {} more", whys.len() - 3) } else { String::new() };
+        said += &format!(". What is estimated: {}{more}", whys.into_iter().take(3).collect::<Vec<_>>().join("; "));
+    }
+    sum["note"] = json!(said);
+    out["by_estimate"] = sum;
+}
+
+/// A distance to two figures or so.
+fn short(mm: f64) -> String {
+    if mm < 1.0 { format!("{mm:.2}") } else { format!("{mm:.1}") }
 }
 
 fn finish_pairs(out: &mut J, mut pairs: Vec<J>) {
@@ -595,7 +735,7 @@ fn finish_pairs(out: &mut J, mut pairs: Vec<J>) {
         }
     }
     out["overlapping_pairs"] = json!(overlaps);
-    out["undecided_pairs"] = json!(undecided);
+    out["undecided_pairs"] = json!(undecided + out["pairs_unchecked_by_springs"].as_u64().unwrap_or(0));
     out["near_pairs"] = json!(near);
     if estimated_overlaps > 0 {
         out["overlapping_pairs_estimated"] = json!(estimated_overlaps);
@@ -603,6 +743,7 @@ fn finish_pairs(out: &mut J, mut pairs: Vec<J>) {
     if estimated_holds > 0 {
         out["holding_pairs_estimated"] = json!(estimated_holds);
     }
+    by_estimate(out, &pairs);
     let rank = |r: &J| match (r["status"].as_str(), r["clearance"]["status"].as_str()) {
         (Some("fails"), _) => 0,
         (_, Some("fails")) => 1,
@@ -653,15 +794,14 @@ mod tests {
   (instance s6 sampled (at (move 25 0 0)))
   (instance s7 block (at (move 28 0 0))))"#;
         let doc = ink::lang::Doc::load_str_in(ink::registry(), src, "slide.ink", std::path::Path::new("."), &[]).unwrap();
-        let (ctx, _) = doc.ctx_at(&[], 0.0).unwrap();
-        let mut view = ink::lang::view::ModelView::new(doc, ctx);
+        let mut view = doc.pose(&[], 0.0).unwrap().view(doc);
         view.set_motion(view.doc.spans_hull()).unwrap();
         let (items, target) = (view.doc.items("root").unwrap(), view.doc.target("root"));
         let plan = interfere::plan(&mut view, items, target.as_ref(), None, None).unwrap();
         assert!(!plan.planning_incomplete);
         assert_eq!((plan.apart, plan.boxed_apart), (15, 28));
 
-        let rows = Rows { names: &[], zones: vec![], kinds: vec![] };
+        let rows = Rows { names: &[], wires: Default::default(), zones: vec![], kinds: vec![], mends: vec![] };
         let checked = plan
             .run(&mut view, None, &|p| {
                 // The exact pairs clash and are told first. Of the two sampled ones, whichever is first stops the other.
@@ -706,6 +846,7 @@ mod tests {
                     rigid: false,
                     step: None,
                     basis: Some("a provider's".into()),
+                    strays: Vec::new(),
                     left: None,
                     left_answer: None,
                     between: None,
@@ -743,7 +884,7 @@ mod tests {
             let (a, b) = (field("a"), field("b"));
             let ctx = doc.ctx(&[], 0.0).unwrap();
             let mut v = ModelView::new(doc, ctx);
-            let c = ink::claims::check(&mut v, ink::lang::Claim::Clearance(a, b, 3.5), None, ink::claims::ClaimOptions::default()).unwrap();
+            let c = ink::claims::check(&mut v, ink::lang::Claim::Clearance(a, b, 3.5198), None, ink::claims::ClaimOptions::default()).unwrap();
             assert_eq!(c.status, Status::Unknown, "{c:?}");
             let row = check_json(&c, &["u".into()]);
             let (key, other) = if unbounded { ("accuracy_attained_in_window", "accuracy_attained") } else { ("accuracy_attained", "accuracy_attained_in_window") };

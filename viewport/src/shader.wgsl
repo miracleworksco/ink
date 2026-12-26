@@ -2,7 +2,7 @@
 //
 // Lines starting `//S:` are switched on when work is counted per pixel;
 // `//E:` for the frame's own entry point; `//F:` or `//D:` for a fused or
-// Dekker's product; `//H:` when geometry overflows Bank 0 (`prg`, <= 64 MiB)
+// Dekker's product; `//H:` when geometry overflows Bank 0 (`prg`)
 // into `geo_hi` (`texture_2d_array<u32>`); `//K:` and `//Q:` for boxes marched with a formula (a
 // refused box: a fitted body's, or any of a part drawn from its formula;
 // frame.rs `Switches`): `//K:` marches it in the walk, `//Q:` notes it for
@@ -1057,6 +1057,11 @@ fn try_box(ii: u32, word: u32, bmin: vec3i, o1: vec3f, t0: f32, came_in: f32, dg
 //Q:     // and marked: in material at its start, the hit is the cut's.)
 //Q:     // (See `//K:` above: an eye ray starting inside the body's bounds does not treat
 //Q:     // internal brick faces as `entered` surface seams, preventing inside-belt voxel tearing.)
+//LIVE:     // (None of the part where the ray goes through it now: passed, the ray outside the part there.)
+//LIVE:     if f_empty(ii, bmin, bsz.x, x - blo, D) {
+//LIVE:       cap_pending = false;
+//LIVE:       return false;
+//LIVE:     }
 //Q:     park_offer(ii, prog, t0 + te, I.lo.xyz + (A + x) * I.unit.xyz, span, (outside && (!EYE_RAY || came_in > 0.0) && seam && !seam_walls) || cap_pending, cap_pending);
 //Q:     cap_pending = false;
 //Q:     return false;
@@ -1140,6 +1145,18 @@ fn cap_hit(ii: u32, cell: u32) -> bool {
   return true;
 }
 
+// The normal of a hit on a rod of a strand (strands.rs), which turns by `lo.w - 1` towards its -y from end to end:
+// turned as the bend it stands for is there.
+fn bent(ii: u32, n: vec3f, t: f32, d: vec3f) -> vec3f {
+  let I = &insts[ii];
+  let turn = I.lo.w - 1.0;
+  if turn <= 0.0 {
+    return n;
+  }
+  let along = (I.m0.w + dot(I.m0.xyz, ray_from + d * t)) / I.n.x - 0.5;
+  return normalize(n + normalize(I.m0.xyz) * (dot(n, normalize(I.m1.xyz)) * turn * along));
+}
+
 // The normal of a box's hit (try_box) put off to the walk's end
 // (`DEFER_NORMAL`): the same numbers as try_box's own.
 fn finish_normal(d: vec3f) {
@@ -1159,6 +1176,7 @@ fn finish_normal(d: vec3f) {
   } else {
     nw = -normalize(d);
   }
+  nw = bent(u32(res.inst), nw, res.t, d);
   res = Hit(res.t, nw.x, nw.y, nw.z, res.cell, res.inst);
 }
 
@@ -1470,6 +1488,8 @@ fn instance(ii: u32, d: vec3f) {
   var cur_mhi = tree_at((cur_word & 0x3fffffffu) + 1u);
   var t = 0.0;
   var c = clamp(vec3i(floor(o1)), vec3i(0), top - 1) & vec3i(~((1 << (2u * lvl)) - 1));
+//LIVE:   // (A slot of the block that holds none of the part now is passed as one never held.)
+//LIVE:   var live = f_live(ii, lvl, c);
   // Gather occupied slots before decoding them, then leaves before solving
   // them. Rays can reach each stage together after different numbers of
   // empty slots or descents. A zero size starts a block without advancing.
@@ -1519,6 +1539,9 @@ fn instance(ii: u32, d: vec3f) {
           }
           c = select(c, vec3i(face.next), face.axis);
           c = c & vec3i(~((1 << (2u * lvl)) - 1));
+//LIVE:           if (face.changed >> (sh + 2u)) != 0u {
+//LIVE:             live = f_live(ii, lvl, c);
+//LIVE:           }
         }
         if guard >= MAXSTEPS {
           steps += 1u << 20u; // ran out of steps: counted, shown as a miss
@@ -1532,7 +1555,8 @@ fn instance(ii: u32, d: vec3f) {
         let sh = 2u * lvl;
         let s = (vec3u(c) >> vec3u(sh)) & vec3u(3u);
         bit = s.x | (s.y << 2u) | (s.z << 4u);
-        let held = (((select(cur_mhi, cur_mlo, bit < 32u)) >> (bit & 31u)) & 1u) != 0u;
+        var held = (((select(cur_mhi, cur_mlo, bit < 32u)) >> (bit & 31u)) & 1u) != 0u;
+//LIVE:         held = held && (((select(live.y, live.x, bit < 32u)) >> (bit & 31u)) & 1u) != 0u;
         bmin = c;
         bsz = vec3i(1 << sh);
         if held {
@@ -1556,6 +1580,7 @@ fn instance(ii: u32, d: vec3f) {
       cur_mhi = tree_at(next_node + 1u);
       let p = vec3i(floor(o1 + dg * t));
       c = clamp(p, c, c + bsz - 1) & vec3i(~((1 << (2u * lvl)) - 1));
+//LIVE:       live = f_live(ii, lvl, c);
       bsz = vec3i(0);
     }
     bsz = vec3i(1 << ((kid >> 28u) & 7u));

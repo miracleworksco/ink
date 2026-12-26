@@ -2,7 +2,7 @@ use super::*;
 
 impl Doc {
     pub(super) fn bolt_pattern(&mut self, c: &Sexp, parts: &[Sexp]) -> R<()> {
-        let usage = "usage: (bolt-pattern NAME FRAMES-OR-STACK (bolt BOLT [CFRAME]) [(nut NUT [GRIP [PITCH]] [CFRAME])] [(nylock [MARGIN])] [(contact [TARGET] ZONE)])";
+        let usage = "usage: (bolt-pattern NAME FRAMES-OR-STACK (bolt BOLT [CFRAME]) [(nut NUT [GRIP [PITCH]] [CFRAME])] [(held bolt)] [(held nut)] [(nylock [MARGIN])] [(contact [TARGET] ZONE)])";
         if parts.len() < 4 {
             return Err(self.err_hint(c, "bad bolt-pattern", Some(usage.into())));
         }
@@ -45,25 +45,22 @@ impl Doc {
         }
 
         let resolve_cframe = |me: &mut Self, child: &str, explicit: Option<&Sexp>| -> R<(Xf, Option<String>)> {
-            let fs = me.frames_of(child);
             let chosen = match explicit {
                 Some(e) => {
                     let n = me.name_of(e)?;
-                    let Some((_, f)) = fs.iter().find(|(m, _)| *m == n) else {
-                        return Err(me.err(e, Self::no_frame(child, &n, &fs)));
-                    };
-                    Some((n, *f))
+                    let f = me.named_frame(child, &n).map_err(|m| me.err(e, m))?;
+                    Some((n, f))
                 }
-                None => fs.iter().find(|(m, _)| m == "seat").map(|(n, f)| (n.clone(), *f)),
+                None => me.frame_in(child, "seat").ok().map(|f| ("seat".to_string(), f)),
             };
             let Some((n, f)) = chosen else { return Ok((me.identity(), None)) };
             let inv = me.inverse(&f);
             let flip = me.flip_x180();
             Ok((me.compose(&inv, &flip), Some(n)))
         };
-        let is_cframe_sym = |me: &Self, e: &Sexp, child: &str| -> bool {
+        let is_cframe_sym = |me: &mut Self, e: &Sexp, child: &str| -> bool {
             let Some(sym) = e.sym() else { return false };
-            me.frames_of(child).iter().any(|(m, _)| m == sym) && me.arg_env().iter().all(|(k, _)| k != sym) && me.def(sym).is_none() && me.param_index(sym).is_none()
+            me.has_frame(child, sym) && me.arg_env().iter().all(|(k, _)| k != sym) && me.def(sym).is_none() && me.param_index(sym).is_none()
         };
         let eval_len = |me: &mut Self, e: &Sexp, what: &str| -> R<NodeId> {
             let mut v = me.eval(e, &mut me.arg_env())?;
@@ -79,6 +76,7 @@ impl Doc {
             NutBolt(NodeId),
             BoltTarget(String, NodeId),
         }
+        let (mut held_bolt, mut held_nut) = (false, false);
         let mut bolt_spec: Option<(String, Xf, Option<String>)> = None;
         // The nut, its frames, grip, and pitch: written in its clause (true) or the stack's.
         let mut nut_spec: Option<(String, Xf, Option<String>, NodeId, Option<NodeId>, bool)> = None;
@@ -99,6 +97,8 @@ impl Doc {
                     let (below, met) = resolve_cframe(self, &child, cf_e)?;
                     bolt_spec = Some((child, below, met));
                 }
+                Some("held") if !held_bolt && sp.len() == 2 && sp[1].sym() == Some("bolt") => held_bolt = true,
+                Some("held") if !held_nut && sp.len() == 2 && sp[1].sym() == Some("nut") => held_nut = true,
                 Some("nut") if nut_spec.is_none() => {
                     let Some((child_e, rest)) = sp[1..].split_first() else {
                         return Err(self.err_hint(sc, "usage: (nut CHILD [GRIP [PITCH]] [CFRAME])", Some(usage.into())));
@@ -147,9 +147,12 @@ impl Doc {
             }
         }
 
-        let Some((bolt_child, bolt_below, bolt_met)) = bolt_spec else {
+        let Some((bolt_child, mut bolt_below, bolt_met)) = bolt_spec else {
             return Err(self.err_hint(c, "bolt-pattern requires a (bolt CHILD [CFRAME]) clause", Some(usage.into())));
         };
+        if held_nut && nut_spec.is_none() {
+            return Err(self.err_hint(c, "(held nut) in bolt-pattern requires a (nut ...) clause", Some(usage.into())));
+        }
         if nylock_margin.is_some() && nut_spec.is_none() {
             return Err(self.err_hint(c, "(nylock ...) in bolt-pattern requires a (nut ...) clause", Some(usage.into())));
         }
@@ -201,37 +204,52 @@ impl Doc {
         }
 
         let flip = self.flip_x180();
-        // Precompute the local along-thread transform once (shared across all holes in this pattern).
-        let nut_along = if let Some((_, _, _, grip, pitch, _)) = &nut_spec {
+        // The frame orients the side a pocket or slot may hold, and the other
+        // turns to the thread. The nut faces the other way, so the same local
+        // turn on either side preserves the thread phase.
+        let nut_along = if let Some((nut_child, _, _, grip, pitch, _)) = &nut_spec {
             let mut shift = self.identity();
             shift.t[2] = *grip;
-            let along = match pitch {
-                Some(p) if self.g.as_const(*p) != Some(0.0) => {
+            if let Some(p) = pitch.filter(|&p| self.g.as_const(p) != Some(0.0)) {
+                let turns = self.g.frame_bin(BinOp::Div, *grip, p);
+                let bolt_fixed = held_bolt || self.keyed_bolt(&bolt_child);
+                let nut_fixed = held_nut || self.slot_nut(nut_child);
+                if bolt_fixed && nut_fixed {
+                    // No rotation is available. Check the nearest whole turn
+                    // again when a parameter changes (e.g. adding a washer).
+                    let half = self.g.constant(0.5);
+                    let rounded = self.g.add(turns, half);
+                    let whole = self.g.un(UnOp::Floor, rounded);
+                    let nearest = self.g.mul(whole, p);
+                    let miss = self.g.sub(*grip, nearest);
+                    self.guard_magnitude(c, miss, None, magnitude::THREAD_MISS)?;
+                } else {
                     let c360 = self.g.constant(360.0);
-                    let turns = self.g.frame_bin(BinOp::Div, *grip, *p);
                     let deg = self.g.frame_bin(BinOp::Mul, c360, turns);
                     let (z, o) = (self.g.constant(0.0), self.g.constant(1.0));
                     let spin = self.rotation([z, z, o], deg, c)?;
-                    self.compose(&spin, &shift)
+                    if bolt_fixed || !nut_fixed && self.cornered_head(&bolt_child) {
+                        shift = self.compose(&spin, &shift);
+                    } else {
+                        bolt_below = self.compose(&bolt_below, &spin);
+                    }
                 }
-                _ => shift,
-            };
-            Some(self.compose(&along, &flip))
+            }
+            Some(self.compose(&shift, &flip))
         } else {
             None
         };
 
         for (i, (xf, on)) in frames.into_iter().enumerate() {
             let bname = format!("{prefix}-bolt-{i}");
-            if self.building.as_ref().unwrap().asm.instances.iter().any(|inst| inst.name == bname) {
+            if self.building.as_ref().unwrap().instance(&bname).is_some() {
                 return Err(self.err(&parts[1], format!("instance name '{bname}' is duplicated")));
             }
             let rests = self.instance_rests(&bname, &on);
             let bolt_at = self.compose(&bolt_below, &xf);
             {
                 let b = self.building.as_mut().unwrap();
-                b.later.retain(|l| *l != bname);
-                b.asm.instances.push(Instance {
+                b.push_instance(Instance {
                     name: bname.clone(),
                     child: bolt_child.clone(),
                     at: bolt_at,
@@ -239,22 +257,21 @@ impl Doc {
                     on: rests,
                     reads: reads.clone(),
                     met: bolt_met.clone(),
+                    seat: None,
                     facts: Vec::new(),
                 });
             }
 
             if let (Some((nut_child, nut_below, nut_met, ..)), Some(along_flip)) = (&nut_spec, &nut_along) {
                 let nname = format!("{prefix}-nut-{i}");
-                if self.building.as_ref().unwrap().asm.instances.iter().any(|inst| inst.name == nname) {
+                if self.building.as_ref().unwrap().instance(&nname).is_some() {
                     return Err(self.err(&parts[1], format!("instance name '{nname}' is duplicated")));
                 }
-                // nut_anchor = compose(along_flip, xf) == (at (along-thread grip pitch) (rot-x 180) xf)
                 let nut_anchor = self.compose(along_flip, &xf);
                 let nut_at = self.compose(nut_below, &nut_anchor);
                 let rests = self.instance_rests(&nname, &on);
                 let b = self.building.as_mut().unwrap();
-                b.later.retain(|l| *l != nname);
-                b.asm.instances.push(Instance {
+                b.push_instance(Instance {
                     name: nname.clone(),
                     child: nut_child.clone(),
                     at: nut_at,
@@ -262,6 +279,7 @@ impl Doc {
                     on: rests,
                     reads: reads.clone(),
                     met: nut_met.clone(),
+                    seat: None,
                     facts: Vec::new(),
                 });
 
@@ -290,10 +308,32 @@ impl Doc {
         self.body(&name)
     }
 
-    /// A catalog fastener's thread pitch, mm: its record's dimensions "pitch" (ASME) or "p" (ISO).
+    fn keyed_bolt(&mut self, child: &str) -> bool {
+        let Some(body) = self.lone_body(child) else { return false };
+        let (shape, scope) = (body.shape, body.scope);
+        self.record_of(scope).is_some_and(|r| r["family"] == "carriage-bolt" || r["family"] == "t-slot-bolt")
+            || self.named_in_all(shape).iter().any(|tag| matches!(*tag, "square-neck" | "slot-neck" | "t-head"))
+    }
+
+    /// A head a wrench holds from outside, which a pocket can hold too: a round one sits in its pocket at any turn.
+    fn cornered_head(&mut self, child: &str) -> bool {
+        let Some(shape) = self.lone_body(child).map(|b| b.shape) else { return false };
+        self.named_in_all(shape).iter().any(|tag| matches!(*tag, "across-flats" | "wrench-flats"))
+    }
+
+    fn slot_nut(&mut self, child: &str) -> bool {
+        let Some(scope) = self.lone_body(child).map(|b| b.scope) else { return false };
+        self.record_of(scope).is_some_and(|r| {
+            r["family"].as_str().is_some_and(|f| matches!(f, "extrusion-nut" | "t-slot-nut") || f.ends_with("T-nut"))
+                || r["tags"].as_array().is_some_and(|tags| tags.iter().any(|tag| tag == "T-nut"))
+        })
+    }
+
+    /// Thread pitch in mm. Slot nuts keep it with their geometry.
     fn catalog_pitch(&mut self, child: &str) -> Option<f64> {
         let scope = self.lone_body(child)?.scope;
-        let dims = self.record_of(scope)?.get("dimensions")?;
+        let record = self.record_of(scope)?;
+        let dims = record.get("dimensions").or_else(|| record.get("geometry").filter(|g| g.get("thread-diameter").is_some()))?;
         ["pitch", "p"].iter().find_map(|k| dims.get(*k)?.as_f64()).filter(|p| p.is_finite() && *p > 0.0)
     }
 

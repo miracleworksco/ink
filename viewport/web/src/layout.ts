@@ -29,11 +29,24 @@ export const FORMULA_CTL_BYTES = 4 * FORMULA_CTL_WORDS;
 /** The word of `fatom` with the rounds a band used, its top bit an overflow (`F_USED`). */
 export const FORMULA_USED = 10;
 // (frame.rs `FORMULA_ARGS_BYTES`, then each group's normals: lit/formula_walk.wgsl `F_NORM_ARGS`.)
-export const FORMULA_ARGS_BYTES = 4 * (28 + 8 * F_MAX_GROUPS);
+export const FORMULA_ARGS_BYTES = 4 * (28 + 8 * F_MAX_GROUPS + 4);
+/** Which cells hold any of their part, a layer below the top (lit/formula_live.wgsl `F_LIVE_ARGS`). */
+export const F_LIVE_ARGS = 4 * (28 + 8 * F_MAX_GROUPS);
+/** The layers of blocks asked (lit/formula_walk.wgsl `LIVE_LAYERS`). */
+export const LIVE_LAYERS = 4;
 const FORMULA_JOB_WORDS = 9;
 const FORMULA_BOX_WORDS = 8;
 const FORMULA_RES_WORDS = 4;
+/** `lit/formula_walk.wgsl` `F_KMOST`: a round leases at most one block this large per slot, then resets `F_BLOCKS`. */
+export const FORMULA_BOXES_PER_SLOT = 31;
+/** The first word of `flay` (lit/formula_walk.wgsl `FLay`) that says where in `fmem` the parts' cells are: 0, not asked. */
+export const FLAY_LIVE_AT = 8;
 export const FORMULA_ROUNDS = 8;
+/**
+ * The most a picture at rest runs, for the bands that still wait after `FORMULA_ROUNDS`: some 3,900 boxes a ray (a round
+ * marches up to 31). Twelve bent cables whose boxes no fit could take left 19,500 pixels of 960,000 after 8 rounds.
+ */
+export const MOST_FORMULA_ROUNDS = 128;
 
 export const F_WALK_ARGS = 0;
 export const F_MARCH_ARGS = 16;
@@ -53,8 +66,33 @@ export const F_NORM_ARGS = 4 * (28 + 4 * F_MAX_GROUPS);
  * parity): its eye's formula crossings closed to 2 µm (cross_sampling.wgsl `cross_fast`), and its
  * clear walls in one layer (lit/sheets.wgsl `one_layer`).
  */
+/** The passes that finish the clear walls (`sheets_paint`, `sheets_left`) are still being made: none is left to them (lit/sheets.wgsl `all_here`). */
+export const ROUND_ALL_HERE = 0x04000000;
+/** A resting picture drawn in bands: its ghosts' formulas are not run (lit/sheets.wgsl `film_box`). */
+export const ROUND_FILM = 0x08000000;
 export const ROUND_FAST_CROSS = 0x40000000;
 export const ROUND_ONE_LAYER = 0x80000000;
+
+/**
+ * Bits 1 to 6 of `round.spare.x`: the `n`th moving picture's clear walls traced for one pixel in each block of `1 << log` a
+ * side (lit/veil_fill.wgsl), and which one: each of a block's once in turn, far from the one before (viewer/view/pace.rs `traced`).
+ */
+export function roundBlocks(log: number, n: number): number {
+  const bit = (k: number) => (n >> k) & 1;
+  let x = 0;
+  let y = 0;
+  for (let k = 0; k < log; k++) {
+    x = (x << 1) | (bit(2 * k) ^ bit(2 * k + 1));
+    y = (y << 1) | bit(2 * k);
+  }
+  return (log << 1) | (x << 3) | (y << 5);
+}
+export const ROUND_BLOCKS = 0x7e;
+
+/** The veil's entries `lit/veil_fill.wgsl` puts the traced ones by in, past the picture's own `w` x `h` (its `put_by`). */
+export function blocksOf(log: number, w: number, h: number): number {
+  return ((w >> log) + 1) * ((h >> log) + 1);
+}
 
 /** The most bytes one binding of `device` may hold. */
 export function bindLimit(device: GPUDevice): number {
@@ -78,7 +116,7 @@ export function packCam(eye: V3, r: V3, u: V3, f: V3, lensScale: number, aspect:
 }
 
 /** `round` (48 bytes): the rows `[y0, y0 + rows)` a band draws, its switches (`ROUND_*`) and LOD radius. */
-export function packRound(y0: number, rows: number, frame?: Frame): ArrayBuffer {
+export function packRound(y0: number, rows: number, frame?: Frame, spare = frame?.roundSpare ?? 0): ArrayBuffer {
   const buf = new ArrayBuffer(48);
   const roundU = new Uint32Array(buf);
   roundU[0] = y0;
@@ -90,7 +128,7 @@ export function packRound(y0: number, rows: number, frame?: Frame): ArrayBuffer 
   if (frame?.tile) roundU.set([frame.tile.ox, frame.tile.oy, frame.cw, frame.ch], 4);
   roundU[8] = 0;
   roundU[9] = 1;
-  roundU[10] = frame?.roundSpare ?? 0;
+  roundU[10] = spare;
   new Float32Array(buf)[11] = frame?.lodRad ?? 0;
   return buf;
 }
@@ -154,15 +192,18 @@ export function packLit(l: {
 /**
  * The formulas' scratch for `alloc` pixels within `maxBind`: `fmem`'s sections (words), its
  * pixels' and boxes' room, and where a direct bin's group bytes go (`lut`: its groups and words).
+ * `liveRoom`: the words of the parts' cells asked each moment which hold any of them (`SceneState.live`).
+ * `binned`: whether the scene bins boxes by group (`directBin` or `fbin_*`); single-shader scenes need no `fbin`.
  */
-export function formulaScratch(alloc: number, maxBind: number, lut: { groups: number; words: { length: number } } | null) {
-  // Formula scratch: a packed job slot (36 B) + cur/next lists (8 B) = 44 B/px, plus
-  // parked list (min(cap, boxCap) * 4 B), shared box room (boxCap * 32 B) and a binned march's
-  // boxes by group (boxCap * 4 B). WebGPU never runs listed rounds or stage-1 proving marches,
-  // so carryCap = 0 and f_room() = 0, fitting 1920x1200 (2.3M px) in 1 band under Metal's
-  // 128 MiB cap with 821,000 boxes (~128 MiB; 900,000 where the cap is higher).
-  // Where the walk bins its boxes by group as it parks them (`FormulaPasses.directBin`): a run of fbin a
-  // group (each may hold every box), then its formulas' groups (lit/formula_walk.wgsl `f_group_lut`).
+export function formulaScratch(
+  alloc: number,
+  maxBind: number,
+  lut: { groups: number; words: { length: number } } | null,
+  liveRoom = 0,
+  binned = Boolean(lut),
+) {
+  // First size the band and logical box pool with room for binning, including on devices
+  // where the storage binding limits the pool. That budget controls how much each ray walks.
   let cap = alloc;
   // (A box a pixel up to 2.3M where the binding allows, as Vulkan's 1 GiB does: a view inside a part
   // drawn from its formula, every pixel at its boxes, walks the whole picture in the first round.
@@ -170,17 +211,19 @@ export function formulaScratch(alloc: number, maxBind: number, lut: { groups: nu
   const BASE_BOXES = 900_000;
   let boxCap = Math.max(BASE_BOXES, Math.min(alloc, 2_304_000));
   const binRuns = lut ? lut.groups : 1;
-  const lutWords = lut ? lut.words.length + 2 : 0;
-  const calcFmem = (c: number, bc: number) => {
+  // (Its two last words with the live cells too: 0, no table. `f_direct_bin`)
+  const lutWords = lut ? lut.words.length + 2 : liveRoom > 0 ? 2 : 0;
+  const calcFmem = (c: number, bc: number, bins = binRuns * bc) => {
     const listWords = 2 * c + Math.min(c, bc);
     const jobAt = 0;
     const listAt = jobAt + c * FORMULA_JOB_WORDS;
     const carryAt = listAt + listWords;
     const boxAt = carryAt;
     const binAt = boxAt + bc * FORMULA_BOX_WORDS;
-    const lutAt = binAt + binRuns * bc;
+    const liveAt = binAt + bins;
+    const lutAt = liveAt + liveRoom;
     const totalWords = lutAt + lutWords;
-    return { jobAt, listAt, carryAt, boxAt, binAt, lutAt, bytes: totalWords * 4 };
+    return { jobAt, listAt, carryAt, boxAt, binAt, liveAt, lutAt, bytes: totalWords * 4 };
   };
   let layout = calcFmem(cap, boxCap);
   // Just past the cap: a little less room for boxes (each its box, its bins, a parked slot at most) before fewer
@@ -199,12 +242,18 @@ export function formulaScratch(alloc: number, maxBind: number, lut: { groups: nu
     boxCap = Math.max(4096, Math.floor(boxCap * 0.75));
     layout = calcFmem(cap, boxCap);
   }
+  // Keep the same capacity for the walk's pressure thresholds and the stride of each direct
+  // bin. Only the boxes reachable in one round need records, results or packed bin entries.
+  const boxes = Math.min(boxCap, cap * FORMULA_BOXES_PER_SLOT);
+  const bins = lut ? lut.groups * boxCap : binned ? boxes : 0;
+  layout = calcFmem(cap, boxes, bins);
   return {
     cap,
+    boxes,
     layout,
-    fatomBytes: (FORMULA_CTL_WORDS + boxCap * FORMULA_RES_WORDS) * 4,
-    /** `flay`: the scratch's room and sections. */
-    flay: new Uint32Array([cap, 0, boxCap, layout.jobAt, layout.listAt, layout.carryAt, layout.boxAt, layout.binAt]),
+    fatomBytes: (FORMULA_CTL_WORDS + boxes * FORMULA_RES_WORDS) * 4,
+    /** `flay`: the scratch's room and sections (`live_at` 0 till the cells are asked: `FLAY_LIVE_AT`). */
+    flay: new Uint32Array([cap, 0, boxCap, layout.jobAt, layout.listAt, layout.carryAt, layout.boxAt, layout.binAt, 0, 0, 0, 0]),
   };
 }
 
@@ -216,6 +265,13 @@ export function formulaScratch(alloc: number, maxBind: number, lut: { groups: nu
  */
 export function readHit(raw: ArrayBuffer, ghosted: Ghosted): { inst: number; t: number } | null {
   return hitAt(new DataView(raw), 0, GBUF_BYTES, ghosted);
+}
+
+/** The instances the unfinished pixels of `raw` (`gbuf` entries) wait on, added to `into` (lit/formula_walk.wgsl `waits_on`). */
+export function waitsOn(raw: Uint32Array, into: Set<number>): void {
+  for (let at = 0; at < raw.length; at += GBUF_BYTES / 4) {
+    if ((raw[at + 6] & 4) !== 0 && raw[at + 5] >= 0x80000000) into.add(raw[at + 5] - 0x80000000);
+  }
 }
 
 /** Whether an instance is shown as a ghost by an override. */
@@ -242,7 +298,7 @@ function hitAt(dv: DataView, g: number, v: number, ghosted: Ghosted): { inst: nu
 
 /**
  * Rows of `w` pixels read back as each row's `gbuf` entries then its `veil` entries: per row, the
- * runs of columns `[first, last]` that pick `instance` and the first and last known hits on any
+ * runs of columns `[first, last]` that pick `instance` (what `partOf` says a hit is of) and the first and last known hits on any
  * part. An unfinished pixel ends a run and marks the row incomplete.
  */
 export function rowRuns(
@@ -251,6 +307,7 @@ export function rowRuns(
   rows: number,
   instance: number,
   ghosted: Ghosted,
+  partOf: (inst: number) => number = (inst) => inst,
 ): Array<{ runs: Array<[number, number]>; scene: [number, number] | null; complete: boolean }> {
   const dv = new DataView(raw);
   const stride = w * (GBUF_BYTES + VEIL_BYTES);
@@ -267,7 +324,7 @@ export function rowRuns(
         if (scene) scene[1] = c;
         else scene = [c, c];
       }
-      if (hit?.inst === instance) {
+      if (hit && hit.inst >= 0 && partOf(hit.inst) === instance) {
         if (start < 0) start = c;
       } else if (start >= 0) {
         runs.push([start, c - 1]);

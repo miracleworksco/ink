@@ -122,12 +122,12 @@ ink require examples/belt-axis.ink
 {"all_yes": true,
  "counts": {"yes": 1},
  "requirements": [{"name": "effort-limits:root/x/motor/rotor", "verdict": "yes", "strength": "estimated",
-                   "covers": {"t": 67}, "value": 398.8}]}
+                   "covers": {"t": 89}, "value": 398.8}]}
 ```
 
 The motor's limit is a claim of its own (`effort-limits:PATH`): the torque
 the motor must give, by inverse dynamics of everything it moves, stays
-within its limits at every one of 67 moments, with 398.8 N mm to spare.
+within its limits at every one of 89 moments, with 398.8 N mm to spare.
 `ink effort` says what that torque is:
 
 <!-- run -->
@@ -151,10 +151,10 @@ ink require axis.ink --plain
 ```
 
 ```text
-axis-ok: INCOMPLETE, estimated, at 52 values of t from 0 to 4: the 1 rating checked holds, but 4 things are not covered (below); no clash at the start pose
+axis-ok: INCOMPLETE, estimated, at 76 values of t from 0 to 4: the 1 rating checked holds, but 4 things are not covered (below); no clash at the start pose
   NOT COVERED: 3 of the parts the model loads under it carry no rating, so nothing here checks them: root/x/p (a coupling passes force between it and root/x/c); root/x/c (a coupling passes force between it and root/x/p); root/x/i (a coupling passes force between it and root/x/c)
   NOT COVERED: a load on a rated part that none of its ratings reads, so nothing here checks it (its record states no limit for a load across or along its shaft or travel): root/x/motor/rotor (a coupling pulls on root/x/p, which it carries, across or along its joint)
-  pull-out-torque on root/x/motor/rotor: YES, estimated, at 52 values of t
+  pull-out-torque on root/x/motor/rotor: YES, estimated, at 76 values of t
 ```
 
 - The verdict is one of four: **YES** and **NO** (as stated, shown, or
@@ -208,6 +208,7 @@ ink answers what the model says. It does not know what you meant:
 - The force on each part, to size a bracket: DYNAMICS.md, Reactions; then
   SIM.md for its stress and deflection under them.
 - How fast it can go, and what a motor's curve allows: DYNAMICS.md, How
-  fast; `ink effort` for every actuator's torque and speed at every moment.
+  fast; `ink effort` for every actuator's torque and speed, and
+  `ink effort --series 200` for a graph of them over the motion.
 - What each verdict rests on, and how to make a not settled settle:
   CLAIMS.md.

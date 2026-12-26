@@ -10,6 +10,12 @@ pub(super) struct Solid {
     cubes: HashMap<[i64; 3], Vec<u32>, MixHash>,
 }
 
+// Filtering, filing triangles and looking them up must round alike at cell boundaries.
+fn cell_index(s: f64) -> impl Fn(f64) -> i64 {
+    let inv_s = 1.0 / s;
+    move |x| (x * inv_s).floor() as i64
+}
+
 impl Solid {
     /// Build a `Solid` spatial index containing only triangles that overlap the query points'
     /// ray-casting squares `[y, z]` or `near` 3×3×3 cubes: mathematically identical answers for
@@ -18,13 +24,13 @@ impl Solid {
         let mut need_sq: HashSet<[i64; 2], MixHash> = HashSet::default();
         let mut need_cu: HashSet<[i64; 3], MixHash> = HashSet::default();
         let use_near = r.min(s) > 0.0;
-        let inv_s = 1.0 / s;
+        let at = cell_index(s);
         for &p in queries {
-            let cy = (p[1] * inv_s).floor() as i64;
-            let cz = (p[2] * inv_s).floor() as i64;
+            let cy = at(p[1]);
+            let cz = at(p[2]);
             need_sq.insert([cy, cz]);
             if use_near {
-                let cx = (p[0] * inv_s).floor() as i64;
+                let cx = at(p[0]);
                 for dz in -1..=1 {
                     for dy in -1..=1 {
                         for dx in -1..=1 {
@@ -56,7 +62,7 @@ impl Solid {
         }
         let mut squares: HashMap<[i64; 2], Vec<u32>, MixHash> = HashMap::default();
         let mut cubes: HashMap<[i64; 3], Vec<u32>, MixHash> = HashMap::default();
-        let inv_s = 1.0 / s;
+        let at = cell_index(s);
         if let Some((need_sq, need_cu)) = filter {
             let has_cu = !need_cu.is_empty();
             let hits: Vec<(Vec<([i64; 2], u32)>, Vec<([i64; 3], u32)>)> = tris
@@ -69,10 +75,9 @@ impl Solid {
                     for (off, t) in chunk.iter().enumerate() {
                         let k = (base + off) as u32;
                         let p = t.map(|i| verts[i as usize]);
-                        let y0 = (p[0][1].min(p[1][1]).min(p[2][1]) * inv_s).floor() as i64;
-                        let y1 = (p[0][1].max(p[1][1]).max(p[2][1]) * inv_s).floor() as i64;
-                        let z0 = (p[0][2].min(p[1][2]).min(p[2][2]) * inv_s).floor() as i64;
-                        let z1 = (p[0][2].max(p[1][2]).max(p[2][2]) * inv_s).floor() as i64;
+                        let span = |a: usize| (at(p[0][a].min(p[1][a]).min(p[2][a])), at(p[0][a].max(p[1][a]).max(p[2][a])));
+                        let (y0, y1) = span(1);
+                        let (z0, z1) = span(2);
                         let mut x_span = None;
                         for y in y0..=y1 {
                             for z in z0..=z1 {
@@ -80,9 +85,7 @@ impl Solid {
                                     sq.push(([y, z], k));
                                 }
                                 if has_cu {
-                                    let (x0, x1) = *x_span.get_or_insert_with(|| {
-                                        ((p[0][0].min(p[1][0]).min(p[2][0]) * inv_s).floor() as i64, (p[0][0].max(p[1][0]).max(p[2][0]) * inv_s).floor() as i64)
-                                    });
+                                    let (x0, x1) = *x_span.get_or_insert_with(|| span(0));
                                     for x in x0..=x1 {
                                         if need_cu.contains(&[x, y, z]) {
                                             cu.push(([x, y, z], k));
@@ -108,7 +111,7 @@ impl Solid {
                 let p = t.map(|i| verts[i as usize]);
                 let span = |a: usize| {
                     let (lo, hi) = (p.iter().map(|v| v[a]).fold(f64::INFINITY, f64::min), p.iter().map(|v| v[a]).fold(f64::NEG_INFINITY, f64::max));
-                    ((lo * inv_s).floor() as i64)..=((hi * inv_s).floor() as i64)
+                    at(lo)..=at(hi)
                 };
                 for y in span(1) {
                     for z in span(2) {
@@ -125,7 +128,7 @@ impl Solid {
 
     /// Odd crossings of a ray along +x; None where it meets an edge or vertex, as rounding can tell.
     pub(super) fn inside(&self, verts: &[V3], tris: &[[u32; 3]], p: V3) -> Option<bool> {
-        let key = [(p[1] / self.s).floor() as i64, (p[2] / self.s).floor() as i64];
+        let key = [p[1], p[2]].map(cell_index(self.s));
         let mut odd = false;
         for &k in self.squares.get(&key).map_or(&[][..], Vec::as_slice) {
             let [a, b, c] = tris[k as usize].map(|i| verts[i as usize]);
@@ -153,7 +156,7 @@ impl Solid {
         if r <= 0.0 {
             return false;
         }
-        let c = p.map(|x| (x / self.s).floor() as i64);
+        let c = p.map(cell_index(self.s));
         (0..27).any(|q| {
             let key = [c[0] + q % 3 - 1, c[1] + q / 3 % 3 - 1, c[2] + q / 9 - 1];
             self.cubes.get(&key).is_some_and(|ks| ks.iter().any(|&k| norm(sub(closest_on_triangle(p, tris[k as usize].map(|i| verts[i as usize])), p)) <= r))

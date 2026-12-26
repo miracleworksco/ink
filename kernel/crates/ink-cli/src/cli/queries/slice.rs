@@ -1,3 +1,4 @@
+use super::mesh_output::not_shown;
 use super::target::whole_placed_field;
 use crate::{Arc, Args, CliView, InkError, J, Records, Session, Tape, V3, export, json, measured, n, query, union_bounds, v3};
 
@@ -165,7 +166,7 @@ pub(crate) fn cmd_slice(s: &mut Session, a: &Args) -> Result<J, InkError> {
         }
     }
     let mut r = json!({"axis": names[axis], "at": n(at), "plane_axes": [names[u], names[v]], "res": n(hmin),
-              "area": n(total), "loop_count": lj.len(), "loops": shape.shape(lj, &[])?});
+              "area": if s.refused.is_empty() { n(total) } else { J::Null }, "loop_count": lj.len(), "loops": shape.shape(lj, &[])?});
     if cut_only {
         if !undecided.is_empty() || cut.iter().any(|(_, pts, closed, _)| !closed || pts.len() < 3) {
             return Err(InkError::msg("unresolved, open or collapsed cutting contour. Reduce --res and --accuracy or repair the profile."));
@@ -186,7 +187,8 @@ pub(crate) fn cmd_slice(s: &mut Session, a: &Args) -> Result<J, InkError> {
     }
     if let Some(o) = out {
         let outlines: Vec<export::Outline> = cut.iter().map(|(l, p, c, m)| export::Outline { layer: l, pts: p, closed: *c, mark: *m }).collect();
-        let note = format!("ink {}: slice {}={} in {}{} mm, res {} accuracy {}", s.stem(), names[axis], measured(at), names[u], names[v], measured(hmin), measured(tmax));
+        let gone = not_shown(s).map_or(String::new(), |gone| gone + ". ");
+        let note = format!("{gone}ink {}: slice {}={} in {}{} mm, res {} accuracy {}", s.stem(), names[axis], measured(at), names[u], names[v], measured(hmin), measured(tmax));
         let hint = "DXF reads a layer's name in any case, its <>/\\\":;?*|=' and spaces as _: rename the mark, (mark NAME ...) with a NAME no target has";
         let bytes = export::dxf(&outlines, &note).map_err(|m| InkError { hint: Some(hint.into()), ..InkError::msg(m) })?;
         export::write(o, &bytes).map_err(|e| InkError::msg(format!("cannot write {o}: {e}")))?;

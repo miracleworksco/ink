@@ -11,7 +11,7 @@ pub use solve::{Lift, Slopes};
 
 pub(crate) use basis::{Basis, svd};
 pub(crate) use blocks::{Blocks, MovePlan, tension_move_blocks, tension_slopes_blocks, tensions_blocks, undetermined_blocks};
-pub(crate) use solve::Moved;
+pub(crate) use solve::{Moved, unmet_by_pulls};
 #[cfg(test)]
 pub(crate) use solve::{tension_move, tension_slopes, tensions, undetermined};
 

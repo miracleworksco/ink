@@ -42,6 +42,27 @@ fn a_reaction_claim_leaves_an_effort_claim_alone_and_decides_with_its_band() {
 }
 
 #[test]
+fn a_second_load_location_cannot_shorten_the_lever_arm() {
+    let arm = |at: &str| {
+        format!(
+            r#"(import "std") (gravity 0 0 0) (t-span 0 1s)
+            (body b (shape (box 10 10 10)) (attr density 1g/cm3))
+            (assembly (arm (angle 0)) (instance b b (at) (turn z angle) (effort-limits -500N*mm 500N*mm)))
+            (assembly root (instance a (arm (* 10 (/ t 1s)))))
+            (load p root/a/b (force 0 1N 0) {at})"#
+        )
+    };
+    let near = "(at (move 1 0 0))";
+    let far = "(at (move 1000 0 0))";
+    claim_value(&arm(near), "effort-limits:root/a/b", Status::Holds, 499.0, 1e-6);
+    claim_value(&arm(far), "effort-limits:root/a/b", Status::Fails, -500.0, 1e-6);
+    for pair in [format!("{far} {near}"), format!("{near} {far}")] {
+        let e = load_error(&arm(&pair));
+        assert!(e.contains("one (at FRAME) per load"), "{e}");
+    }
+}
+
+#[test]
 fn a_load_reading_a_reaction_is_refused() {
     let e = load_error(
         r#"(import "std") (gravity 0 0 -9.81m/s2)

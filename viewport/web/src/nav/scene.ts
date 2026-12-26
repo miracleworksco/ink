@@ -2,9 +2,11 @@
 // GPU `Inst` words split eye-relative, and its tables (tables.ts), refit as parts move.
 // Mirrors viewport/src/scene/ (mod.rs and its parts).
 
-import type { BodyPlacing, SceneBundle } from '../bundle';
+import type { BodyPlacing, InstanceMeta, SceneBundle } from '../bundle';
 import type { V3 } from './pose';
 import { compileMoment } from './moment';
+import { Belts } from './belts';
+import type { Strand, Taken } from './strands';
 import { NO_TREE, clearOf, packTables, type LeafBox, type Tables } from './tables';
 import { affineBoxInto, blendXf, composeXfInto, invertXfInto } from './xf';
 
@@ -25,6 +27,8 @@ export interface PartOverride {
   dim?: number;
   /** Render part as translucent X-ray ghost using the existing GPU veil/sheets pass. */
   ghost?: boolean;
+  /** Assembly inspection only needs the nearest translucent context layers. */
+  shellContext?: boolean;
   /** Explicit translucency in [0..1] (>= 0.3 moves part into clear sheets pass). */
   clear?: number;
   /** Omit part from TLAS completely (0 ray cost). */
@@ -61,6 +65,20 @@ function sameNums(a: ArrayLike<number> | undefined, b: ArrayLike<number> | undef
   return true;
 }
 
+/**
+ * The most asked each moment which cells hold any of a part (`SceneState.live`): words (5.6 MB of `fmem`, which holds the walks'
+ * pixels and boxes too: under Metal's 128 MiB a binding 1920x1200 is still one band), so the cells of a part fit how they are noted
+ * (`LIVE_PLACE`); and parts. (A thin string in a grid of a million cells, a cable wrist's, costs more to ask than it saves.)
+ */
+const LIVE_MOST_WORDS = 1_400_000;
+const LIVE_MOST_PARTS = 1 << 12;
+/** `LivePart` (lit/formula_live.wgsl). */
+export const LIVE_PART_WORDS = 4;
+
+/** The blocks of 4^`k` cells a side over a window's grid (lit/formula_walk.wgsl `live_grid`). */
+const blocksOf = ({ n }: BodyPlacing, k: number) => Math.ceil(n[0] / 4 ** k) * Math.ceil(n[1] / 4 ** k) * Math.ceil(n[2] / 4 ** k);
+const layersOf = (b: BodyPlacing) => blocksOf(b, 0) + blocksOf(b, 1) + blocksOf(b, 2) + blocksOf(b, 3);
+
 /** What `SceneState.setOverrides` changed: whether the tables must be rebuilt, and whose placements moved. */
 export interface OverrideDiff {
   /** Some instance's `hidden`/`ghost`/`clear`/`color`/`highlight`/`dim` changed (or no tables yet). */
@@ -86,23 +104,43 @@ export class SceneState {
   private placedAt: number | null = null;
   private lastTables: Tables | null = null;
   private readonly momentAt: ReturnType<typeof compileMoment> | null;
-  private leadScratch = new Float32Array(12);
+  /** The rigid groups' leaders now, 12 words each. */
+  private readonly leads: Float32Array;
+  private readonly belts: Belts;
+  /**
+   * The parts in windows whose cells are asked at each moment which hold any of them (lit/formula_live.wgsl): each its slot
+   * among the bodies, an instance of it, its formula and the place of its first cell, of all their cells' and blocks'
+   * (`places`). `cells`: the cells alone; `room`: the words all of it takes.
+   */
+  readonly live: { parts: { body: number; inst: number; formula: number; at: number }[]; places: number; cells: number; room: number };
+  private readonly liveAt = new Map<number, number>();
+  /** Every instance drawn: those the manifest lists, then the pieces of its belts (`Belts`). Indices here are of these. */
+  readonly instances: readonly InstanceMeta[];
 
   constructor(bundle: SceneBundle) {
     this.bundle = bundle;
     const m = bundle.manifest;
     this.momentAt = m.motion?.moment_program ? compileMoment(m.motion.moment_program) : null;
-    const nInst = m.instances.length;
+    this.belts = new Belts(m, bundle.strands);
+    this.instances = this.belts.instances;
+    const nInst = this.instances.length;
     this.baseXf = new Float32Array(nInst * 12);
     this.xf = new Float32Array(nInst * 12);
     for (let i = 0; i < nInst; i++) {
-      this.baseXf.set(m.instances[i].xf, i * 12);
+      this.baseXf.set(this.instances[i].xf, i * 12);
     }
+    // (As the motion starts: what the listed instances' own `xf` is.)
+    const groupXf = bundle.motionGroupXf;
+    this.leads = groupXf ? groupXf.slice(0, (m.motion?.rigid_groups?.length ?? 0) * 12) : new Float32Array(0);
+    this.belts.place(this.leads, this.baseXf);
+    this.belts.hang(m.time_span?.[0] ?? 0, this.baseXf);
     this.xf.set(this.baseXf);
     this.shown = Uint32Array.from(m.shown);
     this.instWords = new Uint32Array(nInst * INST_WORDS);
     this.instFloats = new Float32Array(this.instWords.buffer);
     this.toBody = new Float64Array(nInst * 12);
+    this.live = this.liveParts();
+    for (const p of this.live.parts) this.liveAt.set(p.body, p.at);
     // Precompute the set of instances that can move or change body window during playback
     // so setTime() only updates moving instances instead of re-inverting the whole assembly.
     const dyn = new Set<number>();
@@ -113,15 +151,17 @@ export class SceneState {
         for (const idx of m.motion.moving_instances) dyn.add(idx);
       }
     }
+    for (const idx of this.belts.riders()) dyn.add(idx);
     const dynBodies = new Set<number>();
     for (const mp of m.moving_parts) {
       if (mp.bodies.length > 1) dynBodies.add(mp.body);
     }
     if (dynBodies.size > 0) {
       for (let i = 0; i < nInst; i++) {
-        if (dynBodies.has(m.instances[i].body)) dyn.add(i);
+        if (dynBodies.has(this.instances[i].body)) dyn.add(i);
       }
     }
+    for (const i of dyn) if (this.belts.isStandIn(i)) dyn.delete(i);
     this.movingInsts = Uint32Array.from(dyn);
     // Inst.lo.w is fixed for the scene. The floor can reuse hits on the other bodies.
     for (const i of dyn) this.instFloats[i * INST_WORDS + 39] = 1;
@@ -130,7 +170,8 @@ export class SceneState {
 
   /**
    * Replace every override (each cloned, so a caller reusing its arrays cannot change what is
-   * stored): what changed, so a placement-only change can skip rebuilding the tables.
+   * stored): what changed, so a placement-only change can skip rebuilding the tables. Of listed
+   * instances: a belt's is its every piece's.
    */
   setOverrides(entries: Iterable<[number, PartOverride]>): OverrideDiff {
     const prev = new Map(this.overrides);
@@ -138,16 +179,64 @@ export class SceneState {
     const nInst = this.bundle.manifest.instances.length;
     for (const [idx, ov] of entries) {
       if (Number.isInteger(idx) && idx >= 0 && idx < nInst) {
-        this.overrides.set(idx, cloneOverride(ov));
+        const own = cloneOverride(ov);
+        for (const i of this.belts.drawnAs(idx)) this.overrides.set(i, own);
       }
     }
     return this.diffOverrides(prev);
+  }
+
+  /** The listed instance drawn instance `i` is of: a belt's, for a tooth. */
+  partOf(i: number): number {
+    return this.belts.partOf(i);
+  }
+
+  /** What listed instance `i` is drawn as: itself, or a belt's pieces. */
+  drawnAs(i: number): readonly number[] {
+    return this.belts.drawnAs(i);
   }
 
   clearOverrides(): OverrideDiff {
     const prev = new Map(this.overrides);
     this.overrides.clear();
     return this.diffOverrides(prev);
+  }
+
+  /** What an override's `transform` does to the part at `path`, a port or frame of one, or to all of an assembly there. */
+  private movedByHand(path: string): ArrayLike<number> | null {
+    let i = this.listedAt.get(path);
+    if (i === undefined) {
+      const listed = this.bundle.manifest.instances;
+      i = -1;
+      for (let of = path; i < 0 && of.includes('/'); of = of.slice(0, of.lastIndexOf('/'))) {
+        i = listed.findIndex((p) => p.path === of);
+        if (i < 0) i = listed.findIndex((p) => p.path.startsWith(`${of}/`));
+      }
+      this.listedAt.set(path, i);
+    }
+    const by = i < 0 ? undefined : this.overrides.get(this.belts.drawnAs(i)[0])?.transform;
+    return finiteXf(by) ? by : null;
+  }
+  /** Each path asked of, and its listed instance, -1 where there is none. */
+  private readonly listedAt = new Map<string, number>();
+
+  /** (One moved by hand itself, with all it is on, goes as any part does.) */
+  private readonly taken = (s: Strand): Taken | undefined =>
+    this.placedCount === 0 || !s.on || finiteXf(this.overrides.get(s.at)?.transform) ? undefined : [this.movedByHand(s.on[0]), this.movedByHand(s.on[1])];
+
+  /** The wires whose ends' parts were moved by hand apart from each other, by path: carried along with them, a guess. */
+  carriedWires(): string[] {
+    const parted = this.belts.strands.filter((s) => {
+      const by = this.taken(s);
+      return by && !sameNums(by[0] ?? undefined, by[1] ?? undefined);
+    });
+    return parted.map((s) => this.instances[s.at].path);
+  }
+
+  /** The strands placed anew where what they are on was moved by hand: their drawn instances. */
+  private carryStrands(): number[] {
+    if (!this.belts.hang(this.placedAt ?? this.bundle.manifest.time_span?.[0] ?? 0, this.baseXf, this.taken)) return [];
+    return this.belts.strands.flatMap((s) => Array.from({ length: s.rods }, (_, k) => s.at + k));
   }
 
   /** True when an active override moves its part (`transform` or `offset`). */
@@ -160,13 +249,16 @@ export class SceneState {
     return this.appearanceCount > 0;
   }
 
+  shellContext = false;
   private placedCount = 0;
   private appearanceCount = 0;
 
   private diffOverrides(prev: Map<number, PartOverride>): OverrideDiff {
     this.placedCount = 0;
     this.appearanceCount = 0;
+    this.shellContext = false;
     for (const ov of this.overrides.values()) {
+      if (ov.ghost && ov.shellContext) this.shellContext = true;
       if (ov.transform || ov.offset) this.placedCount++;
       for (const k in ov) {
         if (k !== 'transform' && k !== 'offset' && (ov as Record<string, unknown>)[k] !== undefined) {
@@ -184,6 +276,7 @@ export class SceneState {
         !structural &&
         (a?.hidden !== b?.hidden ||
           a?.ghost !== b?.ghost ||
+          a?.shellContext !== b?.shellContext ||
           a?.clear !== b?.clear ||
           a?.dim !== b?.dim ||
           !sameNums(a?.color, b?.color) ||
@@ -195,6 +288,7 @@ export class SceneState {
     };
     for (const idx of prev.keys()) check(idx);
     for (const idx of this.overrides.keys()) if (!prev.has(idx)) check(idx);
+    if (dirty.length > 0) dirty.push(...this.carryStrands());
     return { structural, dirtyTransformInsts: dirty };
   }
 
@@ -218,7 +312,7 @@ export class SceneState {
       } else if (this.bundle.manifest.has_moving) {
         const moving = new Set<number>();
         for (const mp of this.bundle.manifest.moving_parts) moving.add(mp.body);
-        const insts = this.bundle.manifest.instances;
+        const insts = this.instances;
         for (let i = 0; i < insts.length; i++) {
           if (moving.has(insts[i].body)) list.push(i);
         }
@@ -266,6 +360,22 @@ export class SceneState {
     return this.sweptBoundsCache;
   }
 
+  /** The two scene tree roots already bound the visible solid and transparent parts at this pose. */
+  visibleBounds(): [V3, V3] | null {
+    const tables = this.lastTables;
+    if (!tables) return null;
+    const lo: V3 = [Infinity, Infinity, Infinity];
+    const hi: V3 = [-Infinity, -Infinity, -Infinity];
+    for (const root of tables.roots) {
+      if (root === NO_TREE) continue;
+      for (let axis = 0; axis < 3; axis++) {
+        lo[axis] = Math.min(lo[axis], tables.floats[root * 8 + axis]);
+        hi[axis] = Math.max(hi[axis], tables.floats[root * 8 + 4 + axis]);
+      }
+    }
+    return Number.isFinite(lo[0]) ? [lo, hi] : null;
+  }
+
   /** `sweptBounds`, and wherever the overrides (an explosion, a posed joint) draw a part past them. */
   drawnBounds(): [V3, V3] {
     const [lo, hi] = this.sweptBounds().map((v) => [...v]) as [V3, V3];
@@ -278,7 +388,9 @@ export class SceneState {
 
   private growByInstances(xf: Float32Array, lo: V3, hi: V3): void {
     const m = this.bundle.manifest;
-    for (let i = 0; i < m.instances.length; i++) growByCorners(xf, i * 12, m.bodies[this.shown[m.instances[i].body]], lo, hi);
+    for (let i = 0; i < this.instances.length; i++) {
+      if (!this.belts.isStandIn(i)) growByCorners(xf, i * 12, m.bodies[this.shown[this.instances[i].body]], lo, hi);
+    }
   }
 
   /** `growByInstances` at nine moments of the playback, the state's transforms put back after. */
@@ -312,8 +424,42 @@ export class SceneState {
     }
     const bodies = new Set<number>(m.deforming_bodies ?? []);
     for (const mp of m.moving_parts) if (mp.bodies.length > 1) bodies.add(mp.body);
-    this.deformingCache = Uint8Array.from(m.instances, (inst) => (bodies.has(inst.body) ? 1 : 0));
+    this.deformingCache = Uint8Array.from(this.instances, (inst) => (bodies.has(inst.body) ? 1 : 0));
     return this.deformingCache;
+  }
+
+  private liveParts(): SceneState['live'] {
+    const m = this.bundle.manifest;
+    const parts: SceneState['live']['parts'] = [];
+    let places = 0;
+    let cells = 0;
+    let room = 0;
+    for (const mp of m.compiled_ranges ? m.moving_parts : []) {
+      const inst = this.instances.findIndex((x, i) => x.body === mp.body && !this.belts.isStandIn(i));
+      if (mp.ranged == null || inst < 0 || parts.length === LIVE_MOST_PARTS) continue;
+      // (Room for the largest of its windows: two words a place, then a word each cell, and each block of 4 a side, that may be noted to ask.)
+      const windows = mp.bodies.map((b) => m.bodies[b]);
+      const most = (of: (b: BodyPlacing) => number) => Math.max(...windows.map(of));
+      const its = most((b) => blocksOf(b, 0));
+      const words = 2 * most(layersOf) + its + most((b) => blocksOf(b, 1));
+      if (room + words > LIVE_MOST_WORDS) continue;
+      parts.push({ body: mp.body, inst, formula: mp.ranged, at: places });
+      places += most(layersOf);
+      cells += its;
+      room += words;
+    }
+    return { parts, places, cells, room };
+  }
+
+  /** `live`'s parts in the windows shown now (`LivePart`), and the blocks of 64 a side they are asked from. */
+  liveNow(): { words: Uint32Array<ArrayBuffer>; tops: number } {
+    const words = new Uint32Array(this.live.parts.length * LIVE_PART_WORDS);
+    let tops = 0;
+    this.live.parts.forEach((p, k) => {
+      words.set([p.inst, p.formula, p.at, tops], k * LIVE_PART_WORDS);
+      tops += blocksOf(this.bundle.manifest.bodies[this.shown[p.body]], 3);
+    });
+    return { words, tops };
   }
 
   /** Set time t (seconds); returns moment words to upload to prg[moment_at..], or null. */
@@ -352,13 +498,14 @@ export class SceneState {
       if (groups && groups.length > 0 && groupXf && memberRel) {
         const k1 = Math.min(k + 1, nT - 1);
         const stride = groups.length * 12;
-        const lead = this.leadScratch;
+        const leads = this.leads;
         let memIdx = 0;
         for (let g = 0; g < groups.length; g++) {
-          blendXf(groupXf, k * stride + g * 12, groupXf, k1 * stride + g * 12, s, lead, 0);
+          blendXf(groupXf, k * stride + g * 12, groupXf, k1 * stride + g * 12, s, leads, g * 12);
           const members = groups[g];
-          for (let j = 0; j < members.length; j++) composeXfInto(lead, 0, memberRel, memIdx++ * 12, this.baseXf, members[j] * 12);
+          for (let j = 0; j < members.length; j++) composeXfInto(leads, g * 12, memberRel, memIdx++ * 12, this.baseXf, members[j] * 12);
         }
+        this.belts.place(leads, this.baseXf);
         moved = true;
       } else {
         const moving = m.motion.moving_instances;
@@ -395,6 +542,7 @@ export class SceneState {
       }
     }
 
+    moved = this.belts.hang(tc, this.baseXf, this.taken) || moved;
     if (moved) {
       this.updateMovingInstances();
     }
@@ -409,7 +557,7 @@ export class SceneState {
 
   /** Re-place only `indices` (their overrides' `transform`/`offset` changed): `xf`, `toBody` and their `Inst` words. */
   updateDirtyInstances(indices: ArrayLike<number>): void {
-    const n = this.bundle.manifest.instances.length;
+    const n = this.instances.length;
     for (let k = 0; k < indices.length; k++) {
       const i = indices[k];
       if (i >= 0 && i < n) this.applyInstanceTransform(i);
@@ -426,7 +574,7 @@ export class SceneState {
     const m = this.bundle.manifest;
     const f = this.instFloats;
     const u = this.instWords;
-    const inst = m.instances[i];
+    const inst = this.instances[i];
     const ov = this.overrides.get(i);
     const xOff = i * 12;
     const xf = this.xf;
@@ -459,7 +607,12 @@ export class SceneState {
     u[base + 19] = inst.body;
     f[base + 20] = b.anchor[0]; f[base + 21] = b.anchor[1]; f[base + 22] = b.anchor[2]; f[base + 23] = b.anchor[3];
     f[base + 36] = b.lo[0]; f[base + 37] = b.lo[1]; f[base + 38] = b.lo[2];
-    f[base + 40] = b.unit[0]; f[base + 41] = b.unit[1]; f[base + 42] = b.unit[2]; f[base + 43] = this.deformingInstances()?.[i] ?? 1;
+    const turn = this.belts.turns?.[i];
+    if (turn) f[base + 39] = 1 + turn;
+    f[base + 40] = b.unit[0]; f[base + 41] = b.unit[1]; f[base + 42] = b.unit[2];
+    // (0 where its shape stays; else 1, or 2 and its first cell's place where they are asked: formula_walk.wgsl `f_empty`.)
+    const liveAt = this.liveAt.get(inst.body);
+    f[base + 43] = liveAt === undefined ? (this.deformingInstances()?.[i] ?? 1) : 2 + liveAt;
   }
 
   /**
@@ -491,7 +644,7 @@ export class SceneState {
     const refitLeaf = (i: number) => {
       const node = leafNode[i];
       if (node < 0) return;
-      const b = m.bodies[this.shown[m.instances[i].body]];
+      const b = m.bodies[this.shown[this.instances[i].body]];
       affineBoxInto(this.xf, i * 12, b.bounds_lo, b.bounds_hi, 1e-3, tf, node * 8);
     };
 
@@ -543,47 +696,79 @@ export class SceneState {
     };
   }
 
+  /**
+   * Some part is shown a ghost, and nothing clear is much of what is shown as it is: a moving picture may trace what is clear
+   * as coarsely as the ghosts (quality.ts `GhostGrain`), which a motor's lamp may be and a window looked at may not
+   * (viewer/draw/modes.rs `ghosts_alone_clear`). Of the last tables built.
+   */
+  ghostsAloneClear = false;
+
+  private seeGhosts(leaves: LeafBox[]): void {
+    const long = (lo: ArrayLike<number>, hi: ArrayLike<number>) => Math.hypot(...[0, 1, 2].map((k) => Math.max(0, hi[k] - lo[k])));
+    const lo = [Infinity, Infinity, Infinity];
+    const hi = [-Infinity, -Infinity, -Infinity];
+    let ghosts = false;
+    let clear = 0;
+    for (const l of leaves) {
+      if (l.clear && this.overrides.get(l.inst)?.ghost) {
+        ghosts = true;
+        continue;
+      }
+      for (let k = 0; k < 3; k++) {
+        lo[k] = Math.min(lo[k], l.lo[k]);
+        hi[k] = Math.max(hi[k], l.hi[k]);
+      }
+      if (l.clear) clear = Math.max(clear, long(l.lo, l.hi));
+    }
+    this.ghostsAloneClear = ghosts && clear <= 0.5 * long(lo, hi);
+  }
+
   rebuildInstances(): LeafBox[] {
     const m = this.bundle.manifest;
     const leaves: LeafBox[] = [];
     const box = [0, 0, 0, 0, 0, 0, 0, 0];
-    for (let i = 0; i < m.instances.length; i++) {
+    for (let i = 0; i < this.instances.length; i++) {
       this.applyInstanceTransform(i);
-      const inst = m.instances[i];
+      const inst = this.instances[i];
       const ov = this.overrides.get(i);
       const b: BodyPlacing = m.bodies[this.shown[inst.body]];
-      if (b.empty || ov?.hidden) continue;
+      if (b.empty || ov?.hidden || this.belts.isStandIn(i)) continue;
       affineBoxInto(this.xf, i * 12, b.bounds_lo, b.bounds_hi, 1e-3, box, 0);
       leaves.push({ inst: i, clear: clearOf(inst, ov, this.allowClearOverrides), lo: [box[0], box[1], box[2]], hi: [box[4], box[5], box[6]] });
     }
     return leaves;
   }
 
-  /** Double-precision eye-to-body split (mirrors Scene::set_eye). */
-  setEye(eye: V3): void {
+  /** Split in double precision into Inst, or just the three high/low pairs for eye_update.wgsl. */
+  setEye(eye: V3, packed?: Float32Array): void {
     const m = this.bundle.manifest;
-    const f = this.instFloats;
+    const f = packed ?? this.instFloats;
+    const first = packed ? 0 : 3;
+    const row = packed ? 2 : 4;
+    const low = packed ? 1 : INST_S;
+    const stride = packed ? 6 : INST_WORDS;
     const tb = this.toBody;
     const ex = eye[0], ey = eye[1], ez = eye[2];
-    const nInst = m.instances.length;
+    const nInst = this.instances.length;
     for (let i = 0; i < nInst; i++) {
-      const b = m.bodies[this.shown[m.instances[i].body]];
+      const b = m.bodies[this.shown[this.instances[i].body]];
       const off = i * 12;
-      const base = i * INST_WORDS;
+      const base = i * stride + first;
       for (let r = 0; r < 3; r++) {
         const o = off + r * 4;
         const v = (tb[o] * ex + tb[o + 1] * ey + tb[o + 2] * ez + tb[o + 3] - b.lo[r]) / b.unit[r];
         const hi = Math.fround(v);
-        f[base + r * 4 + 3] = hi;
-        f[base + INST_S + r * 4 + 3] = Math.fround(v - hi);
+        f[base + r * row] = hi;
+        f[base + r * row + low] = Math.fround(v - hi);
       }
     }
   }
 
   /** Build packed tables buffer: [tlas (solid + clear) | irec | looks]. */
   buildTables(leaves: LeafBox[]): { words: Uint32Array<ArrayBuffer>; roots: [number, number]; irecAt: number; looksAt: number } {
-    const t = packTables(this.bundle.manifest, leaves, this.overrides, this.allowClearOverrides);
+    const t = packTables(this.bundle.manifest, this.instances, leaves, this.overrides, this.allowClearOverrides);
     this.lastTables = { ...t, roots: [t.roots[0], t.roots[1]] };
+    this.seeGhosts(leaves);
     return { words: t.words, roots: t.roots, irecAt: t.irecAt, looksAt: t.looksAt };
   }
 }

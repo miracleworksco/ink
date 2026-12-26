@@ -351,7 +351,7 @@ pub(super) fn node_reads(g: &ink_core::graph::Graph, n: u32) -> impl Iterator<It
 }
 
 /// Whether the roots read w only through nodes that `pass`.
-fn read_through(g: &ink_core::graph::Graph, roots: &[u32], w: u32, pass: impl Fn(Node) -> bool) -> bool {
+pub(super) fn read_through(g: &ink_core::graph::Graph, roots: &[u32], w: u32, pass: impl Fn(Node) -> bool) -> bool {
     // Reachable comes in node order, every node after what it reads.
     let mut on = std::collections::HashSet::from([w]);
     for n in g.reachable(roots) {

@@ -176,6 +176,45 @@ impl<const N: usize> Scope<'_, N> {
         }
     }
 
+    // A fork continues one side of a jump all the way to the input midpoint.
+    // Bounds of the original formula need not hold on that extension. Even
+    // u - floor(u) can exceed one there. Use only this side's operands for
+    // both the range (with choices) and the midpoint (without).
+    #[inline(always)]
+    fn bound(&mut self, i: usize, choices: Option<&mut [u8]>) -> I {
+        let (tape, ins) = (self.tape, &self.code[i]);
+        let range = choices.is_some();
+        let (ctx, values, frames) = if range { (self.ctx, &self.v, &mut self.fv) } else { (&self.mid, &self.m, &mut self.fm) };
+        if !self.pairs.is_empty() && !fixed(tape, ctx, i) {
+            // The optional gradient evaluation also recognises tape identities.
+            let slope = self.slopes.as_mut().filter(|_| range && tape.slopes[i]);
+            let (a, b) = (ins.a as usize, ins.b as usize);
+            match ins.op {
+                // The tape recognises remainders and opposite arguments.
+                Op::Bin(op @ (BinOp::Sub | BinOp::Min | BinOp::Max)) => {
+                    let (v, c) = interval::bin(op, values[a], values[b]);
+                    if let Some(ch) = choices {
+                        ch[i] = c;
+                    }
+                    if let Some(sl) = slope {
+                        sl.0[ins.out as usize] = interval::g_bin(op, sl.0[a], sl.0[b]);
+                    }
+                    return v;
+                }
+                // A spatial promise rereads the original formula at the box centre.
+                Op::Lipschitz => {
+                    if let Some(sl) = slope {
+                        sl.0[ins.out as usize] = sl.0[a];
+                    }
+                    return values[a];
+                }
+                _ => {}
+            }
+        }
+        let v = interval_ins(tape, ctx, i, self.code, values, self.b, choices, Some(frames), false);
+        if range && let Some(sl) = &mut self.slopes { sl.tighten(tape, ctx, i, self.code, self.b, v, false) } else { v }
+    }
+
     fn first_order(&mut self, i: usize, over: I, choice: u8, axis: Option<usize>) -> I {
         let (tape, ins) = (self.tape, &self.code[i]);
         let o = ins.out as usize;
@@ -222,7 +261,7 @@ impl<const N: usize> Scope<'_, N> {
             (self.v[o], self.m[o], self.d[o], self.j[o]) = (over, over, Some(du), jump);
             return over;
         }
-        let at_mid = interval_ins(tape, &self.mid, i, self.code, &self.m, self.b, None, Some(&mut self.fm), false);
+        let at_mid = self.bound(i, None);
         let r = around(over, at_mid, e);
         (self.v[o], self.m[o], self.d[o], self.j[o]) = (r, at_mid, Some(du), jump);
         r
@@ -239,10 +278,7 @@ impl<const N: usize> Fork for Scope<'_, N> {
         let (tape, ctx, ins) = (self.tape, self.ctx, &self.code[i]);
         let ch = choices.expect("scope evaluation always tracks choices");
         let o = ins.out as usize;
-        let mut over = interval_ins(tape, ctx, i, self.code, &self.v, self.b, Some(&mut *ch), Some(&mut self.fv), false);
-        if let Some(sl) = &mut self.slopes {
-            over = sl.tighten(tape, ctx, i, self.code, self.b, over, false);
-        }
+        let over = self.bound(i, Some(&mut *ch));
         let (args, na) = ins.args();
         let axis = match ins.op {
             Op::Var(x) => self.inputs.axis(x),

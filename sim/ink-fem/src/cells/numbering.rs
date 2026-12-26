@@ -1,6 +1,7 @@
 //! Numbering cells' nodes, and the pieces their sample masks split into.
 
 use super::{ALL, K, Placed, in_cell, lattice, window};
+use crate::gaps::parted;
 use crate::occupancy::Classified;
 use ink_core::hash::FxMap;
 use ink_core::{V3, grid};
@@ -19,7 +20,7 @@ pub(crate) struct Numbering {
     pub(crate) hung_on: Vec<(u32, Vec<u32>)>,
 }
 
-/// The cells' nodes, shared where their material touches. `taken` pairs a sliver too thin to hold
+/// The cells' nodes, shared where their material touches (and no gap parts it: `gaps::parted`). `taken` pairs a sliver too thin to hold
 /// its own nodes with the whole cell beside it that took it: the corners no other cell holds hang
 /// on the taker's field carried on, so the sliver meets every cell it touches with their own field
 /// (carried on over it whole, it met none of them and their nodes lay out of balance). `alone`:
@@ -87,8 +88,8 @@ pub(crate) fn number_with_barriers(
     let mut nslots = (nd[0] * nd[1] * nd[2]) as usize;
     let mut cell_slots: Vec<[u32; 8]> = vec![[0; 8]; cells.len()];
     let mut off_grid: FxMap<[i64; 3], u32> = FxMap::default();
-    let own_slots = |ci: usize| cells[ci].moments.is_some() || barriers.is_some_and(|(has, _)| has[ci]);
-    let blocked = |ci: usize, cj: usize| barriers.is_some_and(|(_, f)| f(ci, cj));
+    let own_slots = |ci: usize| cells[ci].moments.is_some() || cells[ci].gap.is_some() || barriers.is_some_and(|(has, _)| has[ci]);
+    let blocked = |ci: usize, cj: usize| parted(&cells[ci], &cells[cj]) || barriers.is_some_and(|(_, f)| f(ci, cj));
     for (ci, c) in cells.iter().enumerate() {
         if own_slots(ci) {
             let base = nslots as u32;
@@ -273,7 +274,11 @@ pub(crate) fn number_with_barriers(
             }
         }
         hanging.iter().for_each(|h| held[h.0] = true);
-        for &(sl, by) in taken {
+        // The coarser takers first: a corner slivers of two sizes share, hung on the finer's, would hang on nodes
+        // that hang on the coarser's, that corner one of them.
+        let mut coarse_first: Vec<(usize, usize)> = taken.to_vec();
+        coarse_first.sort_by_key(|&(_, by)| std::cmp::Reverse(lattice(&cells[by], depth).1));
+        for (sl, by) in coarse_first {
             let (lo, side) = lattice(&cells[by], depth);
             for j in 0..8 {
                 let r = find(&mut parent, slot(sl, j) as u32) as usize;
@@ -410,6 +415,7 @@ fn holds_in(mask: u64, r: [(i64, i64); 3]) -> bool {
     (r[2].0..=r[2].1).any(|z| (r[1].0..=r[1].1).any(|y| (r[0].0..=r[0].1).any(|x| mask >> (x + k * y + k * k * z) & 1 == 1)))
 }
 
+/// Whether two cells' material touches: samples of it side by side, and no gap between them.
 pub(crate) fn touching(a: &impl Placed, b: &impl Placed) -> bool {
     let k = K as i64;
     let (alo, au) = lattice(a, MAX_DEPTH);
@@ -419,9 +425,9 @@ pub(crate) fn touching(a: &impl Placed, b: &impl Placed) -> bool {
         return false;
     }
     if a.mask() == ALL && b.mask() == ALL {
-        return true; // The closed cell boxes intersect and every sample is present.
+        return !parted(a, b); // The closed cell boxes intersect and every sample is present.
     }
-    samples(a.mask()).any(|p| {
+    let touch = samples(a.mask()).any(|p| {
         holds_in(
             b.mask(),
             std::array::from_fn(|x| {
@@ -429,7 +435,74 @@ pub(crate) fn touching(a: &impl Placed, b: &impl Placed) -> bool {
                 ((s - 1).div_euclid(bu).max(0), (s + au).div_euclid(bu).min(k - 1))
             }),
         )
-    })
+    });
+    touch && !parted(a, b)
+}
+
+/// The pairs of whole cells, of any sizes, that meet by an edge or a corner alone and that no whole cells there join
+/// face to face. Whether their material is one is the shape's to say: neither has a sample a surface crosses, by
+/// which a cut cell's are asked.
+pub(crate) fn meet_by_an_edge(cells: &[Classified], dims: [i64; 3]) -> Vec<(usize, usize)> {
+    const NONE: u32 = u32::MAX;
+    let n = 1i64 << MAX_DEPTH;
+    let whole = |c: &Classified| c.moments.is_none();
+    let in_grid = |g: [i64; 3]| (0..3).all(|a| (0..dims[a]).contains(&g[a])).then(|| grid::index(g.map(|v| v as usize), dims.map(|v| v as usize)));
+    let mut of_grid = vec![NONE; dims.iter().product::<i64>() as usize];
+    let mut children: FxMap<[i64; 3], usize> = FxMap::default();
+    for (i, c) in cells.iter().enumerate().filter(|x| whole(x.1)) {
+        if c.level > 0 {
+            children.insert(lattice(c, MAX_DEPTH).0, i);
+        } else if let Some(g) = in_grid(c.idx) {
+            of_grid[g] = i as u32;
+        }
+    }
+    // The whole cell over a unit of the finest lattice.
+    let over = |u: [i64; 3]| -> Option<usize> {
+        let i = of_grid[in_grid(u.map(|v| v.div_euclid(n)))?];
+        if i != NONE {
+            return Some(i as usize);
+        }
+        (1..=MAX_DEPTH).filter(|_| !children.is_empty()).find_map(|level| {
+            let side = n >> level;
+            children.get(&u.map(|v| v.div_euclid(side) * side)).copied().filter(|&i| cells[i].level == level)
+        })
+    };
+    (0..cells.len())
+        .into_par_iter()
+        .filter(|&i| whole(&cells[i]))
+        .flat_map_iter(|i| {
+            let (lo, side) = lattice(&cells[i], MAX_DEPTH);
+            let over = &over;
+            (0..27i64).map(|d| [d % 3 - 1, d / 3 % 3 - 1, d / 9 - 1]).filter(|o| o.iter().filter(|v| **v != 0).count() > 1).filter_map(move |off| {
+                // The unit in the corner of `i` nearest the other, and the one past it along each axis of `past`.
+                let unit = |along: i64, past: usize| -> [i64; 3] {
+                    std::array::from_fn(|a| {
+                        lo[a]
+                            + match (off[a], past >> a & 1 == 1) {
+                                (0, _) => along,
+                                (1, false) => side - 1,
+                                (1, true) => side,
+                                (_, false) => 0,
+                                (_, true) => -1,
+                            }
+                    })
+                };
+                let all = (0..3).filter(|&a| off[a] != 0).fold(0usize, |m, a| m | 1 << a);
+                let j = over(unit(0, all))?;
+                let (olo, oside) = lattice(&cells[j], MAX_DEPTH);
+                // (the finer of two asks, the first of two alike)
+                if oside < side || oside == side && j < i || (0..3).any(|a| off[a] != 0 && olo[a] < lo[a] + side && lo[a] < olo[a] + oside) {
+                    return None;
+                }
+                let joined = (0..if all.count_ones() == 2 { side } else { 1 }).any(|along| {
+                    let held = |past: usize| over(unit(along, past)).is_some();
+                    let one = |m: usize| (0..3).map(move |a| m & !(1 << a)).filter(move |&p| p != m);
+                    if all.count_ones() == 2 { one(all).any(held) } else { one(all).any(|two| held(two) && one(two).any(held)) }
+                });
+                (!joined).then_some((i, j))
+            })
+        })
+        .collect()
 }
 
 pub(crate) fn nearest_piece(masks: impl Iterator<Item = u64>, xi: V3) -> usize {

@@ -173,28 +173,60 @@ fn solid_in(tape: &Tape, ctx: &Ctx, b: [I; 3], bound: Option<I>, skip_corners: b
     ok && tape.zeros_thin(&crate::eval::eval_interval_grad_every(tape, ctx, b))
 }
 
+/// A cell's obstacle bound and the plain range obtained on the way to it.
+pub struct ObstacleCell<'a> {
+    pub bound: I,
+    tape: &'a Tape,
+    ctx: &'a Ctx,
+    b: [I; 3],
+    plain: I,
+}
+
+pub fn obstacle_cells<'a>(tape: &'a Tape, ctx: &'a Ctx) -> impl Fn([I; 3]) -> ObstacleCell<'a> {
+    let ranges = crate::eval::obstacle_ranges(tape, ctx);
+    move |b| {
+        let (bound, plain) = ranges(b);
+        ObstacleCell { bound, tape, ctx, b, plain }
+    }
+}
+
+impl ObstacleCell<'_> {
+    /// As air or none_inside_where_faces_meet, sharing the plain range and corner test.
+    pub fn air(&self) -> bool {
+        let r = crate::eval::sign_from_plain(self.tape, self.ctx, self.b, Some(self.plain));
+        air_in(self.tape, self.ctx, self.b, Some(r), Air::Meeting)
+    }
+}
+
+enum Air {
+    Ordinary,
+    Uncrossed,
+    Meeting,
+}
+
 pub fn air(tape: &Tape, ctx: &Ctx, b: [I; 3]) -> bool {
-    air_in(tape, ctx, b, None, false)
+    air_in(tape, ctx, b, None, Air::Ordinary)
 }
 
 /// As `air`, for a box whose 8 corners are already known to be air and optionally with a
 /// precomputed sound interval enclosure `bound`.
 pub fn air_uncrossed(tape: &Tape, ctx: &Ctx, b: [I; 3], bound: Option<I>) -> bool {
-    air_in(tape, ctx, b, bound, true)
+    air_in(tape, ctx, b, bound, Air::Uncrossed)
 }
 
-fn air_in(tape: &Tape, ctx: &Ctx, b: [I; 3], bound: Option<I>, skip_corners: bool) -> bool {
+fn air_in(tape: &Tape, ctx: &Ctx, b: [I; 3], bound: Option<I>, mode: Air) -> bool {
     let r = bound.unwrap_or_else(|| crate::eval::eval_interval_sign(tape, ctx, b));
     if r.none_inside() {
         return true;
     }
-    if r.all_inside() {
+    let meeting = matches!(mode, Air::Meeting);
+    if r.all_inside() && !meeting {
         return false;
     }
-    if !skip_corners && corner_refutes(tape, ctx, b, false) {
+    if !matches!(mode, Air::Uncrossed) && corner_refutes(tape, ctx, b, false) {
         return false;
     }
-    holds_by_cuts_levels(tape, ctx, b, &[], &|r: I| r.none_inside(), Some(&|r: I| r.all_inside()))
+    (!r.all_inside() && holds_by_cuts_levels(tape, ctx, b, &[], &|r: I| r.none_inside(), Some(&|r: I| r.all_inside()))) || meeting && air_at_faces(tape, ctx, b, true)
 }
 
 /// No point of the box is inside, shown where its bounds alone cannot: a cut's side on the outline's edge
@@ -203,8 +235,12 @@ fn air_in(tape: &Tape, ctx: &Ctx, b: [I; 3], bound: Option<I>, skip_corners: boo
 /// parts cover the box, so the field is at least 0 over all of it; a sliver of material between two faces a
 /// hair apart is in one of the parts, and keeps that part's bound below 0.
 pub fn none_inside_where_faces_meet(tape: &Tape, ctx: &Ctx, b: [I; 3]) -> bool {
+    air_at_faces(tape, ctx, b, false)
+}
+
+fn air_at_faces(tape: &Tape, ctx: &Ctx, b: [I; 3], checked: bool) -> bool {
     let ls = meeting_cuts(tape, ctx, b);
-    !ls.is_empty() && !corner_refutes(tape, ctx, b, false) && holds_by_cuts_at(tape, ctx, b, &ls, &[], &|r: I| r.none_inside(), Some(&|r: I| r.all_inside()))
+    !ls.is_empty() && (checked || !corner_refutes(tape, ctx, b, false)) && holds_by_cuts_at(tape, ctx, b, &ls, &[], &|r: I| r.none_inside(), Some(&|r: I| r.all_inside()))
 }
 
 /// Candidate cut planes `(ssa_idx, value)` where two opposite faces of `tape` meet in `b`.
@@ -1162,5 +1198,7 @@ mod tests {
         assert!(none_inside_where_faces_meet(&build(1.875), &ctx, b));
         // Adversarial: 0.001 mm real film at z in (1.999, 2.0) must NOT be proved air.
         assert!(!none_inside_where_faces_meet(&build(1.874), &ctx, b));
+        assert!(obstacle_cells(&build(1.875), &ctx)(b).air());
+        assert!(!obstacle_cells(&build(1.874), &ctx)(b).air());
     }
 }

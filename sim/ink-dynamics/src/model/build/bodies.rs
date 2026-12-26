@@ -1,7 +1,7 @@
 use super::super::bodies::{path_numbers, strip, strip_cut, weigh};
 use super::super::kinematics::placement;
 use super::super::sampling::Tracker;
-use super::super::spin::{about_axis, known_round, own_round_in, project_measure, radial_shift_error, spin, spun, turning};
+use super::super::spin::{about_axis, core_error, known_round, own_round_in, project_measure, radial_shift_error, spin, spun, turning};
 use super::super::{Body, FLOAT, Group, M3, MadeRound, Model, ROUNDING, Sets, SpinCentre, Turn, V3};
 use super::AlongCache;
 use super::paths::{left_out, own_published_mass, published_reach, reads_t_besides};
@@ -13,11 +13,21 @@ use ink_lang::{Doc, InkError, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+/// Whether a body is written to gain or lose mass as it moves: a published mass spread over a shape that moves does not,
+/// though its density changes.
+pub(super) fn mass_changes(v: &ModelView, env: &AlongCache, attrs: &[(String, Value)], rho: NodeId) -> bool {
+    let given = |k: &str| attrs.iter().find(|(a, _)| a == k).map(|(_, v)| v);
+    match given("mass") {
+        Some(Value::Field(m, _)) => env.changes(&v.doc.g, *m),
+        Some(_) => false,
+        None => published_reach(v, rho).is_none() && env.changes(&v.doc.g, rho),
+    }
+}
+
 pub(super) struct MovingItem<'a> {
     pub(super) it: &'a ink_lang::Item,
     pub(super) xf: ink_lang::Xf,
     pub(super) who: String,
-    pub(super) attrs: Arc<Vec<(String, Value)>>,
     pub(super) entries: Vec<NodeId>,
     pub(super) deforms: bool,
     pub(super) carried: Option<Carried>,
@@ -27,6 +37,7 @@ pub(super) struct MovingItem<'a> {
 }
 
 pub(super) struct CompiledBodies {
+    pub(super) unverified: Vec<(String, Vec<usize>)>,
     pub(super) body_labels: Vec<String>,
     pub(super) strip_labels: Vec<String>,
     pub(super) strip_ends: Vec<Vec<[[NodeId; 3]; 2]>>,
@@ -87,10 +98,11 @@ pub(super) fn compile_bodies(
     claimed: bool,
     coupling: &mut Sets,
     tracker: &mut Tracker,
-    read: &mut Vec<NodeId>,
+    read: &mut super::Inputs,
     read_carried: &mut Vec<NodeId>,
     model: &mut Model,
 ) -> Result<CompiledBodies, InkError> {
+    let mut unverified = Vec::new();
     let mut turns: Vec<Arc<Turn>> = Vec::new();
     let (mut body_labels, mut strip_labels): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
     let mut strip_ends: Vec<Vec<[[NodeId; 3]; 2]>> = Vec::new();
@@ -98,16 +110,17 @@ pub(super) fn compile_bodies(
     let turning = if check_only { Vec::new() } else { turning(v, items, &changes_fn, &env.eps, &env.solved) };
     let mut deforming: Vec<(String, Vec<usize>, Option<f64>)> = Vec::new();
     // Validate densities in original body order, discover spinning own_round parts, then batch-weigh all unique shapes in parallel.
-    let mut strip_cuts: Vec<Option<(f64, NodeId)>> = Vec::with_capacity(moving.len());
+    let mut strip_cuts: Vec<Option<(f64, NodeId, NodeId)>> = Vec::with_capacity(moving.len());
     let mut pre_spins: Vec<Option<super::super::spin::Spin>> = Vec::with_capacity(moving.len());
     let mut to_weigh: Vec<WeighKey> = Vec::new();
     let mut seen_key: HashSet<WeighKey> = HashSet::new();
     let mut seen_near: HashSet<(NodeId, Option<NodeId>, usize)> = HashSet::new();
     for item in &moving {
         if let Some((rho, _)) = &item.rho {
-            if v.doc.states() && env.changes(&v.doc.g, *rho) {
+            if v.doc.states() && env.changes(&v.doc.g, *rho) || item.carried.is_some() && mass_changes(v, env, &item.it.attrs, *rho) {
                 return Err(InkError::msg(format!(
-                    "{}: density depends on time or a moving coordinate; this simulation uses one mass and inertia throughout the motion",
+                    "{}: its mass or density changes with t or with a coordinate that moves, and a body's mass and inertia are measured once and held \
+                     through the motion: give it one, and what it gains or loses as a body of its own or a load",
                     item.who
                 )));
             }
@@ -115,10 +128,10 @@ pub(super) fn compile_bodies(
         }
         if let Some(c) = &item.carried {
             let (rho, _) = item.rho.as_ref().expect("a density");
-            let (length, cut) = strip_cut(v, c);
-            strip_cuts.push(Some((length, cut)));
+            let (length, cut, density) = strip_cut(v, c, *rho);
+            strip_cuts.push(Some((length, cut, density)));
             pre_spins.push(None);
-            let key = (cut, Some(*rho), true);
+            let key = (cut, Some(density), true);
             if !check_only && seen_key.insert(key) {
                 to_weigh.push(key);
             }
@@ -140,15 +153,14 @@ pub(super) fn compile_bodies(
                 if seen_key.insert(key) {
                     to_weigh.push(key);
                 }
-                let has_j = item.attrs.iter().any(|(k, val)| matches!(val, Value::Field(_, _) if k == "spin-inertia"));
-                let sp = spin(v, item.it, Some(*rho), has_j, &changes_fn, &turning, &env.eps, &env.solved);
+                let sp = spin(v, item.it, Some(*rho), &changes_fn, &turning, &env.eps, &env.solved);
                 if let Some(ref s) = sp
                     && !s.round
                     && let Some(axis_k) = (0..3).find(|&k| (s.axis.1[k].abs() - 1.0).abs() <= ROUNDING)
                     && !v.doc.g.depends_on(*rho, |x| matches!(x, Var::X | Var::Y | Var::Z))
                     && seen_near.insert((item.it.shape, Some(*rho), axis_k))
                     && let Some(near) =
-                        ink_core::symmetry::nearly_about(&mut v.doc.g, item.it.shape, axis_k).filter(|n| n.symmetry.slack == 0.0 || n.added.is_some() || n.cut.is_some())
+                        ink_core::symmetry::nearly_about(&mut v.doc.g, item.it.shape, axis_k, s.axis.0).filter(|n| n.symmetry.slack == 0.0 || n.added.is_some() || n.cut.is_some())
                     && matches!(near.symmetry.order, ink_core::symmetry::Order::Every | ink_core::symmetry::Order::Of(2..))
                 {
                     for part in [near.added, near.cut].into_iter().flatten() {
@@ -163,21 +175,22 @@ pub(super) fn compile_bodies(
         }
     }
     if check_only {
-        let shapes: Vec<_> = moving.iter().zip(&strip_cuts).filter_map(|(m, cut)| cut.map(|(_, f)| f).or_else(|| (!m.deforms).then_some(m.it.shape))).collect();
+        let shapes: Vec<_> = moving.iter().zip(&strip_cuts).filter_map(|(m, cut)| cut.map(|(_, f, _)| f).or_else(|| (!m.deforms).then_some(m.it.shape))).collect();
         v.reach_all(&shapes);
     }
     let preweighed = batch_weigh(v, &to_weigh);
-    type OwnRoundKey = (NodeId, Option<NodeId>, usize);
+    type OwnRoundKey = (NodeId, Option<NodeId>, usize, [u64; 2]);
     type OwnRoundVal = Option<(V3, M3, f64, f64, bool, bool, V3, V3)>;
     let mut own_round_cache: HashMap<OwnRoundKey, OwnRoundVal> = HashMap::new();
     for ((item, strip_cut_info), pre_spin) in moving.into_iter().zip(strip_cuts).zip(pre_spins) {
-        let MovingItem { it, xf, who, attrs, entries, deforms, carried, along, rho, of } = item;
+        let MovingItem { it, xf, who, entries, deforms, carried, along, rho, of } = item;
+        let attrs = &it.attrs;
         let rho_node = rho.as_ref().map(|r| r.0);
         // The force needs moments. Missing mass and omitted deformation only
         // need the same region proof and coupling, including for a carried cut.
         if check_only && (carried.is_some() || !deforms) {
             coupling.join(&along);
-            let shape = strip_cut_info.map_or(it.shape, |(_, cut)| cut);
+            let shape = strip_cut_info.map_or(it.shape, |(_, cut, _)| cut);
             let limit = ink_kernel::stop::Limit::current();
             let present = *v.per_body("moment region", shape, &[], None, |v| v.moment_region(shape).map(|b| b.is_some()));
             let present = if limit.reached() { Err(ink_kernel::stop::Stopped) } else { present };
@@ -198,25 +211,21 @@ pub(super) fn compile_bodies(
         if let Some(c) = carried {
             let (rho, what) = rho.expect("a density");
             coupling.join(&along);
-            read.extend(path_numbers(&c));
-            read.extend([c.profile, c.length, rho]);
-            read.extend(&entries);
-            let pre = strip_cut_info.and_then(|(length, cut)| preweighed.get(&(cut, Some(rho), true)).map(|r| r.clone().map(|m| (length, m))));
-            let pre = match pre {
-                Some(Ok(x)) => Some(x),
-                Some(Err(_)) => return Err(InkError::time_limit(format!("measuring the carried profile of {who}"))),
-                None => None,
-            };
-            let Some((mut strip, ends, m)) =
-                strip(v, &it.label, &c, &xf, rho, pre, &along, &env.eps, of, tracker).map_err(|_| InkError::time_limit(format!("measuring the carried profile of {who}")))?
-            else {
+            read.add(&along, path_numbers(&c).into_iter().chain([c.profile, c.length, rho]).chain(entries.iter().copied()));
+            let (length, cut, density) = strip_cut_info.expect("a carried profile");
+            let measured = preweighed.get(&(cut, Some(density), true)).cloned().unwrap_or_else(|| weigh(v, cut, Some(density), true));
+            let Some(m) = measured.map_err(|_| InkError::time_limit(format!("measuring the carried profile of {who}")))? else {
                 return Err(InkError::msg(format!("{who}: its carried profile is not proven bounded, so its mass is not measured")));
             };
-            let length = v.doc.scalar(c.length, &v.ctx);
+            let mass_per_mm = if length > 0.0 { m.sums[0] / length } else { 0.0 };
+            let (mut strip, ends) = strip(v, &it.label, &c, &xf, mass_per_mm, &along, &env.eps, of, tracker);
             strip.err = match published_reach(v, rho).unwrap_or(0.0) {
                 _ if length <= 0.0 => 0.0,
                 reach if reach.is_finite() => (m.error(0) * (1.0 + reach) + m.sums[0].abs() * reach) / length,
-                _ => f64::INFINITY,
+                _ => {
+                    unverified.push((it.label.clone(), along.clone()));
+                    f64::INFINITY
+                }
             };
             model.measured += 1;
             model.published += usize::from(what.starts_with("published mass"));
@@ -232,6 +241,7 @@ pub(super) fn compile_bodies(
         }
         if deforms {
             let mut reads = env.along_of(&v.doc, it.shape);
+            reads.extend(rho_node.iter().flat_map(|&r| env.along_of(&v.doc, r)));
             reads.extend(along);
             coupling.join(&reads);
             let mass = match rho {
@@ -258,15 +268,18 @@ pub(super) fn compile_bodies(
             None => weigh(v, it.shape, Some(rho), true),
         }
         .map_err(|_| InkError::time_limit(format!("measuring the inertia of {who}")))?;
-        let (read, unsettled) = if along.is_empty() { (&mut *read_carried, &mut model.unsettled_carried) } else { (&mut *read, &mut model.unsettled) };
-        read.push(it.shape);
-        read.extend(rho_node);
-        read.extend(&entries);
         let j = attrs.iter().find_map(|(k, v)| match v {
             Value::Field(f, _) if k == "spin-inertia" => Some(*f),
             _ => None,
         });
-        read.extend(j);
+        let inputs = [it.shape, rho].into_iter().chain(entries.iter().copied()).chain(j);
+        let unsettled = if along.is_empty() {
+            read_carried.extend(inputs);
+            &mut model.unsettled_carried
+        } else {
+            read.add(&along, inputs);
+            &mut model.unsettled
+        };
         let reach = v.reach(it.shape);
         reach.check_stopped(&it.label)?;
         let Some(m) = found else { return Err(InkError::msg(format!("{who}: not proven bounded, so its mass is not measured"))) };
@@ -285,7 +298,7 @@ pub(super) fn compile_bodies(
         if let Some(why) = m.unsettled() {
             unsettled.push(format!("{}: {why}", it.label));
         }
-        let own = own_published_mass(v, it, &attrs, rho).filter(|_| m.sums[0] > 0.0);
+        let own = own_published_mass(v, it, attrs, rho).filter(|_| m.sums[0] > 0.0);
         let to = own.map_or(1.0, |mass| mass / m.sums[0]);
         let moments = ink_kernel::rigid::Moments { about: m.about, m: std::array::from_fn(|j| to * m.sums[j]) };
         let error = |j: usize| to * m.error(j);
@@ -298,6 +311,9 @@ pub(super) fn compile_bodies(
             }
             None => (0, published_reach(v, rho).unwrap_or(0.0)),
         };
+        if own.is_none() && !common.is_finite() {
+            unverified.push((it.label.clone(), along.clone()));
+        }
         let not_known = || vec![(f64::INFINITY, [0.0; 3], [[0.0; 3]; 3])];
         let change = |s: &ink_kernel::rigid::Moments| -> Option<(f64, V3, M3)> {
             let q = ink_kernel::rigid::mass_props(s)?;
@@ -346,7 +362,7 @@ pub(super) fn compile_bodies(
                     match axis_k {
                         None => Ok(None),
                         Some(k) => {
-                            let key = (it.shape, rho_node, k);
+                            let key = (it.shape, rho_node, k, [1, 2].map(|j| s.axis.0[(k + j) % 3].to_bits()));
                             if let Some(cached) = own_round_cache.get(&key) {
                                 Ok(*cached)
                             } else {
@@ -369,6 +385,9 @@ pub(super) fn compile_bodies(
                 // from round within that is their measure's error too, no imbalance, as for a body measured whole.
                 // Recenter the uncertainty radius by the snapped departure (`E + |h|`) so the band about zero
                 // still encloses `[h - E, h + E]`.
+                let share = if common.is_finite() { common } else { 0.0 };
+                let along = known[0] + (dm_err + share * p.mass) * dot(std::array::from_fn(|k| sym_at[k] - m.about[k]), s.axis.1).abs();
+                let of_core = core_error(p.mass, c, &i, sym_at, s.axis, [dm_err, share, along]);
                 let (c_proj, i, made, snapped) = known_round(p.mass, c, &i, s.axis, [first, second]);
                 // When the entire body has exact symmetry (`sym`: no added/cut parts and zero
                 // symmetry slack about coordinate axis `sym_line`), `first == 0` and `second == 0`, `known_round`
@@ -380,7 +399,7 @@ pub(super) fn compile_bodies(
                     let first_u = ink_core::interval::add_up(first, snapped[0]);
                     let shift_h = if made[0] { ink_core::interval::add_up(known[0], first) } else { known[0] };
                     let second_u = ink_core::interval::add_up(ink_core::interval::add_up(second, snapped[1]), radial_shift_error(c, m.about, s.axis, made[0], shift_h, dm_err));
-                    (first_u, second_u)
+                    (ink_core::interval::add_up(first_u, of_core[0]), ink_core::interval::add_up(second_u, of_core[1]))
                 };
                 unknown = [first_u, second_u];
                 if unknown != [0.0; 2] {
@@ -439,7 +458,20 @@ pub(super) fn compile_bodies(
             }
         }
         if let Some(j) = j {
-            spun(p.mass, &center, &mut inertia, v.doc.scalar(j, &v.ctx));
+            let j = v.doc.scalar(j, &v.ctx);
+            // Its mass at its centre has m r^2 of it alone: less is no part's (a moment about its own centre, most often).
+            let off = (p.center[0].hypot(p.center[1]) - known[0] / p.mass).max(0.0);
+            let least = p.mass * off * off;
+            if least > j {
+                return Err(InkError::msg(format!(
+                    "{who}: its spin-inertia is {} g mm2 about its own z axis, where its {} g centred {} mm off it have {} g mm2 or more. State the moment about that axis (one about its own centre plus m r^2), or leave spin-inertia out and it is measured from the shape",
+                    ink_lang::claims::sig(j),
+                    ink_lang::claims::sig(p.mass),
+                    ink_lang::claims::sig(off),
+                    ink_lang::claims::sig(least)
+                )));
+            }
+            spun(p.mass, &center, &mut inertia, j);
             model.spin_inertia.push(it.label.clone());
         }
         let d = &mut v.doc;
@@ -467,6 +499,9 @@ pub(super) fn compile_bodies(
         if group.is_some() {
             views.push((entries.clone(), None, group));
         }
+        // A cable chain's links are one thing, named as that.
+        let links = attrs.iter().any(|(k, x)| matches!(x, Value::Data(d) if k == "drive" && d.value()["member"] == "cable-chain"));
+        tracker.of = Some(it.label.rsplit_once('/').filter(|_| links).map_or_else(|| it.label.clone(), |(chain, _)| format!("the cable chain {chain}")));
         for (placed, angle, group) in views.iter().filter(|_| track != Some(false)) {
             let acc: Vec<NodeId> = placed[9..]
                 .iter()
@@ -476,12 +511,12 @@ pub(super) fn compile_bodies(
                 })
                 .collect();
             tracker.add(d, &placed[..9], Some(1.0), *group, &serves);
-            tracker.add(d, &acc, None, *group, &serves);
+            tracker.rates(d, &acc, *group, &serves);
             if let Some((a, _)) = angle.filter(|&(a, _)| reads_t_besides(d, a, passed, t_clean)) {
                 let w = d.derivative(a, Var::T);
                 let wd = d.derivative(w, Var::T);
-                tracker.add(d, &[w], None, *group, &serves);
-                tracker.add(d, &[wd], None, *group, &serves);
+                tracker.rates(d, &[w], *group, &serves);
+                tracker.rates(d, &[wd], *group, &serves);
             }
             for &k in &along {
                 let along_k = |d: &mut Doc, ns: &[NodeId]| -> Vec<NodeId> { ns.iter().map(|&e| d.derivative(e, Var::Param(env.eps[k]))).collect() };
@@ -494,6 +529,7 @@ pub(super) fn compile_bodies(
                 tracker.partial(d, [&rotation, &translation], *group, &serves);
             }
         }
+        tracker.of = None;
         model.bodies.push(Body {
             label: it.label.clone(),
             mass: p.mass,
@@ -512,5 +548,5 @@ pub(super) fn compile_bodies(
         });
         body_labels.push(it.label.clone());
     }
-    Ok(CompiledBodies { body_labels, strip_labels, strip_ends, deforming })
+    Ok(CompiledBodies { unverified, body_labels, strip_labels, strip_ends, deforming })
 }

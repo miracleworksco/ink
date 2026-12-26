@@ -30,7 +30,16 @@ pub const COMMANDS: &[(&str, &str, &[Opt])] = &[
     (
         "inspect",
         "What parts are there, and where? Bodies and placed instances at one pose, with the material, catalog part and motion of each. A bare body is in its own coordinates. Use root/part for its placement.",
-        &[Opt::reads("targets"), Opt::reads("frames"), Opt::reads("bounds"), Opt::reads("world"), Opt::reads("pose"), Opt::reads("construction")],
+        &[
+            Opt::reads("targets"),
+            Opt::reads("frames"),
+            Opt::reads("ports"),
+            Opt::reads("bounds"),
+            Opt::reads("world"),
+            Opt::reads("pose"),
+            Opt::reads("construction"),
+            Opt::reads("fingerprint"),
+        ],
     ),
     (
         "eval",
@@ -49,7 +58,7 @@ pub const COMMANDS: &[(&str, &str, &[Opt])] = &[
     ),
     (
         "slice",
-        "Cross-section loops in a plane: kind, area, perimeter, bounds. Their points where keys names them.",
+        "Cross-section loops in a plane: kind, area, perimeter, min, max. Their points where keys names them.",
         &[Opt::reads("target"), Opt::reads("axis"), Opt::reads("at"), Opt::reads("res"), Opt::reads("accuracy"), Opt::reads("cut-only"), Opt::reads("keys"), Opt::writes("out")],
     ),
     (
@@ -87,9 +96,13 @@ pub const COMMANDS: &[(&str, &str, &[Opt])] = &[
     (
         "require",
         "What the file's requirements answer: each (require ...) yes, no, not settled, not available or stopped, with why and what it rests on (rests_on), down to the line or tool that gave each number.",
-        &[Opt::reads("name"), Opt::reads("imports"), Opt::reads("plain"), Opt::reads("res"), Opt::reads("t-span"), Opt::reads("keys")],
+        &[Opt::reads("name"), Opt::reads("imports"), Opt::reads("plain"), Opt::reads("all"), Opt::reads("res"), Opt::reads("t-span"), Opt::reads("keys")],
     ),
-    ("ray", "Where rays first hit each target: point, normal, name.", &[Opt::reads("target"), Opt::reads("rays"), Opt::reads("from"), Opt::reads("dir"), Opt::reads("keys")]),
+    (
+        "ray",
+        "Where rays first hit each target: nearest.point, nearest.normal, nearest.name.",
+        &[Opt::reads("target"), Opt::reads("rays"), Opt::reads("from"), Opt::reads("dir"), Opt::reads("accuracy"), Opt::reads("keys")],
+    ),
     (
         "distance",
         "How far apart are two targets, and where? ink distance FILE A B: a proven lower bound and a witness pair of points. --min-clearance MM also says whether they keep that far apart.",
@@ -108,6 +121,7 @@ pub const COMMANDS: &[(&str, &str, &[Opt])] = &[
             Opt::reads("verbose"),
             Opt::reads("clean"),
             Opt::reads("no-labels"),
+            Opt::reads("no-note"),
             Opt::reads("show-unresolved"),
             Opt::reads("diagnostics"),
             Opt::reads("at-time"),
@@ -137,7 +151,11 @@ pub const OPTION_HELP: &[(&str, &str, &str)] = &[
         r#"["w=40", "h=5"]"#,
         "Set a param (repeatable). require and interfere also take a range, w=38:42. A text param takes text, name=Grace; one with a comma is a JSON string, name=\"Lovelace, Ada\".",
     ),
-    ("stage", r#""edit""#, "edit checks one pose (default budget 2000 ms). proof runs the declared motion, requirements and loose parts. Neither certifies release."),
+    (
+        "stage",
+        r#""edit""#,
+        "edit checks one pose (default budget 2000 ms). proof runs the declared motion, requirements and loose parts. Neither certifies release. With --target, one assembly alone: the answer says what was not checked, and is never passed.",
+    ),
     ("readiness", "true", "With --stage proof, add offline attachments, native sheet checks and order preflight. Read coverage and coverage_line for scope."),
     ("deadline-ms", "2000", "Budget for a staged check in milliseconds, including load."),
     ("pose", "0", "Moment in seconds for edit or inspect (alias --t, default 0)."),
@@ -147,11 +165,13 @@ pub const OPTION_HELP: &[(&str, &str, &str)] = &[
         "Edit only. Also ask whether the parts can be made this way, as ink verify dfm --process does: 3d-print (or 3dp), cnc, sheet-metal, molded-plastic. An ink without verify checks sheet bends and a print's mesh.",
     ),
     ("min-bend-radius", "0.9906", "Minimum inside radius in mm for sheet-metal, overriding the stock-thickness default."),
-    ("targets", r#"["root/a","root/b"]"#, "Bodies, assemblies or instance paths. Repeat or separate with commas or spaces."),
+    ("targets", r#"["root/a","root/b"]"#, "Bodies, assemblies or instance paths. Repeat or separate with commas or spaces. * matches any run of characters."),
     ("frames", "true", "Include named local frames."),
+    ("ports", "true", "inspect: include each part's ports, where every pin is, and what the pins do."),
     ("world", "true", "Include world frames alongside local frames."),
     ("bounds", "true", "Include placed outer bounds in mm, as for ink bounds."),
-    ("construction", "true", "inspect: include structured shape construction IR (primitives, profiles, transforms, booleans, cables, threads, materials)."),
+    ("construction", "true", "inspect: include structured shape construction IR (primitives, profiles, transforms, booleans, cables, threads, materials), and the files read."),
+    ("fingerprint", "true", "inspect: include what each placed part is, as one number: its shape, its place, and this ink. The same number, the same part, whatever it is called."),
     ("t", "1.5", "The moment, s (default 0)."),
     ("nominal", "true", "require, interfere: ignore declared tolerances."),
     ("compact", "true", "No whitespace (the MCP tool's default)."),
@@ -159,7 +179,7 @@ pub const OPTION_HELP: &[(&str, &str, &str)] = &[
     (
         "target",
         r#""root/arm""#,
-        "A body (lid in its own frame), assembly, def or instance path (root/lid as assembled). Default root, else the first top-level assembly with instances, else every body.",
+        "A body (lid in its own frame), assembly, def or instance path (root/lid as assembled). Several go between commas, or repeat it. Default root, else the first top-level assembly with instances, else every body.",
     ),
     ("res", "0.5", "Cell size, mm. Commands that sample use it as given (default from the target's size); require, interfere and distance refine undecided cells down to it."),
     ("keys", r#""value,inside""#, "Keep only these keys of each record (a dot steps into an object: nearest.point), including ones left out by default."),
@@ -167,7 +187,7 @@ pub const OPTION_HELP: &[(&str, &str, &str)] = &[
     ("all-params", "true", "eval: every param's rate (d_dparams), 0 or not. By default only those not 0 at some point, and those keys names (d_dparams.w)."),
     ("load", "true", "Only what loading decides: skips body bounds, surface sampling, published-mass checks and solves over tolerance bands."),
     ("imports", "true", "check: the imports in full. require: the claims its imports require too."),
-    ("points", "[[0, 0, 0]]", "Points [[x,y,z],...], or @file.json, or - (stdin)."),
+    ("points", "[[0, 0, 0]]", "Points x,y,z (repeatable), or [[x,y,z],...], @file.json, or - (stdin)."),
     ("density", r#""1.24g/cm3""#, "A density (a number, g/mm3 unless it gives a unit) or the attribute naming one."),
     ("axis", r#""z""#, "The plane's normal: x, y or z."),
     ("at", "5", "The plane's position along axis, mm (default the middle)."),
@@ -179,15 +199,23 @@ pub const OPTION_HELP: &[(&str, &str, &str)] = &[
     ("out", r#""part.stl""#, "The file written (-o for short), its format its extension's: mesh .stl/.3mf/.glb, slice .dxf (cut at the model's accuracy), render .png."),
     ("max-res", "1", "mesh: caps the cell size ink picks for a target (not a given --res)."),
     ("t-span", r#""0:2""#, "A:B or A,B (optional units, e.g. 0s:1s or 0,1): check claims that read t at every moment in [A, B] (default: the file's t-span)."),
-    ("name", r#""fit""#, "require: only this requirement. check: only this def's value, whole (to see a value, def it). Repeatable: those named, the file loaded once."),
+    (
+        "name",
+        r#""fit""#,
+        "require: only this requirement. check: only this def's value, whole (to see a value, def it). Repeatable: those named, the file loaded once. * matches any run of characters.",
+    ),
     ("die-opening", "10", "check: V-die opening in mm, overriding the nominal eight stock thicknesses."),
-    ("brake-profile", r#""oshcut-5052""#, "check: press-brake rules for named native sheets. standard (default) or oshcut-5052 for 0.063 inch 5052-H32."),
+    (
+        "brake-profile",
+        r#""oshcut-5052""#,
+        "check: press-brake rules for named native sheets. oshcut-5052 for 0.063 inch 5052-H32, standard (generic), or auto (default): the first where the sheet states its alloy, gauge, radius and K, else the second.",
+    ),
     ("cable-clearance", "4", "check: measure unretained cable spans against moving parts at this pose, in mm."),
     ("polygon-level", "0.5", "With check --name on (vec x y bulge) vertices, return the raw arc polygon sublevel in mm. Regularized 'not' keeps the boundary."),
     ("plain", "true", "require: the answer in words, not JSON."),
     ("rays", "[[[0, 0, 50], [0, 0, -1]]]", "Rays [[[ox,oy,oz],[dx,dy,dz]],...], or @file.json, or - (stdin)."),
-    ("from", "[0, 0, 50]", "One ray's origin, with dir."),
-    ("dir", "[0, 0, -1]", "One ray's direction, with from."),
+    ("from", "[0, 0, 50]", "One ray's origin, x,y,z or [x,y,z], with dir."),
+    ("dir", "[0, 0, -1]", "One ray's direction, x,y,z or [x,y,z], with from."),
     ("a", r#""root/arm""#, "The first target, as the first name after the file."),
     ("b", r#""root/base""#, "The second target, as the second name after the file."),
     ("min-clearance", "0.5", "The least gap asked for, mm. Closer fails, and what is not proven is unknown, never clear."),
@@ -215,6 +243,11 @@ pub const OPTION_HELP: &[(&str, &str, &str)] = &[
         "clean",
         "true",
         "render: the default, kept for older callers: no magenta boxes or unresolved-region banner on the PNG; left_out and warnings still report them. Not with --show-unresolved or --diagnostics.",
+    ),
+    (
+        "no-note",
+        "true",
+        "render: leave off the strip under the picture that names what is not shown in it or is only a guess, for a film. not_available and warnings still say so.",
     ),
     ("no-labels", "true", "render: leave the views' names off the picture, for a preview or a cover image."),
     (
@@ -324,12 +357,21 @@ pub(super) fn usage_of(cmd: &str) -> Result<String, InkError> {
     Ok(s)
 }
 
-/// What each action of a tool answers, where its operations say so one by one.
+/// What each action of a tool answers. Those that say it in the same words are on one line; where all do, the tool's own help is that.
 fn actions(tool: &str) -> String {
     let ops: Vec<(&str, &str)> = crate::mcp::registry::all().iter().filter_map(|o| Some((o.id.strip_prefix(tool)?.strip_prefix('.')?, o.summary()))).collect();
-    let own = |said: &str| ops.iter().filter(|o| o.1 == said).count() == 1;
-    let lines: String = ops.iter().filter(|o| o.0 != "help" && own(o.1)).map(|(action, said)| format!("  {action:<16} {said}\n")).collect();
-    if lines.is_empty() { lines } else { format!("\n{lines}") }
+    let mut said: Vec<(&str, Vec<&str>)> = Vec::new();
+    for &(action, words) in ops.iter().filter(|o| o.0 != "help") {
+        match said.iter_mut().find(|s| s.0 == words) {
+            Some(same) => same.1.push(action),
+            None => said.push((words, vec![action])),
+        }
+    }
+    if said.len() < 2 {
+        return String::new();
+    }
+    let lines: String = said.iter().map(|(words, actions)| format!("  {:<16} {words}\n", actions.join(", "))).collect();
+    format!("\n{lines}")
 }
 
 /// A package's or plugin's own words up to the first full stop, on one line. `ink help NAME` says the rest.
@@ -368,7 +410,7 @@ pub(super) fn usage() -> String {
             s += &line(&c.name, &gist(&c.help));
         }
     }
-    s += "\nEvery command on a file takes --param NAME=VALUE and --t SECONDS; every JSON answer --compact and --timeout.\nUnits are mm, g, N, MPa, N mm, degC, s, deg, or as given: --res 0.01in (ink spec --section Units).\n\nNew to ink? Run ink spec --section Tour\n";
+    s += "\nEvery command takes --json, and --compact for JSON without whitespace. Every command on a file takes --param NAME=VALUE and --t SECONDS; every search --timeout.\nUnits are mm, g, N, MPa, N mm, degC, s, deg, or as given: --res 0.01in (ink spec --section Units).\n\nNew to ink? Run ink spec --section Tour\n";
     s
 }
 
@@ -420,16 +462,41 @@ fn pointer(cmd: &str, names: &[&str]) -> Option<String> {
     pointer_with(cmd, names, crate::cli::plugins::plugin_hint)
 }
 
+/// Whether `tool` is an installed built-in or plugin command whose declared CLI actions include `action`.
+fn has_plugin_action(tool: &str, action: &str) -> bool {
+    if let Some(t) = builtin_tool(tool) {
+        return match t.writes {
+            crate::BuiltinWrites::ByAction { writes, reads: Some(reads) } => writes.contains(&action) || reads.contains(&action),
+            _ => crate::mcp::registry::find(&format!("{}.{action}", t.name)).is_some(),
+        };
+    }
+    plugin::command(tool).and_then(|(_, c)| c.actions()).is_some_and(|acts| acts.contains(&action))
+}
+
 fn pointer_with(cmd: &str, names: &[&str], hint: impl Fn(&str) -> Option<&'static str>) -> Option<String> {
     if matches!(cmd, "solve" | "flow" | "effort" | "topology") && !names.contains(&cmd) {
         return Some(format!("`ink {cmd}` requires the simulation build. Run `cargo build --release` in sim/ and use sim/target/release/ink."));
     }
     let lacks = |c: &str| PLUGINS.iter().find(|p| p.1.contains(&c) && !p.1.iter().any(|c| names.contains(c)));
+    let missing = |name: &str, plugin: &str| match hint(plugin) {
+        Some(how) => format!("`ink {name}` is the {plugin} plugin, which this ink lacks.\n{how}"),
+        None => format!("`ink {name}` requires the {plugin} plugin, available at https://inkbuild.com."),
+    };
+    if let Some((tool, action)) = cmd.split_once('.')
+        && action.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && action.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        if names.contains(&tool) && has_plugin_action(tool, action) {
+            return Some(format!("use `ink {tool} {action}` (see `ink help {tool}`)"));
+        }
+        if let Some(p) = lacks(tool) {
+            let base = missing(tool, p.0);
+            let sep = if base.contains('\n') { '\n' } else { ' ' };
+            return Some(format!("{base}{sep}If it provides `{action}`, use `ink {tool} {action}`."));
+        }
+    }
     if let Some(p) = lacks(cmd) {
-        return Some(match hint(p.0) {
-            Some(how) => format!("`ink {cmd}` is the {} plugin, which this ink lacks.\n{how}", p.0),
-            None => format!("`ink {cmd}` requires the {} plugin, available at https://inkbuild.com.", p.0),
-        });
+        return Some(missing(cmd, p.0));
     }
     let (_, to) = MEANS.iter().find(|m| m.0.contains(&cmd))?;
     let here = to.iter().filter(|t| names.contains(&t.0)).map(|(c, what)| format!("ink help {c} ({what})"));
@@ -447,11 +514,24 @@ pub const NO_FILE: &[&str] = &["help", "std", "spec", "doctor", "mcp", "shop", "
 const PROCESS_OPTIONS: &[&str] = &["compact", "timeout"];
 pub const MODEL_OPTIONS: &[&str] = &["param", "t", "nominal"];
 const REPEATED: &[&str] = &["param", "keys"];
-const REPEATED_BY: &[(&str, &str)] =
-    &[("check", "name"), ("require", "name"), ("render", "hide"), ("render", "only"), ("inspect", "targets"), ("interfere", "keepout-box"), ("interfere", "keepout-cyl")];
+const REPEATED_BY: &[(&str, &str)] = &[
+    ("check", "name"),
+    ("require", "name"),
+    ("render", "hide"),
+    ("render", "only"),
+    ("inspect", "targets"),
+    ("interfere", "keepout-box"),
+    ("interfere", "keepout-cyl"),
+    ("spec", "section"),
+    ("std", "section"),
+    ("eval", "points"),
+];
+
+/// Commands that answer of one target, or of a pair they name.
+const ONE_TARGET: &[&str] = &["check", "effort"];
 
 pub(super) fn repeats(cmd: &str, k: &str) -> bool {
-    REPEATED.contains(&k) || REPEATED_BY.contains(&(cmd, k))
+    REPEATED.contains(&k) || k == "target" && !ONE_TARGET.contains(&cmd) || REPEATED_BY.contains(&(cmd, k))
 }
 
 pub fn words(reg: &Registry, cmd: &str) -> Option<&'static ink::lang::command::Command> {
@@ -464,6 +544,19 @@ pub fn no_file(reg: &Registry, cmd: &str) -> bool {
 
 pub fn commands(reg: &Registry) -> Vec<(&'static str, &'static [Opt])> {
     COMMANDS.iter().map(|c| (c.0, c.2)).chain(reg.commands().map(|c| (c.name, c.options))).collect()
+}
+
+/// The options `cmd` takes beside its own.
+fn shared(reg: &Registry, cmd: &str) -> impl Iterator<Item = &'static str> {
+    let core_no_file = NO_FILE.contains(&cmd);
+    let no_file = core_no_file || words(reg, cmd).is_some();
+    PROCESS_OPTIONS.iter().filter(move |_| !core_no_file).chain(MODEL_OPTIONS.iter().filter(move |_| !no_file)).copied()
+}
+
+/// `raw` with each option as its command names it (crate::spelling).
+pub(super) fn spelled(reg: &Registry, raw: Vec<String>) -> Vec<String> {
+    let Some((cmd, own)) = raw.first().and_then(|w| commands(reg).into_iter().find(|(c, _)| c == w)) else { return raw };
+    crate::spelling::words(&raw, |k| own.iter().map(|o| o.name).chain(shared(reg, cmd)).any(|o| o == k))
 }
 
 /// `ink CMD --help` (or `-h`, anywhere after CMD) is `ink help CMD`, for every command that does
@@ -510,13 +603,15 @@ pub(super) fn check(reg: &Registry, a: &Args) -> Result<(), InkError> {
         (true, _, _) => None,
         (_, _, "inspect") if a.get("targets").is_some() => None,
         (_, _, "distance") if a.get("a").is_none() && a.get("b").is_none() => a.extra.get(2),
+        // Bare words name sections. A model is still told that these commands read none.
+        (_, _, "spec" | "std") => a.file.iter().chain(&a.extra).find(|w| w.ends_with(".ink")),
         (false, true, cmd) if cmd != "help" => a.file.as_ref(),
         _ => a.extra.first(),
     };
     if let Some(x) = x {
         let hint = match a.cmd.as_str() {
             "spec" => "ink spec describes the language and takes no file; use ink spec (its headings) or ink spec --section NAME; use ink check FILE to inspect a model".into(),
-            "std" => "use ink std --section NAME to read a definition or ink std to list sections and signatures".into(),
+            "std" => "use ink std NAME to read a definition or ink std to list sections and signatures".into(),
             _ if no_file => format!("usage: ink {} [options]; options start with --", a.cmd),
             _ => format!("usage: ink {} <file.ink> [options]; options start with --", a.cmd),
         };
@@ -534,16 +629,15 @@ pub(super) fn check(reg: &Registry, a: &Args) -> Result<(), InkError> {
     {
         return Err(InkError::msg(format!("--{k} needs --stage edit or proof")));
     }
-    let shared = PROCESS_OPTIONS.iter().filter(|_| !core_no_file).chain(MODEL_OPTIONS.iter().filter(|_| !no_file));
-    let known: Vec<String> = shared.copied().chain(own.iter().map(|o| o.name)).map(|k| format!("--{k}")).collect();
+    let known: Vec<String> = shared(reg, &a.cmd).chain(own.iter().map(|o| o.name)).map(|k| format!("--{k}")).collect();
     let mut keys: Vec<&String> = a.opts.keys().collect();
     keys.sort();
     for k in keys {
-        let staged_json = k == "json" && a.cmd == "check" && a.get("stage").is_some() && a.flag("json")?;
-        if !staged_json && !known.iter().any(|o| o[2..] == **k) {
+        // Every command takes these, whichever kind it is: what prints JSON anyway, and what prints words.
+        let of_all = matches!(k.as_str(), "json" | "compact") && a.cmd != "mcp" && a.flag(k)?;
+        if !of_all && !known.iter().any(|o| o[2..] == **k) {
             let elsewhere: Vec<&str> = all.iter().filter(|(_, o)| o.iter().any(|o| o.name == k)).map(|(c, _)| *c).collect();
             let hint = match elsewhere.is_empty() {
-                _ if k == "json" && !core_no_file => format!("'{}' returns JSON by default. Omit --json", a.cmd),
                 true if k == "format" && own.iter().any(|o| o.name == "out") => writes(&a.cmd),
                 false => format!("--{k} is an option of {}, not of '{}'", elsewhere.join(", "), a.cmd),
                 true if known.is_empty() => format!("'{}' takes no options", a.cmd),
@@ -626,6 +720,32 @@ mod tests {
         assert_eq!(pointer("cad", &with_step).unwrap(), "'cad' is no command; for that: ink help step (STEP), ink drawing (an SVG and DXF drawing, at https://inkbuild.com)");
         assert_eq!(pointer("drawings", &names).unwrap(), "'drawings' is no command; for that: ink drawing (an SVG and DXF drawing, at https://inkbuild.com)");
         assert_eq!(pointer("frobnicate", &names), None);
+        assert_eq!(pointer("frobnicate.bar", &names), None);
+        assert_eq!(pointer("check.xyz", &names), None);
+        assert_eq!(pointer("slice.export", &names), None);
+        assert_eq!(pointer("render.export", &names), None);
+        assert_eq!(pointer("verify.--help", &names), None);
+        assert_eq!(pointer("verify.dfm.extra", &names), None);
+
+        // Dotted plugin IDs reuse missing-plugin guidance and give conditional spaced spelling.
+        assert_eq!(
+            pointer("verify.dfm", &names).unwrap(),
+            "`ink verify` requires the verify plugin, available at https://inkbuild.com. If it provides `dfm`, use `ink verify dfm`."
+        );
+        assert_eq!(
+            pointer("verify.wall", &names).unwrap(),
+            "`ink verify` requires the verify plugin, available at https://inkbuild.com. If it provides `wall`, use `ink verify wall`."
+        );
+        assert_eq!(
+            pointer("verify.fastener-fit", &names).unwrap(),
+            "`ink verify` requires the verify plugin, available at https://inkbuild.com. If it provides `fastener-fit`, use `ink verify fastener-fit`."
+        );
+        assert_eq!(
+            pointer_with("step.export", &names, said).unwrap(),
+            "`ink step` is the step plugin, which this ink lacks.\nBuild it in: HOW\nIf it provides `export`, use `ink step export`."
+        );
+        // When the plugin is present, only a declared plugin action is guided as a command; bogus actions are not.
+        assert_eq!(pointer("step.bogus", &with_step), None);
     }
 
     #[test]

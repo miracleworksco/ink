@@ -223,9 +223,14 @@ fn a_search_that_found_no_buckle_has_its_low_end_checked() {
     assert_eq!(checked_low(0.45, stable), (Some(0.45), f64::INFINITY, 1));
     assert_eq!(checked_low(f64::INFINITY, |_| Some(Err(()))), (Some(0.0), 100.0 / 512.0, 10));
     assert_eq!(checked_low(f64::INFINITY, |_| None), (None, f64::INFINITY, 1));
-    assert_eq!(finish_search(1.0, 0.0, None, stable), (0.390625, 0.78125, 9, None));
-    assert_eq!(finish_search(1.0, 0.0, None, none), (100.0, f64::INFINITY, 1, None));
-    let (_, _, checks, fail) = finish_search(1.0, 0.0, Some("failed".into()), |_| panic!("must not run check after failure"));
+    assert_eq!(finish_search(1.0, 0.0, None, None, stable), (0.390625, 0.78125, 9, None));
+    assert_eq!(finish_search(1.0, 0.0, None, None, none), (100.0, f64::INFINITY, 1, None));
+    // A search ended short of its tolerance: answered where the part is shown stable, and there alone.
+    let short = || Some("short".to_string());
+    assert_eq!(finish_search(-1e-3, 0.1, None, short(), none), (100.0, 1000.0, 1, None));
+    assert_eq!(finish_search(-0.5, 0.1, None, short(), stable).3, short());
+    assert_eq!(finish_search(-1e-3, 0.1, None, short(), |_| None).3, short());
+    let (_, _, checks, fail) = finish_search(1.0, 0.0, Some("failed".into()), None, |_| panic!("must not run check after failure"));
     assert_eq!(checks, 0);
     assert!(fail.is_some());
 }
@@ -480,18 +485,18 @@ fn a_buckles_low_end_is_floored_at_the_stopping_tolerance() {
     let ok = |_: f64| Some(Ok(()));
     // Any residual below BUCKLING_TOL * (-nu0) produces the same tolerance-floored low end,
     // eliminating O(BUCKLING_TOL) iteration-stopping jitter while staying strictly sound.
-    let (low_a, fac_a, _, fail_a) = finish_search(-0.5, 1e-4, None, ok);
-    let (low_b, fac_b, _, fail_b) = finish_search(-0.5, 4e-3, None, ok);
+    let (low_a, fac_a, _, fail_a) = finish_search(-0.5, 1e-4, None, None, ok);
+    let (low_b, fac_b, _, fail_b) = finish_search(-0.5, 4e-3, None, None, ok);
     let want = 1.0 / ((1.0 + BUCKLING_TOL) * 0.5);
     assert!(fail_a.is_none() && fail_b.is_none());
     assert_eq!(fac_a, 2.0);
     assert_eq!(fac_b, 2.0);
     assert!((low_a - want).abs() < 1e-15 && (low_b - want).abs() < 1e-15, "{low_a} vs {low_b} vs {want}");
     // Larger residual (> BUCKLING_TOL * -nu0) is preserved as-is.
-    let (low_wide, _, _, _) = finish_search(-0.5, 0.1, None, ok);
+    let (low_wide, _, _, _) = finish_search(-0.5, 0.1, None, None, ok);
     assert!((low_wide - 1.0 / 0.6).abs() < 1e-15, "{low_wide}");
     // NaN residual is never replaced by the tolerance floor.
-    let (low_nan, _, checks_nan, fail_nan) = finish_search(-0.5, f64::NAN, Some("nan".into()), |_| panic!("must not run check"));
+    let (low_nan, _, checks_nan, fail_nan) = finish_search(-0.5, f64::NAN, Some("nan".into()), None, |_| panic!("must not run check"));
     assert!(low_nan.is_infinite() && checks_nan == 0 && fail_nan.is_some());
 }
 

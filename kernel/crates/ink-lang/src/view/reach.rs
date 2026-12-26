@@ -1,4 +1,5 @@
-use super::{ModelView, Scope};
+use super::{ModelView, Rested, Scope};
+use crate::load_reads::Rests;
 use crate::{Doc, Reach};
 use ink_core::V3;
 use ink_core::eval::Ctx;
@@ -84,13 +85,63 @@ impl ModelView {
         None
     }
 
-    pub(crate) fn cached_lost(&mut self, f: u32, ctx: &Ctx, compute: impl FnOnce(&Doc) -> Option<f64>) -> Option<f64> {
+    /// Why nothing worked out of what is at `path` is an answer over the motion this view asks: something of the model
+    /// was chosen by a number with no value (`Doc::unfounded`), or a number of it has none.
+    pub fn unfounded_in(&mut self, path: &str) -> Option<String> {
+        let ctx = crate::validity::scope(self);
+        self.doc.unfounded.clone().or_else(|| self.no_result(&Rests::At(path.to_string()), &ctx))
+    }
+
+    /// Why a number that `on` works by has no result at the moment of `ctx`, or for a while of its span or the model's: a
+    /// solve follows the whole of the motion, whatever moment is asked.
+    pub(crate) fn no_result(&mut self, on: &Rests, ctx: &Ctx) -> Option<String> {
+        use crate::validity::{no_result, no_result_for_a_while};
+        let of = self.rested(on);
+        if of.own.is_empty() && of.solved.is_empty() {
+            return None;
+        }
+        let (mut now, mut held) = (of.solved.clone(), false);
+        if let Some(span) = ctx.t_span.or(self.doc.t_span) {
+            let over = Ctx { t: span.0, t_span: Some(span), ..ctx.clone() };
+            let key = (on.clone(), Scope::of(&over, &of.reads));
+            let left = self.lacking.entry(key).or_insert_with(|| no_result_for_a_while(&self.doc, &over, span, &of.own).map(Arc::new));
+            match left {
+                Err(why) => return Some(why.clone()),
+                Ok(left) => now.extend(left.iter()),
+            }
+            held = span.0 <= ctx.t && ctx.t <= span.1;
+            if ctx.t_span.is_some() {
+                return no_result_for_a_while(&self.doc, &over, span, &of.solved).err();
+            }
+        }
+        if !held {
+            now.extend(&of.own);
+        }
+        no_result(&self.doc, ctx, &now)
+    }
+
+    fn rested(&mut self, on: &Rests) -> Arc<Rested> {
+        if let Some(of) = self.rests.get(on) {
+            return of.clone();
+        }
+        let mut reads = Vec::new();
+        let (doc, inputs) = (&self.doc, &mut self.inputs);
+        let (solved, own): (Vec<u32>, Vec<u32>) = doc.numbers_on(on).into_iter().partition(|&f| doc.params_read(&[f]).iter().any(|k| doc.solved_params.contains(k)));
+        own.iter().for_each(|&f| reads.extend(Self::inputs_of(doc, inputs, f)));
+        reads.sort_unstable();
+        reads.dedup();
+        let of = Arc::new(Rested { own, solved, reads });
+        self.rests.insert(on.clone(), of.clone());
+        of
+    }
+
+    pub(crate) fn cached_lost(&mut self, f: u32, ctx: &Ctx, compute: impl FnOnce(&Doc) -> Option<String>) -> Option<String> {
         let key = (f, Scope::of(ctx, Self::inputs_of(&self.doc, &mut self.inputs, f)));
-        if let Some(&v) = self.lost.get(&key) {
-            return v;
+        if let Some(v) = self.lost.get(&key) {
+            return v.clone();
         }
         let v = compute(&self.doc);
-        self.lost.insert(key, v);
+        self.lost.insert(key, v.clone());
         v
     }
 
@@ -120,11 +171,11 @@ impl ModelView {
     }
 
     /// Reach for validity range checks: returns `(reach, is_upper_bound)`.
-    /// When no cached or pre-judged reach is present, avoids a 4D extent search for
-    /// a moving rigid body (or an intersection containing one) whose interval-transformed
-    /// static bounds already stay inside the window, or a static intersection whose
-    /// operand's proven reach is already cached (`is_upper_bound = true`).
-    pub(crate) fn validity_reach(&mut self, f: u32) -> (Reach, bool) {
+    /// When no cached or pre-judged reach is present, avoids a 4D extent search for a
+    /// moving rigid body, or an intersection or union of such: it is no farther than its
+    /// static bounds go where it is placed, inside the window or out (`is_upper_bound = true`).
+    /// `searched`: whether what asks goes on to search all of it.
+    pub(crate) fn validity_reach(&mut self, f: u32, searched: bool) -> (Reach, bool) {
         let key = (f, self.scope(&[f]));
         if let Some(r) = self.answers.reaches.get(&key) {
             return (*r, false);
@@ -132,19 +183,76 @@ impl ModelView {
         if !self.plane && self.ahead.as_ref().is_some_and(|(k, _)| *k == key) {
             return (self.reach(f), false);
         }
-        if let Some(r) = self.cached_max_reach(f, 0) {
+        if let Some(r) = self.cached_max_reach(f, 0).or_else(|| crate::motion::jacket_reach(self, f)) {
             return (r, true);
         }
-        if let Some(r) = self.placed_reach(f, 0) {
-            return (r, false);
+        if let Some(r) = self.placed_reach(f, 0).or_else(|| self.cut_reach(f, 0)).or_else(|| self.joined_reach(f, searched)) {
+            return (r, true);
         }
         (self.reach(f), false)
+    }
+
+    /// Of a moving part with places cut out of it: the part's own, which is found as fast wherever it goes. What is left
+    /// of it reaches no further. Of what it shares with a part that stands still, that one's.
+    fn cut_reach(&mut self, f: u32, depth: usize) -> Option<Reach> {
+        use ink_core::graph::BinOp;
+        if self.ctx.t_span.is_none() || self.plane || depth > 8 || !self.doc.g.depends_on_t(f) {
+            return None;
+        }
+        match self.doc.g.nodes[f as usize] {
+            Node::Tag(_, a) => self.cut_reach(a, depth + 1),
+            Node::Bin(BinOp::Max, a, b) => [a, b].into_iter().find_map(|n| self.still_reach(n)).or_else(|| {
+                [a, b].into_iter().find_map(|n| match self.doc.g.depends_on_t(n) && self.doc.placement_of(n).is_some() {
+                    true => Some(self.reach(n)),
+                    false => self.cut_reach(n, depth + 1).or_else(|| self.joined_reach(n, true)),
+                })
+            }),
+            _ => None,
+        }
+    }
+
+    /// Of a part that stands still and ends somewhere: of one written as all but a shape, that is not asked.
+    fn still_reach(&mut self, n: u32) -> Option<Reach> {
+        use ink_core::graph::UnOp;
+        if self.doc.g.depends_on_t(n) || matches!(self.doc.g.nodes[n as usize], Node::Un(UnOp::Neg, _)) {
+            return None;
+        }
+        Some(self.reach(n)).filter(|r| r.whole)
+    }
+
+    /// Of a union over a motion, or that is not itself to be searched: each member's by itself, that of one whose place gives
+    /// none by a search of its own.
+    fn joined_reach(&mut self, f: u32, searched: bool) -> Option<Reach> {
+        use ink_core::graph::BinOp;
+        if self.plane || searched && (self.ctx.t_span.is_none() || !self.doc.g.depends_on_t(f)) {
+            return None;
+        }
+        let (mut stack, mut seen, mut found) = (vec![f], std::collections::HashSet::new(), Vec::new());
+        while let Some(n) = stack.pop() {
+            if !seen.insert(n) {
+                continue;
+            }
+            if let Node::Bin(BinOp::Min, a, b) = self.doc.g.nodes[n as usize] {
+                stack.extend([a, b]);
+                continue;
+            }
+            if n == f {
+                return None;
+            }
+            found.push((n, self.placed_reach(n, 0).or_else(|| self.cut_reach(n, 0))));
+        }
+        self.reach_all(&found.iter().filter(|m| m.1.is_none()).map(|m| m.0).collect::<Vec<_>>());
+        let each = found.into_iter().map(|(n, r)| r.unwrap_or_else(|| self.reach(n)));
+        each.reduce(|a, b| {
+            let (lo, hi) = ink_core::v3::box_union((a.lo, a.hi), (b.lo, b.hi));
+            Reach { lo, hi, whole: a.whole && b.whole, stopped: a.stopped || b.stopped }
+        })
     }
 
     fn placed_reach(&mut self, f: u32, depth: usize) -> Option<Reach> {
         use ink_core::eval::eval_interval_scope;
         use ink_core::graph::BinOp;
-        use ink_core::interval::{I, add_o, mul_o};
+        use ink_core::interval::{I, add_o, mul_o, mul_up};
         if self.ctx.t_span.is_none() || self.plane || depth > 8 || !self.doc.g.depends_on_t(f) {
             return None;
         }
@@ -152,7 +260,9 @@ impl ModelView {
             && !self.doc.g.depends_on_t(p.shape)
             && !self.doc.solves_read(&[p.shape]).iter().any(|&i| self.doc.solves[i].on_t)
             && !self.doc.solves_read(&p.at.entries()).iter().any(|&i| self.doc.solves[i].on_t)
-            && p.at.preserves_distances(&self.doc.g, &self.ctx)
+            && !p.at.entries().iter().any(|&n| self.doc.g.depends_on_spatial(n))
+            && ink_kernel::rigid::finite_over(&self.doc.g, &p.at.entries(), &self.ctx)
+            && let Some(slack) = ink_kernel::rigid::turn_bounds(&self.doc.g, &p.at.r, &self.ctx).and_then(|b| b.slack())
         {
             let (wlo, whi) = self.doc.domain();
             let (whole, bounds) = self.at_point(Ctx { t_span: None, ..self.ctx.clone() }, |v| (v.whole(p.shape), v.bounds_checked(p.shape).ok()));
@@ -163,17 +273,21 @@ impl ModelView {
             let Some((slo, shi, _)) = bounds else {
                 return Some(Reach { lo: wlo, hi: whi, whole: true, stopped: false });
             };
-            let entry = |n: u32| eval_interval_scope(&Tape::new(&self.doc.g, n), &self.ctx, [I::point(0.0); 3], None);
-            for i in 0..3 {
-                let mut b = entry(p.at.t[i]);
-                for j in 0..3 {
-                    b = add_o(b, mul_o(entry(p.at.r[i][j]), I::new(slo[j], shi[j])));
-                }
-                if !(b.lo.is_finite() && b.hi.is_finite() && b.lo >= wlo[i] && b.hi <= whi[i]) {
-                    return None;
-                }
-            }
-            return Some(Reach { lo: wlo, hi: whi, whole: true, stopped: false });
+            // A point of it is R (q + d) + t with q in those bounds, and d nothing where the turn is one to the last digit.
+            let off = mul_up(slack, slo.iter().chain(&shi).fold(0.0, |m: f64, c| m.max(c.abs())));
+            // Over the whole motion at once an entry is as loose as the part goes far.
+            const PIECES: usize = 16;
+            let ((from, to), tapes) = (self.ctx.t_span?, p.at.entries().map(|n| Tape::new(&self.doc.g, n)));
+            let at = |k: usize| from + (to - from) * k as f64 / PIECES as f64;
+            let reached = |k: usize| {
+                let piece = (at(k), if k + 1 == PIECES { to } else { at(k + 1) });
+                let over = Ctx { t: piece.0, t_span: Some(piece), ..self.ctx.clone() };
+                let e = tapes.each_ref().map(|n| eval_interval_scope(n, &over, [I::point(0.0); 3], None));
+                let b: [I; 3] = std::array::from_fn(|i| (0..3).fold(e[9 + i], |b, j| add_o(b, mul_o(e[3 * i + j], add_o(I::new(slo[j], shi[j]), I::new(-off, off))))));
+                b.iter().all(|b| b.lo.is_finite() && b.hi.is_finite()).then(|| (b.map(|b| b.lo), b.map(|b| b.hi)))
+            };
+            let (lo, hi) = (0..PIECES).try_fold((wlo, whi), |all, k| Some(ink_core::v3::box_union(all, reached(k)?)))?;
+            return Some(Reach { lo, hi, whole: true, stopped: false });
         }
         match self.doc.g.nodes[f as usize] {
             Node::Tag(_, a) => self.placed_reach(a, depth + 1),
@@ -182,7 +296,7 @@ impl ModelView {
         }
     }
 
-    pub(super) fn flat(&self, f: u32) -> bool {
+    pub(crate) fn flat(&self, f: u32) -> bool {
         self.plane && !self.doc.g.value_depends_on(f, |v| v == Var::Z)
     }
 
@@ -204,8 +318,7 @@ impl ModelView {
         if let Some(w) = self.ways.get(&key) {
             return w.clone();
         }
-        let tape = Tape::new(&self.doc.g, f);
-        let w: Vec<Option<i8>> = ks.iter().map(|&k| tape.param_way(k)).collect();
+        let w = Tape::new(&self.doc.g, f).param_ways(ks);
         self.ways.insert(key, w.clone());
         w
     }
@@ -228,8 +341,7 @@ impl ModelView {
                 if reached() {
                     return None;
                 }
-                let tape = Tape::new(g, f);
-                let w = ks.iter().map(|&k| tape.param_way(k)).collect();
+                let w = Tape::new(g, f).param_ways(&ks);
                 Some(((f, ks), w))
             })
             .collect();
@@ -435,6 +547,12 @@ impl ModelView {
     pub fn clipped(&mut self, f: u32) -> Arc<Tape> {
         let r = self.reach(f);
         self.clipped_to(f, r)
+    }
+
+    /// A pair's intersection is used for its proof and its witness. Only the parts recur in other pairs.
+    pub(crate) fn forget_clipped(&mut self, f: u32) {
+        let key = (f, self.scope(&[f]));
+        self.answers.tapes.remove(&key);
     }
 
     pub(super) fn clipped_to(&mut self, f: u32, r: Reach) -> Arc<Tape> {

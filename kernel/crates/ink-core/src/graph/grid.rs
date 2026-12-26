@@ -5,15 +5,17 @@ impl Graph {
     /// Outside the grid, plus the distance to its box unless it holds; the squares
     /// max(x - hi, 0)^2 + max(lo - x, 0)^2 are exactly 0 inside.
     pub fn grid(&mut self, data: std::sync::Arc<crate::grid::GridData>, at: [NodeId; 3]) -> NodeId {
-        let id = match self.grids.iter().position(|g| std::sync::Arc::ptr_eq(g, &data)) {
-            Some(i) => i,
-            None => {
-                self.grids.push(data.clone());
-                self.grids.len() - 1
-            }
-        } as u32;
+        let id = self.grid_number(&data);
         let value = self.path(Vec::new());
         self.read(id, value, at)
+    }
+
+    pub(super) fn grid_number(&mut self, data: &std::sync::Arc<crate::grid::GridData>) -> u32 {
+        let known = self.grids.iter().position(|g| std::sync::Arc::ptr_eq(g, data));
+        known.unwrap_or_else(|| {
+            self.grids.push(data.clone());
+            self.grids.len() - 1
+        }) as u32
     }
 
     pub(super) fn path(&mut self, p: Vec<u8>) -> u32 {

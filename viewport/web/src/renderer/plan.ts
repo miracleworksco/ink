@@ -12,7 +12,7 @@ import {
 } from '../nav';
 import { STUDIO_PRESETS } from '../studio';
 import { hiResTileOf, planHiResTiles, type HiResTile } from '../display';
-import { FrameEncoder, REST_SEED_INSTANCES } from '../frame';
+import { FrameEncoder, REST_SEED_INSTANCES, TOO_HEAVY_MS, bandRowsFor } from '../frame';
 import {
   AO_FLAG,
   CLEAR_FLAG,
@@ -26,14 +26,76 @@ import {
   packCam,
   packLay,
   packLit,
+  blocksOf,
+  roundBlocks,
 } from '../layout';
 import { movingJitter, restJitter, softLightDir } from '../jitter';
-import { QUALITY } from '../quality';
+import { GhostGrain, QUALITY } from '../quality';
+import updateEye from '../../../src/lit/eye_update.wgsl?raw';
 import { RendererPasses } from './passes';
 import { fitPixels, type Frame } from './types';
 
 /** A frame planned before any of it is encoded (`Renderer`, draw.ts, draws it). */
 export abstract class RendererPlan extends RendererPasses {
+  private uploadedEye: V3 | null = null;
+  private scatter: { pipe: GPUComputePipeline; group: GPUBindGroup; buffer: GPUBuffer; words: Float32Array<ArrayBuffer> } | null = null;
+
+  /** On a new scene or delta the instance buffer, its contents or its active length may have changed. */
+  protected resetEye(): void {
+    this.uploadedEye = null;
+    this.scatter?.buffer.destroy();
+    this.scatter = null;
+  }
+
+  protected prepareEye(state: SceneState): void {
+    this.resetEye();
+    const n = state.instances.length;
+    // As in the native viewer, keep the direct upload for small tables or a grid
+    // too large for one dispatch (eye_update.wgsl, 64 instances per group).
+    if (n < 32_768 || Math.ceil(n / 64) > this.device.limits.maxComputeWorkgroupsPerDimension) return;
+    // A frame can still use the full upload while the optional pipeline compiles.
+    void this.pipes.compute('update-eye', 'update_eye', updateEye).then(pipe => {
+      if (this.destroyed || this.state !== state) return;
+      const words = new Float32Array(n * 6);
+      const buffer = this.storageBuf('eye-origins', words.byteLength);
+      const group = this.device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer } },
+          { binding: 1, resource: { buffer: this.instBuf! } },
+        ],
+      });
+      this.scatter = { pipe, group, buffer, words };
+    }).catch((e) => console.warn('[update-eye] using full instance uploads', e));
+  }
+
+  private writeEye(state: SceneState, eye: V3): void {
+    const prev = this.uploadedEye;
+    const scatter = this.scatter;
+    if (prev && scatter) {
+      if (eye.every((v, k) => Object.is(v, prev[k]))) return;
+      state.setEye(eye, scatter.words);
+      this.device.queue.writeBuffer(scatter.buffer, 0, scatter.words);
+      // Submit before any consumer, including a floor bake or an exact pick after an interrupted frame.
+      const enc = this.device.createCommandEncoder();
+      const pass = enc.beginComputePass({ label: 'update-eye' });
+      pass.setPipeline(scatter.pipe);
+      pass.setBindGroup(0, scatter.group);
+      pass.dispatchWorkgroups(Math.ceil(state.instances.length / 64));
+      pass.end();
+      this.device.queue.submit([enc.finish()]);
+    } else {
+      state.setEye(eye);
+      this.device.queue.writeBuffer(this.instBuf!, 0, state.instWords);
+    }
+    this.uploadedEye = eye;
+  }
+
+  /** The pixels a picture at scale 1 is drawn of, at most: fewer moving, where an interpreter draws it in bands. */
+  protected mostPixels(moving: boolean): number {
+    const most = this.maxRenderPixels();
+    return moving && this.usingInterp && this.rowsPerBand > 0 ? Math.min(most, 480_000) : most;
+  }
 
   /**
    * A frame's decisions, before anything of it is encoded: its sizes and targets, its camera and
@@ -45,14 +107,12 @@ export abstract class RendererPlan extends RendererPasses {
     // (The quality this frame is drawn at: `auto` may move it once the frame is measured.)
     const tier = this.resolvedQuality;
     const tierSpec = QUALITY[tier];
-    // (A frame drawn while the compiled passes are still being made says nothing of the quality.)
-    const judgeTier = !this.bgUpgrading;
+    // (A frame drawn while passes it would use are still being made says nothing of the quality.)
+    const plain = this.passesLate && (this.allHere(isMoving) !== 0 || (tierSpec.shadows && !this.lampMade()));
+    const judgeTier = !this.bgUpgrading && !plain;
     const cw = Math.max(1, this.canvas.width);
     const ch = Math.max(1, this.canvas.height);
-    const heavyInterp = this.usingInterp && this.rowsPerBand > 0;
-    const maxPx = heavyInterp && isMoving
-      ? Math.min(this.maxRenderPixels(), 480_000)
-      : this.maxRenderPixels();
+    const maxPx = this.mostPixels(isMoving);
     // Clamp base full-res dimensions to maxPx FIRST, then apply movingScale so
     // Retina/5K canvases (e.g. 5120x2880) actually scale down while orbiting instead
     // of clamping both moving and resting frames to the exact same 2.3M-pixel size.
@@ -60,7 +120,18 @@ export abstract class RendererPlan extends RendererPasses {
     // avoids shrinking the display target sub-rect and double-downsampling frame 1.
     const [baseW, baseH] = fitPixels(cw, ch, maxPx);
 
+    // A placement or body window changed. The six eye words alone no longer suffice.
+    if (this.motionDirty || this.overridesDirty) this.uploadedEye = null;
     this.syncScene(state);
+    // An explosion can spread parts below the assembled floor. Move only the floor.
+    const bounds = state.hasTransformOverrides() ? state.visibleBounds() : null;
+    const floorZ = Math.min(m.lo[2], bounds?.[0][2] ?? m.lo[2]);
+    if (floorZ !== this.floorZ) {
+      this.floorZ = floorZ;
+      this.groundDirty = true;
+      this.ground.forgetHits();
+      this.seedFrom = null;
+    }
     this.ensureFrameBuffers(Math.min(cw * ch, maxPx));
     // Room for each instance's rigid motion (a model whose parts move): bound once, grown here.
     const placedByOverrides = this.overrideTransformVersion > 0 || state.hasTransformOverrides();
@@ -90,6 +161,7 @@ export abstract class RendererPlan extends RendererPasses {
       !this.simOverlay.hasPostOverlay() &&
       !this.dirty &&
       this.restSample >= 1 &&
+      this.restPace.least <= TOO_HEAVY_MS &&
       !this.hiResValid &&
       this.display.ensureHiRes(cw, ch, this.displaySources());
     let tile: HiResTile | null = null;
@@ -105,16 +177,38 @@ export abstract class RendererPlan extends RendererPasses {
     // During initial interpreter boot (`bgUpgrading`), cap trace pixels to ~640K directly
     // (never double-downsampling via both a 640K `baseW x baseH` and a 0.5x scale).
     const bgScale = Math.min(1.0, Math.sqrt(640_000 / Math.max(baseW * baseH, 1)));
-    const scale = this.bgUpgrading
-      ? (isMoving ? Math.min(stepMovingScale, bgScale) : bgScale)
-      : (isMoving ? stepMovingScale : 1.0);
-    const w = tile ? tile.tw : Math.max(64, Math.round(baseW * scale));
-    const h = tile ? tile.th : Math.max(64, Math.round(baseH * scale));
+    // (One held for long is sharpened at rest all the same: `PREVIEW_HELD_MS`.)
+    // (Ghosts in a moving picture: traced coarser than its solid parts, where all that fills them in is made. `auto` goes by what
+    // a pixel each costs before it settles for `performance`: the look, at rest too, is not to turn on how a moving one is traced.)
+    const grained = isMoving && (this.quality !== 'auto' || tier === 'performance') && state.ghostsAloneClear && this.roots[1] !== NO_TREE && this.passes.sheetsOverrideFast !== null && this.passes.veilFill !== null;
+    let ghostLog = grained ? this.grain.log : null;
+    let scale = isMoving
+      ? Math.min(stepMovingScale, this.bgUpgrading ? bgScale : 1, GhostGrain.MOST[ghostLog ?? 0])
+      : (this.previewHeld ? bgScale : 1.0);
+    // The moving resolution floor must never grow a narrow view past its pixel buffers.
+    const scaled = (side: number) => Math.min(side, Math.max(64, Math.round(side * scale)));
+    let w = tile ? tile.tw : scaled(baseW);
+    let h = tile ? tile.th : scaled(baseH);
+    // (Those filled in, in one band, by what the last cost, and with room for what is put by: else a pixel each, of no more than those had.)
+    if (ghostLog) {
+      const most = this.passes.formula && this.fcap > 0 ? Math.floor(this.fcap / w) : h;
+      // Every jitter position needs at least one sample inside the frame.
+      if (
+        Math.min(w, h) < (1 << ghostLog) ||
+        w * h + blocksOf(ghostLog, w, h) > this.roomPixels ||
+        bandRowsFor(this.moved.rest + this.moved.ghosts / GhostGrain.CHEAPER[ghostLog], w, most, false) < h
+      ) {
+        ghostLog = 0;
+        scale = Math.min(scale, tierSpec.floor);
+        w = scaled(baseW);
+        h = scaled(baseH);
+      }
+    }
     // Never accumulate progressive rest samples across a resolution/stride change.
     if (!tile && (w !== this.renderW || h !== this.renderH)) {
       this.restSample = 0;
     }
-    const sample = tile ? 1 : (isMoving || this.bgUpgrading ? 0 : this.restSample + 1);
+    const sample = tile ? 1 : (isMoving || this.previewHeld ? 0 : this.restSample + 1);
     if (!tile) {
       this.renderW = w;
       this.renderH = h;
@@ -158,6 +252,7 @@ export abstract class RendererPlan extends RendererPasses {
     if (!tile) {
       this.lastJitter = [jx, jy];
       this.lastRenderPose = framePose;
+      this.lastRenderSlice = this.slicePlane;
       this.lastOrthoDistance = orthoDistance;
       this.lastRenderAspect = fullAspect;
     }
@@ -179,10 +274,7 @@ export abstract class RendererPlan extends RendererPasses {
     const f: V3 = [f0[0] + r[0] * sx + u[0] * sy, f0[1] + r[1] * sx + u[1] * sy, f0[2] + r[2] * sx + u[2] * sy];
 
     // Later rest samples jitter the ray direction. The eye and placements stay at sample one's.
-    if (sample <= 1) {
-      state.setEye(frameEye);
-      this.device.queue.writeBuffer(this.instBuf!, 0, state.instWords);
-    }
+    if (sample <= 1) this.writeEye(state, frameEye);
 
     // Temporal body and blocker guesses from the picture before (reproj_seed.wgsl): moving frames
     // with small camera steps or playback, and a big model's resting samples (its eye and lamp walk
@@ -190,7 +282,7 @@ export abstract class RendererPlan extends RendererPasses {
     const maxDim = this.device.limits.maxTextureDimension2D;
     const seedFrom = this.seedFrom;
     const canSeed = !orthoDistance &&
-      (useTaa || (!isMoving && !tile && !this.bgUpgrading && m.instances.length >= REST_SEED_INSTANCES)) &&
+      (useTaa || (!isMoving && !tile && !this.bgUpgrading && state.instances.length >= REST_SEED_INSTANCES)) &&
       w <= maxDim &&
       h <= maxDim &&
       seedFrom !== null &&
@@ -213,9 +305,12 @@ export abstract class RendererPlan extends RendererPasses {
 
     const camBuf = packCam(frameEye, r, u, f, lensScale, aspect, w, h, orthoDistance);
     const camF = new Float32Array(camBuf);
-    // (The camera as kept for the next picture's guesses: without what this one draws with.)
     const shownCam = camBuf.slice(0);
-    camF[7] = canSeed ? (m.instances.length < 65535 ? 1 : 2) : 0; // 1 = packed 16+16 eye+blocker, 2 = 32-bit eye only
+    camF[7] = canSeed ? (state.instances.length < 65535 ? 1 : 2) : 0; // 1 = packed 16+16 eye+blocker, 2 = 32-bit eye only
+    // In packed mode the display and the next frame's guesses share the shade's two words
+    // per pixel. In the saved camera right.w is their offset (zero for a full G-buffer read).
+    const packedHits = sample === 0 && camF[7] === 1;
+    if (packedHits) new Float32Array(shownCam)[7] = this.roomPixels;
     // (The moving frame, for the quad passes' turning representative pixel and AO's turning direction:
     // lit/lamp.wgsl `lamp_quad`, lit/ao.wgsl `ao_dir`. Low 2 bits advance every 4 frames so the 2x2
     // quad phase is orthogonal to movingJitter's 4-quadrant cycle, preventing 1-px shadow combs;
@@ -228,7 +323,7 @@ export abstract class RendererPlan extends RendererPasses {
       for (let k = 0; k < 3; k++) before[k] = seedFrom.eye[k] - frameEye[k];
       before[3] = Math.hypot(this.center[0] - frameEye[0], this.center[1] - frameEye[1], this.center[2] - frameEye[2]);
       // (`fwd.w`: the floor's height from this picture's eye, where its blockers are found again: reproj_seed.wgsl.)
-      before[15] = Number.isFinite(m.lo[2]) ? m.lo[2] - frameEye[2] : 1e30;
+      before[15] = Number.isFinite(floorZ) ? floorZ - frameEye[2] : 1e30;
       this.device.queue.writeBuffer(this.seedCamBuf, 0, before);
     }
     this.device.queue.writeBuffer(this.layBuf, 0, packLay(m, this.irecAt, this.looksAt, this.roomPixels, this.presetIndex, this.geoSplit));
@@ -241,6 +336,8 @@ export abstract class RendererPlan extends RendererPasses {
     const lowPowerMoving = isMoving && this.lowPowerMode === true;
     // What the quality draws (`QUALITY`), moving and at rest alike: stopping only sharpens.
     const passes = this.passes;
+    // (None while the lamp's passes are still being made: `lateJobs`.)
+    const shadows = tierSpec.shadows && this.lampMade();
     const doAo =
       this.aoEnabled &&
       !lowPowerMoving &&
@@ -248,14 +345,14 @@ export abstract class RendererPlan extends RendererPasses {
       Boolean(passes.shade?.[1] && (!passes.shadePaint || passes.shadePaint[1]) && passes.ao && this.aoFilters.bound);
     // (Without SHADOW the lamp pass is left out and the shade lights every surface facing the
     // lamp: shade.wgsl. The floor keeps its soft contact shadow, from its map.)
-    const flags = LOOKS_FLAG | (tierSpec.shadows ? SHADOW_FLAG : 0) | GROUND_FLAG | QUICK_FLAG | CLEAR_FLAG | (doAo ? AO_FLAG : 0);
+    const flags = LOOKS_FLAG | (shadows ? SHADOW_FLAG : 0) | GROUND_FLAG | QUICK_FLAG | CLEAR_FLAG | (doAo ? AO_FLAG : 0);
     const slice = this.slicePlane;
     this.device.queue.writeBuffer(this.litBuf, 0, packLit({
       sun: softLightDir([Math.cos(el) * Math.cos(az), Math.cos(el) * Math.sin(az), Math.sin(el)], sample),
       sunE: preset.sunE,
       sky: preset.skyDiffuse,
       exposure: preset.exposure,
-      floorZ: m.lo[2],
+      floorZ,
       center: this.center,
       radius: this.radius,
       flags,
@@ -302,15 +399,15 @@ export abstract class RendererPlan extends RendererPasses {
       srcH: h,
       dstW: tile ? tile.w : tw,
       dstH: tile ? tile.h : th,
-      // bit 2: FLAG_HAS_FLOOR, bit 5: FLAG_RIGID_MOTION, bit 6: FLAG_FAST_META (the shade's `//W:`, sample 0), bit 7: FLAG_WRITE_OUT, bit 8: FLAG_TILE_WRITE
+      // bit 2: FLAG_HAS_FLOOR, bit 5: FLAG_RIGID_MOTION, bit 6: FLAG_FAST_META (the shade's `//W:`, sample 0), bit 7: FLAG_WRITE_OUT, bit 8: FLAG_TILE_WRITE, bit 9: FLAG_PACKED_HITS
       flags: tile
         ? (4 | 256)
-        : ((useTaa ? 1 : 0) | (canReproject ? 2 : 0) | 4 | (rigidMotion ? 32 : 0) | (sample === 0 ? 64 : 0) | (writeOut ? 128 : 0)),
+        : ((useTaa ? 1 : 0) | (canReproject ? 2 : 0) | 4 | (rigidMotion ? 32 : 0) | (sample === 0 ? 64 : 0) | (writeOut ? 128 : 0) | (packedHits ? 512 : 0)),
       selectedInst: this.selectedInst,
       selectedCount: this.selectedCount,
       cam: { eye: frameEye, r, u, f0, scale: lensScale, aspect },
       prev: this.prevCam,
-      floorZ: m.lo[2],
+      floorZ,
       sceneEps: 2e-5 * this.radius,
       jx,
       jy,
@@ -339,27 +436,30 @@ export abstract class RendererPlan extends RendererPasses {
     // async movingStatRead feedback arrives; also while `movingOverflowHold` is active.)
     const eyeNearFormula = isMoving && passes.formula !== null && state.eyeNearFormulaBody(frameEye);
     const allRounds = this.movingOverflowHold > 0 || eyeNearFormula;
-    const eyeRounds = !isMoving
+    // (While it is not known which boxes hold any of a part in windows: at least what such a picture needed, `unasked`.)
+    const least = (rounds: number, lately: number | undefined, resting: number) => (lately === undefined ? rounds : Math.max(rounds, lately || resting));
+    const unasked = isMoving ? this.unasked : null;
+    const eyeRounds = least(!isMoving
       ? this.eyeRounds
       : this.usingInterp
         ? Math.min(FORMULA_ROUNDS, Math.max(this.movingEyeRounds, 4))
         : eyeNearFormula
           ? FORMULA_ROUNDS
-          : Math.min(allRounds ? FORMULA_ROUNDS : tierSpec.rounds[1], Math.max(this.movingEyeRounds, tierSpec.rounds[0]));
+          : Math.min(allRounds ? FORMULA_ROUNDS : tierSpec.rounds[1], Math.max(this.movingEyeRounds, tierSpec.rounds[0])), unasked?.eye, this.eyeRounds);
     // The lamp's: none without shadows or formulas; `studio` keeps full shadow fidelity
     // (full-res lampPass + up to FORMULA_ROUNDS) so formula shadows never drop while moving.
-    const lampRounds = !tierSpec.shadows || !passes.formula
+    const lampRounds = !shadows || !passes.formula
       ? 0
-      : !isMoving
+      : least(!isMoving
         ? this.lampRounds
         : allRounds
           ? FORMULA_ROUNDS
-          : Math.min(tierSpec.lampRounds[1], Math.max(this.movingLampRounds, tierSpec.lampRounds[0]));
+          : Math.min(tierSpec.lampRounds[1], Math.max(this.movingLampRounds, tierSpec.lampRounds[0])), unasked?.lamp, this.lampRounds);
 
 
     // Auto LOD: exact (0) at rest for CAD accuracy and exact picking; scale-adaptive
     // hierarchical proxy threshold while moving so medium/heavy assemblies collapse distant subtrees.
-    const nInst = m.instances.length;
+    const nInst = state.instances.length;
     const lodPx =
       this.lodMode !== 'auto'
         ? (tile ? 0 : this.lodMode)
@@ -374,7 +474,10 @@ export abstract class RendererPlan extends RendererPasses {
                 : 0;
     const lodRad = !orthoDistance && lodPx > 0 ? (lodPx * 2 * lensScale) / Math.max(h, 1) : 0;
     this.lastLodRad = lodRad;
-    const roundSpare = (sample === 0 ? ROUND_FAST_CROSS : 0) | (tierSpec.oneLayerGlass ? ROUND_ONE_LAYER : 0);
+    // The two closest sheets give a silhouette around the solid part without
+    // tracing every interior wall. Keep it identical during orbit and at rest.
+    const thinGlass = tierSpec.oneLayerGlass || state.shellContext;
+    const roundSpare = (sample === 0 ? ROUND_FAST_CROSS : 0) | (thinGlass ? ROUND_ONE_LAYER : 0) | (ghostLog ? roundBlocks(ghostLog, this.movingFrame) : 0) | this.allHere(isMoving);
     return {
       gen,
       startEpoch,
@@ -390,6 +493,7 @@ export abstract class RendererPlan extends RendererPasses {
       xfVersion: frameXfVersion,
       shownCam,
       roundSpare,
+      ghostLog,
       lodRad,
       pipelined: false,
       fe: new FrameEncoder(this.timer, this.fargsBuf, !this.timer.profiling),
@@ -399,7 +503,7 @@ export abstract class RendererPlan extends RendererPasses {
       h8: Math.ceil(h / 8),
       moving: isMoving,
       movingEye: isMoving && passes.eyeFast !== null,
-      shadows: tierSpec.shadows,
+      shadows,
       fullResShadows: tierSpec.fullResShadows,
       doAo,
       eyeRounds,

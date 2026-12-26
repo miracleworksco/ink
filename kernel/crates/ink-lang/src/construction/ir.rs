@@ -710,9 +710,27 @@ pub struct MaterialInfo {
     pub color: Option<serde_json::Value>,
 }
 
+/// A specialized body argument. Angle units matter even inside a vector.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum BodyArgument {
+    Number(f64, bool),
+    Vector(Vec<BodyArgument>),
+    /// A closed arithmetic function of its parameters alone.
+    Lambda(Vec<String>, String),
+    Unsupported,
+    Data(serde_json::Value),
+}
+
 /// Resolved construction record for one `body` definition.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BodyConstruction {
+    /// Arguments of a specialized definition at this pose, including any nested angles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<Vec<BodyArgument>>,
+    /// Timing belt in its own plane, [route, width, tooth shift, belt profile] in mm.
+    /// Route is ["route", start, circles, end], ["held", circles] or ["loop", circles, teeth].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub belt: Option<serde_json::Value>,
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub of: Option<String>,
@@ -761,6 +779,9 @@ pub struct AssemblyChildConstruction {
 /// Resolved assembly metadata.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AssemblyConstruction {
+    /// This assembly is the geometry generated for a wiring or harness clause.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub harness: bool,
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub of: Option<String>,
@@ -773,6 +794,12 @@ pub struct AssemblyConstruction {
 /// Complete resolved construction record for a document (or target) at a pose `(ctx, t)`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DocConstruction {
+    /// Values assigned on imports, for labels distinguishing variants of the same product.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub assignments: BTreeMap<String, serde_json::Value>,
+    /// Import and data paths as requested beside the source, mapped to Ink's chosen file.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub imports: BTreeMap<std::path::PathBuf, std::path::PathBuf>,
     pub schema_version: u32,
     pub units: String,
     pub pose_s: f64,

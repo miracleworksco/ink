@@ -31,7 +31,7 @@ pub(super) fn pressure_load(
     li: usize,
     l: &Load,
     pt: &Arc<Tape>,
-) -> Result<(), SolveError> {
+) -> Result<bool, SolveError> {
     let Model { st, holds, mesh, .. } = *model;
     let Study { s, ctx, ndof, h, ref grid, .. } = *st;
     let Mesh { ref final_pos, ref held_geometry, ref classified_of, .. } = *mesh;
@@ -669,5 +669,6 @@ pub(super) fn pressure_load(
     applied.push((l.name.clone(), total));
     applied_moments.push(total_m);
     footprints.push(footprint.footprint((s.lo, s.hi)));
-    Ok(())
+    // Pressure carried directly by a clamp never reaches the nodal sums.
+    Ok(meant > lost)
 }

@@ -1,15 +1,20 @@
 use crate::*;
-use ink_claims::{About, Claims, Covers, Design, Fact, Says, Strength, Term, Tool, Verdict, about, over};
-use std::cell::RefCell;
+use ink_claims::{About, Claims, Covers, Design, Fact, Says, Strength, Term, Tool, Unsettled, Verdict, about, over};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 
 mod answer;
 mod cases;
+mod fold;
+mod insert;
+mod open;
 mod placement;
 mod say;
 #[cfg(test)]
 mod tests;
 
 use answer::{answer, proven};
+use open::Open;
 use placement::{Placed, placement};
 use say::{row, verdict, words};
 
@@ -21,6 +26,52 @@ pub trait Solvers {
     }
     fn coverage(&self) -> Coverage {
         Coverage::default()
+    }
+    /// Whether the file gives it a gravity to work loads out by.
+    fn weighs(&self) -> bool {
+        false
+    }
+}
+
+/// A solver's tool, noting that a number of it was read, not only weighed beside a stated one.
+struct Heard<'a, T>(T, &'a Cell<bool>);
+
+impl<'t, T: std::ops::Deref<Target = dyn Tool + 't>> Tool for Heard<'_, T> {
+    fn ask(&self, about: &About, claims: &mut Claims) -> Option<Fact> {
+        let fact = self.0.ask(about, claims)?;
+        if !claims.weighing() && !fact.open() {
+            self.1.set(true);
+        }
+        Some(fact)
+    }
+    fn measures(&self) -> Option<ink_claims::Worse> {
+        self.0.measures()
+    }
+}
+
+/// A duty reads the solver once and keeps each fact: `Heard` goes with the fact, for each that reads it after.
+struct Kept<'a>(ink_ratings::duty::Duty<'a>, &'a Cell<bool>, RefCell<std::collections::HashSet<About>>);
+
+impl<'a> Kept<'a> {
+    fn new(duty: ink_ratings::duty::Duty<'a>, heard: &'a Cell<bool>) -> Kept<'a> {
+        Kept(duty, heard, RefCell::default())
+    }
+}
+
+impl Tool for Kept<'_> {
+    fn ask(&self, about: &About, claims: &mut Claims) -> Option<Fact> {
+        let before = self.1.replace(false);
+        let fact = self.0.ask(about, claims);
+        if self.1.replace(before) {
+            self.2.borrow_mut().insert(about.clone());
+        }
+        if !claims.weighing() && self.2.borrow().contains(about) {
+            self.1.set(true);
+        }
+        fact
+    }
+    fn measures(&self) -> Option<ink_claims::Worse> {
+        self.0.measures()
     }
 }
 
@@ -91,6 +142,8 @@ struct Node {
     warnings: Vec<String>,
     proof: Option<J>,
     covered: Option<Covered>,
+    /// Of a search for faults, which never says yes: what it leaves open holds no proof up, and is no part of one.
+    search: bool,
 }
 
 impl Node {
@@ -109,6 +162,7 @@ impl Node {
 
 enum Kind {
     Ordered,
+    Factored,
     Ratings,
     Used,
 }
@@ -122,7 +176,7 @@ struct Asking<'a> {
     design: &'a Design,
     tools: &'a [&'a dyn Tool],
     slot: usize,
-    motion: Option<&'a dyn Solvers>,
+    motion: Option<(&'a dyn Solvers, &'a Cell<bool>)>,
 }
 
 const PLACED_CLEAR: &str = "None is proven more than 1 mm from all the rest. Not checked here: the rest of the motion (`ink interfere FILE` proves it), and what holds \
@@ -132,13 +186,125 @@ const CLASHES_UNCHECKED: &str = "CLASHES NOT CHECKED: parts may pass through eac
     below stand. `ink interfere FILE` proves the parts clear of each other over the motion";
 const UNCHECKED_AFTER: &str = "Not checked here: what holds each part where it touches (`ink render FILE --out look.png`)";
 const PLACED_UNDECIDED: &str = "Some parts or pairs are undecided at the start of the motion.";
+/// What is said wherever a proof is, of a wiring that was searched for faults. None where none was.
+fn searched(nodes: &[Node]) -> Option<String> {
+    let found: Vec<_> = nodes.iter().filter(|n| n.search).filter_map(|n| n.fact.held).collect();
+    let count = |of: fn(&Verdict) -> bool| found.iter().filter(|v| of(v)).count();
+    let (faults, lacks) = (count(|v| *v == Verdict::No), count(|v| matches!(v, Verdict::NotAvailable(_))));
+    let hang = match count(|v| *v == Verdict::NotSettled(Unsettled::Hangs)) {
+        0 => String::new(),
+        1 => ", 1 more is one unless something not said is otherwise".into(),
+        n => format!(", {n} more are unless something not said is otherwise"),
+    };
+    let faults = match faults {
+        0 => "no fault was found".to_string(),
+        1 => "1 fault was found".to_string(),
+        n => format!("{n} faults were found"),
+    };
+    let lacks = match lacks {
+        0 => String::new(),
+        1 => ", and 1 is open for want of a fact".into(),
+        n => format!(", and {n} are open for want of a fact"),
+    };
+    let lacks = lacks + if count(|v| *v == Verdict::NotSettled(Unsettled::Undecided)) > 0 { ", and not every state of the machine was looked at" } else { "" };
+    (!found.is_empty()).then(|| {
+        let asked = if found.len() == 1 { "of the one question".to_string() } else { format!("of {} questions", found.len()) };
+        format!("THE WIRING WAS SEARCHED FOR FAULTS AND IS NOT PROVEN SAFE: {asked} about its power, signals, amps and fuses {faults}{hang}{lacks}. Someone who knows wiring must go through it before it has power")
+    })
+}
+
+/// Count the requested moving stretches, keeping any unresolved paths visible.
+fn moving_bends(nodes: &[Node]) -> Option<String> {
+    let (mut yes, mut no, mut open) = (0, Vec::new(), Vec::new());
+    let mut estimated = false;
+    for n in nodes {
+        let Some(path) = n.asked.what.strip_prefix("wiring:").and_then(|s| s.strip_suffix("/motion/bend")) else { continue };
+        if n.yes() {
+            yes += 1;
+            estimated |= !n.proven();
+        } else if n.fact.held == Some(Verdict::No) {
+            no.push(path);
+        } else {
+            open.push(path);
+        }
+    }
+    if yes + no.len() + open.len() < 2 {
+        return None;
+    }
+    let mut line = format!("Moving wire bends — {yes} yes");
+    for (answer, names) in [("no", no), ("open", open)] {
+        if !names.is_empty() {
+            line += &format!(", {} {answer} ({})", names.len(), names.join(", "));
+        }
+    }
+    if estimated {
+        line.push_str(" (includes estimates)");
+    }
+    Some(line)
+}
+
+/// The wires that run far with nothing holding them, as data and in words: a question that no one asked.
+fn unheld(doc: &ink::lang::Doc) -> Option<(J, String)> {
+    let far = doc.wires_unheld();
+    let all = far.iter().map(|(wire, u)| json!({"wire": wire, "mm": u.mm.round(), "from": u.between[0], "to": u.between[1]})).collect();
+    let said: Vec<String> = far.iter().take(5).map(|(wire, u)| format!("{wire}, {:.0} mm from {} to {}", u.mm, u.between[0], u.between[1])).collect();
+    let more = if far.len() > said.len() { format!("; and {} more", far.len() - said.len()) } else { String::new() };
+    let (n, s, them) = if far.len() == 1 { ("One wire runs".into(), "", "it") } else { (format!("{} wires run", far.len()), "s", "them") };
+    (!far.is_empty()).then(|| {
+        let every = ink::lang::wiring::HELD_EVERY;
+        let said = format!(
+            "WIRES NOT ASKED TO BE HELD: {n} over {every} mm with nothing holding {them}: {}{more}. NFPA 79 (13.1.5.2) supports a cable every {every} mm on a level run. \
+             Hold the wire{s} on the way, or say how far one may run in the wiring, (held every {every}mm), and it is asked",
+            said.join("; ")
+        );
+        (all, said)
+    })
+}
+
+/// The wires with next to no slack where parts move apart, as data and in words: a question that no one asked.
+fn taut(doc: &ink::lang::Doc) -> Option<(J, String)> {
+    let far = doc.wires_taut();
+    let mm = |x: f64| (x * 10.0).round() / 10.0;
+    let all = far.iter().map(|w| json!({"wire": w.wire, "apart_mm": mm(w.apart), "free_mm": mm(w.free), "length_mm": mm(w.length), "needs_mm": w.needs})).collect();
+    let each = |w: &ink::lang::wiring::Taut| {
+        format!(
+            "{}, whose ends come {} mm apart with {} mm of it free between them: make that stretch {} mm long, {} mm more than it is",
+            w.wire,
+            mm(w.apart),
+            mm(w.free),
+            w.needs,
+            mm(w.needs - w.length)
+        )
+    };
+    let said: Vec<String> = far.iter().take(5).map(each).collect();
+    let more = if far.len() > said.len() { format!("; and {} more", far.len() - said.len()) } else { String::new() };
+    let (n, it) = if far.len() == 1 { ("One wire runs".into(), "it") } else { (format!("{} wires run", far.len()), "one") };
+    (!far.is_empty()).then(|| {
+        let said = format!(
+            "WIRES WITH NEXT TO NO SLACK: {n} nearly straight between parts that move apart. Cut a little short, {it} is pulled tight, drags on both parts and can come out of \
+             its ends: {}{more}. Where there is no room for that, bring its two clamps nearer each other",
+            said.join("; ")
+        );
+        (all, said)
+    })
+}
+
 const OTHER_PLACEMENTS: &str = "The placement check covers only the given inputs.";
 
 const PLACEMENT: &str = "PLACEMENT NOT CHECKED: a requirement answers for the parts as they are joined in the file, not for where they sit. Parts may pass through \
     each other, hang in mid-air or miss the face they mount on (gear teeth at their phase too) and every number below stand. `ink interfere FILE` proves the parts clear of \
     each other over the motion; `ink render FILE --out look.png` shows them";
 
+/// The assembly whose wiring is searched: the one a staged check is asked of, else what the file is taken to be of.
+fn machine(v: &Session, a: &Args) -> Option<String> {
+    a.get("target").filter(|t| v.doc.assembly(t).is_some()).or_else(|| v.doc.default_target_name()).map(str::to_owned)
+}
+
 pub(crate) fn cmd_require(view: Session, a: &Args, inputs: &mut J) -> Result<J, InkError> {
+    require_with_budget(view, a, inputs, None)
+}
+
+pub(crate) fn require_with_budget(view: Session, a: &Args, inputs: &mut J, budget: Option<f64>) -> Result<J, InkError> {
     let flag = |k: &str| match a.get(k) {
         None => Ok(false),
         Some("true") => Ok(true),
@@ -146,7 +312,38 @@ pub(crate) fn cmd_require(view: Session, a: &Args, inputs: &mut J) -> Result<J, 
     };
     let (imports, plain) = (flag("imports")?, flag("plain")?);
     inputs["sources"] = json!(format!("{:032x}", view.doc.sources()));
-    let cases::Report { nodes, said, placed, unasked } = cases::ask(view, a, imports, inputs)?;
+    let mut view = view;
+    let wires = view.doc.wires_unasked(false);
+    let whole = a.get("name").is_none();
+    let unheld_wires = whole.then(|| unheld(&view.doc)).flatten();
+    let mut warnings = view.doc.mass_warnings();
+    if let Some(springs) = view.doc.spring_motion() {
+        warnings.push(springs.warning());
+    }
+    let taut_wires = whole.then(|| taut(&view.doc)).flatten();
+    let root = machine(&view, a);
+    let expand = flag("all")?;
+    let mut makes = fold::Makes::default();
+    if plain
+        && whole
+        && let Some(root) = &root
+    {
+        makes.read(&view.doc, root, root);
+    }
+    let unsaid = root.as_ref().map_or(vec![], |root| super::wired::unsaid(&view, root));
+    let stops = root.filter(|_| whole).map_or(vec![], |root| super::wired::unasked(&view, &root));
+    let cases::Report { mut nodes, said, placed, unasked, parts, motors, placed_at } = cases::ask(view, a, imports, inputs, budget)?;
+    let open = Open::of(&nodes, parts);
+    // (Of some answers only, what those wait for.)
+    let waited = |ask: &ink_wiring::Ask| nodes.iter().any(|n| n.fact.notes.iter().any(|note| ask.holds_up(note)));
+    let not_said: Vec<String> = unsaid.iter().filter(|ask| whole || waited(ask)).map(|ask| ask.says.clone()).chain(stops).collect();
+    // What the search found stands first: its faults, then what is one unless something not said is otherwise, then what lacks a fact.
+    nodes.sort_by_key(|n| match n.fact.held {
+        Some(Verdict::No) if n.search => 0,
+        Some(Verdict::NotSettled(Unsettled::Hangs)) => 1,
+        Some(Verdict::NotAvailable(_)) if n.search => 2,
+        _ => 3,
+    });
     let mut counts = serde_json::Map::new();
     for node in &nodes {
         let said = node.fact.held.map_or("no answer", verdict);
@@ -175,6 +372,7 @@ pub(crate) fn cmd_require(view: Session, a: &Args, inputs: &mut J) -> Result<J, 
     let covered = complete && placement_complete && clashes == 0 && unasked.is_empty();
     let all_yes = covered && nodes.iter().all(Node::yes);
     let proven = covered && nodes.iter().all(Node::proven);
+    let (wiring, proofs) = (searched(&nodes), nodes.iter().filter(|n| !n.search).collect::<Vec<_>>());
     let mut out = if nodes.is_empty() && complete {
         json!({"all_yes": null, "all_proven": null, "counts": counts, "nothing_required": "nothing was asked: the file states no requirement (require forms, limit clauses, relations), or none was asked for"})
     } else {
@@ -182,6 +380,9 @@ pub(crate) fn cmd_require(view: Session, a: &Args, inputs: &mut J) -> Result<J, 
     };
     if !nodes.is_empty() {
         out["verification_scope"] = json!("Verdicts cover only the requested requirements. For assembly collisions, check interference separately over the intended motion.");
+    }
+    if open.any() {
+        out["open"] = open.json();
     }
     if !one.is_empty() {
         out["yes_at_one_value"] = json!(one);
@@ -192,15 +393,18 @@ pub(crate) fn cmd_require(view: Session, a: &Args, inputs: &mut J) -> Result<J, 
     match &placed {
         Some(Ok(p)) => {
             let at = "at the start of the motion";
-            let (placement, mut skipped) = match &p.clashes {
-                Ok(clashes) => (json!({"checked": at, "clashes": clashes, "loose": p.loose}), vec![json!(PLACED_AFTER)]),
+            let (mut placement, mut skipped) = match &p.clashes {
+                Ok(clashes) => (json!({"checked": at, "clashes": clashes, "loose": p.loose.loose}), vec![json!(PLACED_AFTER)]),
                 Err(why) => (
-                    json!({"checked": at, "loose": p.loose, "clashes_not_checked": why}),
+                    json!({"checked": at, "loose": p.loose.loose, "clashes_not_checked": why}),
                     vec![json!(format!("{CLASHES_UNCHECKED} (not checked here: {why})")), json!(UNCHECKED_AFTER)],
                 ),
             };
             if other_placements {
                 skipped.push(json!(OTHER_PLACEMENTS));
+            }
+            if !p.loose.open.is_empty() {
+                placement["loose_open"] = json!(p.loose.open);
             }
             out["placement"] = placement;
             out["not_checked_here"] = J::Array(skipped);
@@ -216,6 +420,40 @@ pub(crate) fn cmd_require(view: Session, a: &Args, inputs: &mut J) -> Result<J, 
         Some(Err(why)) => out["not_checked_here"] = json!([format!("{PLACEMENT} (not checked here: {why})")]),
         None if nodes.iter().any(|n| n.asked.what.starts_with("relate:")) => out["not_checked_here"] = json!([PLACEMENT]),
         None => {}
+    }
+    if let Some((all, why)) = &unheld_wires {
+        (out["wires_unheld"], out["wires_unheld_note"]) = (all.clone(), json!(why));
+        match out["not_checked_here"].as_array_mut() {
+            Some(said) => said.insert(0, json!(why)),
+            None => out["not_checked_here"] = json!([why]),
+        }
+    }
+    if let Some((all, why)) = &taut_wires {
+        (out["wires_taut"], out["wires_taut_note"]) = (all.clone(), json!(why));
+        match out["not_checked_here"].as_array_mut() {
+            Some(said) => said.insert(0, json!(why)),
+            None => out["not_checked_here"] = json!([why]),
+        }
+    }
+    // (They stand first of all: what is missed there may hurt somebody.)
+    if !not_said.is_empty() {
+        out["wiring_unasked"] = json!(not_said);
+        let rest = out["not_checked_here"].as_array().into_iter().flatten().cloned();
+        out["not_checked_here"] = not_said.iter().map(|why| json!(why)).chain(rest).collect();
+    }
+    if let Some(why) = &wiring {
+        // (`all_yes` and `all_proven` stay false: no reader of them may take the wiring for safe.)
+        let all = |met: fn(&Node) -> bool| json!(covered && !proofs.is_empty() && proofs.iter().all(|n| met(n)));
+        out["all_but_wiring_yes"] = all(Node::yes);
+        out["all_but_wiring_proven"] = all(Node::proven);
+        out["wiring_not_proven_safe"] = json!(why);
+    }
+    let left: Vec<J> = wires.iter().chain(&wiring).map(|why| json!(why)).collect();
+    if !left.is_empty() {
+        match out["not_checked_here"].as_array_mut() {
+            Some(said) => said.extend(left),
+            None => out["not_checked_here"] = json!(left),
+        }
     }
     for (key, those) in [
         ("parts_under_no_requirement", json!(part_why_json(&unasked))),
@@ -233,18 +471,42 @@ pub(crate) fn cmd_require(view: Session, a: &Args, inputs: &mut J) -> Result<J, 
         }
     }
     unchecked_fields(&mut out, nodes.iter().filter_map(|n| Some((n.asked.what.as_str(), n.proof.as_ref()?["not_checked"].as_str()?))));
+    if !warnings.is_empty() {
+        out["warnings"] = json!(warnings);
+    }
     extend(&mut out, said);
     extend(&mut out, inputs.take());
     if plain {
-        let mut text = String::new();
+        // (What may hurt somebody first, and then how much is open: none of what follows may read as done.)
+        let line = |why: &String| format!("{why}\n");
+        let mut text: String = not_said.iter().chain(&warnings).chain(&wiring).map(line).collect();
+        // (A few tell themselves below as well. And each of them does where it is asked for by name.)
+        let fold = whole && nodes.iter().any(fold::folded);
+        let all = expand || fold || !whole || !open.many();
+        let mut said = std::collections::HashSet::new();
+        let first = |n: &Node| fold && (n.fact.held == Some(Verdict::NotSettled(Unsettled::Hangs)) || n.search && n.fact.held == Some(Verdict::No));
+        for n in nodes.iter().filter(|n| first(n)) {
+            words(&mut text, n, 0, &mut said, &placement_said, all);
+        }
+        if open.several() {
+            text += &if fold || expand { open.summary() } else { open.words() };
+        }
+        if whole && !expand {
+            fold::omissions(&mut text, &nodes);
+        }
+        if fold {
+            fold::words(&mut text, &makes, &nodes, expand);
+        }
+        text.extend(moving_bends(&nodes).iter().chain(wires.iter()).chain(taut_wires.as_ref().map(|w| &w.1)).chain(unheld_wires.as_ref().map(|w| &w.1)).map(line));
         match &placed {
             Some(Ok(p @ Placed { clashes: Err(why), .. })) => {
                 text += &format!("{CLASHES_UNCHECKED} (not checked here: {why}). ");
-                text += &if p.loose.is_empty() { "PLACEMENT: none is proven more than 1 mm from all the rest at the start of the motion.".into() } else { p.loose() };
+                let loose = p.loose();
+                text += if loose.is_empty() { "PLACEMENT: none is proven more than 1 mm from all the rest at the start of the motion." } else { &loose };
                 text += " ";
                 text += UNCHECKED_AFTER;
             }
-            Some(Ok(p @ Placed { clashes: Ok(c), loose, incomplete: false, .. })) if c.is_empty() && loose.is_empty() => {
+            Some(Ok(p @ Placed { clashes: Ok(c), incomplete: false, .. })) if c.is_empty() && p.loose().is_empty() => {
                 text += &format!("PLACEMENT: {} at the start of the motion. {PLACED_CLEAR}", p.clear());
             }
             Some(Ok(p)) => {
@@ -261,8 +523,9 @@ pub(crate) fn cmd_require(view: Session, a: &Args, inputs: &mut J) -> Result<J, 
                     text += PLACED_UNDECIDED;
                     text += " ";
                 }
-                if !p.loose.is_empty() {
-                    text += &p.loose();
+                let loose = p.loose();
+                if !loose.is_empty() {
+                    text += &loose;
                     text += " ";
                 }
                 text += PLACED_AFTER;
@@ -287,15 +550,36 @@ pub(crate) fn cmd_require(view: Session, a: &Args, inputs: &mut J) -> Result<J, 
                 part_why_words(&unasked)
             );
         }
-        let mut said = std::collections::HashSet::new();
-        nodes.iter().for_each(|n| words(&mut text, n, 0, &mut said, &placement_said));
+        // A wiring asks a question of every wire and pin: those that found nothing are told in one line, unless they were asked for by name.
+        let none = [(Unsettled::NoFault, "no fault found"), (Unsettled::Undecided, "no fault found in the states that were looked at, and there are more")];
+        let quiet = |n: &Node, how: &Unsettled| n.search && n.asked.what.starts_with("wiring:") && n.fact.held == Some(Verdict::NotSettled(*how)) && whole && !expand;
+        let told = |n: &Node| first(n) || fold && !expand && fold::folded(n) || n.covered.is_none() && matches!(n.fact.held, Some(Verdict::NotAvailable(_))) && n.search && !all;
+        nodes.iter().filter(|n| !told(n) && !none.iter().any(|(how, _)| quiet(n, how))).for_each(|n| words(&mut text, n, 0, &mut said, &placement_said, all));
+        for (how, says) in none {
+            let mut of: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+            nodes.iter().filter(|n| quiet(n, &how)).for_each(|n| *of.entry(n.asked.what.split('/').next().unwrap_or_default()).or_default() += 1);
+            if !of.is_empty() {
+                let of = of.iter().map(|(what, count)| format!("{what} ({count})")).collect::<Vec<_>>().join(", ");
+                text += &format!("not settled, {says}: {of}. Without --plain each is listed, and `--name wiring:current/...` tells one: what was looked at, and what was not\n");
+            }
+        }
+        if let Some(reason) = out["reason"].as_str() {
+            text += &format!("{reason}\n");
+        }
         out["plain"] = json!(text);
     }
     let rows = nodes.iter().map(|n| {
         let mut result = row(n, &placement_said);
         result["proven"] = json!(n.proven());
+        if n.search {
+            result["searched_for_faults"] = json!(true);
+        }
         result
     });
     out["requirements"] = J::Array(Records::new(a).picked(rows.collect(), &["name"], &[])?);
+    if a.opts.contains_key("motors") {
+        out["motors"] = motors.iter().map(|n| row(n, "")).collect();
+        out["motors_at"] = J::Array(placed_at);
+    }
     Ok(out)
 }

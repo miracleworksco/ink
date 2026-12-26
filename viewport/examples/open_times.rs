@@ -1,4 +1,5 @@
-use ink_viewport::{Gpu, ModelInfo, Viewport};
+use ink_viewport::ink_open::BodyCache;
+use ink_viewport::{Event, Gpu, ModelInfo, Opening, Viewport};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -34,6 +35,48 @@ fn info(what: &str, i: &ModelInfo, wall: f64, cpu0: f64) {
         i.shaders_made,
         i.interpreted,
         i.unfit
+    );
+}
+
+/// Seconds since the process was started (Linux, to a hundredth).
+fn since_start() -> f64 {
+    let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
+    let started = read("/proc/self/stat").rsplit_once(')').and_then(|(_, r)| r.split_whitespace().nth(19)?.parse::<f64>().ok());
+    let up = read("/proc/uptime").split_whitespace().next().and_then(|v| v.parse::<f64>().ok());
+    up.zip(started).map_or(f64::NAN, |(up, s)| up - s / 100.0)
+}
+
+fn save(vp: &mut Viewport, to: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let (img, _) = vp.snapshot(16)?;
+    let mut png = png::Encoder::new(std::fs::File::create(to)?, img.width, img.height);
+    png.set_color(png::ColorType::Rgba);
+    png.set_depth(png::BitDepth::Eight);
+    Ok(png.write_header()?.write_image_data(&img.rgba)?)
+}
+
+/// The first whole picture of what was opened.
+fn first_picture(vp: &mut Viewport, target: &wgpu::TextureView, what: &str, since: Instant) {
+    let t = Instant::now();
+    let (mut pictures, mut drawn) = (0, None);
+    for _ in 0..2000 {
+        vp.tick(0.0);
+        if let Some(f) = vp.render_to(target).expect("a picture") {
+            pictures += 1;
+            if f.complete {
+                drawn = Some(f);
+                break;
+            }
+        }
+    }
+    let f = drawn.expect("a whole picture");
+    println!(
+        "{{\"what\":\"{what}: first picture\",\"draw_s\":{:.3},\"since_open_s\":{:.3},\"since_process_s\":{:.2},\"pictures\":{pictures},\"gpu_ms\":{:.1},\"submissions\":{},\"longest_ms\":{:.1}}}",
+        t.elapsed().as_secs_f64(),
+        since.elapsed().as_secs_f64(),
+        since_start(),
+        f.ms,
+        f.submissions,
+        f.longest_ms
     );
 }
 
@@ -114,13 +157,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         options.save_fit_seconds = a.get(k + 1).ok_or("--save-fit expects a number")?.parse()?;
         a.drain(k..k + 2);
     }
+    // The fits, shaders and picture kept on disk, as the viewer keeps them.
+    let kept = a.iter().position(|x| x == "--kept").map(|k| a.remove(k)).is_some();
+    let once = a.iter().position(|x| x == "--first").map(|k| a.remove(k)).is_some();
+    // Where to leave the first picture and the fitted one, to be looked at side by side.
+    let mut pictures = None;
+    if let Some(k) = a.iter().position(|x| x == "--pictures") {
+        pictures = Some(PathBuf::from(a.get(k + 1).ok_or("--pictures expects a folder")?));
+        a.drain(k..k + 2);
+    }
     let mut within = None;
     if let Some(k) = a.iter().position(|x| x == "--in") {
         within = Some(PathBuf::from(a.get(k + 1).ok_or("--in expects a file path")?));
         a.drain(k..k + 2);
     }
-    let model = PathBuf::from(a.get(1).ok_or("open_times MODEL.ink [FIND REPLACE]")?);
-    let gpu = Arc::new(Gpu::new(&wgpu::Instance::new(ink_viewport::instance_descriptor()), None)?);
+    let model_file = PathBuf::from(a.get(1).ok_or("open_times MODEL.ink [FIND REPLACE]")?);
+    let (main_s, t) = (since_start(), Instant::now());
+    let c = cpu();
+    // As the viewer does: read from the first, whatever a device takes to come.
+    let model = Opening::begin_with(&model_file, options.clone(), if kept { BodyCache::persistent() } else { BodyCache::new() });
+    let instance = wgpu::Instance::new(ink_viewport::instance_descriptor());
+    let instance_s = t.elapsed().as_secs_f64();
+    let gpu = Arc::new(Gpu::new(&instance, None)?);
+    let gpu_s = t.elapsed().as_secs_f64() - instance_s;
     eprintln!("open_times: {}", gpu.name());
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -134,12 +193,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         view_formats: &[],
     });
     let view = tex.create_view(&Default::default());
-    let mut vp = Viewport::new_in_memory(gpu, format, (W, H), 1.0);
-
-    let (t, c) = (Instant::now(), cpu());
-    let i = vp.load_ink_with(&model, options.clone())?;
+    let made = Instant::now();
+    let mut vp = Viewport::opening(gpu, format, (W, H), 1.0, model);
+    println!("{{\"what\":\"start\",\"main_s\":{main_s:.2},\"instance_s\":{instance_s:.3},\"device_s\":{gpu_s:.3},\"viewport_s\":{:.3}}}", made.elapsed().as_secs_f64());
+    let i = loop {
+        match vp.poll_watch() {
+            Some(Event::Loaded(i)) => break i,
+            Some(e) => return Err(format!("{e:?}").into()),
+            None => std::thread::sleep(std::time::Duration::from_millis(1)),
+        }
+    };
     info("cold open", &i, t.elapsed().as_secs_f64(), c);
+    first_picture(&mut vp, &view, "cold open", t);
+    if let Some(out) = &pictures {
+        save(&mut vp, &out.join("first.png"))?;
+    }
+    if once {
+        let t = Instant::now();
+        drop(vp);
+        println!("{{\"what\":\"closed at once\",\"close_s\":{:.3}}}", t.elapsed().as_secs_f64());
+        return Ok(());
+    }
     fitted_later(&mut vp, "cold open", t, c);
+    if let Some(out) = &pictures {
+        save(&mut vp, &out.join("fitted.png"))?;
+    }
     rest(&mut vp, &view, "cold open");
 
     let (Some(find), Some(replace)) = (a.get(2), a.get(3)) else { return Ok(()) };
@@ -150,13 +228,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             p.clone()
         }
-        None => model.clone(),
+        None => model_file.clone(),
     };
     let text = std::fs::read_to_string(&source)?;
     if !text.contains(find.as_str()) {
         return Err(format!("{find:?} is not in {}", source.display()).into());
     }
-    let scratch = ScratchCopy::new(&model, &source)?;
+    let scratch = ScratchCopy::new(&model_file, &source)?;
     let mut prev_cached = vp.cached_bodies();
     for _ in 0..6 {
         let (t, c) = (Instant::now(), cpu());
@@ -174,6 +252,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (t, c) = (Instant::now(), cpu());
     let i = vp.reload()?;
     info("edited and read again", &i, t.elapsed().as_secs_f64(), c);
+    first_picture(&mut vp, &view, "edited and read again", t);
     fitted_later(&mut vp, "edited and read again", t, c);
     rest(&mut vp, &view, "edited and read again");
     vp.clear_cache();

@@ -2,6 +2,7 @@ use crate::grids::Grid;
 use std::sync::Arc;
 
 mod wgsl;
+pub(crate) use wgsl::{LEAF, Leaf, Says};
 
 #[cfg(test)]
 pub(crate) mod tests;

@@ -1,6 +1,6 @@
 #[cfg(test)]
 use super::CHOSEN;
-use super::{Chosen, OFF_LINE, REACTION_STEPS, SHARE, STEPS, Serve, Taylor, Tracked};
+use super::{Chosen, Field, OFF_LINE, REACTION_STEPS, SHARE, STEPS, Serve, Taylor, Tracked};
 use crate::model::{Coordinate, Model, Moment, Num, V3};
 use crate::steps::{MAX_STEPS, START_STEPS};
 use ink_core::eval::{Ctx, span_mid};
@@ -10,7 +10,11 @@ use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+/// How many times shorter than an even share of the most steps one may be, where only a few want it.
+const FINER: f64 = 8.0;
+
 impl Model {
+    // The default kinematic choice is stored. Add any new inputs from outside the model to step_key.
     pub(super) fn choose(&self, (a, b): (f64, f64), serving: Option<&Serve>, eased: Option<(usize, f64)>) -> Chosen {
         #[cfg(test)]
         CHOSEN.set(CHOSEN.get() + 1);
@@ -21,23 +25,32 @@ impl Model {
         let found: Vec<usize> = available.iter().copied().filter(|&k| !self.actuators[k].coupled.is_empty()).collect();
         let tol = |k: usize| eased.filter(|e| e.0 == k).map_or(0.0, |e| e.1);
         let mut ends: Vec<f64> = (0..=START_STEPS).map(|k| if k == START_STEPS { b } else { a + (b - a) * (k as f64 / START_STEPS as f64) }).collect();
+        let all: Vec<&Tracked> = self.tracked.iter().chain(serving.iter().flat_map(|s| s.turns)).collect();
         let limits: Vec<&Num> = self.actuators.iter().flat_map(|x| [&x.lo, &x.hi]).collect();
         ends.extend(self.jumps(&limits, (a, b)).into_iter().flat_map(|s| [s.0, s.1]));
         ends.sort_by(f64::total_cmp);
         ends.dedup();
         let mut steps: Vec<(f64, f64)> = ends.windows(2).map(|w| (w[0], w[1])).collect();
-        let shortest = (b - a) / MAX_STEPS as f64;
+        let mut shortest = (b - a) / MAX_STEPS as f64;
+        let least = shortest / FINER;
         let (mut unchecked, mut loose) = (Vec::new(), Vec::new());
+        let mut searched: HashSet<(u64, u64)> = HashSet::new();
+        let mut unfollowed: Vec<(f64, f64)> = Vec::new();
+        let strays: Vec<String>;
+        let mut most = MAX_STEPS;
+        // Beside a dead point nothing has a rate and each look is a solve.
+        let mut looks = if self.solves.is_empty() { 64 * MAX_STEPS } else { 4 * MAX_STEPS };
         // Midpoint error bound: max|f''| h^2 / 8.
         let miss = |f2: f64, s: (f64, f64)| f2 * (s.1 - s.0) * (s.1 - s.0) / 8.0;
-        let finest = |s: (f64, f64)| s.1 - s.0 <= shortest;
         let (mut resolved, mut decided, mut at_rest) = (vec![false; self.groups.len()], self.groups.is_empty(), Vec::new());
         let mut rest = vec![false; self.groups.len()];
+        // The steps the spins were read round or not over, and how many the spins followed were to take.
+        let (mut read_over, mut room) = (Vec::new(), MAX_STEPS as f64);
         // Each step's Taylor bounds, kept while the step is: one a round leaves whole is bounded by the same tapes over the
         // same span the next round, to the same numbers, and those are most of a round's work once few steps still split.
         // Each tracked entry's orders over the step, then over its two halves.
-        let taylor_at: Vec<usize> = self.tracked.iter().scan(0, |at, q| Some(std::mem::replace(at, *at + 3 * q.curvature.len()))).collect();
-        let orders = taylor_at.last().zip(self.tracked.last()).map_or(0, |(at, q)| at + 3 * q.curvature.len());
+        let taylor_at: Vec<usize> = all.iter().scan(0, |at, q| Some(std::mem::replace(at, *at + 3 * q.curvature.len()))).collect();
+        let orders = taylor_at.last().zip(all.last()).map_or(0, |(at, q)| at + 3 * q.curvature.len());
         let mut taylors: HashMap<(u64, u64), Box<[Taylor]>> = HashMap::new();
         // Sound parent-step rate bounds inherited across splits: `parent_rates[child_key]` holds
         // the `kept[slot].1` values from `child`'s parent step (or `None` if not yet computed).
@@ -45,7 +58,7 @@ impl Model {
         // Cache interval rates per unchanged step across Phase 1 rounds: `(coord rates, tracked rates)`.
         // Also propagate finite parent bounds across splits for inclusion-monotonic (non-`Num::S`) slots.
         let n_coord_rates = 4 * self.coords.len();
-        let n_track_rates = self.tracked.len();
+        let n_track_rates = all.len();
         let n_step_rates = n_coord_rates + n_track_rates;
         let mut slot_monotonic = Vec::with_capacity(n_step_rates);
         for c in &self.coords {
@@ -54,15 +67,16 @@ impl Model {
             slot_monotonic.push(!matches!(c.ddq, Num::S(..)));
             slot_monotonic.push(!matches!(c.dddq, Num::S(..)));
         }
-        for q in &self.tracked {
+        for q in &all {
             slot_monotonic.push(q.rates.iter().all(|n| !matches!(n, Num::S(..))));
         }
         let mut step_rates: HashMap<(u64, u64), Box<[std::sync::OnceLock<Option<f64>>]>> = HashMap::new();
         let mut parent_step_rates: HashMap<(u64, u64), Arc<[Option<f64>]>> = HashMap::new();
-        loop {
-            let tracked: Vec<(usize, &Tracked)> = self
-                .tracked
+        'rounds: loop {
+            let finest = |s: (f64, f64)| s.1 - s.0 <= shortest;
+            let tracked: Vec<(usize, &Tracked)> = all
                 .iter()
+                .copied()
                 .enumerate()
                 .filter(|(_, q)| q.group.is_none_or(|g| resolved[g]) && (q.serves.is_empty() || serve.is_some_and(|r| q.serves.contains(&r))))
                 .collect();
@@ -80,8 +94,10 @@ impl Model {
             let peaks: Vec<(f64, f64)> =
                 self.coords.iter().map(|c| middles.iter().flatten().map(|x| at(c, x)).fold((0.0f64, 0.0f64), |p, v| (p.0.max(v.0), p.1.max(v.1)))).collect();
             let moments: Vec<Ctx> = [a, b].into_iter().filter_map(|t| self.ctx(t).ok()).chain(middles.iter().flatten().cloned()).collect();
-            let scales: Vec<f64> =
-                tracked.par_iter().map(|(_, q)| q.unit.unwrap_or_else(|| moments.iter().flat_map(|m| q.values.iter().map(move |n| n.at(m).abs())).fold(0.0, f64::max))).collect();
+            let scales: Vec<f64> = tracked
+                .par_iter()
+                .map(|(_, q)| q.unit.unwrap_or_else(|| moments.iter().flat_map(|m| q.values.iter().map(move |n| n.at(m).abs())).fold(q.least, f64::max)))
+                .collect();
             // Check cheap tracked entries (no Taylor curvature tapes) before expensive curvature entries:
             // once `want` is true, returning `(jump, true, unbounded)` early is bit-identical and skips
             // evaluating huge derivative tapes on steps already splitting.
@@ -101,8 +117,9 @@ impl Model {
                 let over_step = std::cell::OnceCell::new();
                 let get_over = || over_step.get_or_init(|| self.step_ctx(s));
                 let short = |bound: Option<f64>, scale: f64| bound.map(|b| miss(b, s) > SHARE * scale);
-                let mut over = |r: Option<bool>| match r {
-                    None => unbounded = true,
+                let middle = middle.as_ref().expect("a middle that solves");
+                let mut over = |r: Option<bool>, value: &Num, scale: f64| match r {
+                    None => unbounded |= self.strays(&Field { values: vec![value], rates: Vec::new(), scale }, middle, s),
                     Some(w) => want |= w,
                 };
                 for (ci, (c, &(v, acc))) in self.coords.iter().zip(&peaks).enumerate() {
@@ -118,15 +135,15 @@ impl Model {
                     let r_ddq = if slot_monotonic[base + 2] && p_step.and_then(|p| p[base + 2]).is_some_and(|pb| miss(pb, s) <= SHARE * v) {
                         Some(0.0)
                     } else {
-                        *cached[base + 2].get_or_init(|| self.rate_in(&c.ddq, get_over(), s))
+                        *cached[base + 2].get_or_init(|| self.field_rate(&c.ddq, get_over(), middle, s))
                     };
                     let r_dddq = if slot_monotonic[base + 3] && p_step.and_then(|p| p[base + 3]).is_some_and(|pb| miss(pb, s) <= SHARE * acc) {
                         Some(0.0)
                     } else {
-                        *cached[base + 3].get_or_init(|| self.rate_in(&c.dddq, get_over(), s))
+                        *cached[base + 3].get_or_init(|| self.field_rate(&c.dddq, get_over(), middle, s))
                     };
-                    over(short(r_ddq, v));
-                    over(short(r_dddq, acc));
+                    over(short(r_ddq, v), &c.dq, v);
+                    over(short(r_dddq, acc), &c.ddq, acc);
                 }
                 if want {
                     return (jump, true, unbounded);
@@ -140,10 +157,10 @@ impl Model {
                     }
                     let bound = *cached[slot].get_or_init(|| {
                         let ov = get_over();
-                        q.rates.iter().try_fold(0.0f64, |m, n| Some(m.max(self.rate_in(n, ov, s)?)))
+                        q.rates.iter().try_fold(0.0f64, |m, n| Some(m.max(self.field_rate(n, ov, middle, s)?)))
                     });
                     match short(bound, scale) {
-                        None => unbounded = true,
+                        None => unbounded |= self.strays(&Field { values: q.values.iter().collect(), rates: Vec::new(), scale }, middle, s),
                         Some(true) => {
                             if q.curvature.is_empty() {
                                 return (jump, true, unbounded);
@@ -187,7 +204,7 @@ impl Model {
                 (jump, want, unbounded)
             };
             let states: Vec<(bool, bool, bool)> = steps.par_iter().copied().zip(&middles).map(state).collect();
-            let (next, _, split) = self.split(&steps, shortest, |i| {
+            let (next, _, split) = self.split(&steps, (shortest, most), |i| {
                 let (jump, want, unbounded) = states[i];
                 jump || want || unbounded
             });
@@ -254,18 +271,78 @@ impl Model {
             if !split {
                 if !decided {
                     decided = true;
-                    (resolved, at_rest) = self.round_enough(&steps, (a, b), serve);
+                    read_over = steps.clone();
+                    (resolved, at_rest) = self.round_enough(&steps, (a, b), serve, room);
                     rest = resolved.iter().map(|r| !r).collect();
                     if resolved.contains(&true) {
                         self.drop_unused_moments([a, b].into_iter().chain(steps.iter().map(|&s| span_mid(s))).map(f64::to_bits), &vec![true; self.groups.len()]);
                         continue;
                     }
                 }
+                // A step a branch flips in is halved no further, and its middle says nothing of what lies between two
+                // flips: it is cut at each, and what is between them held to the same rule.
+                let mut cut = Vec::new();
+                let impulse = |s| self.coords.iter().zip(&peaks).any(|(c, p)| self.may_jump(&c.q, s) || self.speed_may_jump(c, p.0, s));
+                let mut to_search: Vec<(f64, f64)> = Vec::new();
+                for (&s, &(jump, want, unbounded)) in steps.iter().zip(&states) {
+                    if unbounded && !want && s.0.next_up() < s.1 && searched.insert((s.0.to_bits(), s.1.to_bits())) && !(jump && impulse(s)) {
+                        to_search.push(s);
+                    }
+                }
+                let own = self
+                    .coords
+                    .iter()
+                    .zip(&peaks)
+                    .flat_map(|(c, p)| [Field { values: vec![&c.dq], rates: vec![&c.ddq], scale: p.0 }, Field { values: vec![&c.ddq], rates: vec![&c.dddq], scale: p.1 }]);
+                let read = tracked.iter().zip(&scales).map(|((_, q), &scale)| Field { values: q.values.iter().collect(), rates: q.rates.iter().collect(), scale });
+                let fields: Vec<Field> = own.chain(read).collect();
+                for some in to_search.chunks(64) {
+                    let found: Vec<(Option<Vec<f64>>, usize)> = some.par_iter().map(|&s| self.cuts(s, &fields, (a, b), looks)).collect();
+                    for (&s, (at, spent)) in some.iter().zip(found) {
+                        looks = looks.saturating_sub(spent);
+                        match at {
+                            Some(at) => cut.extend(at),
+                            None => unfollowed.push(s),
+                        }
+                    }
+                }
+                if !cut.is_empty() {
+                    let mut ends: Vec<f64> = steps.iter().map(|s| s.1).chain([a]).chain(cut).collect();
+                    ends.sort_by(f64::total_cmp);
+                    ends.dedup();
+                    most += ends.len() - 1 - steps.len();
+                    steps = ends.windows(2).map(|w| (w[0], w[1])).collect();
+                    searched.extend(steps.iter().map(|s| (s.0.to_bits(), s.1.to_bits())));
+                    continue;
+                }
+                let wanted: Vec<(f64, f64)> = steps.iter().zip(&states).filter(|(_, st)| st.1).map(|(&s, _)| s).collect();
+                // Shorter steps where these alone want them, while there is room for all of them.
+                if !wanted.is_empty() && shortest > least && steps.len() + wanted.len() <= most {
+                    shortest *= 0.5;
+                    continue;
+                }
+                // Too few steps for all the spins followed: of those, the ones that move the efforts least are read round
+                // instead, where they may be, and the steps are chosen again.
+                while !wanted.is_empty() && resolved.contains(&true) && room >= read_over.len() as f64 {
+                    room *= 0.5;
+                    let again = self.round_enough(&read_over, (a, b), serve, room);
+                    if again.0 != resolved {
+                        (resolved, at_rest) = again;
+                        rest = resolved.iter().map(|r| !r).collect();
+                        (steps, most, shortest) = (read_over.clone(), MAX_STEPS, least * FINER);
+                        searched.clear();
+                        unfollowed.clear();
+                        continue 'rounds;
+                    }
+                }
+                let read: Vec<(&Tracked, f64)> = tracked.iter().zip(&scales).map(|((_, q), &scale)| (*q, scale)).collect();
+                strays = self.named_strays(&read, &wanted);
                 for (&s, &(jump, want, _)) in steps.iter().zip(&states) {
-                    if jump && self.coords.iter().any(|c| self.may_jump(&c.q, s) || self.may_jump(&c.dq, s)) {
+                    if jump && impulse(s) {
                         unchecked.push(s);
                     } else if s.0.next_up() < s.1 && (want || jump && !finest(s)) {
                         loose.push(s);
+                        unfollowed.push(s);
                     }
                 }
                 if !unchecked.is_empty() && !self.groups.is_empty() {
@@ -277,6 +354,7 @@ impl Model {
             steps = next;
         }
         drop(taylors);
+        let finest = |s: (f64, f64)| s.1 - s.0 <= shortest;
         loop {
             let live: Vec<usize> = (0..steps.len()).filter(|&j| !unchecked.contains(&steps[j])).collect();
             let moments: Vec<(f64, usize)> = std::iter::once((a, 0)).chain(live.iter().map(|&j| (span_mid(steps[j]), j))).chain([(b, steps.len() - 1)]).collect();
@@ -333,7 +411,7 @@ impl Model {
                 bent.extend(wide);
             }
             drop(at);
-            let (next, superseded, split) = self.split(&steps, shortest, |i| bent.contains(&i));
+            let (next, superseded, split) = self.split(&steps, (shortest, most), |i| bent.contains(&i));
             if !split {
                 for (_, &s) in steps.iter().enumerate().filter(|(i, s)| bent.contains(i) && !finest(**s)) {
                     if !loose.contains(&s) {
@@ -355,6 +433,11 @@ impl Model {
             }
         }
         steps = self.turns(steps, (a, b), &rest, &mut loose, &unchecked, serving);
+        for &s in steps.iter().filter(|s| unfollowed.iter().any(|u| u.0 <= s.0 && s.1 <= u.1)) {
+            if !loose.contains(&s) && !unchecked.contains(&s) {
+                loose.push(s);
+            }
+        }
         for s in steps.iter().map(|&s| (s, span_mid(s))).chain([((a, a), a), ((b, b), b)]) {
             if !unchecked.contains(&s.0) && self.ctx(s.1).is_err() {
                 loose.retain(|&l| l != s.0);
@@ -404,6 +487,32 @@ impl Model {
             true => self.bounds(&steps, &rest).into_iter().map(|per| per.iter().fold(vec![0.0; nq], |s, d| s.iter().zip(d).map(|(x, y)| x + y).collect())).collect(),
         };
         let bounds = bounds.into_iter().zip(&steps).map(|(b, &st)| b.iter().zip(self.unknown_moves(&self.step_ctx(st))).map(|(x, y)| x + y).collect()).collect();
-        Chosen { steps: Steps { ends, unchecked, loose, basis }, rest, bounds }
+        Chosen { steps: Steps { ends, unchecked, loose, strays, basis }, rest, unfollowed, bounds }
+    }
+
+    /// Whose own motion the steps `wanted` do not follow, those most of them do not first: looked for in a few, spread over them all.
+    fn named_strays(&self, tracked: &[(&Tracked, f64)], wanted: &[(f64, f64)]) -> Vec<String> {
+        const LOOKS: usize = 16;
+        const NAMED: usize = 3;
+        let miss = |rate: f64, s: (f64, f64)| rate * (s.1 - s.0) * (s.1 - s.0) / 8.0;
+        let mut found: std::collections::BTreeMap<&str, usize> = Default::default();
+        for &s in wanted.iter().step_by(wanted.len().div_ceil(LOOKS).max(1)) {
+            let (Ok(middle), over) = (self.ctx(span_mid(s)), self.step_ctx(s)) else { continue };
+            let width = (s.1 - s.0).next_up();
+            let strays = |q: &Tracked, scale: f64| {
+                let bound = q.rates.iter().try_fold(0.0f64, |m, n| Some(m.max(self.field_rate(n, &over, &middle, s)?)));
+                bound.is_some_and(|b| miss(b, s) > SHARE * scale) && {
+                    let kept: Vec<Taylor> = q.curvature.iter().map(|_| Taylor::default()).collect();
+                    !q.curvature_fits(s, &self.params, &kept, None, |b| b * 0.125 * width * width <= SHARE * scale)
+                }
+            };
+            let of: HashSet<&str> = tracked.iter().filter_map(|&(q, scale)| q.of.as_deref().filter(|_| strays(q, scale))).collect();
+            of.into_iter().for_each(|n| *found.entry(n).or_default() += 1);
+        }
+        let mut found: Vec<(&str, usize)> = found.into_iter().collect();
+        found.sort_by_key(|x| std::cmp::Reverse(x.1));
+        let more = found.len().saturating_sub(NAMED);
+        let named = found.iter().take(NAMED).map(|x| x.0.to_string());
+        named.chain((more > 0).then(|| format!("{more} more"))).collect()
     }
 }

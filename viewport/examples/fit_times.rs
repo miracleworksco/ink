@@ -42,9 +42,20 @@ fn main() -> Result<(), String> {
         let m = ink_open::open(&path, &o)?;
         let (wall_s, wall_cpu) = (t.elapsed().as_secs_f64(), cpu() - c);
         let mut all = Sha256::new();
-        let mut bytes = 0;
+        let (mut bytes, mut marched) = (0, 0.0f64);
         for d in (0..m.dump.bodies.len()).filter_map(|k| m.store(k)) {
             all.update(digest(d));
+            // (What a picture marches of: each refused box's middle side by its longest, mm2.)
+            marched += d
+                .cells
+                .iter()
+                .filter(|c| d.programs[c.program as usize].closed != 3)
+                .map(|c| {
+                    let mut e: [f32; 3] = std::array::from_fn(|a| c.hi[a] - c.lo[a]);
+                    e.sort_by(f32::total_cmp);
+                    (e[1] * e[2]) as f64
+                })
+                .sum::<f64>();
             bytes += size_of_val(&d.cells[..]) + size_of_val(&d.programs[..]) + size_of_val(&d.quads[..]) + size_of_val(&d.atoms[..]) + size_of_val(&d.atom_idx[..]) + d.ops.len();
         }
         let all: [u8; 32] = all.finalize().into();
@@ -53,7 +64,7 @@ fn main() -> Result<(), String> {
         let solved = if f.boxes == 0 { "null".to_string() } else { format!("{:.4}", 1.0 - f.refused as f64 / f.boxes as f64) };
         let peak_kib = peak_kib();
         println!(
-            "{{\"round\":{round},\"model\":{:?},\"mm\":{},\"bodies\":{},\"unfit\":{},\"boxes\":{},\"refused\":{},\"solved\":{solved},\"fit_s\":{:.3},\"wall_s\":{wall_s:.3},\"cpu\":{wall_cpu:.2},\"stored_gb\":{:.2},\"peak_gb\":{:.2},\"digest\":\"{hex}\",\"stored_bytes\":{bytes},\"peak_rss_kib\":{peak_kib}}}",
+            "{{\"round\":{round},\"model\":{:?},\"mm\":{},\"bodies\":{},\"unfit\":{},\"boxes\":{},\"refused\":{},\"marched_mm2\":{marched:.0},\"solved\":{solved},\"fit_s\":{:.3},\"wall_s\":{wall_s:.3},\"cpu\":{wall_cpu:.2},\"stored_gb\":{:.2},\"peak_gb\":{:.2},\"digest\":\"{hex}\",\"stored_bytes\":{bytes},\"peak_rss_kib\":{peak_kib}}}",
             path.file_name().unwrap(),
             f.mm,
             f.bodies,

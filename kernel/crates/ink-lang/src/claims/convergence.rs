@@ -12,7 +12,23 @@ fn opposite_sign(a: f64, b: f64) -> bool {
     (a > 0.0 && b < 0.0) || (a < 0.0 && b > 0.0)
 }
 
+/// To four digits, the nearest. A bound is said with [`sig_down`] or [`sig_up`].
 pub fn sig(x: f64) -> String {
+    digits(x, |_, _| false)
+}
+
+/// To four digits and never more than `x`: what "at least" says.
+pub fn sig_down(x: f64) -> String {
+    digits(x, |r, x| r > x)
+}
+
+/// To four digits and never less than `x`: what "at most" says.
+pub fn sig_up(x: f64) -> String {
+    digits(x, |r, x| r < x)
+}
+
+/// The nearest of four digits, or where that is on the side of `x` that is `wrong`, the next on the other.
+fn digits(x: f64, wrong: fn(f64, f64) -> bool) -> String {
     if !x.is_finite() {
         return "unbounded".into();
     }
@@ -20,7 +36,12 @@ pub fn sig(x: f64) -> String {
         return "0".into();
     }
     let digits = 3 - x.abs().log10().floor() as i32;
-    let r = if digits > 0 { format!("{:.*}", digits.min(17) as usize, x).parse::<f64>().unwrap_or(x) } else { (x / 10f64.powi(-digits)).round() * 10f64.powi(-digits) };
+    let near = |x: f64| if digits > 0 { format!("{:.*}", digits.min(17) as usize, x).parse::<f64>().unwrap_or(x) } else { (x / 10f64.powi(-digits)).round() * 10f64.powi(-digits) };
+    let mut r = near(x);
+    // Not for the last bits of a sum rounded outward: 4.375 less one of them is 4.375.
+    if wrong(r, x) && (r - x).abs() > 1e-12 * x.abs() {
+        r = near(r + (x - r).signum() * 10f64.powi(-digits));
+    }
     if r.abs() < 1e-3 || r.abs() >= 1e9 { format!("{r:e}") } else { format!("{r}") }
 }
 
@@ -203,8 +224,31 @@ pub fn widened(x: f64, e: f64) -> (f64, f64) {
     (if lo.is_nan() { f64::NEG_INFINITY } else { lo }, if hi.is_nan() { f64::INFINITY } else { hi })
 }
 
-pub(super) fn spread(x: f64, e: f64, read: Option<ReadError>) -> (f64, f64) {
-    let (lo, hi) = widened(x, e);
+/// How far the true value may lie under and over the one read, by its grids.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GridError {
+    pub under: f64,
+    pub over: f64,
+}
+
+impl GridError {
+    pub fn either_way(e: f64) -> GridError {
+        GridError { under: e, over: e }
+    }
+
+    /// `x` widened by it each way.
+    pub fn widened(self, x: f64) -> (f64, f64) {
+        (widened(x, self.under).0, widened(x, self.over).1)
+    }
+
+    /// "about 0.4", or each way where they differ.
+    pub(super) fn said(self) -> String {
+        if self.under == self.over { format!("about {}", sig(self.over)) } else { format!("about {} under it and {} over it", sig(self.under), sig(self.over)) }
+    }
+}
+
+pub(super) fn spread(x: f64, e: GridError, read: Option<ReadError>) -> (f64, f64) {
+    let (lo, hi) = e.widened(x);
     match read.filter(|r| !r.proven && x.is_finite()) {
         Some(r) => {
             let (a, b) = r.span(x);
@@ -338,10 +382,11 @@ pub struct Ladder {
     pub cells: [f64; 3],
     pub named: [String; 3],
     error: (f64, &'static str),
+    under: Option<f64>,
 }
 
 impl Ladder {
-    pub(super) fn of(grids: [&Measured; 3], order: f64, own: impl FnOnce() -> Option<(f64, &'static str)>) -> Result<Ladder, String> {
+    pub(super) fn of(grids: [&Measured; 3], order: f64, own: impl FnOnce() -> Option<(f64, &'static str)>, under: impl FnOnce() -> Option<f64>) -> Result<Ladder, String> {
         comparable(&grids)?;
         let error = match own() {
             Some(own) => own,
@@ -353,11 +398,17 @@ impl Ladder {
             (Some(h), Some(f)) if f < h => format!("{} mm split to {} mm", sig(h), sig(f)),
             (h, _) => format!("{} mm", sig(h.expect("a grid's measurement"))),
         });
-        Ok(Ladder { finest: grids[0].clone(), coarser: [grids[1].clone(), grids[2].clone()], values, cells: [at(0), at(1), at(2)], named, error })
+        Ok(Ladder { finest: grids[0].clone(), coarser: [grids[1].clone(), grids[2].clone()], values, cells: [at(0), at(1), at(2)], named, error, under: under() })
     }
 
+    /// The larger of [`Self::sides`], and how it was read.
     pub fn error(&self) -> (f64, &'static str) {
         self.error
+    }
+
+    /// The error each way: a safety factor's is read on its reciprocal, so it reaches further over the value than under it.
+    pub fn sides(&self) -> GridError {
+        GridError { under: self.under.unwrap_or(self.error.0), over: self.error.0 }
     }
 
     pub fn unbounded(&self) -> Option<String> {
@@ -373,6 +424,20 @@ impl Ladder {
                 )
             })
         })
+    }
+
+    /// What the finest grid's peak leaves out where it is on a round its cells are large to and a coarser grid's is not:
+    /// three near values of two places say nothing of either.
+    pub fn peak_strayed(&self) -> Option<crate::Excluded> {
+        let round = self.finest.round.as_ref()?;
+        let strayed = self.coarser.iter().any(|g| !g.at.is_some_and(|at| round.holds(at)));
+        strayed.then(|| round.counted.clone())
+    }
+
+    /// The one of two values counted beside the finest grid's farther from it.
+    pub fn worse(&self, a: f64, b: f64) -> f64 {
+        let x = self.values[0];
+        if (a - x).abs() >= (b - x).abs() { a } else { b }
     }
 
     pub fn excluded_error(&self, key: &str) -> (f64, f64) {
@@ -399,7 +464,10 @@ pub fn ladder(v: &mut ModelView, m: &FormMetric, accuracy: Option<f64>, base: &M
             (None, Ok(_)) => Ok(r),
         }
     };
-    let of = |grids: [&Measured; 3]| Ladder::of(grids, order, || package.and_then(|p| p.metric_grid_error(m.metric, grids))).map_err(|why| (h, why));
+    let of = |grids: [&Measured; 3]| {
+        Ladder::of(grids, order, || package.and_then(|p| p.metric_grid_error(m.metric, grids)), || package.and_then(|p| p.metric_grid_error_under(m.metric, grids)))
+            .map_err(|why| (h, why))
+    };
     let up = match read(2.0).and_then(|x2| read(4.0).map(|x4| (x2, x4))) {
         // Only 4h's cells refuse the three (split to under twice 2h's): h and 2h stand in the three one grid finer.
         // Any other refusal, and every judgement of the values, stays the three's own.

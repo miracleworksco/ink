@@ -21,11 +21,12 @@ pub(crate) fn cmd_mass(s: &mut Session, a: &Args) -> Result<J, InkError> {
         }
         densities.push(density);
     }
-    reach_all(s, &items);
+    let fields = reach_all(s, &items);
     let mut out = Vec::new();
+    let mut target_info: Vec<(usize, usize, Option<f64>, Option<f64>, bool)> = Vec::new();
     let mut total: Option<ink::rigid::Moments> = None;
     let mut without: Vec<(String, Vec<String>)> = Vec::new();
-    for (it, density) in items.iter().zip(densities) {
+    for (idx, (it, density)) in items.iter().zip(densities).enumerate() {
         let who = s.doc.named(it);
         let density_of = |attrs: &[(String, Value)], d: &mut ink::lang::Doc| -> Result<Option<(u32, String)>, InkError> {
             match fixed {
@@ -79,12 +80,41 @@ pub(crate) fn cmd_mass(s: &mut Session, a: &Args) -> Result<J, InkError> {
         };
         let reads = s.doc.placed_reads(std::slice::from_ref(it));
         let exact_shape = !s.inexact(&reads, &[]).any();
-        let vol = I::new(found.lo[10], found.hi[10]);
+        let mut vol = I::new(found.lo[10], found.hi[10]);
+        // A fine, explicit volume request can exhaust the whole-body box budget
+        // on a long thin part. Bound each octant separately without retaining
+        // eight frontiers or computing density and inertia a second time.
+        if whole
+            && !found.settled
+            && shape.names_quietly("volume")
+            && let Some(r) = res
+            && let Some((t, (lo, hi, _))) = s.moment_region(fields[idx]).map_err(stopped)?
+        {
+            let mid: [f64; 3] = std::array::from_fn(|i| 0.5 * lo[i] + 0.5 * hi[i]);
+            let mut sum = I::point(0.0);
+            for j in 0..8 {
+                if ink::stop::reached() {
+                    return Err(InkError::time_limit("bounding volume"));
+                }
+                let l = std::array::from_fn(|i| if j & (1 << i) == 0 { lo[i] } else { mid[i] });
+                let h = std::array::from_fn(|i| if j & (1 << i) == 0 { mid[i] } else { hi[i] });
+                let m = query::measured(&t, &[None], false, &s.ctx, l, h, query::Until::Res(r));
+                sum = ink::interval::add_o(sum, I::new(m.lo[0], m.hi[0]));
+            }
+            if sum.lo <= found.volume() && found.volume() <= sum.hi {
+                vol = I::new(vol.lo.max(sum.lo), vol.hi.min(sum.hi));
+            }
+        }
         let volume = match (whole, exact_shape) {
             (true, true) => json!({"estimate": n(found.volume()), "bounds": [n(vol.lo), n(vol.hi)]}),
-            (true, false) => json!({"estimate": n(found.volume())}),
+            // STEP compares the file with the field as drawn. Its integration
+            // bounds say nothing about uncertainty in the source dimensions.
+            (true, false) => json!({"estimate": n(found.volume()), "field_bounds": [n(vol.lo), n(vol.hi)]}),
             (false, _) => json!({"estimate": null}),
         };
+        let mut own_mass_g = None;
+        let mut own_pub_g = None;
+        let is_published = fixed.is_none() && s.doc.density_by_mass(&it.attrs).is_some();
         let mut r = match density {
             Some((rho, _)) => {
                 let mut own = found.moments();
@@ -94,6 +124,10 @@ pub(crate) fn cmd_mass(s: &mut Session, a: &Args) -> Result<J, InkError> {
                 {
                     let to = pub_mass / own.m[0];
                     own.m.iter_mut().for_each(|v| *v *= to);
+                    own_pub_g = Some(pub_mass);
+                }
+                if own.m[0] >= 0.0 {
+                    own_mass_g = Some(own.m[0]);
                 }
                 total = Some(total.map_or(own, |t| t.plus(&own)));
                 let mut m = mass_json(Some(&own), &shape);
@@ -121,9 +155,54 @@ pub(crate) fn cmd_mass(s: &mut Session, a: &Args) -> Result<J, InkError> {
         if !whole {
             r["unbounded"] = json!(true);
         }
+        target_info.push((out.len(), idx, own_mass_g, own_pub_g, is_published));
         out.push(r);
     }
-    let total = match without.is_empty() {
+    let mut omits_total = Vec::new();
+    let mut scope = Vec::new();
+    if fixed.is_none() {
+        fn parent_of(label: &str) -> &str {
+            label.rsplit_once('/').map_or("", |(p, _)| p)
+        }
+        for &(out_idx, item_idx, own_mass_g, own_pub_g, is_published) in &target_info {
+            let Some(mg) = own_mass_g else { continue };
+            let it = &items[item_idx];
+            // For a multi-body product (e.g. sensor + mounting nuts, or stator + rotor), sum sibling bodies
+            // from the same defining file under the same parent assembly.
+            let product_mass_g = if !is_published && ink::lang::materials::spec_json(&it.attrs).is_some() {
+                let file_of = |it: &ink::lang::Item| it.instance.as_ref().and_then(|(b, _)| s.doc.body(b)).or_else(|| s.doc.body(&it.label)).map(|b| b.file.as_ref());
+                let parent = parent_of(&it.label);
+                let this_file = file_of(it);
+                let mut sum = mg;
+                for &(_, other_idx, other_mg, _, _) in &target_info {
+                    if other_idx == item_idx {
+                        continue;
+                    }
+                    let Some(omg) = other_mg else { continue };
+                    let other = &items[other_idx];
+                    if parent_of(&other.label) == parent && this_file.is_some() && file_of(other) == this_file {
+                        sum += omg;
+                    }
+                }
+                sum
+            } else {
+                mg
+            };
+            if let Some(note) = ink::lang::materials::omitted_leads_for_mass(&s.doc, &s.ctx, it, mg, product_mass_g, own_pub_g, is_published) {
+                omits_total.push(format!("{}: {note}", it.label));
+                out[out_idx]["omits"] = json!(note);
+            } else if asked.is_none_or(|k| k == "density")
+                && let Some(note) = s.doc.model_mass_note(it, &items)?
+            {
+                out[out_idx]["mass_scope"] = json!(note);
+                if !scope.contains(&note) {
+                    scope.push(note);
+                }
+            }
+        }
+    }
+    let mut total = match without.is_empty() {
+        true if !s.refused.is_empty() => mass_json(None, &shape),
         true => mass_json(Some(&total.unwrap_or(ink::rigid::Moments { about: [0.0; 3], m: [0.0; 10] })), &shape),
         false => {
             let mut t = mass_json(None, &shape);
@@ -132,8 +211,19 @@ pub(crate) fn cmd_mass(s: &mut Session, a: &Args) -> Result<J, InkError> {
             t
         }
     };
-    let out = shape.picked(out, &["target"], &["empty", "unsettled", "unbounded"])?;
-    Ok(json!({"targets": out, "total": total, "sources": format!("{:032x}", s.doc.sources())}))
+    if !omits_total.is_empty() {
+        total["omits"] = json!(omits_total);
+    }
+    if !scope.is_empty() {
+        total["mass_scope"] = json!(scope);
+    }
+    let out = shape.picked(out, &["target"], &["empty", "unsettled", "unbounded", "omits", "mass_scope"])?;
+    let mut r = json!({"targets": out, "total": total, "sources": format!("{:032x}", s.doc.sources())});
+    let warnings = s.doc.mass_warnings();
+    if !warnings.is_empty() {
+        r["warnings"] = json!(warnings);
+    }
+    Ok(r)
 }
 
 const NO_MASS: &str = "these bodies (each with the targets placing it) have no density: none of their own, no material with one, and no \

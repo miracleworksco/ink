@@ -48,6 +48,8 @@ pub struct ModelInfo {
     pub time_span: Option<(f64, f64)>,
     pub left_out: Vec<String>,
     pub undrawn: Vec<String>,
+    /// `ink_open::Opened::said`: for the foot of a picture.
+    pub said: Vec<String>,
     pub windowed: Vec<String>,
     pub load_s: f64,
     pub boxes_s: f64,
@@ -64,8 +66,10 @@ pub struct ModelInfo {
     pub fit_pending: usize,
     /// The model is opened behind this picture, which is as it was last opened, its files unchanged since, or has a guess in it.
     pub checking: bool,
-    /// How many runs of loose wire are drawn where they may come to rest, until they have settled.
+    /// How many runs of wire nobody has laid yet, left out of the picture until they are.
     pub guessed: usize,
+    /// It is as another build of Ink last left it (`ink_open::Opened::older`).
+    pub older: bool,
     pub reused_bodies: usize,
     pub made_bodies: usize,
     pub shaders_made: u32,
@@ -82,7 +86,7 @@ pub struct PartInfo {
     pub path: String,
     pub instance: u32,
     /// A tooth, a link or a stretch of a belt or chain that moves: the instance that stands for the whole of it, whose
-    /// row a list of parts shows. Picked, it is picked; selected, all of it is.
+    /// row a list of parts shows, if it is not this one. Picked, it is picked; selected, all of it is.
     pub piece_of: Option<u32>,
     pub body: u32,
     pub body_name: String,
@@ -148,7 +152,9 @@ pub(crate) enum Shown {
     Part,
     /// What was kept of its last open.
     Kept,
-    /// Its loose wires where they may come to rest.
+    /// What another build of Ink kept: never the model, even where this one comes to what is kept of it already.
+    Older,
+    /// Without the wires nobody has laid yet.
     Guess,
 }
 
@@ -158,9 +164,19 @@ impl ModelInfo {
         self.fit_pending == 0 && !self.checking
     }
 
+    /// What is said beside its name while it is not to be answered from.
+    pub(crate) fn provisional(&self) -> Option<&'static str> {
+        match (self.guessed, self.older) {
+            (1.., _) => Some("without the wires still being laid"),
+            (0, true) => Some("as it was last drawn, until it is worked out again"),
+            (0, false) => None,
+        }
+    }
+
     pub(crate) fn shown(&self) -> Shown {
         match (self.guessed, self.checking) {
             (1.., _) => Shown::Guess,
+            (0, true) if self.older => Shown::Older,
             (0, true) => Shown::Kept,
             (0, false) => Shown::Part,
         }
@@ -170,7 +186,80 @@ impl ModelInfo {
 pub(crate) type OpenResult = Result<Loaded, Failed>;
 
 pub(crate) fn open(gpu: &Arc<Gpu>, path: &Path, options: &ink_open::Options, cache: &ink_open::BodyCache, now: ink_open::FitNow, march: March, pixels: u64) -> OpenResult {
-    open_with(None, || Some(gpu.clone()), path, options, cache, now, march, pixels)
+    open_with(None, || Some(gpu.clone()), path, options, cache, now, None, march, pixels)
+}
+
+/// A model being read while there is no GPU to draw it with yet: a window and a device take as long to come as most
+/// models do to be read (`Viewport::opening`).
+pub struct Opening {
+    pub(crate) path: PathBuf,
+    pub(crate) options: ink_open::Options,
+    pub(crate) cache: Arc<ink_open::BodyCache>,
+    pub(crate) stop: Stopper,
+    pub(crate) read: Reading,
+}
+
+/// A read on its way, and since when.
+pub(crate) struct Reading {
+    began: Instant,
+    thread: std::thread::JoinHandle<Result<ink_open::Opened, ink_open::OpenFailure>>,
+}
+
+/// Stops a read that nobody took.
+pub(crate) struct Stopper(Option<Arc<AtomicBool>>);
+
+impl Stopper {
+    pub fn take(mut self) -> Arc<AtomicBool> {
+        self.0.take().expect("taken once")
+    }
+}
+
+impl Drop for Stopper {
+    fn drop(&mut self) {
+        if let Some(stop) = &self.0 {
+            stop.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Opening {
+    /// As `Viewport::new` and `load_ink_in_background` open it.
+    pub fn begin(path: &Path, options: ink_open::Options) -> Opening {
+        Opening::begin_with(path, options, ink_open::BodyCache::persistent())
+    }
+
+    #[doc(hidden)]
+    pub fn begin_with(path: &Path, options: ink_open::Options, cache: ink_open::BodyCache) -> Opening {
+        let (cache, stop) = (Arc::new(cache), Arc::new(AtomicBool::new(false)));
+        let (file, asked, with, cancel) = (path.to_path_buf(), drawn_here(&options), cache.clone(), stop.clone());
+        let now = first_fit(&options);
+        let read = Reading { began: Instant::now(), thread: std::thread::spawn(move || read(&file, &asked, &with, now, Some(&cancel))) };
+        Opening { path: path.to_path_buf(), options, cache, stop: Stopper(Some(stop)), read }
+    }
+}
+
+/// What a first open fits before its picture: nothing, where the fits may follow it.
+pub(crate) fn first_fit(options: &ink_open::Options) -> ink_open::FitNow {
+    if options.fit && options.fit_in_background { ink_open::FitNow::For(0.0) } else { ink_open::FitNow::All }
+}
+
+/// The model as it was kept, for a first open whose fits are to follow (any other wants the model itself); else opened.
+fn read(
+    path: &Path,
+    options: &ink_open::Options,
+    cache: &ink_open::BodyCache,
+    now: ink_open::FitNow,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<ink_open::Opened, ink_open::OpenFailure> {
+    if now == ink_open::FitNow::For(0.0)
+        // (One an engine left with wires in it is a picture for who has no solver: here they are to settle, and to move.)
+        && let Some(mut kept) = ink_open::open_kept(path, options, cache).filter(|o| o.hangs.is_none())
+    {
+        // (Here the model is loaded behind it in any case.)
+        kept.checking = true;
+        return Ok(kept);
+    }
+    ink_open::open_unless_tracking(path, options, Some(cache), now, cancel)
 }
 
 /// An open off the caller's thread. Each says, in `in_gpu`, while it is on the GPU: a host waits
@@ -190,8 +279,9 @@ impl Job {
         if cancel.load(Ordering::SeqCst) { None } else { self.gpu.upgrade() }
     }
 
-    pub fn open(&self, now: ink_open::FitNow, cancel: &Arc<AtomicBool>, in_gpu: &AtomicBool) -> OpenResult {
-        open_with(Some(cancel), || self.enter_gpu(cancel, in_gpu), &self.path, &self.options, &self.cache, now, self.march, self.pixels)
+    /// `reading`: begun already (`Opening`), as this open would.
+    pub fn open(&self, now: ink_open::FitNow, reading: Option<Reading>, cancel: &Arc<AtomicBool>, in_gpu: &AtomicBool) -> OpenResult {
+        open_with(Some(cancel), || self.enter_gpu(cancel, in_gpu), &self.path, &self.options, &self.cache, now, reading, self.march, self.pixels)
     }
 
     /// Opens the model behind the picture shown, with what that was drawn without, for as long as it takes. `show`
@@ -235,8 +325,13 @@ impl Job {
                         let _one = guessing.lock();
                         if settled.load(Ordering::SeqCst) { Err("settled".into()) } else { offered(opened) }
                     };
-                    if let Ok(opened) = ink_open::open_refining(&self.path, options, &self.cache, true, settled, offered) {
-                        _ = offered(opened);
+                    // Without its wires, and with those that are kept.
+                    for unwired in [true, false] {
+                        let options = ink_open::Options { unwired, ..options.clone() };
+                        match ink_open::open_refining(&self.path, &options, &self.cache, true, settled, offered) {
+                            Ok(opened) if !unwired || opened.guessed > 0 => _ = offered(opened),
+                            _ => break,
+                        }
                     }
                 });
             }
@@ -246,7 +341,7 @@ impl Job {
             };
             let opened = ink_open::open_refining(&self.path, &options, &self.cache, false, cancel, |opened| {
                 over();
-                if of == Shown::Kept { Ok(()) } else { offered(opened) }
+                if matches!(of, Shown::Kept | Shown::Older) { Ok(()) } else { offered(opened) }
             });
             over();
             opened
@@ -271,18 +366,19 @@ fn open_with(
     options: &ink_open::Options,
     cache: &ink_open::BodyCache,
     now: ink_open::FitNow,
+    reading: Option<Reading>,
     march: March,
     pixels: u64,
 ) -> OpenResult {
     let mut files = Vec::new();
-    let opened = open_model(cancel, enter_gpu, path, options, cache, now, march, pixels, &mut files);
+    let opened = open_model(cancel, enter_gpu, path, options, cache, now, reading, march, pixels, &mut files);
     release_freed();
     opened.map_err(|error| Failed { error, files })
 }
 
 /// Runs the calling thread behind whatever else wants a core, in this program or another, for as
 /// long as it lasts.
-pub(crate) fn give_way() {
+pub fn give_way() {
     // SAFETY: each only sets the scheduling of the thread it is called on.
     #[cfg(target_os = "linux")]
     unsafe {
@@ -413,26 +509,33 @@ fn open_model(
     options: &ink_open::Options,
     cache: &ink_open::BodyCache,
     now: ink_open::FitNow,
+    reading: Option<Reading>,
     march: March,
     pixels: u64,
     read_files: &mut Vec<watch::Entry>,
 ) -> Result<Loaded, LoadError> {
-    let t = Instant::now();
+    let t = reading.as_ref().map_or_else(Instant::now, |r| r.began);
     let entry_target = path.canonicalize().ok();
     let options = &drawn_here(options);
-    // (A first open, its fits to follow: any other wants the model itself.)
-    if now == ink_open::FitNow::For(0.0)
-        && let Some(kept) = ink_open::open_kept(path, options, cache)
-    {
-        match loaded(kept, &enter_gpu, path, entry_target.as_deref(), march, pixels, t, read_files) {
+    let mut failed = |e: ink_open::OpenFailure| {
+        *read_files = e.files;
+        LoadError { path: path.to_path_buf(), stage: Stage::Open, message: e.message }
+    };
+    let opened = match reading {
+        Some(reading) => reading.thread.join().unwrap_or_else(|_| Err(ink_open::OpenFailure { message: "opening the model panicked (see stderr)".into(), files: Vec::new() })),
+        None => read(path, options, cache, now, cancel),
+    };
+    let mut opened = opened.map_err(&mut failed)?;
+    if opened.checking && opened.guessed == 0 {
+        match loaded(opened, &enter_gpu, path, entry_target.as_deref(), march, pixels, t, read_files) {
             Ok(shown) => return Ok(shown),
             Err(e) => eprintln!("ink-viewport: the picture kept was not drawn ({}), so the model is loaded", e.message),
         }
+        opened = ink_open::open_unless_tracking(path, options, Some(cache), now, cancel).map_err(|e| {
+            *read_files = e.files;
+            LoadError { path: path.to_path_buf(), stage: Stage::Open, message: e.message }
+        })?;
     }
-    let opened = ink_open::open_unless_tracking(path, options, Some(cache), now, cancel).map_err(|e| {
-        *read_files = e.files;
-        LoadError { path: path.to_path_buf(), stage: Stage::Open, message: e.message }
-    })?;
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(LoadError { path: path.to_path_buf(), stage: Stage::Open, message: "cancelled".into() });
     }
@@ -457,22 +560,23 @@ fn loaded(
     let sources = opened.sources;
     let studies = std::mem::take(&mut opened.studies);
     let names = std::mem::take(&mut opened.labels);
-    let piece_of = std::mem::take(&mut opened.piece_of);
     let mut placed_on = std::mem::take(&mut opened.placed_on);
     let mut products = std::mem::take(&mut opened.products);
     let (what, boxes, box_mm, bodies) = (opened.what.clone(), opened.boxes(), opened.box_mm, opened.dump.bodies.len());
     let (load_s, boxes_s, motion_s) = (opened.load_s, opened.boxes_s, opened.motion_s);
     let (left_out, windowed) = (std::mem::take(&mut opened.left_out), std::mem::take(&mut opened.windowed));
-    let undrawn = std::mem::take(&mut opened.undrawn);
+    let (undrawn, said) = (std::mem::take(&mut opened.undrawn), std::mem::take(&mut opened.said));
     let inst_body: Vec<u32> = opened.dump.instances.iter().map(|i| i.body).collect();
     let body_sizes: Vec<[f32; 3]> = opened.dump.bodies.iter().map(|b| [b.hi[0] - b.lo[0], b.hi[1] - b.lo[1], b.hi[2] - b.lo[2]]).collect();
     let body_looks = opened.looks.clone();
     let body_info = std::mem::take(&mut opened.body_info);
     let fit = std::mem::take(&mut opened.fit);
-    let (checking, guessed) = (opened.checking, opened.guessed);
+    let (checking, guessed, older) = (opened.checking, opened.guessed, opened.older);
     let open_notes = std::mem::take(&mut opened.notes);
+    let strands = opened.strands.take();
     let scene_t = Instant::now();
     let (mut scene, tables, motion) = opened.scene().map_err(|e| err(Stage::Open, e))?;
+    let piece_of = scene.piece_of.clone();
     let scene_s = scene_t.elapsed().as_secs_f64();
     let open_s = t.elapsed().as_secs_f64();
     let gpu = enter_gpu().ok_or_else(|| err(Stage::Open, "cancelled".into()))?;
@@ -482,9 +586,10 @@ fn loaded(
     }
     gpu.check_alive().map_err(|e| err(Stage::Gpu, e))?;
     gpu.check_limits().map_err(|e| err(Stage::Gpu, e))?;
+    let rods: Vec<usize> = strands.iter().flat_map(|s| &s.slots).flat_map(|&s| s..s + crate::strands::PIECES).collect();
     let refused = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
     let short = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-    let model = Model::new(&gpu, scene, tables, pixels, motion, march).map(|mut model| {
+    let model = Model::new(&gpu, scene, tables, pixels, motion, march, (&rods, strands.as_ref().and_then(|s| s.span))).map(|mut model| {
         if let Some((t0, ..)) = model.span() {
             model.at_time(&gpu, t0, false);
         }
@@ -507,7 +612,7 @@ fn loaded(
             PartInfo {
                 path: names.get(i).cloned().unwrap_or_else(|| format!("part {i}")),
                 instance: i as u32,
-                piece_of: piece_of[i],
+                piece_of: piece_of[i].filter(|&of| of != i as u32),
                 body,
                 body_name: info.map_or_else(String::new, |b| b.name.clone()),
                 def_key: info.map_or_else(String::new, |b| b.def_key.clone()),
@@ -527,6 +632,7 @@ fn loaded(
         .collect();
     model.names = names;
     model.piece_of = piece_of;
+    model.strands = strands;
     let (lo, hi) = model.bounds();
     let revision = Revision { files: std::mem::take(read_files), sources, notes };
     let info = ModelInfo {
@@ -541,6 +647,7 @@ fn loaded(
         time_span: model.span().map(|(t0, t1, _)| (t0, t1)),
         left_out,
         undrawn,
+        said,
         windowed,
         load_s,
         boxes_s,
@@ -557,6 +664,7 @@ fn loaded(
         fit_pending: fit.pending,
         checking,
         guessed,
+        older,
         reused_bodies: fit.cache.reused,
         made_bodies: fit.cache.made,
         shaders_made: model.shaders_made,

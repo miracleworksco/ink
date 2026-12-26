@@ -142,7 +142,7 @@ fn every_spec_section_fits_an_mcp_answer() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to how the kernel rewrites a field (probes, frames, fixed params, constant folding)"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to how the kernel rewrites a field (probes, frames, fixed params, constant folding)")]
 fn a_rewrite_keeps_spatial_arithmetic_real() {
     const BOX: &str = "(box 10 10 10)";
     let probe = |field: &str, at: &str, head: &str| {

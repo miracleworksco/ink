@@ -34,7 +34,7 @@ ink inspect model.ink --targets plate,root --bounds"#,
     (
         "tap-seat",
         r#"Put a tap frame on the plate and a seat on the bolt. Mate them face to face with (instance bolt screw (frame-of base tap) seat). For a threaded stack, (at (along-thread 4 .5) (frame-of base tap)) advances 4 mm at 0.5 mm pitch while preserving phase. Check the actual axes and engagement.
-ink inspect model.ink --targets root/base,root/bolt --frames --world"#,
+ink inspect model.ink --targets root/base,root/pin --frames --world"#,
     ),
     (
         "driven-frame",
@@ -44,7 +44,8 @@ ink inspect model.ink --targets root/rotor --world --pose 1"#,
     (
         "belt-drive",
         r#"A timing belt is one (drive ...) in an assembly, after the wheels it runs round: never a slab or a ring drawn to look like one. List its stations in the belt's order, each an instance placed above, and it makes the belt's body, turns the free wheels, couples each run at its tension and claims that it closes and meshes.
-(drive belt (timing-belt gt2-2mm 6) (pulley motor-pulley 20) (pulley driven 60) (idler tensioner 8) (teeth 140) (tension 15lbf 0.95) (attr density 1.31g/cm3))
+(drive belt (timing-belt gt2-2mm 6) (pulley motor-pulley 20) (pulley driven 60) (idler tensioner 8) (teeth 140) (tension installed-tension 0.95) (attr density 1.31g/cm3))
+Define installed-tension from the belt and drive requirements. Check the combined pull of both runs against the motor's radial load limit at the pulley's position on the shaft.
 A carriage on the belt is (clamp carriage (vec x y z)); an open belt runs clamp to clamp with (length MM). Place what rides a wheel below the drive. The whole form is in the reference's section Drives (spec --section Drives); require runs its claims."#,
     ),
     (
@@ -62,7 +63,7 @@ RADIUS is the groove's tread radius: above 0 the cable wraps counter-clockwise a
     ),
     (
         "proof",
-        r#"Edit checks one pose with a default 2000 ms budget. Proof checks declared motion and requirements. It fails a part, or a separate solid of one, that nothing comes within 1 mm of and no joint or (relate ...) holds. A (contact ...) zone holds nothing. Read applied_scope, verdict and blockers. An undeclared time range needs a t-span. A passing check never grants release. Use --require-proven for exit 3 on failed or incomplete evidence, 1 on errors, 0 on proof. In MCP set require_proven to true. A 12 mm USB gauge must fail in a narrower opening.
+        r#"Edit checks one pose with a default 2000 ms budget. Proof checks declared motion and requirements. It fails a part, or a separate solid of one, that nothing comes within 1 mm of and no joint or (relate ...) holds. A (contact ...) zone holds nothing. Read applied_scope, verdict and blockers. An undeclared time range needs a t-span. A passing check never grants release. Proof exits 0 for passed, 3 for failed or incomplete, 1 for an error. Edit exits 0 where it could answer. With --require-proven an estimate is no yes. In MCP set require_proven to true. A 12 mm USB gauge must fail in a narrower opening.
 ink check model.ink --stage edit
 ink check model.ink --stage proof --require-proven
 ink interfere usb.ink --require-proven"#,
@@ -126,7 +127,10 @@ pub fn topic(name: &str) -> Option<String> {
         "chain" => return topic("chain-drive"),
         "elevator" => "An elevator's bearing blocks, rollers and belts are catalog parts: ink parts elevator bearing block. Each record says how its frames sit, and ink help belt-drive or chain-drive how to drive it.",
         "wiring" => {
-            "Give each end a port: (port-at frame lead), +z out and +x across its pins. Then say how the wires lie, and draw none by hand.
+            "A part says where its pins are and what they do: (port out FRAME (pins + -) (pitch 5mm) (gives (+ -) 24V 4A)). An assembly says what is wired to what: (wiring loom (wire plus psu/out/+ board/in/+ (fep-wire 20 \"red\") tie-1 tie-2)). Ink hangs the wires by weight and stiffness round every part, puts on the plugs and ties, and lists them in ink bom. Pins of two rows pair by name; else say (cores (CORE FROM TO) ...). ink inspect model.ink --ports shows every pin and what is wired to it.
+ink require model.ink --plain says what is wrong with the circuit: a load with no power, a swapped wire, one too thin for its fuse.
+ink spec --section Wiring begins with a supply, a switch, a lamp and a fan, whole. ink spec --section Ports says what a part can say of its pins.
+One cable by itself goes by a cable of its own. Give each end a port: (port-at frame lead), +z out and +x across its pins.
 Held to a route: (wire-bundle a b obstacles pitch radius gap bend colors [bias] [(length MM)]), or a flat (ribbon-cable a b obstacles width thickness gap bend color [bias] [(length MM)] [(folded RADIUS)]). A ribbon twists to meet the far row. With (folded 1mm) it creases at 45 degrees instead. Both follow a port that moves with t, but a folded ribbon.
 Loose, coming to rest by weight and stiffness: (settle-wires (vec (loose-wire a b (fep-wire 24) (length 130)) ...) obstacles).
 Clamped on its way: say each clamp among a wire's options where the wire meets it, (spare 4) (tie-mount FRAME) (spare 4), and every wire gets a place in it. In an assembly (harness NAME CABLE) makes each wire, mount and tie a part.
@@ -134,7 +138,7 @@ Either is a cable: (cable-shape run) is its body, (cut-lengths run) its cut list
 ink spec --section \"Routed wiring\", ink spec --section \"Loose wires\", ink spec --section \"Holds\""
         }
         "print" => {
-            "Native SDF slicing and local print server (ink spec --section Slicer). Check fit with print.fit, slice verified G-code with print.slice, queue with print.submit, and inspect printers with print.discover, print.printers, print.queue and print.status."
+            "ink print fit FILE checks that a part fits the bed, ink print nest FILE lays several out on plates, ink print slice FILE --machine PRESET --gcode OUT writes verified G-code, and ink print submit FILE --printer ID slices it and queues it there. ink print discover, printers, queue, status and events look at printers and jobs. Over MCP each is an operation, print.fit and so on. Options: ink print --help. Guide: ink spec --section Slicer."
         }
         "export" => {
             "Keep target, pose and overrides fixed. `ink mesh fit.ink --target spacer --param bore=8 --t 1 --print-check --out spacer.3mf` writes the file and looks over its own triangles. Inspect warnings, objects and dimensions. Whether the part can be made is ink verify dfm, asked first. See ink help mesh (STL, 3MF or GLB), ink help slice (DXF), ink help print (native SDF slicer), and step.export (add --freeform for twisted or folded ribbons, or non-elementary surfaces) and drawing."

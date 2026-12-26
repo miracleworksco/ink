@@ -24,16 +24,17 @@ pub const PAST_CPU_S: f64 = 1.0;
 fn answered(what: &str, r: Run) -> Value {
     let d = r.json();
     let ok = d["ok"].as_bool() == Some(true);
-    // `interfere` exits 0 where it passed, and nowhere else.
-    let clear = !what.starts_with("interfere ") || d["verdict"] == "passed";
-    let want = if !ok {
-        1
-    } else if d["all_yes"] == Value::Bool(false) || !clear {
-        3
-    } else {
-        0
+    // One rule for every test that asks a command: a proof exits as its verdict says, and no other verdict decides a code.
+    let given = |options: &[&str]| options.iter().any(|o| what.contains(o));
+    let one_question = given(&["--cable-clearance", "--brake-profile", "--die-opening"]) && !given(&["--stage"]);
+    let proof = ["interfere ", "require ", "print-check "].iter().any(|c| what.starts_with(c)) || given(&["--stage proof", "--require-proven"]) || one_question;
+    let passed = matches!(d["verdict"].as_str(), Some("passed" | "passed_on_estimates" | "nothing_to_check"));
+    let want = match ok {
+        false => 1,
+        true if (proof && !passed) || d["not_available"].is_array() => 3,
+        true => 0,
     };
-    assert_eq!(r.code, Some(want), "ink {what} -> ok={ok}, all_yes {}, verdict {}, exited {:?}:\n{}", d["all_yes"], d["verdict"], r.code, r.stderr);
+    assert_eq!(r.code, Some(want), "ink {what} -> ok={ok}, verdict {}, exited {:?}:\n{}", d["verdict"], r.code, r.stderr);
     d
 }
 
@@ -124,6 +125,9 @@ pub fn check_model_answers(path: &Path, text: &str, rule: ModelRule, claims: boo
     if !claims {
         return Some(out);
     }
+    // A search for faults never says yes: only a fault it finds counts against a model, and one the model
+    // does not ask for by name is no claim of its own.
+    let no_fault = |r: &Value| r["searched_for_faults"] == true && r["verdict"] != "no" && r["verdict"] != "not available";
     let listed: Vec<&str> = check["requirements"].as_array().map_or(vec![], |a| a.iter().filter(|c| c["own"].as_bool() == Some(true)).filter_map(|c| c["name"].as_str()).collect());
     let rows = if listed.is_empty() {
         vec![]
@@ -143,7 +147,7 @@ pub fn check_model_answers(path: &Path, text: &str, rule: ModelRule, claims: boo
         if given != counts {
             out.push(format!("counts {given:?} disagree with the claims {counts:?}"));
         }
-        rows
+        rows.into_iter().filter(|r| !no_fault(r) || r["name"].as_str().is_some_and(|n| listed.contains(&n))).collect()
     };
     let mut got = BTreeMap::<&str, usize>::new();
     for r in &rows {
@@ -156,7 +160,7 @@ pub fn check_model_answers(path: &Path, text: &str, rule: ModelRule, claims: boo
         let (name, st) = (r["name"].as_str().unwrap_or("?"), verdict(r));
         let holds = r["status"].as_str() == Some("holds") || (rule == ModelRule::Simulation && r.get("status").is_none() && r["verdict"].as_str() == Some("yes"));
         match dec.status.get(name) {
-            None if !holds => out.push(format!("{name}: {st}")),
+            None if !holds && !no_fault(r) => out.push(format!("{name}: {st}")),
             Some(want) if *want != st => out.push(format!("{name}: {st}, expected {want}")),
             _ => {}
         }

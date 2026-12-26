@@ -85,17 +85,10 @@ impl<'a> Survey<'a> {
         Survey { shape: narrowed, ctx, step, d: reach / LATTICE as f64, box_lo, box_hi, thresh }
     }
 
-    /// Within 1e-6 step of zero with nonzero slope counts as material, so bodies that
-    /// meet read as no slit.
+    /// Within 1e-6 step of material counts as it, so bodies that meet read as no slit.
     pub(super) fn inside(&self, q: &[V3]) -> Vec<bool> {
         if !self.thresh.is_finite() || q.is_empty() {
-            return eval_grads(&self.shape, self.ctx, q)
-                .into_iter()
-                .map(|g| {
-                    let n = v3::norm([g[1], g[2], g[3]]);
-                    g[0] < 0.0 || (n > 0.0 && g[0] <= 1e-6 * self.step * n)
-                })
-                .collect();
+            return self.close(q);
         }
         let mut vals = Vec::with_capacity(q.len());
         eval_points(&self.shape, self.ctx, q, &mut vals);
@@ -114,13 +107,31 @@ impl<'a> Survey<'a> {
             }
         }
         if !check_pts.is_empty() {
-            let gs = eval_grads(&self.shape, self.ctx, &check_pts);
-            for (&i, g) in check_idx.iter().zip(&gs) {
-                let n = v3::norm([g[1], g[2], g[3]]);
-                out[i] = g[0] < 0.0 || (n > 0.0 && g[0] <= 1e-6 * self.step * n);
+            for (&i, at) in check_idx.iter().zip(self.close(&check_pts)) {
+                out[i] = at;
             }
         }
         out
+    }
+
+    /// Whether material lies within 1e-6 step of each of `q`: by the field's slope there, or where it gives none (a
+    /// box's face, met flush by another part, reads 0 with no slope), by the field that far off each way.
+    fn close(&self, q: &[V3]) -> Vec<bool> {
+        let near = 1e-6 * self.step;
+        let flat = |p: V3| {
+            let round: Vec<V3> = (0..6).map(|k| std::array::from_fn(|a| p[a] + if a == k / 2 { near * [1.0, -1.0][k % 2] } else { 0.0 })).collect();
+            let mut f = Vec::new();
+            eval_points(&self.shape, self.ctx, &round, &mut f);
+            f.iter().any(|v| *v < 0.0)
+        };
+        eval_grads(&self.shape, self.ctx, q)
+            .iter()
+            .zip(q)
+            .map(|(g, &p)| {
+                let n = v3::norm([g[1], g[2], g[3]]);
+                g[0] < 0.0 || if n > 0.0 { g[0] <= near * n } else { flat(p) }
+            })
+            .collect()
     }
 
     /// The surface's crossings of `ends`' brackets within `reach` of `p`, in order. A

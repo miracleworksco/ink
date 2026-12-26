@@ -1,4 +1,5 @@
 use super::*;
+use load_reads::Read;
 
 mod builtins;
 mod forms;
@@ -14,6 +15,23 @@ pub(super) struct PathCall {
     rules: (bool, u32),
     depth: usize,
 }
+
+/// What std draws along a path. Its pieces are clipped, its teeth handed from one to the next and its arcs' ends written
+/// one way or another as it goes: by numbers that step, through which the shape goes on wherever what it was given does.
+const DRAWN_ALONG: [&str; 12] = [
+    "path-sweep",
+    "path-sweep-at",
+    "path-repeat",
+    "path-repeat-at",
+    "path-repeat-cuts",
+    "belt-parts",
+    "roller-chain-parts",
+    "cable-piece",
+    "routed-wire",
+    "moving-wire",
+    "moving-ribbon",
+    "folded-sweep",
+];
 
 impl Doc {
     fn path_call(&self, name: &str, args: &[Value]) -> Option<PathCall> {
@@ -57,19 +75,26 @@ impl Doc {
         Some(PathCall { name, args: words, rules: self.g.rules(), depth: self.depth })
     }
 
+    /// The pose at `t`, for one who reads anything of the model but what is measured only when asked for (a published mass's
+    /// density, an effort), which has no value here: an error where any other number of it is refused. One who reads part
+    /// of it, or what is measured, says so (`Pose`).
     pub fn ctx(&self, overrides: &[(String, Given)], t: f64) -> Result<Ctx, String> {
-        let (ctx, failed) = self.ctx_at(overrides, t)?;
-        match failed.first() {
-            Some((_, e)) => Err(e.message.clone()),
-            None => {
-                self.check_conditions(&ctx, None, &[], false, None).map_err(|e| e.message)?;
-                Ok(ctx)
-            }
-        }
+        let pose = self.pose(overrides, t)?.solved().map_err(|e| e.message)?;
+        let estimates = self.solves.iter().filter(|s| estimate::Estimate::of(&self.ext[s.ext]).is_some()).flat_map(|s| &s.owns);
+        let every: Vec<NodeId> = estimates.filter_map(|&k| self.g.var_node(Var::Param(k as u32))).collect();
+        self.why_none(&every, &pose.ctx).map_or(Ok(pose.ctx), |e| Err(e.message))
     }
 
+    /// The model's numbers at `t`.
+    pub fn pose(&self, overrides: &[(String, Given)], t: f64) -> Result<Pose, String> {
+        let (ctx, unsolved) = self.ctx_at(overrides, t)?;
+        self.check_conditions(&ctx, None, &unsolved.iter().map(|u| u.0).collect::<Vec<_>>(), false, None).map_err(|e| e.message)?;
+        Ok(Pose { ctx, unsolved })
+    }
+
+    /// The value of `n` in `ctx`; NaN where it reads what has none there (`Pose`).
     pub fn scalar(&self, n: NodeId, ctx: &Ctx) -> f64 {
-        self.g.constant_value(n).unwrap_or_else(|| eval_point(&Tape::new(&self.g, n), ctx, [0.0; 3]))
+        self.g.constant_value(n).unwrap_or_else(|| if self.reads_none(n, ctx) { f64::NAN } else { eval_point(&Tape::new(&self.g, n), ctx, [0.0; 3]) })
     }
 
     pub fn reduce(&mut self, op: BinOp, ids: &[NodeId]) -> NodeId {
@@ -157,7 +182,7 @@ impl Doc {
     }
 
     pub(super) fn shape_or_point(&mut self, e: &Sexp, env: &mut Env) -> R<Result<NodeId, [NodeId; 3]>> {
-        match self.eval(e, env)? {
+        match self.eval_read(e, env)? {
             Value::Field(f, _) => Ok(Ok(f)),
             Value::Point(p) => Ok(Err(p)),
             other => Err(self.err(e, format!("expected a shape (a field) or a point (probe), got a {}: {e}", other.kind()))),
@@ -175,8 +200,22 @@ impl Doc {
         Ok(out)
     }
 
+    fn refolded(&mut self, v: Value) -> Value {
+        match v {
+            Value::Field(f, said) if !self.g.depends_on_spatial(f) => Value::Field(self.g.refolded(f), said),
+            Value::Vec(items) => Value::list(items.iter().map(|v| self.refolded(v.clone())).collect()),
+            v => v,
+        }
+    }
+
     pub(super) fn field(&mut self, e: &Sexp, env: &mut Env) -> R<NodeId> {
-        let v = self.eval(e, env)?;
+        let v = self.eval_read(e, env)?;
+        self.as_field(v, e)
+    }
+
+    /// `field` of a number the load itself goes by: one with no result is found out even where it is dropped.
+    pub(super) fn number(&mut self, e: &Sexp, env: &mut Env) -> R<NodeId> {
+        let v = self.eval_named(e, env)?;
         self.as_field(v, e)
     }
 
@@ -187,8 +226,18 @@ impl Doc {
         }
     }
 
+    fn note_argument(&self, i: usize, name: &str) {
+        if self.args.get(i).is_some_and(|(k, _)| k == name) {
+            if self.building.is_some() {
+                self.load_reads.note([Read::AssemblyInput]);
+            }
+            self.load_reads.note_set(self.load_reads.args.get(i).and_then(Option::as_ref));
+        }
+    }
+
     fn lookup(&mut self, s: &str, at: &Sexp, env: &Env) -> R<Value> {
-        if let Some((_, v)) = env.iter().rev().find(|(k, _)| k == s) {
+        if let Some((i, (_, v))) = env.iter().enumerate().rev().find(|(_, (k, _))| k == s) {
+            self.note_argument(i, s);
             return Ok(v.clone());
         }
         // Built-in constants cannot be redefined (`check_new_value_name`), so check them
@@ -220,10 +269,29 @@ impl Doc {
             match &binding.value {
                 BoundName::Param(i) => {
                     let i = *i;
+                    if self.load_reads.tracking_pose {
+                        self.load_reads.note([Read::Param(i)]);
+                    }
+                    if let Some(given) = self.load_reads.given.get(&Read::Param(i))
+                        && let Some(k) = self.load_reads.mass_source(given.iter().copied())
+                    {
+                        self.load_reads.note([Read::Mass(k)]);
+                    }
                     return Ok(Value::Field(self.g.var(Var::Param(i as u32)), self.param_said.get(&i).cloned()));
                 }
-                BoundName::Def(i) | BoundName::Text { def: i, .. } => {
-                    return Ok(self.defs[*i].1.clone());
+                BoundName::Def(i) => {
+                    self.load_reads.note_set(self.load_reads.defs.get(i));
+                    let v = self.defs[*i].1.clone();
+                    if self.load_reads.tracking_pose {
+                        let mut fields = Vec::new();
+                        v.fields_into(&mut fields, true);
+                        self.load_reads.note(self.params_read(&fields).into_iter().map(Read::Param));
+                    }
+                    return Ok(if self.stating { self.refolded(v) } else { v });
+                }
+                BoundName::Text { param, def } => {
+                    self.load_reads.note([Read::Text(*param)]);
+                    return Ok(self.defs[*def].1.clone());
                 }
                 BoundName::Function(f) => {
                     return Ok(Value::Fn(Callable::User(s.to_string(), f.clone())));
@@ -252,7 +320,7 @@ impl Doc {
         names.extend(self.fns.keys().cloned());
         names.extend(env.iter().map(|(k, _)| k.clone()));
         names.extend(CONSTANTS.iter().map(|c| c.to_string()));
-        let instance = self.building.as_ref().is_some_and(|b| b.asm.instances.iter().any(|i| i.name == s) || b.later.iter().any(|l| l == s));
+        let instance = self.building.as_ref().is_some_and(|b| b.instance_names.contains_key(s));
         self.asked_ahead(s);
         let undeclared = !s.contains('.') && !instance && !self.files[self.scope.file as usize].declared.contains(s);
         if let Some(h) = misread_hint(s) {
@@ -279,7 +347,7 @@ impl Doc {
     }
 
     pub(super) fn const_num(&mut self, e: &Sexp, env: &mut Env) -> R<f64> {
-        let f = self.field(e, env)?;
+        let f = self.number(e, env)?;
         self.const_of(e, f)
     }
 
@@ -366,6 +434,14 @@ impl Doc {
     }
 
     fn call_user_fn(&mut self, name: &str, d: &FnDef, args: Vec<Value>, at: &Sexp) -> R<Value> {
+        if d.scope == Scope::STD && DRAWN_ALONG.contains(&name) {
+            return self.call_drawn(name, d, args, at);
+        }
+        self.call_recorded(name, d, args, at)
+    }
+
+    #[inline(always)]
+    fn call_recorded(&mut self, name: &str, d: &FnDef, args: Vec<Value>, at: &Sexp) -> R<Value> {
         let capture = self.construction_active() && d.scope == Scope::STD && construction::is_canonical_std_op(name);
         if capture {
             let saved_args = args.clone();
@@ -378,6 +454,59 @@ impl Doc {
             return res;
         }
         self.call_body(name, &d.params, d.rest, &d.body, d.file.clone(), d.scope, None, Vec::with_capacity(d.params.len()), args, at)
+    }
+
+    /// How the row a call of `DRAWN_ALONG` draws runs, if it draws one.
+    fn row_of(&mut self, name: &str, args: &[Value]) -> Option<crate::model::Row> {
+        let list = |v: &Value| if let Value::Vec(v) = v { Some(v.clone()) } else { None };
+        let field = |v: &Value| if let Value::Field(n, _) = v { Some(*n) } else { None };
+        // What it is drawn from, its path, how far it is on, and its pitch along each piece, or one for all.
+        let (path, phase, period, pitches) = match (name, args) {
+            ("path-repeat", [_, path, pitch, shift]) => (path, field(shift)?, field(pitch)?, None),
+            ("path-repeat-at" | "path-repeat-cuts", [row, path, ..]) => {
+                let row = list(row)?;
+                (path, field(row.get(2)?)?, field(row.get(1)?)?, None)
+            }
+            ("belt-parts", [belt, pitches, path, _, _, shift, _]) | ("roller-chain-parts", [belt, pitches, path, shift, _]) => {
+                // Its inner and pin links in turn, a chain is the same again two on.
+                let same = self.record_number(belt, "pitch")? * if name == "belt-parts" { 1.0 } else { 2.0 };
+                (path, field(shift)?, self.g.constant(same), Some((list(pitches)?, if name == "belt-parts" { 1.0 } else { 2.0 })))
+            }
+            _ => return None,
+        };
+        let path = list(path)?;
+        let closed = self.g.as_const(field(path.get(2)?)?) == Some(1.0);
+        let round = match (closed, pitches) {
+            (false, _) => None,
+            (true, None) => Some(self.g.bin(BinOp::Div, field(path.get(4)?)?, period)),
+            (true, Some((pitches, per))) => {
+                let mut round = self.g.constant(0.0);
+                for (piece, pitch) in list(path.first()?)?.iter().zip(pitches.iter()) {
+                    let (long, pitch) = (field(list(piece)?.get(1)?)?, field(pitch)?);
+                    let n = self.g.bin(BinOp::Div, long, pitch);
+                    round = self.g.add(round, n);
+                }
+                let per = self.g.constant(per);
+                Some(self.g.bin(BinOp::Div, round, per))
+            }
+        };
+        Some(crate::model::Row { phase, period, round })
+    }
+
+    /// A call of what draws along a path, kept with what it is given. On its own: every call nested pays for this frame's
+    /// size.
+    #[inline(never)]
+    fn call_drawn(&mut self, name: &str, d: &FnDef, args: Vec<Value>, at: &Sexp) -> R<Value> {
+        // What is drawn along it first: a shape, where the rest are numbers and where it is read from.
+        let (mut given, mut shape) = (Vec::new(), Vec::new());
+        args.iter().for_each(|a| a.fields_into(&mut given, true));
+        args.first().into_iter().for_each(|a| a.fields_into(&mut shape, true));
+        let row = self.row_of(name, &args);
+        let drawn = self.call_recorded(name, d, args, at)?;
+        if let Value::Field(n, _) = &drawn {
+            self.drawn.insert(*n, crate::model::AlongPath { given, shape, row });
+        }
+        Ok(drawn)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -415,11 +544,14 @@ impl Doc {
         self.running(holds, at)?;
         self.depth += 1;
         self.inputs.push(env.len());
+        // Its names are its own, not the arguments of what is being built.
+        let arg_reads = std::mem::take(&mut self.load_reads.args);
         self.calls.push((label.to_string(), self.file.clone(), at.line));
         let saved = (std::mem::replace(&mut self.file, file), std::mem::replace(&mut self.scope, scope));
         let local = std::mem::replace(&mut self.local_assembly, assembly);
         let r = self.eval(body, &mut env);
         self.returned(holds);
+        self.load_reads.args = arg_reads;
         self.local_assembly = local;
         (self.file, self.scope) = saved;
         let (label, ..) = self.calls.pop().expect("pushed above");
@@ -437,6 +569,11 @@ impl Doc {
     }
 
     pub(super) fn eval(&mut self, e: &Sexp, env: &mut Env) -> R<Value> {
+        self.eval_with_properties(e, env, None)
+    }
+
+    pub(super) fn eval_with_properties(&mut self, e: &Sexp, env: &mut Env, material_of: Option<&str>) -> R<Value> {
+        self.load_reads.note_set(e.reads.as_ref());
         let items = match &e.k {
             SK::Num(v, unit, exact) => {
                 if self.scope != Scope::STD && self.wild_written.is_none() && crate::graph::wild(*v) {
@@ -444,7 +581,8 @@ impl Doc {
                 }
                 let plain = if self.scope == Scope::STD { self.g.own(*v) } else { self.g.constant(*v) };
                 let f = match exact {
-                    Some(real) => self.g.real_constant(plain, *real),
+                    Some(sexp::Literal { exact, decimal: Some(d), .. }) => self.g.decimal_constant(plain, *exact, d.clone()),
+                    Some(l) => self.g.real_constant(plain, l.exact),
                     None => plain,
                 };
                 let said = unit.as_ref().map(|w| match w {
@@ -545,8 +683,15 @@ impl Doc {
                     _ if keyed => {
                         let mut m = serde_json::Map::new();
                         for kv in args.chunks(2) {
-                            let v = self.eval(&kv[1], env)?;
-                            m.insert(kv[0].sym().unwrap().to_string(), self.record_json(&kv[1], &v)?);
+                            let key = kv[0].sym().unwrap().to_string();
+                            let v = if let Some(body) = material_of {
+                                let (v, read) = self.reading(|me| me.eval(&kv[1], env));
+                                self.load_reads.properties.insert((body.to_string(), key.clone()), read);
+                                v?
+                            } else {
+                                self.eval(&kv[1], env)?
+                            };
+                            m.insert(key, self.record_json(&kv[1], &v)?);
                         }
                         serde_json::Value::Object(m)
                     }
@@ -634,7 +779,10 @@ impl Doc {
             "polygon" => return self.eval_polygon(e, args, env),
             "font" | "glyph-2d" | "glyph-metrics" | "glyph-run" | "glyph-reach" => return self.eval_font(name, e, args, env).and_then(|v| self.counted(v, e)),
             "revolve-z" => return self.eval_revolve(e, args, env),
-            "study-field" => return self.eval_result(e, args, env).and_then(|v| self.counted(v, e)),
+            "study-field" => {
+                self.load_reads.note([Read::Other]);
+                return self.eval_result(e, args, env).and_then(|v| self.counted(v, e));
+            }
             "at" => {
                 let (xf, on) = self.eval_at(args, env)?;
                 return Ok(Value::Frame(xf, on));
@@ -655,6 +803,13 @@ impl Doc {
                 return Ok(Value::list(turn_sin_cos(&mut self.g, deg).map(|n| Value::Field(n, None)).to_vec()));
             }
             "axes" => return Ok(Value::Frame(self.eval_axes(e, args, env)?, Arc::from([]))),
+            "member-frames" => {
+                let [end, first, last] = args else { return Err(self.err(e, "usage: (member-frames END FIRST LAST)")) };
+                let Value::Frame(_, on) = self.eval(end, env)? else { return Err(self.err(end, "expected a relation end's frame")) };
+                let names = [self.name_of(first)?, self.name_of(last)?];
+                self.load_reads.note([Read::Other]);
+                return self.member_frames(e, &on, names).and_then(|v| self.counted(v, e));
+            }
             "frame-of" => return self.eval_frame_of(e, args, env),
             "place" => {
                 let [v, f] = args else { return Err(self.err_hint(e, "wrong arguments", Some("usage: (place SHAPE F): SHAPE, written in F's coordinates, put at F".into()))) };
@@ -669,7 +824,8 @@ impl Doc {
             "shape-of" => return self.eval_shape_of(e, args, env),
             _ => {}
         }
-        if let Some((_, Value::Fn(f))) = env.iter().rev().find(|(k, _)| k == name) {
+        if let Some((i, (_, Value::Fn(f)))) = env.iter().enumerate().rev().find(|(_, (k, _))| k == name) {
+            self.note_argument(i, name);
             let f = f.clone();
             let vals = self.eval_all(args, env, e)?;
             let r = self.call(&f, vals, e);
@@ -689,6 +845,7 @@ impl Doc {
             }
         }
         if let Some((p, h)) = self.registry.value(name) {
+            self.load_reads.note([Read::Other]);
             self.env_copied(env, e)?;
             let r = p.value(&mut Reader::in_env(self, env.clone()), e, h, args);
             self.lists.back(held, &r);
@@ -706,12 +863,32 @@ impl Doc {
             err
         };
         if let Some(d) = self.function(name).cloned() {
-            let vals = self.eval_all(args, env, e).map_err(|err| by_position(err, &self.file, name, &d.params, d.rest, args))?;
+            // In the standard difference only the first solid supplies material.
+            // Cutters still determine geometry, placement and every parameter read.
+            let vals = if d.scope == Scope::STD && name == "subtract" {
+                self.gather(args.len(), e, |me, i| {
+                    if i == 0 {
+                        return me.eval(&args[i], env);
+                    }
+                    let (value, reads) = me.reading_separately(|me| me.eval(&args[i], env));
+                    if let Some(reads) = reads {
+                        me.load_reads.note(reads.iter().copied().filter(|r| !matches!(r, Read::Shape(_))));
+                    }
+                    value
+                })
+            } else {
+                self.eval_all(args, env, e)
+            }
+            .map_err(|err| by_position(err, &self.file, name, &d.params, d.rest, args))?;
             let path = if d.scope == Scope::STD { self.path_call(name, &vals) } else { None };
-            if let Some(value) = path.as_ref().and_then(|k| self.path_calls.get(k)) {
+            if let Some((value, reads)) = path.as_ref().and_then(|k| self.path_calls.get(k)) {
+                self.load_reads.note_set(reads.as_ref());
                 return Ok(value.clone());
             }
-            let r = self.call_user_fn(name, &d, vals, e);
+            let (r, reads) = match path {
+                Some(_) => self.reading(|me| me.call_user_fn(name, &d, vals, e)),
+                None => (self.call_user_fn(name, &d, vals, e), None),
+            };
             self.lists.back(held, &r);
             let value = r.map_err(|err| with_shadow(self, err))?;
             if let Some(key) = path
@@ -719,11 +896,12 @@ impl Doc {
                 && key.rules == self.g.rules()
                 && self.undefined_at_load.borrow().is_empty()
             {
-                self.path_calls.insert(key, value.clone());
+                self.path_calls.insert(key, (value.clone(), reads));
             }
             return Ok(value);
         }
         if let Some(Value::Fn(f)) = self.def(name).cloned() {
+            self.load_reads.note_set(self.def_index_of(name).and_then(|i| self.load_reads.defs.get(&i)));
             let vals = self.eval_all(args, env, e)?;
             let r = self.call(&f, vals, e);
             self.lists.back(held, &r);

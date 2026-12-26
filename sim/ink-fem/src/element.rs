@@ -342,7 +342,7 @@ impl ElementBasis {
     }
 }
 
-pub(crate) fn traction<'a>(basis: &'a ElementBasis, p: Physics, m: &[f64; 27], coef: f64, size: f64, lam: Option<&Laminate>) -> Box<dyn Fn(V3, V3) -> Vec<f64> + Sync + 'a> {
+pub(crate) fn traction<'a>(basis: &'a ElementBasis, p: Physics, m: &[f64; 27], coef: f64, size: f64, lam: Option<&Laminate>) -> Box<dyn Fn(V3, V3) -> Vec<f64> + Send + Sync + 'a> {
     let to = 2.0 / size;
     // A sliver's traction, as its stiffness, has no incompatible modes.
     let modes = m[0] >= MIN_FRACTION * 8.0 * coef;

@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-#[ignore = "slow: owed for a change to redistance or offsets"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to redistance or offsets")]
 fn redistance_makes_offsets_exact() {
     let skewed = "(def skewed (max (* 3 (- (abs x) 10)) (* 0.5 (- (abs y) 10)) (- (abs z) 10)))";
     let v = volume(&format!("{skewed}\n(body b (shape (- (redistance skewed (res 0.25)) 1)))"), 0.2);
@@ -10,7 +10,7 @@ fn redistance_makes_offsets_exact() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to std's threads or volume integrals"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to std's threads or volume integrals")]
 fn iso_thread_has_the_profile_volume() {
     // ISO 68-1 M6x1 profile: crest flat p/8, root flat p/4, 60 deg flanks.
     let v = volume("(body b (shape (max (thread-iso 6 1) (slab-z 0 10))))", 0.04);

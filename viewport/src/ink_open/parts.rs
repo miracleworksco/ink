@@ -18,6 +18,7 @@ pub(super) struct LoweredParts {
     pub(super) keys: cache::BodyKeys,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn lower_parts(
     bodies: &mut [Source],
     fitted: &[Option<Arc<Fitted>>],
@@ -25,6 +26,7 @@ pub(super) fn lower_parts(
     made_of: &[Option<Arc<Made>>],
     mut body_keys: Vec<Option<(cache::Key, bool)>>,
     mut lowered_still: Vec<Option<Arc<Vec<crate::fit::Step>>>>,
+    paints_in: crate::paint::Detail,
     cx: &OpenCtx,
 ) -> Result<LoweredParts, String> {
     enum Pending<'a> {
@@ -147,7 +149,7 @@ pub(super) fn lower_parts(
         b.paint.shrink_to_fit();
     }
     crate::load::release_freed();
-    let (painted, paint_keys) = crate::paint::paints_kept(paints, cx.cache.zip(cx.generation), cx.o.web_share);
+    let (painted, paint_keys) = crate::paint::paints_kept(paints, cx.cache.zip(cx.generation), paints_in);
     for (p, q) in parts.iter_mut().zip(painted) {
         p.paint = q;
     }
@@ -157,6 +159,10 @@ pub(super) fn lower_parts(
     let paint_key: HashMap<u32, Option<cache::Key>> = parts.iter().zip(paint_keys).filter(|(p, _)| p.paint.is_some()).map(|(p, k)| (p.body, k)).collect();
     for (k, &painted_body) in has_paint.iter().enumerate() {
         let (Some(Fitted { refused, .. }), Some(key)) = (fitted[k].as_deref(), fit_keys[k]) else {
+            // (A paint cut only for now is not the model's.)
+            if painted_body && matches!(paint_key.get(&(k as u32)), Some(None)) {
+                body_keys[k] = None;
+            }
             continue;
         };
         body_keys[k] = match (!painted_body, paint_key.get(&(k as u32))) {

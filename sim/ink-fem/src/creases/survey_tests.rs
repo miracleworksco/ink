@@ -661,3 +661,41 @@ fn outward_von_mises_bounds_flag_subnormal_min_positive_corner_shear() {
     let found = nom.loaded_corner_over(&[(1.0, &rate)]).expect("aligned solutions");
     assert!(found.is_some(), "outward-rounded von Mises bounds must flag 2q corner shear above LOAD_FLOOR");
 }
+
+/// Two boxes met flush are one: their faces read 0 with no slope where they meet, which was taken for air, and the
+/// slit of no width found there for a sharp corner that load passes.
+#[test]
+fn boxes_met_flush_have_no_corner_between_them() {
+    use ink_core::graph::{BinOp, Graph, UnOp, Var};
+    let mut g = Graph::new();
+    let at = [g.var(Var::X), g.var(Var::Y), g.var(Var::Z)];
+    // A box's exact distance, sqrt(|max(d, 0)|^2) + min(max d, 0): no slope on its faces.
+    let mut exact = |ctr: [f64; 3], half: [f64; 3]| {
+        let zero = g.constant(0.0);
+        let d: Vec<_> = (0..3)
+            .map(|a| {
+                let (c, h) = (g.constant(ctr[a]), g.constant(half[a]));
+                let off = g.bin(BinOp::Sub, at[a], c);
+                let off = g.un(UnOp::Abs, off);
+                g.bin(BinOp::Sub, off, h)
+            })
+            .collect();
+        let mut sum = zero;
+        for &d in &d {
+            let out = g.bin(BinOp::Max, d, zero);
+            let sq = g.bin(BinOp::Mul, out, out);
+            sum = g.bin(BinOp::Add, sum, sq);
+        }
+        let far = g.un(UnOp::Sqrt, sum);
+        let most = g.bin(BinOp::Max, d[0], d[1]);
+        let most = g.bin(BinOp::Max, most, d[2]);
+        let deep = g.bin(BinOp::Min, most, zero);
+        g.bin(BinOp::Add, far, deep)
+    };
+    let (a, b, step) = (exact([-2.0, 0.0, 0.0], [2.0, 1.0, 1.0]), exact([2.0, 0.0, 0.0], [2.0, 1.0, 1.0]), exact([2.0, 0.0, 0.0], [2.0, 5.0, 1.0]));
+    let (one, stepped) = (g.bin(BinOp::Min, a, b), g.bin(BinOp::Min, a, step));
+    let ctx = Ctx::new(0.0, Vec::new());
+    let creased = |root| creased_about(&Arc::new(Tape::new(&g, root)), &ctx, [0.0, 1.0, 0.0], 0.375, 0.03125);
+    assert!(!creased(one), "a flat face, whole across the seam");
+    assert!(creased(stepped), "a step's inside corner beside it");
+}

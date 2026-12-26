@@ -92,6 +92,7 @@ pub(super) const SPECIAL: &[&str] = &[
     "at",
     "axes",
     "frame-of",
+    "member-frames",
     "place",
     "fold",
     "flatten",
@@ -194,6 +195,7 @@ pub(super) fn is_special(name: &str) -> bool {
             | "at"
             | "axes"
             | "frame-of"
+            | "member-frames"
             | "place"
             | "fold"
             | "flatten"
@@ -313,16 +315,54 @@ pub fn closest<'a>(name: &str, candidates: impl Iterator<Item = &'a str>) -> Opt
     near(name, candidates).first().map(|c| format!("did you mean '{c}'?"))
 }
 
+/// Whether a name asked for is this one, where each `*` in it stands for any run of characters, `/` among them.
+pub fn matches(asked: &str, name: &str) -> bool {
+    let Some((head, rest)) = asked.split_once('*') else { return asked == name };
+    let Some(mut left) = name.strip_prefix(head) else { return false };
+    let (middle, tail) = rest.rsplit_once('*').unwrap_or(("", rest));
+    for piece in middle.split('*') {
+        let Some(at) = left.find(piece) else { return false };
+        left = &left[at + piece.len()..];
+    }
+    left.ends_with(tail)
+}
+
+/// The nearest of `names` to one that is none of them: for one with a `*`, those that have the most of what is written
+/// between its stars; else as `choices`.
+pub fn nearest<'a>(asked: &str, what: &str, names: impl Iterator<Item = &'a str> + Clone) -> String {
+    let pieces: Vec<&str> = asked.split('*').filter(|p| p.chars().any(char::is_alphanumeric)).collect();
+    let has = |name: &str| pieces.iter().filter(|p| name.contains(**p)).count();
+    let most = names.clone().map(has).max().unwrap_or(0);
+    if !asked.contains('*') || most == 0 {
+        return choices(asked, what, names);
+    }
+    let near: Vec<&str> = names.filter(|n| has(n) == most).collect();
+    let more = if near.len() > 3 { format!(", ... ({} like these)", near.len()) } else { String::new() };
+    format!("the nearest: {}{more}", near[..near.len().min(3)].join(", "))
+}
+
 /// The name `name` may mean, else `what` lists them: a dozen and how many, of a big design's thousands.
+/// A wrong name of an import (`m4.screw`) is answered with that import's (`m4.part`). Otherwise the file's
+/// own names come first, then its imports', then those a form made for itself (`polygon allowance 0`).
 pub fn choices<'a>(name: &str, what: &str, names: impl Iterator<Item = &'a str> + Clone) -> String {
-    closest(name, names.clone()).unwrap_or_else(|| {
-        let all: Vec<&str> = names.collect();
-        match all.len() {
-            0 => format!("{what}: none"),
-            1..=12 => format!("{what}: {}", all.join(", ")),
-            n => format!("{what}: {}, ... ({n} in all)", all[..10].join(", ")),
+    if let Some(near) = closest(name, names.clone()) {
+        return near;
+    }
+    let import = name.rfind('.').map(|i| &name[..=i]);
+    let theirs: Vec<&str> = names.clone().filter(|n| import.is_some_and(|i| n.starts_with(i))).collect();
+    let (what, all) = match import.filter(|_| !theirs.is_empty()) {
+        Some(import) => (format!("{} has", &import[..import.len() - 1]), theirs),
+        None => {
+            let mut all: Vec<&str> = names.collect();
+            all.sort_by_key(|n| (n.contains(' '), n.contains('.')));
+            (what.to_string(), all)
         }
-    })
+    };
+    match all.len() {
+        0 => format!("{what}: none"),
+        1..=12 => format!("{what}: {}", all.join(", ")),
+        n => format!("{what}: {}, ... ({n} in all)", all[..10].join(", ")),
+    }
 }
 
 pub(super) fn near<'a>(name: &str, candidates: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
@@ -367,9 +407,9 @@ pub(super) fn comment_hint(at: &Sexp) -> Option<String> {
     (opens(at) || at.list().is_some_and(|l| l.iter().any(opens))).then(|| "a comment runs from ';' to the line's end".to_string())
 }
 
-const DRIVE: &str = "a timing belt is one drive in its assembly, after the wheels it runs round: (drive belt (timing-belt gt2-2mm 6) (pulley motor-pulley 20) (pulley driven 60) (teeth 140) (tension 15lbf 0.95)); `ink spec --section Drives`";
+const DRIVE: &str = "a timing belt is one drive in its assembly, after the wheels it runs round: (drive belt (timing-belt gt2-2mm 6) (pulley motor-pulley 20) (pulley driven 60) (teeth 140) (tension installed-tension 0.95)). Define installed-tension from the belt and drive requirements. Check the combined pull of both runs against the motor's radial load limit at the pulley's position on the shaft. See `ink spec --section Drives`";
 const CHAIN: &str = "a roller chain is one drive in its assembly, after the sprockets it runs round: (drive chain (chain ANSI-25) (sprocket motor-sprocket 16) (sprocket driven 32) (links 48) (tension 0N 0.98)); `ink spec --section Drives`";
-const WIRING: &str = "connect two (port-at frame lead) ports with wire-bundle or ribbon-cable, (length MM) for a bought cable, (folded RADIUS) for a flat ribbon that creases instead of twisting, or let loose wires hang and rest by their weight with settle-wires, then use (cable-shape run) and (cut-lengths run). See `ink spec --section 'Routed wiring'`";
+const WIRING: &str = "wires are one clause of their assembly, between pins its parts name with (port ...): (wiring loom (wire plus psu/out/+ lamp/in/+ (pvc-wire 20 \"red\") tie-1)); see `ink spec --section Wiring`. By themselves, connect two (port-at frame lead) ports with wire-bundle or ribbon-cable, (length MM) for a bought cable, (folded RADIUS) for a flat ribbon that creases instead of twisting, or let loose wires hang and rest by their weight with settle-wires, then use (cable-shape run) and (cut-lengths run). See `ink spec --section 'Routed wiring'`";
 const CABLE: &str = "a cable or tendon is one drive in its assembly, after the wheels it runs round, in any planes: (drive tendon (cable 0.6 wire-rope-7x19) (anchor drum (vec 0 9 0)) (capstan drum 9) (sheave idler -8) (anchor link tip) (tension 20N 0.97)); `ink spec --section Drives`";
 
 const PATTERNS: &str =
@@ -429,7 +469,7 @@ pub(super) const CAD_WORDS: &[(&str, &[&str], &str)] = &[
     (
         "harness",
         &["settle-wires", "wire-bundle", "cut-lengths"],
-        "a harness is a clause of an assembly: (assembly root (harness wiring CABLE)), CABLE what settle-wires, wire-bundle or ribbon-cable gives; `ink spec --section Harness`",
+        "a harness is a clause of an assembly: (wiring loom (wire plus psu/out/+ lamp/in/+ (pvc-wire 20 \"red\") tie-1)); see `ink spec --section Wiring`. Of cables laid by themselves it is (harness NAME CABLE); `ink spec --section Harness`",
     ),
     ("jumper", &["wire-bundle", "ribbon-cable"], WIRING),
     ("ffc", &["ribbon-cable"], WIRING),
@@ -498,12 +538,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_star_stands_for_any_run_of_characters() {
+        let laid = "wiring:root/bay/laid/m-l";
+        assert!(["wiring:*/laid/*", "*", "**m-l", "wiring:root/bay/laid/m-l*", "*laid*"].iter().all(|a| matches(a, laid)));
+        assert!(["wiring:*/laid", "laid/*", "*m-l*l", "wiring:root/bay/laid", ""].iter().all(|a| !matches(a, laid)));
+        assert!(!matches("ab*ba", "aba"), "the ends do not share a letter");
+    }
+
+    #[test]
     fn a_name_not_near_any_lists_a_dozen_not_thousands() {
         let many: Vec<String> = (0..2492).map(|i| format!("p{i}")).collect();
         let said = choices("depth", "Its params", many.iter().map(String::as_str));
         assert_eq!(said, "Its params: p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, ... (2492 in all)");
         assert_eq!(choices("depth", "Its params", ["w", "h"].into_iter()), "Its params: w, h");
         assert_eq!(choices("widht", "Its params", ["width", "h"].into_iter()), "did you mean 'width'?");
+        let mixed = ["polygon allowance 0", "m4.finish", "m4.length", "travel"];
+        assert_eq!(choices("carriage", "Its params", mixed.into_iter()), "Its params: travel, m4.finish, m4.length, polygon allowance 0", "the file's own first");
+        assert_eq!(choices("m4.screw-head", "Its params", mixed.into_iter()), "m4 has: m4.finish, m4.length");
         assert_eq!(closest("mn", ["in", "mm"].into_iter()).unwrap(), "did you mean 'mm'?", "a typo keeps its first letter");
     }
 }

@@ -138,7 +138,7 @@ dependencies = [
 
 [[package]]
 name = "ink"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "ink-core",
  "ink-io",
@@ -150,18 +150,19 @@ dependencies = [
 
 [[package]]
 name = "ink-claims"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "ink-cli"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "ink",
  "ink-claims",
  "ink-ratings",
+ "ink-wiring",
  "libc",
  "rayon",
  "serde_json",
@@ -169,7 +170,7 @@ dependencies = [
 
 [[package]]
 name = "ink-core"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "libm",
  "num-rational",
@@ -180,7 +181,7 @@ dependencies = [
 
 [[package]]
 name = "ink-formula"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "ink-claims",
  "serde_json",
@@ -188,7 +189,7 @@ dependencies = [
 
 [[package]]
 name = "ink-io"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "crc32fast",
  "ink-core",
@@ -203,7 +204,7 @@ dependencies = [
 
 [[package]]
 name = "ink-kernel"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "ink-core",
  "libm",
@@ -216,7 +217,7 @@ dependencies = [
 
 [[package]]
 name = "ink-lang"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "harfrust",
  "ink-core",
@@ -234,11 +235,11 @@ dependencies = [
 
 [[package]]
 name = "ink-mma"
-version = "0.3.10"
+version = "0.3.11"
 
 [[package]]
 name = "ink-ratings"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "ink-claims",
  "ink-formula",
@@ -248,12 +249,19 @@ dependencies = [
 
 [[package]]
 name = "ink-route"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "ink-core",
  "libm",
  "rayon",
  "serde",
+]
+
+[[package]]
+name = "ink-wiring"
+version = "0.3.11"
+dependencies = [
+ "ink-claims",
 ]
 
 [[package]]

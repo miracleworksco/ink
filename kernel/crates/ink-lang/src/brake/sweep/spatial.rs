@@ -189,6 +189,7 @@ pub(in crate::brake) fn sweep(tree: &Tree, r: &Report, done: u64, active: usize,
     // stock is not: each run is the farthest any held material reaches.
     let strip = Strip {
         thickness: t,
+        corner: 0.,
         length: runs[0] + runs[1],
         opening: 2. * w,
         bends: vec![Fold { id: 1, x: runs[0], angle: m.angle_deg, radius: m.inside_radius_mm, allowance: 2. * half }],
@@ -205,6 +206,15 @@ pub(in crate::brake) fn sweep(tree: &Tree, r: &Report, done: u64, active: usize,
     // Material missing from part of the shoulder's band (a notch, a taper) is not shown to stop the bend, only
     // not shown to let it: the rules' flange support check makes it a finding at V/2.
     let reach = support.most;
+    if !tree.rounds.is_empty() {
+        let footprint = [0, 1].map(|k| {
+            let (a, b) = (m.from[k], m.to[k]);
+            if a == b { [a - reach, a + reach] } else { [a.min(b), a.max(b)] }
+        });
+        if crate::brake::tree::missing(&tree.rounds, footprint).is_some() {
+            return Err(unknown("insufficient flat at a rounded edge on the V die shoulder"));
+        }
+    }
     for side in [-1., 1.] {
         if !supported(&parts, side, half, reach, len) {
             return Err(unknown("insufficient flat on the V die shoulder"));

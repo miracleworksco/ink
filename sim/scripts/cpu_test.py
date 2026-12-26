@@ -417,8 +417,9 @@ def budget(n: int, slow: bool, env: dict[str, str]) -> Budget:
     rayon = int(env["RAYON_NUM_THREADS"]) if env.get("RAYON_NUM_THREADS") else None
     tests = int(env["TEST_THREADS"]) if env.get("TEST_THREADS") else None
     if slow:
-        # Memory, not cores, bounds the slow set: one program, two tests at a time (16 GB peak, 2026-11-24).
-        return Budget(1, n, rayon, tests or 2)
+        # One test at a time: a grid is solved only within 0.3 of the memory free as it starts, so beside another test
+        # a claim's finest was refused on a 32 GB box (6.0 GB of 6.0, 2026-12-24), and its answer was the neighbour's.
+        return Budget(1, n, rayon, tests or 1)
     default_jobs = 1 if n <= 4 else (4 if n >= 16 else 2)
     return Budget(max(1, int(env.get("SIM_JOBS") or default_jobs)), n, rayon, tests)
 

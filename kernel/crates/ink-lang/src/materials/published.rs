@@ -1,28 +1,58 @@
-use super::measure::{KnownBody, KnownMeasurement, holds_material, mass_box};
+use super::configuration::{Found, Published};
+use super::measure::{KnownBody, KnownIds, KnownMeasurement, holds_material, mass_box};
 use super::*;
 use ink_core::eval::eval_interval;
 use ink_core::interval::{I, add_o, div_o, mul_o, sub_o};
-use std::sync::Arc;
+use ink_core::save::{Loader, Save, Saver};
+use std::sync::{Arc, OnceLock};
 
+/// By its shapes. Its tapes are compiled of them where a provider is first asked for (`provider`): a load
+/// started from a kept one (`warm`) may never ask.
 #[derive(Clone)]
 pub(crate) struct PublishedMass {
     pub(super) name: String,
-    pub(super) shared: Vec<(Arc<Tape>, f64)>,
+    pub(super) shared: Vec<(NodeId, f64)>,
     pub(super) shared_shapes: Vec<(NodeId, f64)>,
-    pub(super) own: Vec<KnownBody>,
-    pub(super) mass: Tape,
+    pub(super) own: Vec<KnownIds>,
+    pub(super) mass: NodeId,
     pub(super) at: Vec<(usize, f64)>,
     pub(super) moment: Option<f64>,
     pub(super) owns: [usize; 1],
     pub(super) uses_t: bool,
+    /// Where the shapes here are not those it is published for, what those are, and what was found of them.
+    pub(super) elsewhere: Option<Arc<Published>>,
+    pub(super) found: Option<Found>,
+    /// A product weight assumed at a changed configuration. It yields an estimate only.
+    pub(super) unverified: Option<String>,
+    pub(super) tapes: Arc<OnceLock<Tapes>>,
 }
 
+pub(super) struct Tapes {
+    shared: Vec<(Arc<Tape>, f64)>,
+    own: Vec<KnownBody>,
+    mass: Tape,
+}
+
+impl Save for PublishedMass {
+    fn save(&self, w: &mut Saver) {
+        let PublishedMass { name, shared, shared_shapes, own, mass, at, moment, owns, uses_t, elsewhere, unverified, found: _, tapes: _ } = self;
+        ink_core::saved!(to w; name, shared, shared_shapes, own, mass);
+        ink_core::saved!(to w; at, moment, owns, uses_t, elsewhere, unverified);
+    }
+    fn load(r: &mut Loader) -> Option<PublishedMass> {
+        let ((name, shared, shared_shapes, own, mass), (at, moment, owns, uses_t, elsewhere), unverified) = Save::load(r)?;
+        Some(PublishedMass { name, shared, shared_shapes, own, mass, at, moment, owns, uses_t, elsewhere, unverified, found: None, tapes: Default::default() })
+    }
+}
+
+ink_core::saved! {
 #[derive(Debug, PartialEq)]
 pub(crate) struct Allocation {
     shapes: Vec<(NodeId, f64)>,
     configuration: Vec<(u32, f64, Option<(f64, f64)>)>,
     estimate: f64,
     mass: I,
+}
 }
 
 impl Allocation {
@@ -52,8 +82,13 @@ impl Form for PublishedMass {
         &self.name
     }
 
-    fn provider(&self, _: &Doc) -> Option<Arc<dyn ParamProvider>> {
-        Some(Arc::new(self.clone()))
+    fn provider(&self, doc: &Doc) -> Option<Arc<dyn ParamProvider>> {
+        self.tapes.get_or_init(|| Tapes {
+            shared: self.shared.iter().map(|&(s, n)| (Arc::new(Tape::new(&doc.g, s)), n)).collect(),
+            own: self.own.iter().map(|b| KnownBody::new(&doc.g, b)).collect(),
+            mass: Tape::new(&doc.g, self.mass),
+        });
+        Some(Arc::new(self.found_in(doc)))
     }
 }
 
@@ -79,9 +114,17 @@ impl ParamProvider for PublishedMass {
     }
 
     fn over_ranged(&self, params: &[f64], t: f64, ranged: &[(usize, (f64, f64))]) -> Option<Result<(f64, (f64, f64)), Refused>> {
-        let mass_reads = self.mass.params_read();
-        let shapes: Vec<u32> =
-            self.shared.iter().flat_map(|(s, _)| s.params_read()).chain(self.own.iter().flat_map(|b| b.shape.params_read().into_iter().chain(b.density.params_read()))).collect();
+        if !self.weighed_here() {
+            return None;
+        }
+        let mass_reads = self.tapes().mass.params_read();
+        let shapes: Vec<u32> = self
+            .tapes()
+            .shared
+            .iter()
+            .flat_map(|(s, _)| s.params_read())
+            .chain(self.tapes().own.iter().flat_map(|b| b.shape.params_read().into_iter().chain(b.density.params_read())))
+            .collect();
         let only_mass = ranged.iter().all(|&(k, _)| mass_reads.contains(&(k as u32)) && !shapes.contains(&(k as u32)) && !self.at.iter().any(|a| a.0 == k));
         if !only_mass {
             return None;
@@ -99,13 +142,21 @@ impl ParamProvider for PublishedMass {
 
     fn provide_with_bounds(&self, params: &mut [f64], t: f64, inputs: &[ProvidedParam], bounds: &mut Vec<ProvidedParam>) -> Result<Option<String>, Refused> {
         use rayon::prelude::*;
+        if let Some(there) = self.there()? {
+            let (density, range, unsettled) = there.density(params, t)?;
+            if self.unverified.is_none() {
+                bounds.extend(range.map(|range| ProvidedParam { param: self.owns[0], range, allocation: None }));
+            }
+            params[self.owns[0]] = density;
+            return Ok(unsettled.or_else(|| self.unverified.clone()));
+        }
         let (ctx, mass, mass_bounds) = self.at(params, t, inputs)?;
         let (own, own_bounds, mut unsettled) = self.known_mass(&ctx, mass, mass_bounds, inputs, true, None)?;
         let (mut volume, mut volume_bounds) = (0.0, I::point(0.0));
-        let measured_shared: Vec<Result<(f64, f64, I, Option<String>), Refused>> = if self.shared.len() <= 1 {
-            self.shared.iter().map(|(s, n)| self.measure(s, &ctx).map(|(v, r, w)| (*n, v, r, w))).collect()
+        let measured_shared: Vec<Result<(f64, f64, I, Option<String>), Refused>> = if self.tapes().shared.len() <= 1 {
+            self.tapes().shared.iter().map(|(s, n)| self.measure(s, &ctx).map(|(v, r, w)| (*n, v, r, w))).collect()
         } else {
-            self.shared.par_iter().map(|(s, n)| self.measure(s, &ctx).map(|(v, r, w)| (*n, v, r, w))).collect()
+            self.tapes().shared.par_iter().map(|(s, n)| self.measure(s, &ctx).map(|(v, r, w)| (*n, v, r, w))).collect()
         };
         for res in measured_shared {
             let (n, v, range, why) = res?;
@@ -133,8 +184,8 @@ impl ParamProvider for PublishedMass {
                 DENSITY.expected()
             )));
         }
-        if volume_bounds.lo > 0.0 {
-            let mut ks: Vec<u32> = self.shared.iter().flat_map(|(s, _)| s.params_read()).collect();
+        if volume_bounds.lo > 0.0 && self.unverified.is_none() {
+            let mut ks: Vec<u32> = self.tapes().shared.iter().flat_map(|(s, _)| s.params_read()).collect();
             ks.sort_unstable();
             ks.dedup();
             let allocation = Allocation {
@@ -149,7 +200,9 @@ impl ParamProvider for PublishedMass {
         if remainder.lo < 0.0 {
             return Ok(Some("the bounds on the known bodies straddle the published mass; feasibility is undecided".into()));
         }
-        Ok(unsettled.map(|why| format!("the known mass or shared volume is not measured to the requested accuracy: {why}. The density uses the finest measurement reached")))
+        Ok(unsettled
+            .map(|why| format!("the known mass or shared volume is not measured to the requested accuracy: {why}. The density uses the finest measurement reached"))
+            .or_else(|| self.unverified.clone()))
     }
 
     fn refusal(&self, params: &[f64], t: f64) -> Option<Refused> {
@@ -158,17 +211,20 @@ impl ParamProvider for PublishedMass {
 
     fn feasibility(&self, params: &[f64], t: f64, inputs: Option<&[ProvidedParam]>) -> Result<Option<String>, Refused> {
         use rayon::prelude::*;
+        if let Some(there) = self.there()? {
+            return Ok(there.feasibility(params, t)?.or_else(|| self.unverified.clone()));
+        }
         let Some(inputs) = inputs else {
             return Ok(Some("published mass feasibility depends on measured inputs without bounds".into()));
         };
         let (ctx, mass, mass_bounds) = self.at(params, t, inputs)?;
-        let shared_boxes: Vec<Option<(V3, V3)>> = if self.shared.len() <= 1 {
-            self.shared.iter().map(|(s, _)| mass_box(&self.name, s, &ctx)).collect::<Result<_, _>>()?
+        let shared_boxes: Vec<Option<(V3, V3)>> = if self.tapes().shared.len() <= 1 {
+            self.tapes().shared.iter().map(|(s, _)| mass_box(&self.name, s, &ctx)).collect::<Result<_, _>>()?
         } else {
-            self.shared.par_iter().map(|(s, _)| mass_box(&self.name, s, &ctx)).collect::<Result<Vec<_>, _>>()?
+            self.tapes().shared.par_iter().map(|(s, _)| mass_box(&self.name, s, &ctx)).collect::<Result<Vec<_>, _>>()?
         };
         let mut solid = false;
-        for ((s, _), region) in self.shared.iter().zip(&shared_boxes) {
+        for ((s, _), region) in self.tapes().shared.iter().zip(&shared_boxes) {
             if let Some((lo, hi)) = *region {
                 solid = solid || holds_material(s, &ctx, lo, hi);
                 if solid {
@@ -178,7 +234,7 @@ impl ParamProvider for PublishedMass {
         }
         if !solid {
             let mut volume = I::point(0.0);
-            for ((s, n), region) in self.shared.iter().zip(&shared_boxes) {
+            for ((s, n), region) in self.tapes().shared.iter().zip(&shared_boxes) {
                 let range = match *region {
                     Some(region) => Self::measure_in(s, None, &ctx, region).1,
                     None => I::point(0.0),
@@ -192,20 +248,20 @@ impl ParamProvider for PublishedMass {
                 return Ok(Some(format!("{}: the measurement cannot establish positive finite volume", self.name)));
             }
         }
-        let own_boxes: Vec<Option<(V3, V3)>> = if self.own.len() <= 1 {
-            self.own.iter().map(|body| mass_box(&self.name, &body.shape, &ctx)).collect::<Result<_, _>>()?
+        let own_boxes: Vec<Option<(V3, V3)>> = if self.tapes().own.len() <= 1 {
+            self.tapes().own.iter().map(|body| mass_box(&self.name, &body.shape, &ctx)).collect::<Result<_, _>>()?
         } else {
-            self.own.par_iter().map(|body| mass_box(&self.name, &body.shape, &ctx)).collect::<Result<Vec<_>, _>>()?
+            self.tapes().own.par_iter().map(|body| mass_box(&self.name, &body.shape, &ctx)).collect::<Result<Vec<_>, _>>()?
         };
         let (mut most, mut unboxed) = (I::point(0.0), false);
-        for (body, region) in self.own.iter().zip(&own_boxes) {
+        for (body, region) in self.tapes().own.iter().zip(&own_boxes) {
             match *region {
                 Some(region) => most = add_o(most, I::point(body.box_mass(&ctx, region).hi)),
                 None => unboxed = true,
             }
         }
         let mut room = I::point(0.0);
-        for ((_, n), region) in self.shared.iter().zip(&shared_boxes) {
+        for ((_, n), region) in self.tapes().shared.iter().zip(&shared_boxes) {
             match *region {
                 Some((lo, hi)) => room = add_o(room, mul_o(I::point(*n), I::point((0..3).map(|k| hi[k] - lo[k]).product()))),
                 None => room = I::new(0.0, f64::INFINITY),
@@ -222,17 +278,43 @@ impl ParamProvider for PublishedMass {
             )));
         }
         if most.hi <= mass_bounds.lo {
-            return Ok(None);
+            return Ok(self.unverified.clone());
         }
         let (_, own, _) = self.known_mass(&ctx, mass, mass_bounds, inputs, false, Some(&own_boxes))?;
         if own.lo > mass_bounds.hi {
             return Err(Refused::from(self.outweighed(own.lo, mass)));
         }
-        Ok((own.hi > mass_bounds.lo).then(|| format!("{}: the known bodies' mass bounds [{}, {}] g straddle the published mass", self.name, own.lo, own.hi)))
+        Ok((own.hi > mass_bounds.lo)
+            .then(|| format!("{}: the known bodies' mass bounds [{}, {}] g straddle the published mass", self.name, own.lo, own.hi))
+            .or_else(|| self.unverified.clone()))
     }
 }
 
 impl PublishedMass {
+    /// This, with what `doc` has found of it.
+    pub(super) fn found_in(&self, doc: &Doc) -> PublishedMass {
+        let ext = self.elsewhere.as_ref().and_then(|_| doc.solves.iter().find(|s| s.owns == self.owns)).map(|s| s.ext);
+        PublishedMass { found: ext.and_then(|e| doc.found.get(&e).cloned()), ..self.clone() }
+    }
+
+    /// The file it is weighed in, if not this load's.
+    fn there(&self) -> Result<Option<&super::configuration::There>, Refused> {
+        match (&self.elsewhere, &self.found) {
+            (None, _) => Ok(None),
+            (_, Some(Found::There(there))) => Ok(Some(there)),
+            (_, Some(Found::Unknown(why))) => Err(why.clone()),
+            (Some(_), None) => Err(Refused::time_limit(format!("{}: loading the file at the configuration its mass is published for", self.name))),
+        }
+    }
+
+    pub(super) fn weighed_here(&self) -> bool {
+        self.elsewhere.is_none() && self.unverified.is_none()
+    }
+
+    fn tapes(&self) -> &Tapes {
+        self.tapes.get().expect("compiled by `provider`")
+    }
+
     fn at(&self, params: &[f64], t: f64, inputs: &[ProvidedParam]) -> Result<(Ctx, f64, I), String> {
         let mut values = params.to_vec();
         for &(k, v) in &self.at {
@@ -241,11 +323,11 @@ impl PublishedMass {
         let mut ctx = Ctx::new(self.moment.unwrap_or(t), values);
         let bands: Vec<_> = inputs.iter().map(|b| (b.param as u32, (b.range.lo, b.range.hi))).collect();
         ctx.p_spans = ctx.p_spans.with_derived(&bands);
-        let mass = eval_point(&self.mass, &ctx, [0.0; 3]);
+        let mass = eval_point(&self.tapes().mass, &ctx, [0.0; 3]);
         if !mass.is_finite() || mass < 0.0 {
             return Err(format!("{}: mass must be finite and nonnegative (grams)", self.name));
         }
-        let bounds = eval_interval(&self.mass, &ctx, [I::point(0.0); 3], None);
+        let bounds = eval_interval(&self.tapes().mass, &ctx, [I::point(0.0); 3], None);
         Ok((ctx, mass, bounds))
     }
 
@@ -263,16 +345,17 @@ impl PublishedMass {
         let mut accounted = Vec::new();
         for input in inputs {
             if let Some(a) = &input.allocation
-                && let Some(n) = a.copies(&self.own, input.param, ctx)
+                && let Some(n) = a.copies(&self.tapes().own, input.param, ctx)
             {
                 assigned += n * a.estimate;
                 assigned_bounds = add_o(assigned_bounds, mul_o(I::point(n), a.mass));
                 accounted.push(input.param);
             }
         }
-        let active_indices: Vec<usize> = self.own.iter().enumerate().filter(|(_, b)| !b.density_param.is_some_and(|p| accounted.contains(&p))).map(|(idx, _)| idx).collect();
+        let active_indices: Vec<usize> =
+            self.tapes().own.iter().enumerate().filter(|(_, b)| !b.density_param.is_some_and(|p| accounted.contains(&p))).map(|(idx, _)| idx).collect();
         let measure_one = |idx: usize| -> Result<Option<KnownMeasurement<'_>>, Refused> {
-            let body = &self.own[idx];
+            let body = &self.tapes().own[idx];
             let region = match precomputed_boxes {
                 Some(boxes) => boxes[idx],
                 None => mass_box(&self.name, &body.shape, ctx)?,

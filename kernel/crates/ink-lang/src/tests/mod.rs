@@ -3,14 +3,17 @@ use super::*;
 mod folded;
 mod forms;
 mod geometry;
+mod guided;
 mod hardening;
 mod imports;
 pub(crate) mod loose;
 mod moving;
+mod ports;
 mod providers;
 mod quantities;
 mod strangers;
 mod warm;
+mod wiring;
 
 pub(crate) struct Scratch(std::path::PathBuf);
 

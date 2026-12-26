@@ -8,7 +8,7 @@ use ink_kernel::mesh;
 use ink_kernel::query::max_extent;
 use ink_lang::InkError;
 use ink_lang::RunOpts;
-use ink_lang::command::{Args, Command, Opt, Records, form_named, inexact_reads, measured, n, parse_points, solved, v3};
+use ink_lang::command::{Args, Command, Opt, Records, form_named, inexact_reads, measured, n, parse_points, v3};
 use ink_lang::view::ModelView;
 use serde_json::{Value as J, json};
 use std::sync::Arc;
@@ -360,6 +360,12 @@ fn study_summary(sv: &SolvedStudy, study: &Study) -> J {
             }
         }
     }
+    if let Some(why) = sv.no_response() {
+        warnings.push(why.into());
+        if let Some(factor) = results.get_mut("min_safety_factor") {
+            *factor = json!({"value": null, "unavailable": why});
+        }
+    }
     warnings.extend(sv.kinematics_warning());
     warnings.extend(r.warnings.iter().cloned());
     warnings.extend(r.incomplete.iter().map(|e| e.reason(r)));
@@ -382,15 +388,17 @@ fn study_summary(sv: &SolvedStudy, study: &Study) -> J {
                    "converged": r.converged, "failure": r.failure, "setup_ms": n(r.setup_ms), "solve_ms": n(r.solve_ms)},
         "results": results,
         "loads": applied,
-        "reactions": reactions,
-        "equilibrium_imbalance": n(imbalance),
     });
+    if r.modes.is_empty() {
+        out["reactions"] = json!(reactions);
+        out["equilibrium_imbalance"] = n(imbalance);
+        if let Some(m) = moment_imbalance {
+            out["moment_imbalance"] = n(m);
+        }
+    }
     // A transient's loads are totals at one moment of its run, its end: a pulse over by then reads 0.
     if let Some(end) = r.peak_time {
         out["loads_at_time_s"] = n(end);
-    }
-    if let Some(m) = moment_imbalance {
-        out["moment_imbalance"] = n(m);
     }
     if !free.is_empty() {
         out["free_motions"] = json!(free);
@@ -400,11 +408,8 @@ fn study_summary(sv: &SolvedStudy, study: &Study) -> J {
 }
 
 /// `ink solve --setup`: the setup's part of a solve's answer, in the same keys.
-fn set_up_only(s: &mut ModelView, name: &str, res: Option<f64>, plain: bool) -> Result<J, InkError> {
-    let (ctx, run_with) = match s.at_worst(Some("sim"), name)? {
-        Some((ctx, notes)) => (ctx, Some(notes.join("; "))),
-        None => (s.ctx.clone(), None),
-    };
+fn set_up_only(s: &mut ModelView, name: &str, res: Option<f64>, plain: bool, run_with: Option<String>) -> Result<J, InkError> {
+    let ctx = s.ctx.clone();
     let (mut landing, physics, shape, solved) = crate::set_up_study(&mut s.doc, &ctx, name, res)?;
     let heat = matches!(physics, StudyPhysics::Heat { .. });
     // A study ink holds solved answers with its reactions: they are that solve's, as `ink solve` gives them.
@@ -480,50 +485,55 @@ pub(crate) fn turbo(t: f64) -> [f32; 3] {
 const OUTSIDE: &str = "in no cell of the solve: not in the study's material (air, a bore, a gap) or in material dropped from it (floating, a sliver)";
 
 fn cmd_solve(s: &mut ModelView, a: &Args) -> Result<J, InkError> {
-    solved(s)?;
     if s.doc.forms::<Study>().next().is_none() {
         return Err(InkError { hint: Some("add (study name (shape f) (elastic ...) (fix ...) (load ...)); see ink spec".into()), ..InkError::msg("document has no studies") });
     }
     let name = form_named::<Study>(s, "study", a, "study")?;
     let setup = a.flag("setup")?;
-    let inputs = s.doc.form_inputs(s.doc.ext_form(Some("sim"), &name).expect("selected study"));
-    s.want(&inputs)?;
     let res = a.cell("res")?;
-    if setup {
-        return set_up_only(s, &name, res, a.get("plain").is_some());
-    }
-    if let Some(p) = a.get("render").filter(|p| !p.to_ascii_lowercase().ends_with(".png")) {
+    if !setup && let Some(p) = a.get("render").filter(|p| !p.to_ascii_lowercase().ends_with(".png")) {
         return Err(InkError::msg(format!("--render {p}: the render is a PNG; name the file .png")));
     }
-    let worst = s.at_worst(Some("sim"), &name)?;
-    let ctx = worst.as_ref().map_or_else(|| s.ctx.clone(), |(ctx, _)| ctx.clone());
-    let sv = SolvedStudy::run(&mut s.doc, &ctx, &name, &RunOpts { res, ..RunOpts::default() })?;
-    if let Err(why) = sv.sol.valid() {
-        return Err(no_results(&sv, &name, &why));
+    let run = |s: &mut ModelView, run_with| {
+        if setup { set_up_only(s, &name, res, a.get("plain").is_some(), run_with) } else { solve_at(s, a, &name, res, run_with) }
+    };
+    // A reaction load can pick a different moment. The receipt and picture need the same pose as the solve.
+    match s.at_worst(Some("sim"), &name)? {
+        Some((ctx, notes)) => s.at_point(ctx, |s| run(s, Some(notes.join("; ")))),
+        None => run(s, None),
     }
-    let mut out = study_summary(&sv, s.doc.form::<Study>(&name).expect("a solved study"));
+}
+
+fn solve_at(s: &mut ModelView, a: &Args, name: &str, res: Option<f64>, run_with: Option<String>) -> Result<J, InkError> {
+    let sv = SolvedStudy::run(&mut s.doc, &s.ctx, name, &RunOpts { res, ..RunOpts::default() })?;
+    if let Err(why) = sv.sol.valid() {
+        return Err(no_results(&sv, name, &why));
+    }
+    let mut out = study_summary(&sv, s.doc.form::<Study>(name).expect("a solved study"));
     out["study"] = json!(name);
     out["sources"] = json!(format!("{:032x}", s.doc.sources()));
-    if let Some((_, notes)) = &worst {
-        out["run_with"] = json!(notes.join("; "));
+    if let Some(notes) = run_with {
+        out["run_with"] = json!(notes);
     }
-    out["solved_at_t_s"] = n(ctx.t);
+    out["solved_at_t_s"] = n(s.ctx.t);
     if let Some(m) = material(s, sv.physics) {
         out["material"] = m;
     }
     out["accuracy"] = J::Null;
     out["estimate"] = json!(format!("a finite-cell solve on cells of {} mm, not a bound", sv.sol.h));
-    crate::receipt::add(&mut out, s, &crate::receipt::Of::solved(&sv), &name);
+    crate::receipt::add(&mut out, s, &crate::receipt::Of::solved(&sv), name);
     if a.get("plain").is_some() {
         return Ok(json!({"plain": crate::receipt::words::of(&out)}));
     }
 
+    let modal = !sv.sol.report.modes.is_empty();
     if a.get("points").is_some() {
         let pts = parse_points(a)?;
         let probes: Vec<J> = pts
             .iter()
             .map(|&p| match (sv.sol.value_at(p), sv.sol.field_at_point(p)) {
                 (Some(u), Some((f, scalar, frac))) => match sv.physics {
+                    StudyPhysics::Elastic { .. } if modal => json!({"point": v3(p), "mode_1_relative_motion": v3([u[0], u[1], u[2]])}),
                     StudyPhysics::Elastic { .. } => json!({"point": v3(p), "displacement_mm": v3([u[0], u[1], u[2]]),
                         "stress_mpa": {"xx": n(f[0]), "yy": n(f[1]), "zz": n(f[2]), "xy": n(f[3]), "yz": n(f[4]), "zx": n(f[5])},
                         "von_mises_mpa": n(scalar), "cell_material_fraction": n(frac), "estimate": probe_estimate(sv.sol.h, frac)}),
@@ -536,15 +546,29 @@ fn cmd_solve(s: &mut ModelView, a: &Args) -> Result<J, InkError> {
     }
 
     if let Some(path) = a.get("render") {
-        let st = s.doc.form::<Study>(&name).unwrap();
+        let st = s.doc.form::<Study>(name).unwrap();
         let shape = st.shape;
-        let (lo, hi, _) = s.bounds_checked(shape).map_err(|_| InkError::bounds_stopped(&name))?.ok_or_else(|| InkError::msg(format!("study '{name}': shape is empty")))?;
+        let (lo, hi) = sv.sol.bounds;
         let h = max_extent(lo, hi) / 200.0;
         let f = s.doc.clip(shape, [lo[0] - h, lo[1] - h, lo[2] - h], [hi[0] + h, hi[1] + h, hi[2] + h]);
         let m = mesh::mesh(&Arc::new(Tape::new(&s.doc.g, f)), &s.ctx, lo, hi, h);
         let heat = matches!(sv.physics, StudyPhysics::Heat { .. });
-        let scalars: Vec<Option<f64>> = m.verts.iter().map(|&p| if heat { sv.sol.value_near(p).map(|u| u[0]) } else { sv.sol.scalar_near(p) }).collect();
-        let (vmin, vmax) = if heat {
+        let scalars: Vec<Option<f64>> = m
+            .verts
+            .iter()
+            .map(|&p| {
+                if heat {
+                    sv.sol.value_near(p).map(|u| u[0])
+                } else if modal {
+                    sv.sol.value_near(p).map(|u| u[0].hypot(u[1]).hypot(u[2]))
+                } else {
+                    sv.sol.scalar_near(p)
+                }
+            })
+            .collect();
+        let (vmin, vmax) = if modal {
+            (0., 1.)
+        } else if heat {
             let v: Vec<f64> = scalars.iter().flatten().copied().collect();
             (v.iter().copied().fold(f64::INFINITY, f64::min), v.iter().copied().fold(f64::NEG_INFINITY, f64::max))
         } else {
@@ -568,15 +592,16 @@ fn cmd_solve(s: &mut ModelView, a: &Args) -> Result<J, InkError> {
         let (img, w, _, _) = render::render(&[render::Object::plain(&shown, &colors)], &render::Camera::sheet(), size.clamp(64, 4096), None, &[]);
         let (label, note) = match heat {
             true => ("temperature (°C)", String::new()),
+            false if modal => ("Mode 1", "relative motion only".into()),
             false => ("von Mises stress (MPa)", format!("displacement drawn x{deform:.0}")),
         };
         let (img, hh) = render::with_scale(img, w, label, (vmin, vmax), &|t| turbo(t), &note);
         export::write(path, &export::png(w, hh, &img)).map_err(|e| InkError::msg(format!("cannot write {path}: {e}")))?;
         out["render"] = json!({"out": path, "colormap": "blue (low) -> cyan -> green -> yellow -> red (high)",
-            "quantity": if heat { "temperature" } else { "von Mises stress" }, "range": json!([n(vmin), n(vmax)]),
+            "quantity": if heat { "temperature" } else if modal { "mode 1 relative motion" } else { "von Mises stress" }, "range": json!([n(vmin), n(vmax)]),
             "deformation_scale": n(deform), "layout": "2x2: iso, top, front, right; under them the colour scale, with its range and units"});
     }
-    add_inexact_reads(s, &mut out, &name);
+    add_inexact_reads(s, &mut out, name);
     Ok(out)
 }
 
@@ -606,7 +631,7 @@ mod tests {
         let doc = ink_lang::Doc::load_str_in(&REGISTRY, src, "coupon", std::path::Path::new("."), &[]).unwrap();
         let ctx = doc.ctx(&[], 0.).unwrap();
         let mut view = ModelView::new(doc, ctx);
-        let setup = |v: &mut ModelView| set_up_only(v, "tip", None, false).unwrap();
+        let setup = |v: &mut ModelView| set_up_only(v, "tip", None, false, None).unwrap();
         let before = setup(&mut view);
         let solved = cmd_solve(&mut view, &Args::parse(&["solve".into(), "coupon.ink".into(), "--study".into(), "tip".into()])).unwrap();
         let after = setup(&mut view);

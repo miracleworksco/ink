@@ -63,6 +63,8 @@ test('the surface under the pointer stays under it, in and out, anywhere in the 
     glideHolding(p, surface, x, y);
     // (Three notches of the way to the surface itself, not to the target's depth behind it.)
     expect(distance(p.pose.eye, surface) / range).toBeCloseTo(0.8 ** 3, 9);
+    // (One gesture, however long a busy machine took over the glide: `ZOOM_GESTURE_MS`.)
+    p.zoomAt.lastAt = performance.now();
     at(p, x, y, -3);
     glideHolding(p, surface, x, y);
     expect(distance(p.pose.eye, eye)).toBeLessThan(1e-6);
@@ -119,6 +121,69 @@ test('one gesture keeps its point across a part\'s edge; the pointer moved on ta
   last.lastAt -= 1000;
   at(p, 30, 20, 1);
   expect(p.zoomAt).not.toBe(last);
+});
+
+test('the next orbit is about the surface zoomed into, only while it is still there', async () => {
+  const path = new URL('./moving.inkb', import.meta.url);
+  const load = async () => parseBundleAsync(readFileSync(path).buffer as ArrayBuffer);
+  const place = (i: number) => (p: Player) => p.setPartOverrides(new Map([[i, { offset: [0, 0, 5] }]]));
+  const cases: [string, boolean, (p: Player) => unknown, number?][] = [
+    ['nothing changed', true, () => {}],
+    ['a highlight', true, (p) => p.setPartOverrides(new Map([[0, { highlight: [1, 0, 0, 1] }]]))],
+    ['another part moved', true, place(1)],
+    ['moved and put back', true, (p) => (place(0)(p), p.clearPartOverrides())],
+    ['the part moved', false, place(0)],
+    ['the part slid by its motion', false, (p) => p.setTime(0.5)],
+    ['the part grown in place by its motion', false, (p) => p.setTime(0.5), 1],
+    ['the part hidden', false, (p) => p.setPartOverrides(new Map([[0, { hidden: true }]]))],
+    ['a section cut', false, (p) => p.setSlicePlane({ origin: [0, 0, 0], normal: [0, 0, 1] })],
+    ['the same file reloaded', false, async (p) => p.loadBundle(await load(), { preserveCamera: true })],
+  ];
+  const got: [string, boolean][] = [];
+  for (const [name, stays, change, inst = 0] of cases) {
+    const { p } = await shown();
+    p.orbitZoomSurface = true;
+    for (let i = 0; i < 2 * W * 2 * H; i++) paint(p, i % (2 * W), Math.floor(i / (2 * W)), { inst, t: 0.7 * distance(p.pose.eye, p.center) });
+    at(p, 70, 10, 3);
+    await read();
+    const surface = [...p.zoomAt.point] as V3;
+    glideHolding(p, surface, 70, 10);
+    const target = [...p.center] as V3;
+    await change(p);
+    p.orbit(20, 5);
+    expect(surface).not.toEqual(target);
+    got.push([name, distance(p.center, stays ? surface : target) === 0]);
+  }
+  expect(got.filter(([, right]) => !right)).toEqual([]);
+});
+
+test.each([
+  ['moved', (p: Player) => p.setPartOverrides(new Map([[0, { offset: [0, 0, 5] }]]))],
+  ['cut', (p: Player) => p.setSlicePlane({ origin: [0, 0, 0], normal: [0, 0, 1] })],
+] as const)('a surface %s after the picture was drawn, before it was read, is no pivot', async (_, change) => {
+  const { p } = await shown();
+  p.orbitZoomSurface = true;
+  for (let i = 0; i < 2 * W * 2 * H; i++) paint(p, i % (2 * W), Math.floor(i / (2 * W)), { inst: 0, t: 0.7 * distance(p.pose.eye, p.center) });
+  change(p);
+  at(p, 70, 10, 3);
+  await read();
+  glideHolding(p, p.zoomAt.point, 70, 10);
+  const target = [...p.center];
+  p.orbit(20, 5);
+  expect(p.center).toEqual(target);
+});
+
+test('a zoom that carries the eye past the surface before readback keeps the orbit center', async () => {
+  const { p } = await shown();
+  p.orbitZoomSurface = true;
+  for (let i = 0; i < 2 * W * 2 * H; i++) paint(p, i % (2 * W), Math.floor(i / (2 * W)), { inst: 0, t: 0.03 * distance(p.pose.eye, p.center) });
+  at(p, 70, 10, 8);
+  p.glide(1 / 60);
+  await read();
+  glideHolding(p, p.zoomAt.point, 70, 10);
+  const target = [...p.center];
+  p.orbit(20, 5);
+  expect(p.center).toEqual(target);
 });
 
 test('a surface read late moves nothing on screen, and a stale one is dropped', async () => {
@@ -224,6 +289,7 @@ test('a screw focused in a 600 mm machine is zoomed right into, and back out to 
       },
     },
     shown: [0, 1], xf: [...still, ...still],
+    instances: [{ body: 0 }, { body: 1 }], drawnAs: (i: number) => [i],
   };
   expect(p.focusPart('screw', false)).toBe(true);
   expect(p.radius).toBeLessThan(10);

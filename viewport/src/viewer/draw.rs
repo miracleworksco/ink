@@ -20,7 +20,7 @@ pub(crate) use band::{PendingBand, PictureDraw, counts_fit};
 pub use clock::Clock;
 pub use gpu::{Gpu, SharedGpu, instance_descriptor};
 pub use modes::{GHOSTED, InstanceMode};
-use modes::{effective_colors, is_leaf, shown_irec, shown_room, shown_trees};
+use modes::{effective_colors, ghosts_alone_clear, is_leaf, shown_irec, shown_room, shown_trees};
 
 pub struct Model {
     scene: Scene,
@@ -33,6 +33,9 @@ pub struct Model {
     speed_up_started: bool,
     motion: Option<Motion>,
     pub(crate) bands: std::cell::Cell<f64>,
+    /// The formula rounds the next moving picture drawn in one submission runs, and those the last did, where it counts them.
+    rounds: std::cell::Cell<crate::lit::RoundsUsed>,
+    ran: std::cell::Cell<Option<crate::lit::RoundsUsed>>,
     pub cam: Cam,
     pub jitter: (f64, f64),
     pub lamp_yaw: Option<f64>,
@@ -40,10 +43,16 @@ pub struct Model {
     pub names: Vec<String>,
     /// `PartInfo::piece_of`, an instance.
     pub piece_of: Vec<Option<u32>>,
+    /// Its strands, for who shows it to take.
+    pub strands: Option<crate::strands::Opened>,
+    /// Where their rods are, by the instance each strand's begin at, and that they have moved since they were placed.
+    rods: Vec<(usize, Option<Vec<crate::strands::Rod>>)>,
+    rods_moved: bool,
     base_irec: Vec<[u32; 4]>,
     base_looks: Vec<[f32; 8]>,
     colors: Vec<Option<[f32; 3]>>,
     modes: Vec<InstanceMode>,
+    ghosts_alone_clear: bool,
     all_root: u32,
     ghost_root: u32,
     /// A part moved, visibility changed or the cut moved since the last floor map.
@@ -62,27 +71,49 @@ fn lighting(passes: &Passes, shot: &Shot, studio: StudioPreset, (lo, hi): ([f32;
     if passes.studio_preset().is_some() { shots::light_studio(shot, studio, lo, hi, yaw, 0, passes.roots) } else { shots::light(shot, lo, hi, yaw, 0, passes.roots) }
 }
 
+/// The box round `rods`.
+fn boxed<'a>(rods: impl Iterator<Item = &'a crate::strands::Rod>) -> Option<([f32; 3], [f32; 3])> {
+    let half = [0.5, 1.0, 1.0].map(|h| (h * crate::strands::ROD) as f32);
+    let each = rods.map(|(xf, _)| {
+        let reach: [f32; 3] = std::array::from_fn(|r| (0..3).map(|k| (xf[r * 4 + k] * half[k]).abs()).sum());
+        (std::array::from_fn(|r| xf[r * 4 + 3] - reach[r]), std::array::from_fn(|r| xf[r * 4 + 3] + reach[r]))
+    });
+    each.reduce(|(l, h): ([f32; 3], [f32; 3]), (lo, hi)| (std::array::from_fn(|k| l[k].min(lo[k])), std::array::from_fn(|k| h[k].max(hi[k]))))
+}
+
 struct Motion {
     table: Table,
     placed: Option<(usize, f64)>,
 }
 
 impl Model {
-    pub fn new(gpu: &Gpu, mut scene: Scene, mut tables: Tables, pixels: u64, motion: Option<Table>, march: crate::shapes::March) -> Result<Model, String> {
+    pub fn new(
+        gpu: &Gpu,
+        mut scene: Scene,
+        mut tables: Tables,
+        pixels: u64,
+        motion: Option<Table>,
+        march: crate::shapes::March,
+        (rods, span): (&[usize], Option<(f64, f64)>),
+    ) -> Result<Model, String> {
         let _within = gpu.keeper.enter();
         let t = Instant::now();
-        tables.trees.resize(tables.trees.len().max(shown_room(&scene.tlas)), bytemuck::Zeroable::zeroed());
+        tables.trees.resize(tables.trees.len().max(shown_room(&scene.tlas, rods.len())), bytemuck::Zeroable::zeroed());
         let base_count = tables.looks.len();
         tables.looks.resize(base_count + tables.irec.len(), [0.0; 8]);
         scene.moves = scene.inst_body.iter().map(|&b| scene.placing[b as usize].deforming).collect();
         for i in motion.iter().flat_map(Table::moving) {
             scene.moves[i] = true;
         }
-        let made = crate::lit::PIPELINES_MADE.load(std::sync::atomic::Ordering::Relaxed);
-        let passes = Passes::new_for(&gpu.device, &gpu.queue, &scene, &tables, pixels, false, march).map_err(|e| format!("{}: {e}", gpu.name()))?;
-        let shaders_made = crate::lit::PIPELINES_MADE.load(std::sync::atomic::Ordering::Relaxed) - made;
+        for &i in rods {
+            scene.moves[i] = true;
+        }
+        let mut passes = Passes::new_for(&gpu.device, &gpu.queue, &scene, &tables, pixels, false, march).map_err(|e| format!("{}: {e}", gpu.name()))?;
+        passes.prepare_eye_updates();
+        let shaders_made = crate::frame::made_here();
         let uploaded = crate::readback::gpu_errors(&gpu.device, || Ok(gpu.queue.submit([])))?;
         gpu.wait_for(Some(uploaded))?;
+        passes.make_moving(&mut gpu.workers.lock().unwrap_or_else(|e| e.into_inner()));
         gpu.save_pipelines();
         (scene.tree, scene.meta, scene.surf) = Default::default();
         let shot = Shot { flags: LOOKS | CLEAR | QUICK | SHADOW | GROUND, mode: 0, ..Shot::default() };
@@ -95,6 +126,7 @@ impl Model {
             let m = scene.moving.as_ref().filter(|m| m.t1 > m.t0 && (m.moment_words() > 0 || m.parts.iter().any(|p| p.bodies.len() > 1)))?;
             Some(Table::made(vec![m.t0, m.t1], vec![scene.xf.clone(); 2]))
         });
+        let motion = motion.or_else(|| span.filter(|s| s.1 > s.0).map(|(t0, t1)| Table::made(vec![t0, t1], vec![scene.xf.clone(); 2])));
         let motion = motion.map(|table| Motion { table, placed: None });
         tables.looks.truncate(base_count);
         tables.looks.shrink_to_fit();
@@ -109,16 +141,22 @@ impl Model {
             speed_up_started: false,
             motion,
             bands: Default::default(),
+            rounds: std::cell::Cell::new(crate::lit::RoundsUsed::ALL),
+            ran: Default::default(),
             cam: bytemuck::Zeroable::zeroed(),
             jitter: (0.0, 0.0),
             lamp_yaw: None,
             slice: None,
             names: Vec::new(),
             piece_of: Vec::new(),
+            strands: None,
+            rods: Vec::new(),
+            rods_moved: false,
             base_irec: tables.irec,
             base_looks: tables.looks,
             colors: Vec::new(),
             modes: Vec::new(),
+            ghosts_alone_clear: false,
             all_root: 0,
             ghost_root: NO_TREE,
             ground_dirty: true,
@@ -141,6 +179,12 @@ impl Model {
         self.studio = preset;
         let _within = gpu.keeper.enter();
         self.passes.set_studio(&gpu.device, &gpu.queue, preset);
+    }
+
+    /// Some of it is shown a ghost, and nothing clear is much of what is shown as it is: what is clear is traced with the ghosts,
+    /// as coarsely (`pace::with_ghosts`), which a motor's lamp may be and a window looked at may not.
+    pub fn ghosts_alone_clear(&self) -> bool {
+        self.ghosts_alone_clear
     }
 
     pub fn modes(&self) -> &[InstanceMode] {
@@ -188,10 +232,19 @@ impl Model {
         true
     }
 
+    /// The shaders its pictures are short of, asked for beside them.
+    pub(crate) fn make_moving(&self, gpu: &Gpu) {
+        let _within = gpu.keeper.enter();
+        self.passes.make_moving(&mut gpu.workers.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
     fn show(&mut self, gpu: &Gpu) {
         let (trees, roots) = shown_trees(&self.scene.tlas, &self.base_irec, &self.modes);
         let irec = shown_irec(&self.base_irec, &self.modes, &self.colors, self.base_looks.len());
         self.passes.show(&gpu.queue, &trees, &irec, [roots[1], roots[2]]);
+        self.ghosts_alone_clear = ghosts_alone_clear(&self.scene.tlas, &self.base_irec, &self.modes);
+        // (The first ghost drawn from a formula: what marches it, beside the pictures.)
+        self.make_moving(gpu);
         (self.all_root, self.ghost_root) = (roots[0], roots[3]);
         self.ground_dirty = true;
         self.trees_cost = [tree_cost(&self.scene.tlas), tree_cost(&trees)];
@@ -253,6 +306,28 @@ impl Model {
         out
     }
 
+    /// The corners of a box round what is drawn of each placed body at `t`, turned as it is then. Nothing shown changes.
+    pub(crate) fn corners_at(&self, t: f64) -> Vec<[f64; 3]> {
+        let s = &self.scene;
+        let xf = self.strung(self.motion.as_ref().map_or_else(|| s.xf.clone(), |m| m.table.at(t).1));
+        let mut shown = s.shown.clone();
+        for (body, w) in s.moving.iter().flat_map(|m| m.shown(t.clamp(m.t0, m.t1))) {
+            shown[body as usize] = w;
+        }
+        let hidden = |i: usize| self.modes.get(i) == Some(&InstanceMode::Hidden);
+        let placed = xf.iter().zip(&s.inst_body).enumerate().filter(|(i, _)| !hidden(*i)).map(|(_, (xf, &b))| (xf.map(f64::from), &s.placing[shown[b as usize] as usize]));
+        placed
+            // (Nor a rod that is nowhere yet, which has no size.)
+            .filter(|(x, p)| !p.empty && [0, 4, 8].iter().any(|&k| x[k] != 0.0))
+            .flat_map(|(x, p)| {
+                (0..8).map(move |c| {
+                    let p: [f64; 3] = std::array::from_fn(|k| f64::from(if c >> k & 1 == 1 { p.bounds.1[k] } else { p.bounds.0[k] }));
+                    std::array::from_fn(|r| x[r * 4] * p[0] + x[r * 4 + 1] * p[1] + x[r * 4 + 2] * p[2] + x[r * 4 + 3])
+                })
+            })
+            .collect()
+    }
+
     pub fn instance_origins(&self) -> Vec<[f32; 3]> {
         self.scene.xf.iter().map(|x| [x[3], x[7], x[11]]).collect()
     }
@@ -269,7 +344,7 @@ impl Model {
 
     /// Where each body is placed now, for a model whose parts move (none for one that cannot).
     pub(crate) fn placements(&self) -> Option<&[[f32; 12]]> {
-        self.motion.as_ref().map(|_| &self.scene.xf[..])
+        (self.motion.is_some() || !self.rods.is_empty()).then_some(&self.scene.xf[..])
     }
 
     /// How each placed body moved from `before` (seen from `eye_before`) to now (seen from
@@ -279,33 +354,95 @@ impl Model {
         crate::viewer::shade::rigid_motion(before, &self.scene.xf, &deforming, eye_before, eye_now)
     }
 
+    /// The model is at least as large as from `lo` to `hi`.
+    pub(crate) fn grow(&mut self, (lo, hi): ([f32; 3], [f32; 3])) {
+        let was = self.bounds();
+        self.scene.lo = std::array::from_fn(|k| was.0[k].min(lo[k]));
+        self.scene.hi = std::array::from_fn(|k| was.1[k].max(hi[k]));
+        // (The floor's map is laid over the model: of another size, no texel is where it was.)
+        self.ground_kept &= self.bounds() == was;
+    }
+
+    pub(crate) fn set_rods(&mut self, slots: &[usize], rods: crate::strands::Rods) {
+        self.scene.turns.resize(self.scene.inst_body.len(), 0.0);
+        for (&s, r) in slots.iter().zip(&rods) {
+            for (k, (_, turn)) in r.iter().flatten().enumerate() {
+                self.scene.turns[s + k] = *turn;
+            }
+        }
+        // The model is as large as where they have been: the floor is under them, and a view of it all has them in it.
+        if self.rods.is_empty() && slots.len() * crate::strands::PIECES == self.scene.inst_body.len() && rods.iter().any(Option::is_some) {
+            // (Of strands alone, it was nowhere.)
+            (self.scene.lo, self.scene.hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+            self.ground_kept = false;
+        }
+        if let Some(all) = boxed(rods.iter().flatten().flatten()) {
+            self.grow(all);
+        }
+        if !self.rods.is_empty() || rods.iter().any(Option::is_some) {
+            self.rods = slots.iter().copied().zip(rods).collect();
+        }
+        self.rods_moved = true;
+    }
+
+    pub(crate) fn rods_box(&self) -> Option<([f32; 3], [f32; 3])> {
+        boxed(self.rods.iter().filter_map(|(_, r)| r.as_ref()).flatten())
+    }
+
+    /// `xf`, its strands where they were last settled.
+    fn strung(&self, mut xf: Vec<[f32; 12]>) -> Vec<[f32; 12]> {
+        for (s, rods) in &self.rods {
+            for k in 0..crate::strands::PIECES {
+                xf[s + k] = rods.as_ref().map_or([0.0; 12], |r| r[k].0);
+            }
+        }
+        xf
+    }
+
+    /// Whether what moves has its place in the scene for `t`, and for where its strands are.
+    pub(crate) fn rods_moved(&self) -> bool {
+        self.rods_moved
+    }
+
     /// The bodies placed where they are at `t`: which moment, and whether any moved. `moving`: for a
     /// picture among many, whose trees may be the last ones fitted to where the bodies are now, a
     /// fortieth of making them; one at rest is of trees made for it, however it came there.
     pub fn at_time(&mut self, gpu: &Gpu, t: f64, moving: bool) -> Option<(usize, f64, bool)> {
-        let m = self.motion.as_mut()?;
+        let strung = std::mem::take(&mut self.rods_moved);
+        let Some(m) = self.motion.as_mut() else {
+            if strung || (!moving && self.loose) {
+                let xf = self.strung(self.scene.xf.clone());
+                self.place(gpu, t, &xf, moving);
+            }
+            return None;
+        };
         let was = m.placed;
         if let Some((k, at)) = was
             && at == t
+            && !strung
             && (moving || !self.loose)
         {
             return Some((k, t, false));
         }
         let (k, xf) = m.table.at(t);
         m.placed = Some((k, t));
-        self.scene.set_time(t);
-        if !(moving && self.fit_trees(gpu, &xf)) {
-            self.scene.place(&xf);
+        let xf = self.strung(xf);
+        self.place(gpu, t, &xf, moving);
+        Some((k, t, strung || was.is_none_or(|w| w.1 != t)))
+    }
+
+    fn place(&mut self, gpu: &Gpu, t: f64, xf: &[[f32; 12]], moving: bool) {
+        if !(moving && self.fit_trees(gpu, t, xf)) {
+            self.scene.place(t, xf);
             self.show(gpu);
         }
-        Some((k, t, was.is_none_or(|w| w.1 != t)))
     }
 
     /// The trees fitted to the bodies at `xf`: false where they are to be made again, for bodies
     /// moved so far that a ray would cost a fifth more.
-    fn fit_trees(&mut self, gpu: &Gpu, xf: &[[f32; 12]]) -> bool {
+    fn fit_trees(&mut self, gpu: &Gpu, t: f64, xf: &[[f32; 12]]) -> bool {
         const LOOSER: f64 = 1.2;
-        if self.trees.is_empty() || !self.scene.place_loosely(xf) || !refit(&mut self.trees, self.scene.world_bounds()) {
+        if self.trees.is_empty() || !self.scene.place_loosely(t, xf) || !refit(&mut self.trees, self.scene.world_bounds()) {
             return false;
         }
         let now = [tree_cost(&self.scene.tlas), tree_cost(&self.trees)];

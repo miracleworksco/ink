@@ -214,8 +214,9 @@ pub(super) struct Ran {
     read: Arc<HashMap<(crate::ext::RunBits, &'static str, Option<String>), Measured>>,
 }
 
-fn read_of(out: &dyn Outcome, metric: &str, of: Option<&str>) -> Option<Measured> {
+fn read_of(form: &dyn crate::ext::Form, out: &dyn Outcome, metric: &str, of: Option<&str>) -> Option<Measured> {
     let mut measured = out.metric_of(metric, of)?;
+    measured.setup = form.metric_setup(metric, Some(out));
     if let Some(why) = out.failure() {
         measured.value = Err(why);
     }
@@ -226,6 +227,20 @@ impl ModelView {
     pub fn outcome(&mut self, package: Option<&str>, form: &str, opts: RunOpts) -> Result<Arc<dyn Outcome>, InkError> {
         let (key, f) = self.ran_key(package, form)?;
         self.ran(key, &f, opts)
+    }
+
+    /// Use only the solve behind this reading. Other failures (missing
+    /// inputs, for example) give no grounds for checking a smaller case.
+    pub(crate) fn remainder(&mut self, m: &FormMetric, opts: RunOpts) -> Option<ModelView> {
+        let (key, form) = self.ran_key(Some(m.package), &m.form).ok()?;
+        let ran = self.answers.outcomes.get(&key)?;
+        if ran.how != opts || !ran.read.contains_key(&(opts.bits(), m.metric, m.of.clone())) {
+            return None;
+        }
+        let rest = form.remainder(ran.last.as_ref())?;
+        let mut doc = self.doc.clone();
+        doc.ext.iter_mut().find(|e| Arc::ptr_eq(&e.form, &form))?.form = rest;
+        Some(ModelView::new(doc, self.ctx.clone()))
     }
 
     fn ran_key(&mut self, package: Option<&str>, form: &str) -> Result<(RanKey, Arc<dyn crate::ext::Form>), InkError> {
@@ -255,7 +270,7 @@ impl ModelView {
             for metric in f.metrics() {
                 let whole = f.metric_whole(metric).then_some(None);
                 for of in whole.into_iter().chain(f.metric_parts(metric).into_iter().map(Some)) {
-                    if let Some(measured) = read_of(out.as_ref(), metric, of.as_deref()) {
+                    if let Some(measured) = read_of(f.as_ref(), out.as_ref(), metric, of.as_deref()) {
                         read.insert((opts.bits(), metric, of), measured);
                     }
                 }
@@ -272,7 +287,7 @@ impl ModelView {
             return Ok(found.clone());
         }
         let out = self.ran(key.clone(), &f, opts)?;
-        let measured = read_of(out.as_ref(), m.metric, m.of.as_deref()).ok_or_else(|| InkError::msg(format!("'{}' gave no {}", m.form, m.said())))?;
+        let measured = read_of(f.as_ref(), out.as_ref(), m.metric, m.of.as_deref()).ok_or_else(|| InkError::msg(format!("'{}' gave no {}", m.form, m.said())))?;
         if !ink_kernel::stop::reached()
             && let Some(ran) = self.answers.outcomes.get_mut(&key)
         {
@@ -625,7 +640,7 @@ impl ModelView {
         let metric = m.metric;
         let moments = self.distinct(m);
         let every = |one: Measured| Arc::new(vec![one; moments.len()]);
-        let measured_of = |out: &dyn Outcome| read_of(out, metric, None).ok_or_else(|| InkError::msg(format!("'{}' gave no '{metric}'", form.name())));
+        let measured_of = |out: &dyn Outcome| read_of(form.as_ref(), out, metric, None).ok_or_else(|| InkError::msg(format!("'{}' gave no '{metric}'", form.name())));
         let ctxs: Vec<Ctx> = all.iter().map(|(ctx, _)| ctx.clone()).collect();
         let found = if let Err(why) = form.steady_besides(&mut self.doc, &ctxs, &opts) {
             every(Measured::none(format!(
@@ -675,7 +690,7 @@ impl ModelView {
             } else {
                 let refs: Vec<&dyn Outcome> = runs.iter().map(|r| r.as_ref()).collect();
                 let mut sums = form.of_sums(&refs, &weights, metric).ok_or_else(|| InkError::msg(format!("'{}' gave no '{metric}' of its runs' sum", form.name())))?;
-                let unit: Vec<_> = rate_runs.iter().map(|run| read_of(run.as_ref(), metric, None)).collect();
+                let unit: Vec<_> = rate_runs.iter().map(|run| read_of(form.as_ref(), run.as_ref(), metric, None)).collect();
                 let smaller = form.linear_in_worst(metric).unwrap_or(false);
                 for (k, (measured, band)) in sums.iter_mut().zip(&bands).enumerate() {
                     let moment: Vec<_> = weights[k].iter().copied().zip(refs.iter().copied()).filter(|(w, _)| *w != 0.0).collect();

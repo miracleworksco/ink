@@ -4,13 +4,18 @@ use super::*;
 
 /// A length a cable needs, rounded up to a tenth.
 pub(super) fn mm(x: f64) -> String {
-    if x < 1e12 { format!("{:.1} mm", (x * 10.0 - 1e-9).ceil() / 10.0) } else { format!("{x:e} mm") }
+    if x < 1e12 { format!("{:.1} mm", (x * 10.0 - 1e-9).ceil() / 10.0 + 0.0) } else { format!("{x:e} mm") }
 }
 
 /// The length a cable was given, in the fewest decimals that say it to the nanometre and as less than what it needs.
 pub(super) fn given(x: f64, need: f64) -> String {
     let says = |s: &String| s.parse().is_ok_and(|v: f64| (v - x).abs() < 1e-6 && v < need);
     if x < 1e12 { (1..=17).map(|d| format!("{x:.d$}")).find(says).unwrap_or_else(|| x.to_string()) + " mm" } else { format!("{x:e} mm") }
+}
+
+/// A length as it is, in the fewest decimals that say it to the nanometre.
+pub(crate) fn exact(x: f64) -> String {
+    given(x, f64::INFINITY)
 }
 
 fn one(n: NodeId) -> Value {
@@ -30,7 +35,7 @@ impl Doc {
         three(p.map(|x| self.g.constant(x)))
     }
 
-    /// A path as std has it: its pieces, each (vec 0 LENGTH FROM TO), or (vec 1 LENGTH CENTRE AXIS RADIUS OUT ANGLE RADIUS).
+    /// A path as std has it: its pieces that have a length (a lead of nothing has none, and so no way it runs), each (vec 0 LENGTH FROM TO), or (vec 1 LENGTH CENTRE AXIS RADIUS OUT ANGLE RADIUS).
     pub(super) fn route_path(&mut self, path: &[Piece]) -> Value {
         let piece = |p: &Piece| {
             let [kind, long] = [p.arc.is_some() as usize as f64, p.length()].map(|x| self.route_one(x));
@@ -42,7 +47,7 @@ impl Doc {
                 }
             })
         };
-        Value::list(path.iter().map(piece).collect())
+        Value::list(path.iter().filter(|p| p.length() > 1e-9).map(piece).collect())
     }
 
     /// A folded ribbon as std has it: a path (`route_path`) whose pieces may be folds, (vec 2 LENGTH CENTRE AXIS RADIUS OUT ANGLE CLIMB).
@@ -68,7 +73,7 @@ impl Doc {
 
     /// A conductor that moves as std's moving-path has it: its length and roll, its pieces as any path's, its bows, and
     /// its tightest bend and how fast its row turns.
-    pub(super) fn route_moved(&mut self, cable: &moving::Followed, c: &moving::Conductor) -> Value {
+    pub(crate) fn route_moved(&mut self, cable: &moving::Followed, c: &moving::Conductor) -> Value {
         let lead = |me: &mut Self, (long, [a, b]): (f64, [[NodeId; 3]; 2])| Value::list(vec![me.route_one(0.), me.route_one(long), three(a), three(b)]);
         let mut pieces = vec![lead(self, c.leads[0])];
         for moving::Bowed { arc: a, .. } in &c.bows {
@@ -85,7 +90,7 @@ impl Doc {
     }
 
     /// Why a ribbon does not fold from port to port, and what to do about it.
-    pub(super) fn route_unfolded(&self, e: &Sexp, ribbon: &folds::Ribbon, no: folds::No) -> InkError {
+    pub(super) fn route_unfolded(&self, e: &Sexp, ribbon: &folds::Ribbon, no: folds::No, by: Option<String>) -> InkError {
         let never = "a folded ribbon never twists: it bends about its width and folds a quarter turn";
         let cut = |need: f64| given(ribbon.length.unwrap_or_default(), need);
         let (message, hint) = match no {
@@ -106,7 +111,7 @@ impl Doc {
                     "no clear folded route found with these leads, a {} mm bend radius and folds of {} mm radius{}",
                     ribbon.bend,
                     ribbon.crease,
-                    near.map_or(String::new(), |p| format!(": the shortest meets material near ({:.1}, {:.1}, {:.1})", p[0], p[1], p[2]))
+                    near.map_or(String::new(), |p| format!(": the shortest meets {} near ({:.1}, {:.1}, {:.1})", by.unwrap_or("material".into()), p[0], p[1], p[2]))
                 ),
                 "check port clearance (omit the mating housings), give the ribbon room to fold (its width and a little more either side of the corner), or use a smaller bend or fold radius".into(),
             ),

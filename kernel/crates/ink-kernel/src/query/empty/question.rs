@@ -81,7 +81,7 @@ impl search::Question for Empty {
                 return settled(shallow(), narrow);
             }
         }
-        let b = narrow;
+        let (whole, b) = (b, narrow);
         let (ps, ts) = (scope::splittable(&signed, ctx, scope::PARAM_SPLITS), scope::spans_t(&signed, ctx));
         let held = |signed: &Tape, mid: &Ctx, shares: &[(u32, f64)]| -> Vec<u32> {
             let gs = scope::groups(signed, ctx, &ps);
@@ -187,7 +187,10 @@ impl search::Question for Empty {
         // combination of select branches can settle this subset box here.
         if bounded && shallow() != Allowed::No && sub.ssa.iter().any(|x| matches!(x.op, ink_core::tape::Op::Select)) {
             worked(&sub);
-            if ink_core::eval::eval_interval_derivative_cases(&sub, ctx, b).is_some_and(I::none_inside) || ink_core::eval::eval_interval_cases_none_inside(&sub, ctx, b) {
+            if ink_core::eval::eval_interval_derivative_cases(&sub, ctx, b).is_some_and(I::none_inside)
+                || ink_core::eval::eval_interval_switches_none_inside(&sub, ctx, b)
+                || ink_core::eval::eval_interval_cases_none_inside(&sub, ctx, b)
+            {
                 return settled(shallow(), b);
             }
         }
@@ -240,6 +243,31 @@ impl search::Question for Empty {
                 }
             }
         }
+        // When a crossing at midspan misses both quarter points, try bounding the
+        // whole cell over shorter intervals. A sample never proves clearance:
+        // both closed halves must pass. If either stays open, keep the original
+        // spatial search, including its budget and choice of axis.
+        if params.is_empty()
+            && !ts
+            && let [k] = ps[..]
+            && shallow() == Allowed::Exact
+        {
+            fn clear(t: &Tape, ctx: &Ctx, b: [I; 3], k: u32) -> bool {
+                if eval_interval(t, ctx, b, None).none_inside() || crate::centred::centred_at_least(&[(t, 0.0)], ctx, b, 0.0) {
+                    return true;
+                }
+                if scope::halvable(&[k], ctx, scope::PARAM_SPLITS).is_empty() {
+                    return false;
+                }
+                let (a, z) = scope::halves(ctx, k);
+                clear(t, &a, b, k) && clear(t, &z, b, k)
+            }
+            let (a, z) = scope::halves(ctx, k);
+            let misses = |at: &Ctx| eval_interval(&signed, &scope::middle(at, false), b, None).none_inside();
+            if misses(&a) && misses(&z) && clear(&signed, &a, b, k) && clear(&signed, &z, b, k) {
+                return Settled;
+            }
+        }
         let hw: V3 = std::array::from_fn(|k| if still[k] { 0.0 } else { 0.5 * (n.b[k].hi - n.b[k].lo) });
         let spread = |g: &ink_core::interval::G| (0..3).map(|k| reach(ink_core::interval::mag(g.d[k]), sides[k])).sum::<f64>();
         let space = match &rates {
@@ -258,18 +286,20 @@ impl search::Question for Empty {
             // the search still takes the widest remaining side when all shares are zero.
             None => std::array::from_fn(|k| if columns[k] { 0.0 } else { hw[k] }),
         };
-        // The tapes narrowed here, kept as they are: built again, each is the same tape.
+        // The tapes narrowed here, kept as they are where there is room: built again, each is the same tape.
+        // (Over the box they were narrowed over: what follows halves that one, not the part of it `contract` left.)
+        let (ctx, about) = (&n.ctx, self.grown(whole));
         let wide = if self.tol > 0.0 && 2 * sub.len() <= given.len() {
             let w = wide();
-            if 2 * w.len() <= given.len() { Kept::of(w) } else { n.state.1.clone() }
+            if 2 * w.len() <= given.len() { n.state.1.cut(&given, w, ctx, about, self.room) } else { n.state.1.clone() }
         } else {
             n.state.1.clone()
         };
         let except = match cell.into_inner() {
-            Some(Some((e, ..))) => Some((Kept::of(&e.a), Kept::of(&e.b))),
+            Some(Some((e, (a, _), (z, _)))) => n.state.2.as_ref().map(|(ka, kz)| (ka.cut(&a, &e.a, ctx, about, self.room), kz.cut(&z, &e.b, ctx, about, self.room))),
             _ => n.state.2.clone(),
         };
-        Open { bound: 0.0, smear: search::Smear { space, params, t, still }, state: (Kept::of(&sub), wide, except) }
+        Open { bound: 0.0, smear: search::Smear { space, params, t, still }, state: (n.state.0.cut(&from, &sub, ctx, whole, self.room), wide, except) }
     }
 
     fn seek(&self, n: &search::Node<Pieces>) -> Option<Witness> {

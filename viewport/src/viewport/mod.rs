@@ -20,38 +20,77 @@ mod tests;
 
 pub use types::{CameraPose, Drag, Event, FrameInfo, FrameSubmission, Image, Input, LookMode, SlicePlane, ViewPreset, path_matches};
 
+use crate::strands::{self, Strands};
 use snapshot::{SNAPSHOT_POLL, Snapshot};
 use types::{Shown, dpi, render_scale, say_once};
 
 struct Pending<T = load::Loaded> {
     reload: bool,
+    began: Instant,
     stop: Arc<AtomicBool>,
     rx: mpsc::Receiver<Result<T, load::Failed>>,
     worker: OpenWorker,
 }
+
+/// How long after a reload begins what else is saved begins it again: files saved one after another are one change. Later
+/// ones wait for it, so a model saved again and again is still shown.
+const SAVES: Duration = Duration::from_millis(400);
 
 struct OpenWorker {
     thread: std::thread::JoinHandle<()>,
     in_gpu: Arc<AtomicBool>,
 }
 
-impl<T: Send + 'static> Pending<T> {
-    fn spawn(reload: bool, open: impl FnOnce(&Arc<AtomicBool>, &AtomicBool) -> Result<T, load::Failed> + Send + 'static) -> Self {
-        Self::following(reload, move |stop, in_gpu, _| open(stop, in_gpu))
+/// What a host gave to be woken by (`Viewport::set_wake`).
+#[derive(Clone, Default)]
+struct Waker(Arc<Mutex<Option<Wake>>>);
+type Wake = Arc<dyn Fn() + Send + Sync>;
+
+impl Waker {
+    fn wake(&self) {
+        // (Not called with the lock held: a host may wait on the thread that sets it.)
+        let wake = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(wake) = wake {
+            wake();
+        }
     }
 
-    /// `spawn`, `open` sending what it has on the way too.
-    fn following(reload: bool, open: impl FnOnce(&Arc<AtomicBool>, &AtomicBool, &mpsc::Sender<Result<T, load::Failed>>) -> Result<T, load::Failed> + Send + 'static) -> Self {
+    fn set(&self, wake: Option<Wake>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = wake;
+    }
+}
+
+impl<T: Send + 'static> Pending<T> {
+    fn spawn(wake: &Waker, stop: Arc<AtomicBool>, reload: bool, open: impl FnOnce(&Arc<AtomicBool>, &AtomicBool) -> Result<T, load::Failed> + Send + 'static) -> Self {
+        Self::following(wake, stop, reload, move |stop, in_gpu, _| open(stop, in_gpu))
+    }
+
+    /// `spawn`, `open` giving what it has on the way too. Whoever polls for either is woken as it comes.
+    fn following(
+        wake: &Waker,
+        stop: Arc<AtomicBool>,
+        reload: bool,
+        open: impl FnOnce(&Arc<AtomicBool>, &AtomicBool, &(dyn Fn(T) + Sync)) -> Result<T, load::Failed> + Send + 'static,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
-        let stop = Arc::new(AtomicBool::new(false));
         let in_gpu = Arc::new(AtomicBool::new(false));
-        let cancel = stop.clone();
-        let phase = in_gpu.clone();
+        let (cancel, phase, wake) = (stop.clone(), in_gpu.clone(), wake.clone());
         let thread = std::thread::spawn(move || {
-            let _ = tx.send(open(&cancel, &phase, &tx));
+            let last = open(&cancel, &phase, &|it| {
+                let _ = tx.send(Ok(it));
+                wake.wake();
+            });
+            let _ = tx.send(last);
+            // (Done with the GPU before it wakes anyone: a viewport let go of waits for that, and not for its host.)
             phase.store(false, Ordering::Release);
+            wake.wake();
         });
-        Self { reload, stop, rx, worker: OpenWorker { thread, in_gpu } }
+        Self { reload, began: Instant::now(), stop, rx, worker: OpenWorker { thread, in_gpu } }
+    }
+
+    /// What else is saved now begins it again.
+    fn saving(&self) -> bool {
+        self.reload && self.began.elapsed() < SAVES
     }
 
     fn retire(self) -> OpenWorker {
@@ -69,6 +108,8 @@ pub struct Viewport {
     looked: Instant,
     pending: Option<Pending>,
     retired: Vec<OpenWorker>,
+    /// Makes shaders before a model asks (`make_shaders_ahead`).
+    ahead: Option<OpenWorker>,
     march: March,
     format: wgpu::TextureFormat,
     shown: Shown,
@@ -86,12 +127,20 @@ pub struct Viewport {
     speed_up_ready: bool,
     snapshot: Option<Result<Snapshot, String>>,
     said: Vec<String>,
+    strands: Option<Strands>,
+    /// The model was opened to be drawn as it is, by a host that waits: so are its strands.
+    strands_waited: bool,
     last_revision: Option<load::Revision>,
+    closed: Arc<AtomicBool>,
+    wake: Waker,
 }
 
 impl Drop for Viewport {
     fn drop(&mut self) {
+        self.closed.store(true, Ordering::Relaxed);
+        self.wake.set(None);
         self.retire_opens();
+        self.retired.extend(self.ahead.take());
         let deadline = Instant::now() + Duration::from_millis(500);
         loop {
             self.reap_opens();
@@ -106,22 +155,56 @@ impl Drop for Viewport {
                 let _ = worker.thread.join();
             }
         }
+        drop(std::mem::take(&mut *self.v.gpu.workers.lock().unwrap_or_else(|e| e.into_inner())));
     }
+}
+
+/// `lit::make_ahead`, off this thread. (One that fails says nothing, and is not kept: whoever wants the shader makes it again, and is told.)
+fn make_shaders_ahead(gpu: &Arc<Gpu>, closed: Arc<AtomicBool>) -> Option<OpenWorker> {
+    if crate::frame::compiles_in_turn(&gpu.device) {
+        return None;
+    }
+    let (gpu, in_gpu) = (gpu.clone(), Arc::new(AtomicBool::new(true)));
+    let phase = in_gpu.clone();
+    let make = move || {
+        {
+            let new = gpu.new_to_shaders();
+            let _within = gpu.keeper.enter_ahead();
+            let _ = crate::readback::gpu_errors(&gpu.device, || lit::make_ahead(&gpu.device, &gpu.queue, &closed, new));
+            gpu.save_pipelines();
+        }
+        drop(gpu);
+        phase.store(false, Ordering::Release);
+    };
+    let thread = std::thread::Builder::new().name("ink-shaders".into()).spawn(make).ok()?;
+    Some(OpenWorker { thread, in_gpu })
 }
 
 impl Viewport {
     /// Fitted bodies and formulas are kept on disk (`BodyCache::persistent`): a restart reuses them.
     pub fn new(gpu: Arc<Gpu>, format: wgpu::TextureFormat, size: (u32, u32), scale: f64) -> Viewport {
-        Viewport::with_cache(gpu, format, size, scale, ink_open::BodyCache::persistent())
+        Viewport::with_cache(gpu, format, size, scale, Arc::new(ink_open::BodyCache::persistent()))
+    }
+
+    /// `new`, of a model whose reading was begun before there was a GPU: as `load_ink_in_background` after it.
+    pub fn opening(gpu: Arc<Gpu>, format: wgpu::TextureFormat, size: (u32, u32), scale: f64, model: load::Opening) -> Viewport {
+        let load::Opening { path, options, cache, stop, read } = model;
+        let mut vp = Viewport::with_cache(gpu, format, size, scale, cache);
+        vp.begin(&path, options);
+        let (job, now) = (vp.job(&path, vp.march), vp.fit_now(false));
+        vp.pending = Some(Pending::spawn(&vp.wake, stop.take(), false, move |stop, in_gpu| job.open(now, Some(read), stop, in_gpu)));
+        vp
     }
 
     /// `new`, its cache in memory alone: what it fits, and reuses, its own (tests, cold timings).
     #[doc(hidden)]
     pub fn new_in_memory(gpu: Arc<Gpu>, format: wgpu::TextureFormat, size: (u32, u32), scale: f64) -> Viewport {
-        Viewport::with_cache(gpu, format, size, scale, ink_open::BodyCache::new())
+        Viewport::with_cache(gpu, format, size, scale, Arc::new(ink_open::BodyCache::new()))
     }
 
-    fn with_cache(gpu: Arc<Gpu>, format: wgpu::TextureFormat, size: (u32, u32), scale: f64, cache: ink_open::BodyCache) -> Viewport {
+    fn with_cache(gpu: Arc<Gpu>, format: wgpu::TextureFormat, size: (u32, u32), scale: f64, cache: Arc<ink_open::BodyCache>) -> Viewport {
+        let closed = Arc::new(AtomicBool::new(false));
+        let ahead = make_shaders_ahead(&gpu, closed.clone());
         let mut v = Viewer::new(gpu, format, (size.0.max(1), size.1.max(1)), render_scale(scale).unwrap_or(1.0));
         v.overlay = false;
         v.loading = false;
@@ -134,13 +217,14 @@ impl Viewport {
             looked: Instant::now(),
             pending: None,
             retired: Vec::new(),
+            ahead,
             march: March::Sampling,
             format,
             shown: Shown::All,
             focus: None,
             selection: Vec::new(),
             pending_colors: Vec::new(),
-            cache: Arc::new(cache),
+            cache,
             refine: None,
             unshown: Default::default(),
             eye: Default::default(),
@@ -148,7 +232,11 @@ impl Viewport {
             speed_up_ready: false,
             snapshot: None,
             said: Vec::new(),
+            strands: None,
+            strands_waited: false,
             last_revision: None,
+            closed,
+            wake: Default::default(),
         }
     }
 
@@ -161,7 +249,9 @@ impl Viewport {
         self.v.set_overlay(on);
     }
 
-    /// Blocks. The model shown before is dropped first; the file and its imports are watched for saves.
+    /// Blocks. The model shown before is dropped first; the file and its imports are watched for saves. Where its fits may
+    /// follow (`fit_in_background`) this may be a picture for the while, which `snapshot` refuses until it is the model
+    /// itself: see `ModelInfo::whole` and `refining`.
     pub fn load_ink(&mut self, path: &Path) -> Result<ModelInfo, LoadError> {
         self.load_ink_with(path, OpenOptions::default())
     }
@@ -169,14 +259,18 @@ impl Viewport {
     pub fn load_ink_with(&mut self, path: &Path, options: OpenOptions) -> Result<ModelInfo, LoadError> {
         self.begin(path, options);
         let r = self.open_now(path, self.march, false);
-        self.opened(r, false)
+        let info = self.opened(r, false);
+        // (It is drawn whole, and is as large as its strands make it.)
+        self.strands_waited = !self.options.fit_in_background;
+        self.place_now();
+        info
     }
 
     /// `load_ink_with` off this thread; `poll_watch` reports `Event::Loaded` or `LoadFailed`.
     pub fn load_ink_in_background(&mut self, path: &Path, options: OpenOptions) {
         self.begin(path, options);
         let (job, now) = (self.job(path, self.march), self.fit_now(false));
-        self.pending = Some(Pending::spawn(false, move |stop, in_gpu| job.open(now, stop, in_gpu)));
+        self.pending = Some(Pending::spawn(&self.wake, Default::default(), false, move |stop, in_gpu| job.open(now, None, stop, in_gpu)));
     }
 
     fn open_now(&self, path: &Path, march: March, save: bool) -> load::OpenResult {
@@ -208,6 +302,7 @@ impl Viewport {
         self.v.set_arrows(&[]);
         self.v.set_sim_overlays(Vec::new());
         self.v.unload(name);
+        (self.strands, self.v.estimated, self.strands_waited) = (None, None, false);
         self.v.set_slice(None);
         self.last_revision = None;
         (self.shown, self.focus) = (Shown::All, None);
@@ -225,6 +320,7 @@ impl Viewport {
             Ok((mut model, mut revision, info)) => {
                 self.restore_instance_colors(&mut model, &info);
                 let fresh = !reload || self.last_revision.as_ref() != Some(&revision);
+                self.string(model.strands.take());
                 if reload {
                     self.v.reloaded(model);
                 } else {
@@ -259,8 +355,7 @@ impl Viewport {
 
     fn fit_now(&self, save: bool) -> ink_open::FitNow {
         match (self.options.fit && self.options.fit_in_background, save) {
-            (false, _) => ink_open::FitNow::All,
-            (true, false) => ink_open::FitNow::For(0.0),
+            (false, _) | (_, false) => load::first_fit(&self.options),
             (true, true) => ink_open::FitNow::For(self.options.save_fit_seconds),
         }
     }
@@ -278,10 +373,10 @@ impl Viewport {
         self.unshown = Default::default();
         let (worker, unshown) = (self.fit_workers.clone(), self.unshown.clone());
         let of = self.info.as_ref().map_or(load::Shown::Part, ModelInfo::shown);
-        let pending = Pending::following(true, move |stop, in_gpu, tx| {
+        let pending = Pending::following(&self.wake, Default::default(), true, move |stop, in_gpu, give| {
             let show = |model| {
                 unshown.fetch_add(1, Ordering::SeqCst);
-                let _ = tx.send(Ok(Some(model)));
+                give(Some(model));
             };
             let result = job.refine(of, stop, in_gpu, &|| unshown.load(Ordering::SeqCst) == 0, &show);
             drop(worker);
@@ -340,6 +435,11 @@ impl Viewport {
         }
     }
 
+    fn panicked(&self) -> load::Failed {
+        let error = LoadError { path: self.file.clone().unwrap_or_default(), stage: Stage::Open, message: "opening the model panicked (see stderr)".into() };
+        load::Failed { error, files: Vec::new() }
+    }
+
     /// Never waits. Call each turn of the host's loop and at `next_wake`.
     pub fn poll_watch(&mut self) -> Option<Event> {
         self.reap_opens();
@@ -354,12 +454,22 @@ impl Viewport {
                     info.checking = false;
                     return Some(Event::Refined(info.clone()));
                 }
+                // (What another build kept is let go of whole: that read a std of its own, and nothing picked on it is on this.)
+                Ok(Ok(Some(made))) if self.info.as_ref().is_some_and(|i| i.older) && original.is_current() => {
+                    self.retire_refine();
+                    return self.opened(Ok(made), true).ok().map(Event::Refined);
+                }
                 Ok(Ok(Some((mut model, mut revision, info)))) if revision == *original && original.is_current() => {
                     self.unshown.fetch_sub(usize::from(!info.whole()), Ordering::SeqCst);
                     if info.whole() {
                         self.retire_refine();
                     }
                     self.restore_instance_colors(&mut model, &info);
+                    match (&mut self.strands, &model.strands) {
+                        (Some(s), Some(of)) => s.moved_to(of),
+                        // (What was kept of it has none.)
+                        _ => self.string(model.strands.take()),
+                    }
                     self.v.refined(model);
                     self.say(std::mem::take(&mut revision.notes), false);
                     self.show_opened_model(&info);
@@ -367,8 +477,9 @@ impl Viewport {
                     self.start_speed_up_if_ready();
                     return Some(Event::Refined(info));
                 }
-                // What its author is to mend, and all there is of it to show is the guess.
-                Ok(Err(e)) if self.v.guessed && original.is_current() => {
+                // What its author is to mend, and all there is of it to show is a guess, or another build's.
+                r @ (Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected)) if self.v.provisional.is_some() && original.is_current() => {
+                    let e = r.map_or_else(|_| self.panicked(), |r| r.err().expect("it failed"));
                     self.retire_refine();
                     return self.opened(Err(e), true).err().map(Event::ReloadFailed);
                 }
@@ -383,27 +494,29 @@ impl Viewport {
                 }
             }
         }
+        let mut began = None;
         if let Some(p) = &self.pending {
             let r = match p.rx.try_recv() {
-                Ok(r) => r,
+                Ok(r) => Some(r),
+                Err(mpsc::TryRecvError::Empty) if p.saving() => None,
                 Err(mpsc::TryRecvError::Empty) => return None,
-                Err(mpsc::TryRecvError::Disconnected) => Err(load::Failed {
-                    error: LoadError { path: self.file.clone().unwrap_or_default(), stage: Stage::Open, message: "opening the model panicked (see stderr)".into() },
-                    files: Vec::new(),
-                }),
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err(self.panicked())),
             };
-            let reload = p.reload;
-            self.retired.extend(self.pending.take().map(Pending::retire));
-            self.looked = Instant::now();
-            return Some(match self.opened(r, reload) {
-                Ok(i) if reload => Event::Reloaded(i),
-                Ok(i) => Event::Loaded(i),
-                // A save can fail again before the first model is visible.
-                Err(e) if self.v.model.is_some() => Event::ReloadFailed(e),
-                Err(e) => Event::LoadFailed(e),
-            });
+            began = Some(p.began);
+            if let Some(r) = r {
+                let reload = p.reload;
+                self.retired.extend(self.pending.take().map(Pending::retire));
+                self.looked = Instant::now();
+                return Some(match self.opened(r, reload) {
+                    Ok(i) if reload => Event::Reloaded(i),
+                    Ok(i) => Event::Loaded(i),
+                    // A save can fail again before the first model is visible.
+                    Err(e) if self.v.model.is_some() => Event::ReloadFailed(e),
+                    Err(e) => Event::LoadFailed(e),
+                });
+            }
         }
-        if self.looked.elapsed() < watch::EVERY {
+        if self.looked.elapsed() < self.watch.as_ref().map_or(watch::EVERY, Watch::every) {
             self.start_speed_up_if_ready();
             return None;
         }
@@ -414,8 +527,12 @@ impl Viewport {
             return None;
         }
         let (job, now) = (self.job(path, self.v.march().unwrap_or(self.march)), self.fit_now(true));
-        self.retire_refine();
-        self.pending = Some(Pending::spawn(true, move |stop, in_gpu| job.open(now, stop, in_gpu)));
+        self.retire_opens();
+        let mut pending = Pending::spawn(&self.wake, Default::default(), true, move |stop, in_gpu| job.open(now, None, stop, in_gpu));
+        // (Begun again, it is the same change's: `SAVES` from its first.)
+        pending.began = began.unwrap_or(pending.began);
+        self.pending = Some(pending);
+        self.v.reading_again();
         Some(Event::Reloading)
     }
 
@@ -435,8 +552,9 @@ impl Viewport {
         self.cache.clear();
     }
 
+    /// Shaders that draw the model faster, or a ghost's formula in place of its film, are being made.
     pub fn upgrading(&self) -> bool {
-        self.v.speeding()
+        self.v.speeding() || self.v.films()
     }
 
     pub fn model(&self) -> Option<&ModelInfo> {
@@ -508,8 +626,61 @@ impl Viewport {
         if self.refine.is_some() {
             self.look_for_fits();
         }
-        self.v.tick(dt);
+        // (A picture asked for while it plays is of the moment its strands are waited for at.)
+        let waits = matches!(&self.snapshot, Some(Ok(shot)) if !shot.under_way()) && self.strands_behind();
+        self.v.tick(if waits { 0.0 } else { dt });
+        self.follow_strands(self.v.time, Some(strands::SOON));
         self.v.poll();
+    }
+
+    /// The strands of a model just opened, in place of the last one's.
+    fn string(&mut self, of: Option<strands::Opened>) {
+        self.strands = of.and_then(|of| {
+            let wake = self.wake.clone();
+            Strands::new(of, Arc::new(move || wake.wake())).unwrap_or_else(|e| {
+                self.v.warnings.push(e);
+                None
+            })
+        });
+        self.v.estimated = self.strands.as_ref().map(|_| true);
+    }
+
+    /// The one place a strand's settle is taken in: the shapes at moment `t`, waited for `wait` at most (none: till they are there).
+    fn follow_strands(&mut self, t: f64, wait: Option<Duration>) {
+        let Some(s) = &mut self.strands else { return };
+        if let Some(rods) = s.follow(t, wait) {
+            self.v.set_rods(s.slots(), rods);
+            self.v.warnings.extend(s.newly_failed());
+        }
+        self.v.estimated = Some(s.behind(t));
+    }
+
+    /// Where everything is at the moment shown, for who asks: strands as they are there where the host waits for them, else
+    /// as near as they are known.
+    pub(super) fn place_now(&mut self) {
+        self.follow_strands(self.v.time, if self.strands_waited { None } else { Some(Duration::ZERO) });
+        self.v.place_now();
+    }
+
+    /// The next picture of a film is to be drawn, or the `first` of a shot, `fps` of them a second.
+    pub fn next_picture(&mut self, first: bool, fps: f64) {
+        if let Some(s) = &mut self.strands {
+            s.next_picture(first, (strands::EASE.as_secs_f64() * fps).round() as usize);
+        }
+    }
+
+    pub fn has_strands(&self) -> bool {
+        self.strands.is_some()
+    }
+
+    /// Values of the model's params for its strands to follow, the rest as it was opened; `tick` settles them.
+    pub fn pose_strands(&mut self, values: &[(&str, f64)]) -> Result<(), String> {
+        self.strands.as_mut().ok_or("the model has no strands")?.give(values)
+    }
+
+    /// Whether the strands drawn are of a pose before the one shown. They are an estimate in any case.
+    pub fn strands_behind(&self) -> bool {
+        self.strands.as_ref().is_some_and(|s| s.behind(self.v.time))
     }
 
     pub fn set_time(&mut self, t: f64) {
@@ -560,7 +731,8 @@ impl Viewport {
     }
 
     /// The most share of the window's pixels each way a moving picture draws, in (0, 1]
-    /// (1: as many as the frame budget allows); the window gathers the rest over frames.
+    /// (1: as many as the frame budget allows); the window gathers the rest over frames. (Of one with ghosts, as much as
+    /// that costs: its solid parts are drawn at more, `pace::with_ghosts`.)
     pub fn set_moving_scale(&mut self, most: f64) {
         if let Some(s) = render_scale(most) {
             self.v.moving_share_most = s;
@@ -610,23 +782,29 @@ impl Viewport {
 
     /// Draw while true; otherwise sleep until an input or `next_wake`.
     pub fn wants_frame(&self) -> bool {
-        self.v.wants_redraw() || self.v.wants_corner()
+        self.v.wants_redraw() || self.v.wants_corner() || self.strands.as_ref().is_some_and(|s| s.due(self.v.time))
+    }
+
+    /// `wake` is called, on another thread, as a model opened off this one, read again or fitted further is there for
+    /// `poll_watch`: a host asleep till `next_wake` would find it up to a quarter of a second late.
+    pub fn set_wake(&mut self, wake: impl Fn() + Send + Sync + 'static) {
+        self.wake.set(Some(Arc::new(wake)));
     }
 
     /// When to call `poll_watch` and `tick` again with no input. None: nothing waits.
     pub fn next_wake(&self) -> Option<Instant> {
         let soon = Instant::now() + Duration::from_millis(250);
         let at = [
-            (self.pending.is_some() || self.refine.is_some() || self.v.preparing().is_some() || self.v.speeding()).then_some(soon),
-            self.watch.as_ref().filter(|_| self.pending.is_none()).map(|_| self.looked + watch::EVERY),
-            self.snapshot.is_some().then(|| Instant::now() + SNAPSHOT_POLL),
+            (self.pending.is_some() || self.refine.is_some() || self.v.preparing().is_some() || self.v.speeding() || self.v.films()).then_some(soon),
+            self.watch.as_ref().filter(|_| self.pending.as_ref().is_none_or(Pending::saving)).map(|w| self.looked + w.every()),
+            (self.snapshot.is_some() || self.strands_behind()).then(|| Instant::now() + SNAPSHOT_POLL),
         ];
         at.into_iter().flatten().min()
     }
 
     pub fn memory(&self) -> Memory {
         let model = self.v.model.as_ref().map_or(0, |m| m.passes.robot_bytes);
-        let picture = self.v.model.as_ref().map_or(0, |m| lit::Passes::frame_bytes(m.passes.gbuf.size() / lit::GBUF_BYTES)) + self.v.window_bytes();
+        let picture = self.v.model.as_ref().map_or(0, |m| m.passes.frame_bytes(m.passes.gbuf.size() / lit::GBUF_BYTES)) + self.v.window_bytes();
         let held = model + picture;
         Memory { model, picture, held, budget: self.v.gpu.memory.budget(held), device: memory::device_bytes(&self.v.gpu.device) }
     }

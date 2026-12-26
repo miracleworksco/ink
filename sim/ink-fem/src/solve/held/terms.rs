@@ -144,7 +144,7 @@ impl CellTerms<'_> {
                 mask_used[trace_mask(trace_axes(t))] = true;
             }
         }
-        let fluxes: [Option<Box<dyn Fn(V3, V3) -> Vec<f64> + Sync + '_>>; 8] = std::array::from_fn(|mask| {
+        let fluxes: [Option<Box<dyn Fn(V3, V3) -> Vec<f64> + Send + Sync + '_>>; 8] = std::array::from_fn(|mask| {
             if !mask_used[mask] {
                 return None;
             }
@@ -186,9 +186,10 @@ impl CellTerms<'_> {
         // Symmetric to the bit (`hold::nitsche`): the upper triangle summed, then mirrored.
         let lenders = if constants.is_none() { lent_to.get(&ci).map_or(&[][..], |v| &v[..]) } else { &[] };
         for l in lenders.iter().map(|&i| &lent[i]) {
+            let pf = l.pf(ndof, ne);
             for i in 0..ne {
                 for j in i..ne {
-                    gram[i * ne + j] += l.w * (0..ndof).map(|a| l.pf[a * ne + i] * l.pf[a * ne + j]).sum::<f64>();
+                    gram[i * ne + j] += l.w * (0..ndof).map(|a| pf[a * ne + i] * pf[a * ne + j]).sum::<f64>();
                 }
             }
         }

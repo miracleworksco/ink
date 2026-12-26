@@ -316,9 +316,12 @@ pub fn measured(shape: &Arc<Tape>, gs: &[Option<&Tape>], moments: bool, ctx: &Ct
         }
         _ => None,
     };
-    let (key, projected) = crate::cache::region_key(crate::code(), "measured", &tapes, ctx, (lo, hi), |fp| inputs(fp, kind, v));
+    let region = |kind| crate::cache::region_key(crate::code(), "measured", &tapes, ctx, (lo, hi), |fp| inputs(fp, kind, v));
+    let (key, projected) = region(kind);
     let mem_key = tagless_mem_key(&tapes, &projected, lo, hi, |fp| inputs(fp, kind, v), key);
-    crate::cache::answer(crate::cache::stored(key), || mem_memo(mem_key, || integrate_kept(shape, gs, moments, &projected, lo, hi, until, kept)))
+    let stored = crate::cache::stored(key);
+    let mass_key = || stored.and_then(|_| region(0).0);
+    crate::cache::answer(stored, || mem_memo(mem_key, || integrate_kept(shape, gs, moments, &projected, lo, hi, until, kept, mass_key)))
 }
 
 fn uniform(shape: &Arc<Tape>, gs: &[Option<&Tape>], moments: bool, ctx: &Ctx, lo: V3, hi: V3, until: Until) -> Option<Measured> {

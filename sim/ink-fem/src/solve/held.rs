@@ -232,8 +232,20 @@ pub(super) struct Lent {
     pub(super) t: hold::Trace,
     /// The neighbour's share of the piece's boundary.
     pub(super) w: f64,
-    /// The neighbour's traction on the held axes, `ndof` x `ne`.
-    pub(super) pf: Vec<f64>,
+    /// The neighbour's traction at a point of its own, shared by all it lends, and this one's point.
+    by: Arc<Traction>,
+    at: V3,
+}
+
+type Traction = dyn Fn(V3, V3) -> Vec<f64> + Send + Sync;
+
+impl Lent {
+    /// The neighbour's traction on the held axes, `ndof` x `ne`. Read where it is used, not kept: a thin slab's
+    /// millions of pieces, 72 numbers each, took most of 31 GB.
+    pub(super) fn pf(&self, ndof: usize, ne: usize) -> Vec<f64> {
+        let f = (self.by)(self.at, self.t.n);
+        (0..ndof * ne).map(|r| (0..ndof).map(|d| self.t.p[r / ne][d] * f[d * ne + r % ne]).sum()).collect()
+    }
 }
 
 #[derive(Clone)]

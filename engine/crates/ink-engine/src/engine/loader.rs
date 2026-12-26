@@ -12,7 +12,7 @@ use ink_viewport::viewer::watch;
 use crate::dto::{BuildProgressDto, DroppedParamDto, EvidenceState};
 use crate::engine::Engine;
 use crate::inner::{EngineInner, Write};
-use crate::load::{InputsKey, LoadedGeometry, OpenInputs, load_ink_exact, load_progressive};
+use crate::load::{InputsKey, LoadedGeometry, OnScreen, OpenInputs, load_ink_exact, load_progressive};
 use crate::model_mass::{self, MassStatus};
 use crate::viewer_mcp::{BuildStatus, ViewerBuildingError};
 
@@ -85,13 +85,16 @@ pub(crate) const EVIDENCE_AFTER_RELOAD_BUNDLE: Duration = Duration::from_millis(
 fn phase_rank(phase: &str) -> u8 {
     match phase {
         "parsing" => 0,
-        "compiling" => 1,
+        // (Wires settle once a guess's parts are fitted, and the model's own are after them.)
+        "compiling" | "settling" => 1,
         _ => 2,
     }
 }
 
 /// Applies a finished `LoadedGeometry` into `EngineInner` and starts background checks/mass.
 fn apply_loaded(engine: &Engine, g: &mut EngineInner, req: &OpenRequest, loaded: LoadedGeometry) {
+    // (What was picked on another build's picture is not on this one's model.)
+    let was_older = std::mem::replace(&mut g.older, loaded.older);
     g.refining = !loaded.exact();
     g.recent.keep(&req.path, req.target.as_deref(), &req.inputs.key(), &loaded);
     // file and target already describe the request. Compare the two fitted scenes instead.
@@ -114,6 +117,7 @@ fn apply_loaded(engine: &Engine, g: &mut EngineInner, req: &OpenRequest, loaded:
     g.show(loaded.shown);
     g.last_build_error = None;
     if !same_target {
+        g.reload_timed_out = false;
         g.selection_floor = g.bundle_revision;
         g.t = g.assembly.time_span.0;
         g.focus = None;
@@ -122,7 +126,7 @@ fn apply_loaded(engine: &Engine, g: &mut EngineInner, req: &OpenRequest, loaded:
         g.ghosting = false;
         g.keep_parts.clear();
     } else {
-        g.follow_selection(edited);
+        g.follow_selection(edited || was_older);
         g.part_colors.retain(|id, _| g.part_bounds.contains_key(id));
     }
     // A preview is drawable, but snapshots, checks, mass, and Recent must wait for exact geometry.
@@ -137,7 +141,11 @@ fn apply_loaded(engine: &Engine, g: &mut EngineInner, req: &OpenRequest, loaded:
         g.clear_evidence(&engine.events);
         return;
     }
+    g.evidence_origin = g.evidence_identity();
     g.checks_retried = false;
+    // After an edit both CLIs would follow the same moving wires from scratch.
+    // Let the check write their paths before weighing the latest pose.
+    g.mass_after_check = warm && !g.reload_timed_out && g.model_checks.enabled() && g.model_mass.enabled() && g.shown.as_ref().is_some_and(|s| s.has_moving_wires());
     if !g.evidence_defer.is_zero() && engine.events.receiver_count() > 0 {
         g.checks_state = if g.model_checks.enabled() { EvidenceState::Pending } else { EvidenceState::Unavailable };
         g.mass_retried = false;
@@ -149,7 +157,10 @@ fn apply_loaded(engine: &Engine, g: &mut EngineInner, req: &OpenRequest, loaded:
             MassStatus::Nothing
         };
         let after_bundle = if warm { EVIDENCE_AFTER_RELOAD_BUNDLE } else { EVIDENCE_AFTER_COLD_BUNDLE };
-        g.deferred_evidence = Some((loaded.path, Instant::now() + g.evidence_defer, after_bundle));
+        let fallback = Instant::now() + g.evidence_defer;
+        let due = g.bundle_fetched.map_or(fallback, |fetched| fallback.min(fetched + after_bundle));
+        g.deferred_evidence = Some((loaded.path, due, after_bundle));
+        engine.evidence_notify.notify_one();
     } else {
         g.deferred_evidence = None;
         g.start_checks(loaded.path);
@@ -157,7 +168,60 @@ fn apply_loaded(engine: &Engine, g: &mut EngineInner, req: &OpenRequest, loaded:
     }
 }
 
+#[derive(PartialEq)]
+pub(crate) struct EvidenceOrigin {
+    cli: watch::Stamp,
+    time: f64,
+}
+
 impl EngineInner {
+    /// Only a finished drawing of the same model with the same inputs can stand in while
+    /// an edit loads. A whole picture can still be an early guess.
+    pub(super) fn on_screen(&self, req: &OpenRequest, reload: bool) -> OnScreen {
+        let Some(s) = self.shown.as_ref().filter(|s| self.assembly.file == req.path && self.target == req.target && s.is_whole()) else { return OnScreen::Other };
+        if reload
+            && req.target.is_none()
+            && !self.loading
+            && !self.refining
+            && !self.older
+            && matches!(self.build, BuildStatus::Ok { .. })
+            && self.shown_inputs.key() == req.inputs.key()
+            && s.has_live_wires()
+        {
+            OnScreen::SettledWires
+        } else {
+            OnScreen::Whole
+        }
+    }
+
+    // The CLI reserves check, mass and require. Automatic requirements are limited to
+    // the model's own value and pair claims, so external tools cannot supply these answers.
+    fn evidence_identity(&self) -> Option<EvidenceOrigin> {
+        let cli = self.ink_cli_path.as_ref()?;
+        Some(EvidenceOrigin { cli: Some(watch::stamp(cli)?), time: self.t })
+    }
+
+    // Recent shares this exact assembly only with the open that produced it. A skipped
+    // request, a case dependency, or anything short of a finished automatic pass is a miss.
+    fn can_keep_checks(&self, req: &OpenRequest, kept: &LoadedGeometry) -> bool {
+        use crate::model_checks::CheckStatus;
+        self.load_request.wrapping_add(1) == req.seq
+            && !self.loading
+            && !self.refining
+            && !self.older
+            && self.shows_file()
+            && self.target == req.target
+            && Arc::ptr_eq(&self.assembly, &kept.assembly)
+            && self.current_sources().is_some()
+            && self.checks_state == EvidenceState::Ready
+            && matches!(self.mass_status, MassStatus::Done(time) if time == self.assembly.moment(self.mass_time()))
+            && self.case_files.is_empty()
+            && self.checks_meta.as_ref().is_some_and(|m| !m.has_cases && !m.stopped && m.unfinished_requirements.is_none() && m.not_checked.is_empty())
+            && self.checks.iter().all(|c| c.status == CheckStatus::Pass || (c.status == CheckStatus::Warn && c.id.as_deref().is_some_and(|id| id.starts_with("warning:"))))
+            && self.evidence_origin.is_some()
+            && self.evidence_origin == self.evidence_identity()
+    }
+
     /// Anchor rigid centres at an actual motion sample, even on a reload
     /// with the playhead between frames.
     fn mass_time(&self) -> f64 {
@@ -176,7 +240,8 @@ impl EngineInner {
             return;
         }
         let t = self.mass_time();
-        self.mass_status = model_mass::weigh(&mut self.model_mass, &self.assembly, t);
+        self.mass_status =
+            if self.mass_after_check && model_mass::ask(&self.assembly, t).is_some() { MassStatus::Weighing } else { model_mass::weigh(&mut self.model_mass, &self.assembly, t) };
     }
 }
 
@@ -395,7 +460,14 @@ impl Engine {
             if g.request != req.seq {
                 return true;
             }
-            if !unchanged {
+            // A save can race the unlocked Recent lookup. Recheck the original stamps
+            // at installation, including an edit undone since those answers were made.
+            let same_scene = Arc::ptr_eq(&g.assembly, &kept.assembly);
+            let keep = unchanged && g.can_keep_checks(req, &kept);
+            if !unchanged || (keep && kept.watched.iter().any(|(p, loaded, _)| *loaded != watch::Loaded::Verified(watch::stamp(p)))) {
+                if same_scene {
+                    g.withhold_evidence();
+                }
                 g.recent.forget(&req.path, req.target.as_deref(), &key);
                 return false;
             }
@@ -411,7 +483,23 @@ impl Engine {
             g.build_progress = None;
             g.file = Some(req.path.clone());
             g.target = req.target.clone();
-            apply_loaded(self, &mut g, req, kept);
+            if keep {
+                // Still a new open for pending commands, revision guards and subscriptions.
+                g.load_ms = Some(kept.load_ms);
+                g.show(kept.shown);
+                // A successful mass process can still leave some parts unweighed or sampled.
+                if g.part_masses.len() != g.assembly.parts.len() || !g.assembly.undrawn.is_empty() || g.part_masses.values().any(|m| m.rough) {
+                    g.part_masses.clear();
+                    g.unbounded_parts.clear();
+                    g.sync_part_masses_dto();
+                    g.start_mass();
+                }
+            } else {
+                if same_scene {
+                    g.withhold_evidence();
+                }
+                apply_loaded(self, &mut g, req, kept);
+            }
         }
         self.broadcast_state();
         self.build_notify.notify_waiters();
@@ -422,7 +510,7 @@ impl Engine {
     // A queued encode must neither retain an obsolete scene nor start work on one.
     // A new load can leave the previous revision visible, and one load can publish
     // several revisions. Check both under the same lock, then release it before encoding.
-    fn queue_warm(&self, rt: &tokio::runtime::Handle, generation: u64, revision: u64) {
+    pub(super) fn queue_warm(&self, rt: &tokio::runtime::Handle, generation: u64, revision: u64) {
         let inner = Arc::downgrade(&self.inner);
         let events = self.events.clone();
         rt.spawn_blocking(move || {
@@ -437,6 +525,29 @@ impl Engine {
             };
             shown.warm(reads);
         });
+    }
+
+    /// A model shown as it was kept is loaded behind it all the same, once the picture is out and drawn: an edit starts from
+    /// what that leaves in memory (a printer's shows in 0.7 s then, else in 1.2). None of it is waited for, or told.
+    fn read_behind(&self, path: PathBuf, target: Option<String>, generation: u64, cancel: Arc<AtomicBool>) {
+        let (engine, by) = (self.clone(), Instant::now() + Duration::from_secs(5));
+        let read = move || {
+            let out = || engine.inner.lock().unwrap().bundle_fetched.is_some_and(|at| at.elapsed() >= EVIDENCE_AFTER_COLD_BUNDLE);
+            while Instant::now() < by && !out() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let shown = |cancel: &AtomicBool| {
+                let g = engine.inner.lock().unwrap();
+                (!cancel.load(Ordering::Relaxed) && g.load_gen == generation).then_some(g.assembly.sources)
+            };
+            let Some(sources) = shown(&cancel) else { return };
+            let read = crate::load::read_behind(&path, target.as_deref(), &engine.body_cache, &cancel);
+            if read != sources && shown(&cancel).is_some() {
+                eprintln!("[ink-engine] {} is not as it was kept: opened anew", path.display());
+                engine.start_reload_with_stamps(path, target, generation, None, &[]);
+            }
+        };
+        _ = std::thread::Builder::new().name("ink-open-behind".into()).spawn(read);
     }
 
     /// Ignore a watch result if another open won the race while the poller was checking disk.
@@ -472,7 +583,7 @@ impl Engine {
         let cancel = Arc::new(AtomicBool::new(false));
         let build_started = Instant::now();
         let tokio_handle = tokio::runtime::Handle::try_current().ok();
-        let (generation, prev, prev_watched, refresh_catalog_for, req) = {
+        let (generation, prev, on_screen, prev_watched, refresh_catalog_for, req) = {
             let mut g = self.inner.lock().unwrap();
             let req = match ask {
                 // A later request opens instead.
@@ -497,6 +608,8 @@ impl Engine {
             if skip_reopen {
                 g.recent.forget_matching(&path, changed_paths);
             }
+            // Capture this before begin_load clears refining.
+            let on_screen = g.on_screen(&req, skip_reopen);
             g.begin_load();
             g.load_request = req.seq;
             g.in_flight_stamps = in_flight_stamps;
@@ -510,7 +623,7 @@ impl Engine {
             // reloads, and always after geometry loading finishes so directory scans never add latency).
             let need_catalog = !skip_reopen && !g.catalog.iter().any(|m| m.path == path);
             let refresh_catalog_for = need_catalog.then(|| g.project.clone());
-            (g.load_gen, g.shown.clone(), g.watched.clone(), refresh_catalog_for, req)
+            (g.load_gen, g.shown.clone(), on_screen, g.watched.clone(), refresh_catalog_for, req)
         };
         let inputs_key = req.inputs.key();
         let (path, target_for_load) = (req.path.clone(), req.target.clone());
@@ -575,8 +688,9 @@ impl Engine {
                     let phase = match p.stage {
                         OpenStage::Parsing => "parsing",
                         OpenStage::Compiling => "compiling",
+                        OpenStage::Settling => "settling",
                     };
-                    let (mut done, total) = (p.done, p.total);
+                    let (done, total) = (p.done, p.total);
                     let now = Instant::now();
                     {
                         let mut last = last_emit.lock().unwrap();
@@ -585,13 +699,10 @@ impl Engine {
                         if next_rank < prev_rank {
                             return;
                         }
-                        if total > 0 && last.3 == total && done < last.2 {
+                        if last.1 == phase && total > 0 && last.3 == total && done < last.2 {
                             // Never let out-of-order parallel worker callbacks move the part
                             // counter backwards.
-                            if next_rank == prev_rank {
-                                return;
-                            }
-                            done = last.2;
+                            return;
                         }
                         if last.1 == phase && last.2 == done && last.3 == total {
                             return;
@@ -620,28 +731,35 @@ impl Engine {
                     }
                 };
                 let target = target_for_load.as_deref();
+                let mut first = true;
                 let res = match (!skip_reopen).then(|| engine.reopen(&path, target, &inputs_key)).flatten() {
                     Some(loaded) => Ok(loaded),
-                    None => load_progressive(&path, target, &req.inputs, &cache, &cancel, prev.as_ref(), &prev_watched, &on_progress, seconds, |loaded| {
-                        let shown = {
+                    None => load_progressive(&path, target, &req.inputs, &cache, &cancel, prev.as_ref(), on_screen, &prev_watched, &on_progress, seconds, |loaded| {
+                        let (shown, reads) = {
                             let mut g = engine.inner.lock().unwrap();
                             if g.load_gen != generation || g.request != req.seq || cancel.load(Ordering::Relaxed) {
                                 return Err("cancelled".into());
                             }
-                            if g.refining {
+                            // (One with more to play than the last, a timeline's first, or with a wire more is applied whole.)
+                            let (was, now) = (&g.assembly, &loaded.assembly);
+                            let alike = was.time_span == now.time_span && was.parts.len() == now.parts.len() && was.picture_notes == now.picture_notes;
+                            if g.refining && alike && g.older == loaded.older {
                                 g.boxes = loaded.boxes;
                                 g.show(loaded.shown);
                             } else {
                                 apply_loaded(&engine, &mut g, &req, loaded);
                             }
                             engine.broadcast_locked(&mut g);
-                            g.shown.clone().unwrap()
+                            (g.shown.clone().unwrap(), g.reads)
                         };
                         engine.watch_notify.notify_one();
-                        if let Some(rt) = &tokio_handle
-                            && engine.events.receiver_count() > 0
-                        {
-                            engine.queue_warm(rt, generation, shown.revision);
+                        if engine.events.receiver_count() > 0 {
+                            // The first picture is packed before the load goes on, which then takes every core.
+                            if std::mem::take(&mut first) {
+                                shown.warm(reads);
+                            } else if let Some(rt) = &tokio_handle {
+                                engine.queue_warm(rt, generation, shown.revision);
+                            }
                         }
                         if let Some(hook) = after_preview.take() {
                             hook();
@@ -662,6 +780,7 @@ impl Engine {
                     None
                 };
                 let mut changed = false;
+                let kept = res.as_ref().is_ok_and(|loaded| loaded.kept);
                 let mut prewarm = None;
                 let mut retry = None;
                 {
@@ -719,6 +838,9 @@ impl Engine {
                                 // Its guess is taken back: the error stands over the model as it was.
                                 g.show_before();
                                 g.refining = false;
+                                if crate::load::none_settles(&mut Arc::make_mut(&mut g.assembly).picture_notes) {
+                                    g.sync_assembly_dtos();
+                                }
                             }
                         }
                         changed = true;
@@ -745,6 +867,9 @@ impl Engine {
                 // memory right away.
                 if let (Some(rt), Some(revision)) = (tokio_handle, prewarm) {
                     engine.queue_warm(&rt, generation, revision);
+                }
+                if kept && prewarm.is_some() {
+                    engine.read_behind(path, target_for_load, generation, cancel);
                 }
                 // Refresh project catalog off the load critical path after the scene is published.
                 if let Some(project) = refresh_catalog_for {

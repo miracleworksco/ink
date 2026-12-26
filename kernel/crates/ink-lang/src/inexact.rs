@@ -10,6 +10,13 @@ pub(super) fn sampled_from(samples: &[Arc<crate::grid::Source>]) -> String {
 }
 
 const TYPICAL: &str = "typical strength: ";
+/// On what is worked out from numbers that are themselves worked out: whatever reads it is an estimate, by this reason.
+const ESTIMATED: &str = "estimated: ";
+
+/// Why what is tagged so is an estimate, if the tag says that.
+pub(crate) fn estimate(tag: &str) -> Option<&str> {
+    tag.strip_prefix(ESTIMATED)
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct Inexact {
@@ -17,14 +24,27 @@ pub struct Inexact {
     pub solved: Vec<u32>,
     pub unsettled: Vec<(u32, String)>,
     pub notes: Vec<String>,
+    pub left_out: Vec<String>,
     pub typical: Vec<String>,
+    /// Why what it reads is an estimate (`Doc::estimated`).
+    pub estimated: Vec<String>,
     /// Each `(offset-shape f d)` read whose f is not shown to be a distance, so the shape built (f - d) is not
     /// the one the spec says: why, as `ink check` warns it.
     pub offsets: Vec<String>,
 }
 
 impl Inexact {
+    pub(crate) fn only_features(&self) -> bool {
+        !self.estimated.is_empty() && self.estimated.iter().all(|s| s.starts_with("feature ")) && !self.inexact_geometry()
+    }
+
     pub fn any(&self) -> bool {
+        self.inexact_geometry() || !self.estimated.is_empty()
+    }
+
+    /// An estimate tag alone (for example, a wire's calculated rest)
+    /// qualifies the physical answer, but leaves a definite field to box.
+    pub(crate) fn inexact_geometry(&self) -> bool {
         !self.samples.is_empty() || !self.solved.is_empty() || !self.typical.is_empty() || !self.offsets.is_empty()
     }
 }
@@ -34,7 +54,36 @@ impl Doc {
     /// proven in: the moment or span (--t, --t-span, the claim's motion), a case's values, the params' spans. An
     /// offset that grows at the load's values may shrink there, where its field is no distance.
     pub fn inexact(&self, roots: &[NodeId], certified: &[u32], ctx: &Ctx) -> Inexact {
-        Inexact { offsets: self.offsets_read(roots, ctx), ..self.inexact_inputs(roots, certified) }
+        let mut x = Inexact { offsets: self.offsets_read(roots, ctx), ..self.inexact_inputs(roots, certified) };
+        if self.as_measured() {
+            x.estimated.extend(self.built_on());
+        }
+        x
+    }
+
+    /// Is a number measured on an estimate a number like any other to this load (`Origin::as_measured`)?
+    fn as_measured(&self) -> bool {
+        self.source.as_ref().is_some_and(|s| s.as_measured)
+    }
+
+    /// Notes that the load takes a number from what is an estimate, by these reasons. Is it to be a plain one?
+    pub(crate) fn measures(&self, estimated: &[String]) -> bool {
+        self.measured.borrow_mut().extend(estimated.iter().cloned());
+        !estimated.is_empty() && self.as_measured()
+    }
+
+    /// What every answer of such a load rests on.
+    fn built_on(&self) -> Vec<String> {
+        let mut whys: Vec<String> = self.measured.borrow().iter().map(|why| format!("the design is built by a number measured on an estimate: {why}")).collect();
+        whys.sort();
+        whys
+    }
+
+    pub(super) fn say_measured(&mut self) {
+        if self.as_measured() {
+            let whys = self.built_on();
+            whys.into_iter().for_each(|why| self.warn_once(format!("{why}. Every answer about it is an estimate")));
+        }
     }
 
     /// The caveat of each offset the roots read whose shape is not the spec's (`Doc::offset_shortfall`) in `ctx`. Not
@@ -72,14 +121,15 @@ impl Doc {
 
     /// What `inexact` reads other than offsets, which no context changes: sampled data, solved values, typical strengths.
     pub fn inexact_inputs(&self, roots: &[NodeId], certified: &[u32]) -> Inexact {
-        let typical = self.typical_read(roots);
+        let [typical, estimated] = self.tags_read(roots);
         if self.solves.is_empty() && self.g.grids.is_empty() {
-            return Inexact { typical, ..Inexact::default() };
+            return Inexact { typical, estimated, ..Inexact::default() };
         }
         let mut all = roots.to_vec();
         let mut todo = self.params_read(roots);
         let mut seen = HashSet::new();
         let (mut solved, mut unsettled, mut notes) = (Vec::new(), Vec::new(), Vec::new());
+        let mut left_out = Vec::new();
         while let Some(k) = todo.pop() {
             if !seen.insert(k) {
                 continue;
@@ -90,8 +140,13 @@ impl Doc {
                     if let Some(why) = self.provided.borrow().get(&s.ext).and_then(|p| p.unsettled.clone()) {
                         unsettled.push((k as u32, why));
                     }
-                    if let Some(n) = self.ext[s.ext].form.provider(self).and_then(|p| p.note()).filter(|n| !notes.contains(n)) {
-                        notes.push(n);
+                    if let Some(p) = self.ext[s.ext].form.provider(self) {
+                        if let Some(n) = p.note().filter(|n| !notes.contains(n)) {
+                            notes.push(n);
+                        }
+                        if let Some(n) = p.left_out().filter(|n| !left_out.contains(n)) {
+                            left_out.push(n);
+                        }
                     }
                 }
                 let inputs = self.form_inputs(&self.ext[s.ext]);
@@ -116,28 +171,41 @@ impl Doc {
                 }
             }
         }
-        let typical = if typical.is_empty() { self.typical_read(&all) } else { typical };
-        Inexact { samples, solved, unsettled, notes, typical, offsets: Vec::new() }
+        let [typical, estimated] = if typical.is_empty() || estimated.is_empty() { self.tags_read(&all) } else { [typical, estimated] };
+        Inexact { samples, solved, unsettled, notes, left_out, typical, estimated, offsets: Vec::new() }
     }
 
-    fn typical_read(&self, roots: &[NodeId]) -> Vec<String> {
+    /// `f` as an estimate, for a reason: so is every answer that reads it.
+    pub(crate) fn estimated(&mut self, why: &str, f: NodeId) -> NodeId {
+        self.g.tag(&format!("{ESTIMATED}{why}"), f)
+    }
+
+    /// Does it read an estimate, a value solved or one of a tag that says so?
+    pub(crate) fn is_estimate(&self, f: NodeId) -> bool {
+        !self.solves_read(&[f]).is_empty() || !self.tags_read(&[f])[1].is_empty()
+    }
+
+    /// The typical strengths `roots` read, and why anything they read is an estimate.
+    fn tags_read(&self, roots: &[NodeId]) -> [Vec<String>; 2] {
         let (seen, found) = self.typical_seen.get();
-        let found = found || self.g.tag_names[seen..].iter().any(|n| n.starts_with(TYPICAL));
+        let found = found || self.g.tag_names[seen..].iter().any(|n| n.starts_with(TYPICAL) || n.starts_with(ESTIMATED));
         self.typical_seen.set((self.g.tag_names.len(), found));
         if !found {
-            return Vec::new();
+            return Default::default();
         }
-        let mut out: Vec<String> = self
-            .g
-            .reachable(roots)
-            .into_iter()
-            .filter_map(|n| match self.g.nodes[n as usize] {
-                crate::graph::Node::Tag(t, _) => self.g.tag_names[t as usize].strip_prefix(TYPICAL).map(str::to_string),
-                _ => None,
-            })
-            .collect();
-        out.sort();
-        out.dedup();
+        let mut out: [Vec<String>; 2] = Default::default();
+        for n in self.g.reachable(roots) {
+            if let crate::graph::Node::Tag(t, _) = self.g.nodes[n as usize] {
+                let name = &self.g.tag_names[t as usize];
+                for (found, prefix) in out.iter_mut().zip([TYPICAL, ESTIMATED]) {
+                    found.extend(name.strip_prefix(prefix).map(str::to_string));
+                }
+            }
+        }
+        out.iter_mut().for_each(|found| {
+            found.sort();
+            found.dedup();
+        });
         out
     }
 
@@ -171,10 +239,14 @@ impl Doc {
         }
         // An offset's shape is exact as built, and may shape the model: only its spec is not shown.
         let x = self.inexact_inputs(&[f], &[]);
-        if !x.any() {
+        if !x.any() || !x.inexact_geometry() && self.measures(&x.estimated) {
             return Ok(());
         }
-        let what = if !x.solved.is_empty() { "a solved value".to_string() } else { format!("sampled data ({})", sampled_from(&x.samples)) };
+        let what = match () {
+            _ if !x.solved.is_empty() => "a solved value".to_string(),
+            _ if !x.inexact_geometry() => format!("an estimate ({})", x.estimated.join("; ")),
+            _ => format!("sampled data ({})", sampled_from(&x.samples)),
+        };
         Err(self.err_hint(e, format!("this reads {what}, which cannot shape the model at load time (a list, a condition, a count, a form's setting)"), Some(USE_IN_FIELDS.into())))
     }
 
@@ -253,6 +325,7 @@ impl Doc {
     }
 
     pub(super) fn pin(&self, ks: &[usize]) {
+        self.load_reads.note(ks.iter().map(|&k| load_reads::Read::Param(k)));
         {
             let (mut m, mut cabled) = (self.materialized.borrow_mut(), self.cabled.borrow_mut());
             for &k in ks {

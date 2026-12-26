@@ -189,7 +189,7 @@ pub(super) fn magnetics(r: &mut Reader, form: &Sexp, args: &[Sexp]) -> R<Magneti
         }
     }
     let (target, at) = of.unwrap_or_else(|| ("root".into(), form.clone()));
-    let part = |k: SK| Sexp { k, line: at.line, col: at.col };
+    let part = |k: SK| Sexp::new(k, at.line, at.col);
     let ask = part(SK::List([PLACED, &target].map(|s| part(SK::Sym(s.into()))).into()));
     let Value::Vec(placed) = r.value(&ask)? else { unreachable!("{PLACED} gives a vec") };
     if placed.is_empty() {

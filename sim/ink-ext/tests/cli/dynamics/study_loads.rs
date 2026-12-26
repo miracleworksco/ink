@@ -51,6 +51,7 @@ fn a_study_loaded_from_the_model_answers_for_its_worst_moment_not_its_largest_lo
     );
     let asked = |limit: &str| w.ink(["require", &w.model(&format!("beam-{limit}.ink"), &beam.replace("LIMIT", limit))]).any()["requirements"][0].clone();
     let r = asked("0.02mm");
+    assert_eq!(r["setup"], "tip: force (0, 10, 0) N", "{}", pretty(&r));
     assert!(verdict(&r) == "fails estimate", "{}", pretty(&r));
     let said = r["warnings"].to_string();
     assert!(said.contains("the least favourable of the 18 moments of the motion read") && said.contains("a weighted sum of those at 2 of them"), "{said}");

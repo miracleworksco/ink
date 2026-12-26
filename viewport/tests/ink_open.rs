@@ -155,7 +155,9 @@ fn motion_and_changing_shapes_are_made_from_the_file() {
     formulas_are_the_kernels(&path, &o, &["slider", "growing"], 0.7);
     let (mut s, _, motion) = o.scene().unwrap();
     motion.unwrap().check_count(s.inst_body.len()).unwrap();
+    let low = s.tlas[0].hi[2];
     assert!(s.set_time(0.99));
+    assert!(s.tlas[0].hi[2] > low + 1.0, "the box a ray looks for them in grows with the one that does: {low} to {}", s.tlas[0].hi[2]);
 }
 
 fn examples_open(only: Option<&[&str]>) {
@@ -1308,6 +1310,7 @@ fn a_product_says_which_of_its_bodies_are_not_drawn() {
     );
     assert_eq!(o.labels, ["root/shell", "root/rotor"]);
     assert_eq!(o.undrawn, ["root/hidden"]);
+    assert_eq!((&o.said, &o.notes), (&vec!["Not shown: hidden (nothing of it to draw)".to_string()], &o.said));
     for p in &o.products {
         let p = p.as_ref().unwrap();
         assert_eq!((p.id.as_str(), p.undrawn.as_slice()), ("root", &["root/hidden".to_string()][..]));

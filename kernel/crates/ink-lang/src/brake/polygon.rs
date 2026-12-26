@@ -153,5 +153,5 @@ pub(super) fn split(g: &Graph, ctx: &Ctx, sheet: &[Value], points: &[P], marks: 
             }
         }
     }
-    Ok(Tree { faces, sides })
+    Ok(Tree { faces, sides, rounds: Vec::new() })
 }

@@ -52,6 +52,37 @@ async function viewport(options: ViewportOptions = {}) {
   return { vp, canvas, moves };
 }
 
+test('the host clock ticks before each step and keeps ticking while a step is busy', async () => {
+  let frame!: FrameRequestCallback;
+  g.requestAnimationFrame = (callback: FrameRequestCallback) => {
+    frame = callback;
+    return 1;
+  };
+  const ticks: number[] = [];
+  const steps: number[] = [];
+  const { vp } = await viewport({ onFrame: (now) => ticks.push(now) });
+  const busy = Promise.withResolvers<null>();
+  vp.player.autoLoop = true;
+  vp.player.step = () => {
+    steps.push(ticks.at(-1)!);
+    return busy.promise;
+  };
+  frame(10);
+  frame(20);
+  expect(ticks).toEqual([10, 20]);
+  expect(steps).toEqual([10]);
+  busy.resolve(null);
+  await busy.promise;
+  vp.player.autoLoop = false; // A snapshot owns the player, but the playhead keeps going.
+  frame(30);
+  vp.player.autoLoop = true;
+  frame(40);
+  expect(steps).toEqual([10, 40]);
+  vp.destroy();
+  frame(50);
+  expect(ticks).toEqual([10, 20, 30, 40]);
+});
+
 /** A pointer event; a finger down beside another's is not primary. */
 const pointer = (type: string, pointerId: number, clientX: number, clientY: number, isPrimary = true) =>
   Object.assign(new Event(type), { pointerId, clientX, clientY, button: 0, shiftKey: false, isPrimary });
@@ -78,6 +109,24 @@ test('a drag the browser cancels ends: the pointer hovering after moves nothing'
   vp.destroy();
 });
 
+test('a click by an unsteady hand picks and turns nothing; a slow drag turns all the way, and picks nothing', async () => {
+  const { vp, canvas, moves } = await viewport();
+  const picks = () => calls.filter((c) => c.startsWith('pick')).length;
+  const before = picks();
+  canvas.dispatchEvent(pointer('pointerdown', 1, 10, 10));
+  canvas.dispatchEvent(pointer('pointermove', 1, 11, 11));
+  canvas.dispatchEvent(pointer('pointermove', 1, 10, 10));
+  canvas.dispatchEvent(pointer('pointerup', 1, 10, 10));
+  expect(moves()).toEqual([]);
+  expect(picks()).toBe(before + 1);
+  canvas.dispatchEvent(pointer('pointerdown', 1, 10, 10));
+  for (let x = 11; x <= 15; x++) canvas.dispatchEvent(pointer('pointermove', 1, x, 10));
+  canvas.dispatchEvent(pointer('pointerup', 1, 15, 10));
+  expect(moves()).toEqual(['orbit(3,0)', 'orbit(1,0)', 'orbit(1,0)']);
+  expect(picks()).toBe(before + 1);
+  vp.destroy();
+});
+
 test('a second finger neither steals the drag nor jumps the camera', async () => {
   const { vp, canvas, moves } = await viewport();
   canvas.dispatchEvent(pointer('pointerdown', 1, 0, 0));
@@ -92,8 +141,8 @@ test('a second finger neither steals the drag nor jumps the camera', async () =>
   expect(calls.filter((c) => c.startsWith('endDrag') || c.startsWith('pick'))).toEqual([]);
   // (A primary pointer down after a pointerup never came starts its own drag.)
   canvas.dispatchEvent(pointer('pointerdown', 3, 50, 50));
-  canvas.dispatchEvent(pointer('pointermove', 3, 52, 50));
-  expect(moves().at(-1)).toBe('orbit(2,0)');
+  canvas.dispatchEvent(pointer('pointermove', 3, 54, 50));
+  expect(moves().at(-1)).toBe('orbit(4,0)');
   vp.destroy();
 });
 

@@ -25,7 +25,7 @@ pub(super) fn zero() -> &'static Q {
 /// constant of every box (numbers up to 2^1074): a finite float is an odd
 /// integer times a power of two, so the integer over (or times) the power is
 /// already in lowest terms.
-pub(super) fn float(x: f64) -> Option<Q> {
+pub(crate) fn float(x: f64) -> Option<Q> {
     if !x.is_finite() {
         return None;
     }

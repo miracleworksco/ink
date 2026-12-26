@@ -1,3 +1,4 @@
+use super::large::Unread;
 use super::masses::Pieces;
 use super::{DEVIATION, EQUATIONS, INTEGRATOR, PER_STEP, RESOLVE, SPRINGS_METHOD, TOLERANCE, UNRESOLVED};
 
@@ -9,7 +10,10 @@ pub struct Trajectory {
     pub(super) ns: usize,
     pub(super) own: Vec<f64>,
     pub tensions: Vec<Vec<f64>>,
-    pub scale: Vec<f64>,
+    /// `Layout::furthest`, at each knot.
+    pub scale: Vec<Vec<f64>>,
+    /// What the springs' gives have left unread of each stepped row's motion until here.
+    pub(super) unread: Vec<Vec<Unread>>,
     pub gyration: Vec<f64>,
     pub(super) mass: Vec<MassPiece>,
     pub(super) lost: Option<(f64, String)>,
@@ -325,11 +329,13 @@ impl Trajectory {
         if self.springs {
             format!(
                 "the motion of each (simulate ...) coordinate and each spring's joint is an estimate, {EQUATIONS}; {SPRINGS_METHOD}; its relative and \
-                 absolute tolerance {TOLERANCE:e} a step (a deviation's absolute {RESOLVE:e} of the largest deviation the springs have made so far \
-                 at the parts they move, at least {DEVIATION:e} mm; a speed's by what it moves over the step), read between its steps by the \
+                 absolute tolerance {TOLERANCE:e} a step (a deviation's absolute {RESOLVE:e} of the largest deviation that spring, and those it \
+                 shares a part, a load or a line with, have made so far at the parts they move, at least {DEVIATION:e} mm; a speed's by what it moves over the step), read between its steps by the \
                  quintic Hermite through each end's position, speed and acceleration; a following error is known either way to within its band, \
                  {UNRESOLVED} of a deviation's tolerance and {PER_STEP} more each step accepted (Radau IIA damps an \
-                 undamped ringing near the tolerance by about 0.04 of them a step), and inside a step across a switch in what drives it \
+                 undamped ringing near the tolerance by about 0.04 of them a step), what the forces, \
+                 read to first order in the springs' gives, leave out of it (as large a share as a give changes the inertia it is carried with, a lone \
+                 turn's the square of it; an estimate, no bound), and inside a step across a switch in what drives it \
                  (its command may jump, pulse or ramp there), read at the middle of the deviation's bounds over the step (its command's by \
                  interval evaluation over it, less its joint's own place), half their width more, its rates unknown there; a claim within \
                  it of its bound undecided; the band is \
@@ -365,7 +371,8 @@ mod tests {
             ns: 1,
             own: vec![1.0; 2],
             tensions: vec![Vec::new(); 2],
-            scale: vec![0.0; 2],
+            scale: vec![vec![0.0; 2]; 2],
+            unread: vec![vec![super::Unread::default(); 2]; 2],
             gyration: vec![1.0; 2],
             mass: Vec::new(),
             lost: None,

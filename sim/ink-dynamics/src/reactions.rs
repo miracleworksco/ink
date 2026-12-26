@@ -19,6 +19,7 @@ pub(super) struct Reacting {
     pub(super) index: usize,
     pub(super) claim: usize,
     pub(super) frame: Option<(Arc<[Num; 12]>, Vec<usize>)>,
+    pub(super) turns: Arc<[model::Tracked]>,
     pub(super) owns: Vec<usize>,
     pub(super) supports: Vec<Support>,
     pub(super) drive: Option<split::Drive>,
@@ -82,7 +83,7 @@ impl ParamProvider for Reacting {
         for (k, v) in self.owns.iter().zip(self.values(&m, params, t)?.0) {
             params[*k] = v;
         }
-        Ok(unmeasured(model.unsettled.iter().chain(&model.unsettled_carried)))
+        Ok(unmeasured(model.unsettled.iter().chain(&model.unsettled_carried), model.reaction_wires(self.index)))
     }
 
     fn reads(&self) -> Option<Vec<usize>> {
@@ -212,7 +213,7 @@ impl Reacting {
             let ctx = Ctx::new(t, params.to_vec());
             followed.map_or([0.0; 12], |(fr, _)| fr.each_ref().map(|n| n.at(&ctx)))
         };
-        let serve = Serve { reaction: self.index, claim: self.claim, frame: followed.map(|_| &frame as &(dyn Fn(f64) -> [f64; 12] + Sync)) };
+        let serve = Serve { reaction: self.index, claim: self.claim, frame: followed.map(|_| &frame as &(dyn Fn(f64) -> [f64; 12] + Sync)), turns: &self.turns };
         f(&serve)
     }
 

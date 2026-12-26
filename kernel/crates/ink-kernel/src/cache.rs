@@ -2,6 +2,7 @@ use ink_core::V3;
 use ink_core::eval::Ctx;
 use ink_core::graph::Fingerprint;
 use ink_core::tape::{Names, Tape};
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -46,26 +47,34 @@ pub fn program() -> Option<u128> {
     })
 }
 
+/// Two sums over the words of `bytes`, the first of them word `first`.
+fn sums(first: usize, words: &[u8]) -> (u64, u64) {
+    use ink_core::graph::mix64;
+    let (mut a, mut b) = (0u64, 0u64);
+    for (i, w) in words.as_chunks::<8>().0.iter().enumerate() {
+        let w = u64::from_le_bytes(*w);
+        let i = (first + i) as u64;
+        a = a.wrapping_add(mix64(w ^ i.wrapping_mul(0x9e3779b97f4a7c15)));
+        b = b.wrapping_add(mix64(w.rotate_left(32) ^ i.wrapping_mul(0xc2b2ae3d27d4eb4f) ^ 0x2545f4914f6cdd1d));
+    }
+    (a, b)
+}
+
 /// Not rayon's: `program` hashes once for all threads, and a rayon worker waiting on it would deadlock.
 fn hash(bytes: &[u8]) -> u128 {
-    use ink_core::graph::mix64;
-    let sum = |first: usize, words: &[u8]| {
-        let (mut a, mut b) = (0u64, 0u64);
-        for (i, w) in words.as_chunks::<8>().0.iter().enumerate() {
-            let w = u64::from_le_bytes(*w);
-            let i = (first + i) as u64;
-            a = a.wrapping_add(mix64(w ^ i.wrapping_mul(0x9e3779b97f4a7c15)));
-            b = b.wrapping_add(mix64(w.rotate_left(32) ^ i.wrapping_mul(0xc2b2ae3d27d4eb4f) ^ 0x2545f4914f6cdd1d));
-        }
-        (a, b)
-    };
+    hash_on(bytes, std::thread::available_parallelism().map_or(1, |n| n.get()).min(8))
+}
+
+fn hash_on(bytes: &[u8], threads: usize) -> u128 {
     let whole = bytes.len() / 8 * 8;
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
     let block = (whole / 8).div_ceil(threads).max(1) * 8;
-    let (a, b) = std::thread::scope(|s| {
-        let parts: Vec<_> = bytes[..whole].chunks(block).enumerate().map(|(k, words)| s.spawn(move || sum(k * block / 8, words))).collect();
-        parts.into_iter().map(|p| p.join().unwrap()).fold((0u64, 0u64), |x, y| (x.0.wrapping_add(y.0), x.1.wrapping_add(y.1)))
-    });
+    let (a, b) = match threads {
+        1 => sums(0, &bytes[..whole]),
+        _ => std::thread::scope(|s| {
+            let parts: Vec<_> = bytes[..whole].chunks(block).enumerate().map(|(k, words)| s.spawn(move || sums(k * block / 8, words))).collect();
+            parts.into_iter().map(|p| p.join().unwrap()).fold((0u64, 0u64), |x, y| (x.0.wrapping_add(y.0), x.1.wrapping_add(y.1)))
+        }),
+    };
     let mut tail = [0u8; 8];
     tail[..bytes.len() - whole].copy_from_slice(&bytes[whole..]);
     let mut fp = Fingerprint::default();
@@ -131,14 +140,22 @@ fn store_inner<T: serde::Serialize>(kind: &str, key: u128, value: &T, overwrite:
     if TRIALS.load(Ordering::Relaxed) > 0 || crate::stop::reached() {
         return;
     }
-    let Some(dir) = dir(kind) else { return };
     let Ok(json) = serde_json::to_vec(value) else { return };
     let bytes = encode(kind, key, &json);
+    publish(kind, key, bytes.len(), |f| f.write_all(&bytes), overwrite);
+}
+
+/// The file kept under `key`, of `len` bytes, as `write` writes it.
+fn publish(kind: &str, key: u128, len: usize, write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>, overwrite: bool) {
+    let Some(dir) = dir(kind) else { return };
     // Write then publish atomically so concurrent readers never see a partial file.
     static WRITES: AtomicUsize = AtomicUsize::new(0);
     let tmp = dir.join(format!("{key:032x}.{}.{}.tmp", std::process::id(), WRITES.fetch_add(1, Ordering::Relaxed)));
     let dest = dir.join(format!("{key:032x}.json.z"));
-    if std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&tmp, &bytes).is_ok() {
+    let written = std::fs::create_dir_all(&dir).and_then(|()| write(&mut std::fs::File::create(&tmp)?));
+    if written.is_err() {
+        _ = std::fs::remove_file(&tmp);
+    } else {
         let published = if overwrite {
             std::fs::rename(&tmp, &dest).is_ok()
         } else {
@@ -150,7 +167,7 @@ fn store_inner<T: serde::Serialize>(kind: &str, key: u128, value: &T, overwrite:
         if !published {
             _ = std::fs::remove_file(&tmp);
         } else if let Some(root) = dir.parent() {
-            prune(root, bytes.len() as u64, budget());
+            prune(root, len as u64, budget());
         }
     }
 }
@@ -253,11 +270,8 @@ pub fn answer<T: serde::Serialize + serde::de::DeserializeOwned + std::fmt::Debu
     answer_if(key, compute, |_| true)
 }
 
-pub(crate) fn answer_if<T: serde::Serialize + serde::de::DeserializeOwned + std::fmt::Debug>(
-    key: Option<u128>,
-    compute: impl FnOnce() -> T,
-    complete: impl FnOnce(&T) -> bool,
-) -> T {
+/// [`answer`], kept only where it is `complete`: an answer the time limit cut short is none.
+pub fn answer_if<T: serde::Serialize + serde::de::DeserializeOwned + std::fmt::Debug>(key: Option<u128>, compute: impl FnOnce() -> T, complete: impl FnOnce(&T) -> bool) -> T {
     if let Some(v) = key.and_then(|k| load::<T>(ANSWERS, k)) {
         served();
         HERE.set((HERE.get().0, true));
@@ -361,9 +375,102 @@ pub fn question(fp: &mut Fingerprint, tapes: &[&Tape], ctx: &Ctx) -> Option<Name
     ctx.fingerprint(fp, &names).then_some(names)
 }
 
+/// Kept bytes in parts, each read by whoever needs it, on its own thread.
+pub struct Parts {
+    file: std::fs::File,
+    /// Each part's place, its length and its hash.
+    at: Vec<(u64, usize, u128)>,
+}
+
+const PARTS_MOST: usize = 1 << 16;
+/// Its share of the cache at most: in a small one (a hosted project's, sent over the network) it would leave no room.
+const PARTS_SHARE: u64 = 32;
+
+impl Parts {
+    /// Each part's length and hash after how many there are, then the parts.
+    pub fn store(kind: &str, key: u128, parts: &[&[u8]]) {
+        if TRIALS.load(Ordering::Relaxed) > 0 || crate::stop::reached() || parts.len() > PARTS_MOST {
+            return;
+        }
+        let mut head = Vec::with_capacity(8 + parts.len() * 24);
+        let len = 8 + parts.len() * 24 + parts.iter().map(|p| p.len()).sum::<usize>();
+        if len as u64 > budget() / PARTS_SHARE {
+            return;
+        }
+        head.extend_from_slice(&(parts.len() as u64).to_le_bytes());
+        for p in parts {
+            head.extend_from_slice(&(p.len() as u64).to_le_bytes());
+            head.extend_from_slice(&hash_on(p, if p.len() < 1 << 22 { 1 } else { 4 }).to_le_bytes());
+        }
+        publish(kind, key, len, |f| std::iter::once(&&head[..]).chain(parts).try_for_each(|p| f.write_all(p)), true);
+    }
+
+    pub fn open(kind: &str, key: u128) -> Option<Parts> {
+        let path = dir(kind)?.join(format!("{key:032x}.json.z"));
+        let mut file = std::fs::File::open(&path).ok()?;
+        let mut n = [0; 8];
+        file.read_exact(&mut n).ok()?;
+        let n = usize::try_from(u64::from_le_bytes(n)).ok().filter(|&n| n <= PARTS_MOST)?;
+        let mut head = vec![0; n * 24];
+        file.read_exact(&mut head).ok()?;
+        let mut next = 8 + head.len() as u64;
+        let mut at = Vec::with_capacity(n);
+        for part in head.as_chunks::<24>().0 {
+            let (len, hash) = part.split_at(8);
+            let (len, hash) = (u64::from_le_bytes(len.try_into().ok()?), u128::from_le_bytes(hash.try_into().ok()?));
+            at.push((next, usize::try_from(len).ok()?, hash));
+            next = next.checked_add(len)?;
+        }
+        if file.metadata().ok()?.len() != next {
+            return None;
+        }
+        // The last used are pruned last.
+        if let Ok(f) = std::fs::File::options().append(true).open(&path) {
+            _ = f.set_modified(std::time::SystemTime::now());
+        }
+        Some(Parts { file, at })
+    }
+
+    /// Part `i` as it was written.
+    pub fn read(&self, i: usize) -> Option<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.read_over(i, &mut bytes).map(|()| bytes)
+    }
+
+    /// Part `i` in `bytes`, over what they held.
+    pub fn read_over(&self, i: usize, bytes: &mut Vec<u8>) -> Option<()> {
+        bytes.resize(self.at.get(i)?.1, 0);
+        self.read_to(i, bytes).then_some(())
+    }
+
+    pub fn read_shared(&self, i: usize) -> Option<std::sync::Arc<[u8]>> {
+        let mut bytes: std::sync::Arc<[u8]> = std::iter::repeat_n(0, self.at.get(i)?.1).collect();
+        self.read_to(i, std::sync::Arc::get_mut(&mut bytes)?).then_some(bytes)
+    }
+
+    fn read_to(&self, i: usize, bytes: &mut [u8]) -> bool {
+        let (from, _, hash) = self.at[i];
+        // At its place, whatever other threads read.
+        #[cfg(unix)]
+        if std::os::unix::fs::FileExt::read_exact_at(&self.file, bytes, from).is_err() {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            let mut at = 0;
+            while at < bytes.len() {
+                match std::os::windows::fs::FileExt::seek_read(&self.file, &mut bytes[at..], from + at as u64) {
+                    Ok(n) if n > 0 => at += n,
+                    _ => return false,
+                }
+            }
+        }
+        hash_on(bytes, 1) == hash
+    }
+}
+
 /// One pass prunes at a time (the lock): overlapping passes each deleting to the budget would empty the cache.
 fn prune(root: &std::path::Path, wrote: u64, budget: u64) {
-    use std::io::Write;
     let Ok(mut f) = std::fs::File::options().create(true).append(true).open(root.join(".ink-written")) else { return };
     let due = |f: &std::fs::File| f.metadata().is_ok_and(|m| m.len() * 4096 > budget / 10);
     if f.write_all(&vec![0; wrote.div_ceil(4096) as usize]).is_err() || !due(&f) {
@@ -384,9 +491,20 @@ fn prune(root: &std::path::Path, wrote: u64, budget: u64) {
         .flatten()
         .flatten()
         // An override may point at a shared mount. Leave unrelated files alone.
-        .filter(|e| e.file_name().as_encoded_bytes().strip_suffix(b".json.z").is_some_and(|k| k.len() == 32 && k.iter().all(u8::is_ascii_hexdigit)))
         .filter_map(|e| {
+            let name = e.file_name();
+            let rest = name.as_encoded_bytes().split_at_checked(32).filter(|n| n.0.iter().all(u8::is_ascii_hexdigit))?.1;
             let m = e.metadata().ok()?;
+            if rest.ends_with(b".tmp") {
+                // What a process stopped as it wrote left.
+                if m.modified().ok()?.elapsed().is_ok_and(|old| old > std::time::Duration::from_secs(3600)) {
+                    _ = std::fs::remove_file(e.path());
+                }
+                return None;
+            }
+            if rest != b".json.z" {
+                return None;
+            }
             #[cfg(unix)]
             let size = std::os::unix::fs::MetadataExt::blocks(&m) * 512;
             #[cfg(not(unix))]
@@ -476,12 +594,20 @@ mod tests {
         let other = f.1.join("other");
         std::fs::create_dir_all(&other).unwrap();
         std::fs::write(other.join("keep.json.z"), [1; 4096]).unwrap();
+        // What a process stopped as it wrote left, and what one is writing.
+        let [left_behind, being_written] = [7u32, 8].map(|k| other.join(format!("{k:032x}.{k}.0.tmp")));
+        for (p, age) in [(&left_behind, 7200), (&being_written, 10)] {
+            std::fs::write(p, [1; 4096]).unwrap();
+            let at = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+            std::fs::File::options().append(true).open(p).unwrap().set_modified(at).unwrap();
+        }
         let budget = 16 * 4096;
         super::prune(&f.1, 1, budget);
         assert_eq!(left(), 64, "a block written is under a tenth of the budget");
         super::prune(&f.1, 1, budget);
         assert_eq!(left(), 14, "the oldest go");
         assert!(other.join("keep.json.z").exists());
+        assert!(!left_behind.exists() && being_written.exists());
         assert!(f.0.join(format!("{:032x}.json.z", 63)).exists() && !f.0.join(format!("{:032x}.json.z", 49)).exists());
         assert_eq!(std::fs::read_dir(&old).unwrap().count(), 0, "the other kind's, older, went first");
         super::prune(&f.1, 1, budget);

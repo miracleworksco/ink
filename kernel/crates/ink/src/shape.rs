@@ -66,8 +66,11 @@ impl Package for Shape {
             resolves: 0.0,
             unbounded: None,
             extent: None,
+            widely: None,
+            round: None,
             read_error: None,
             proven: false,
+            setup: None,
             held: None,
             band: None,
         };

@@ -19,6 +19,8 @@ pub struct Meshed {
     pub quality: Arc<Quality>,
     pub place: Option<Rigid>,
     pub off: f64,
+    /// The triangles an STL holds for it, where the fold check made them and found none folded.
+    pub stl: Option<Arc<Mesh>>,
 }
 
 pub struct Quality {
@@ -199,8 +201,21 @@ pub fn plan_meshes(s: &mut Session, a: &Args, items: &[Item], how: &MeshHow) -> 
     }
     let mut playback = Playback::default();
     if how.seen && items.iter().any(|it| moves(s, it)) {
-        playback.sample(s)?;
+        playback.sample(s, items)?;
     }
+    // One picture is of this moment alone. An animation holds a part at every sample.
+    let refused = if a.cmd == "render" { Vec::new() } else { std::mem::take(&mut playback.refused) };
+    let open: Vec<Item>;
+    let items = if refused.is_empty() {
+        items
+    } else {
+        open = items.iter().filter(|it| refused.iter().all(|(who, _)| *who != it.label)).cloned().collect();
+        if open.is_empty() {
+            return Err(ink::lang::not_available(&refused[0].0, &refused[0].1));
+        }
+        s.refused.extend(refused);
+        &open
+    };
     let moments = &playback.contexts;
     let locals: Vec<Option<(u32, Rigid, Option<Local>)>> = items
         .iter()
@@ -608,6 +623,7 @@ pub fn make_meshes(s: &mut Session, a: &Args, plan: Plan, how: &MeshHow) -> Resu
     type PlaceKey = (usize, Option<([[u64; 3]; 3], [u64; 3])>);
     let place_key = |j: usize, place: Option<Rigid>| -> PlaceKey { (j, place.map(|r| (r.r.map(|row| row.map(f64::to_bits)), r.t.map(f64::to_bits)))) };
     let mut placed_fixes: HashMap<PlaceKey, Shared> = HashMap::default();
+    let mut unfolded: HashMap<PlaceKey, Arc<Mesh>> = HashMap::default();
     if how.stl {
         let mut unique_places: Vec<(PlaceKey, usize, Option<Rigid>)> = Vec::new();
         let mut seen_keys = std::collections::HashSet::new();
@@ -617,13 +633,21 @@ pub fn make_meshes(s: &mut Session, a: &Args, plan: Plan, how: &MeshHow) -> Resu
                 unique_places.push((key, j, place));
             }
         }
-        let folded_places: Vec<(PlaceKey, usize, Option<Rigid>)> = unique_places
-            .into_par_iter()
-            .filter(|&(_, j, place)| {
+        let checked: Vec<Option<Arc<Mesh>>> = unique_places
+            .par_iter()
+            .map(|&(_, j, place)| {
                 let stl_mesh = super::mesh_output::stl_placed_mesh(&made[j].0, place);
-                matches!(mesh::folded_faces(&stl_mesh, mesh::Coordinates::Binary, || false), Ok(Some(_)))
+                let folded = matches!(mesh::folded_faces(&stl_mesh, mesh::Coordinates::Binary, || false), Ok(Some(_)));
+                (!folded).then(|| Arc::new(stl_mesh))
             })
             .collect();
+        let mut folded_places: Vec<(PlaceKey, usize, Option<Rigid>)> = Vec::new();
+        for (at, kept) in unique_places.into_iter().zip(checked) {
+            match kept {
+                Some(m) => _ = unfolded.insert(at.0, m),
+                None => folded_places.push(at),
+            }
+        }
         if !folded_places.is_empty() {
             let rebuilt: Vec<(PlaceKey, usize, Made)> = folded_places
                 .into_par_iter()
@@ -679,11 +703,12 @@ pub fn make_meshes(s: &mut Session, a: &Args, plan: Plan, how: &MeshHow) -> Resu
         plan.into_iter()
             .enumerate()
             .map(|(k, (label, j, place, off))| {
-                let (mesh, mut colors, normals, paint_at, paint, quality) = placed_fixes.get(&place_key(j, place)).unwrap_or(&made[j]).clone();
+                let key = place_key(j, place);
+                let (mesh, mut colors, normals, paint_at, paint, quality) = placed_fixes.get(&key).unwrap_or(&made[j]).clone();
                 if unpainted[j] {
                     colors = Arc::new(vec![palette(k); colors.len()]);
                 }
-                Meshed { label, mesh, colors, normals, paint_at, paint, quality, place, off }
+                Meshed { label, mesh, colors, normals, paint_at, paint, quality, place, off, stl: unfolded.get(&key).cloned() }
             })
             .collect(),
         budget,
@@ -879,24 +904,21 @@ pub struct Playback {
     pub times: Vec<f64>,
     pub contexts: Vec<ink::eval::Ctx>,
     pub warnings: Vec<String>,
+    /// The parts that cannot be read at one of the samples, each with why at the first.
+    pub refused: Vec<(String, InkError)>,
 }
 
 impl Playback {
-    pub fn sample(&mut self, s: &Session) -> Result<(), InkError> {
+    /// Samples the poses `items` are played back at.
+    pub fn sample(&mut self, s: &Session, items: &[Item]) -> Result<(), InkError> {
         if self.times.is_empty() {
-            *self = playback(s)?;
+            *self = playback(s, items)?;
         }
         Ok(())
     }
 }
 
-/// Sample poses only. Use [`Playback::sample`] to retain warnings about unchecked windows.
-pub fn motion(s: &Session) -> Result<(Vec<f64>, Vec<ink::eval::Ctx>), InkError> {
-    let p = playback(s)?;
-    Ok((p.times, p.contexts))
-}
-
-fn playback(s: &Session) -> Result<Playback, InkError> {
+fn playback(s: &Session, items: &[Item]) -> Result<Playback, InkError> {
     let mut warnings = Vec::new();
     let span = s.doc.t_span.unwrap_or((0.0, 1.0));
     let mut roots: Vec<_> =
@@ -917,16 +939,23 @@ fn playback(s: &Session) -> Result<Playback, InkError> {
         knots
     };
     let times = ink::gltf::motion_times(frames, &knots);
-    let ctxs = times
-        .iter()
-        .map(|&t| {
-            if ink::stop::reached() {
-                return Err(InkError::time_limit("sampling motion"));
+    let moving: Vec<&Item> = items.iter().filter(|it| ink::claims::reads_t(s, &it.reads())).collect();
+    let read: Vec<Vec<u32>> = moving.iter().map(|it| it.reads()).collect();
+    let mut refused: Vec<(String, InkError)> = Vec::new();
+    let mut contexts = Vec::with_capacity(times.len());
+    for &t in &times {
+        if ink::stop::reached() {
+            return Err(InkError::time_limit("sampling motion"));
+        }
+        let (ctx, why) = s.doc.pose(&s.overrides, t).map_err(|e| InkError::msg(format!("at t = {t}: {e}")))?.each(&s.doc, &read);
+        for (it, e) in moving.iter().zip(why) {
+            if let Some(e) = e.filter(|_| refused.iter().all(|(who, _)| *who != it.label)) {
+                refused.push((it.label.clone(), InkError { message: format!("at t = {t}: {}", e.message), ..e }));
             }
-            s.doc.ctx(&s.overrides, t).map_err(|e| InkError::msg(format!("at t = {t}: {e}")))
-        })
-        .collect::<Result<_, _>>()?;
-    Ok(Playback { times, contexts: ctxs, warnings })
+        }
+        contexts.push(ctx);
+    }
+    Ok(Playback { times, contexts, warnings, refused })
 }
 
 #[test]
@@ -946,7 +975,7 @@ fn brief_lift_in_export_contexts() {
         let doc = ink::load_str(&src, "lift.ink", std::path::Path::new(".")).unwrap();
         let ctx = doc.ctx(&[], 0.).unwrap();
         let z = Tape::new(&doc.g, doc.assemblies.last().unwrap().instances[0].at.t[2]);
-        let (times, contexts) = motion(&Session::new(doc, ctx)).unwrap();
+        let Playback { times, contexts, .. } = playback(&Session::new(doc, ctx), &[]).unwrap();
         let samples: Vec<_> = contexts.iter().map(|c| ink::eval::eval_point(&z, c, [0.; 3]) as f32).collect();
         eprintln!("{seconds}s peak {peak}: {} frames", times.len());
         assert!(times.len() <= (seconds * 30).min(1200) + 34);

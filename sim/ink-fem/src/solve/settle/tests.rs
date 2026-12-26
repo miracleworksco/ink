@@ -34,6 +34,7 @@ fn cell(g: [i64; 3], side: i64, mask: u64) -> Classified {
         sub: g.map(|v| (v.rem_euclid(n) / side) as u16),
         thinnest: None,
         lam: None,
+        gap: None,
     }
 }
 

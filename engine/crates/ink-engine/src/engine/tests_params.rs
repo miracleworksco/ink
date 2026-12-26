@@ -372,12 +372,14 @@ async fn no_file_evidence_is_started_or_shown_while_the_view_previews_other_valu
             })),
         );
     }
-    let jobs = || {
-        // A job counts once it runs on its worker.
-        std::thread::sleep(Duration::from_millis(100));
-        (checked.load(Ordering::SeqCst), weighed.load(Ordering::SeqCst))
+    let jobs = || (checked.load(Ordering::SeqCst), weighed.load(Ordering::SeqCst));
+    let wait_for_jobs = || {
+        let g = engine.inner.lock().unwrap();
+        assert!(g.model_checks.wait_sent(Duration::from_secs(5)), "the file check did not finish");
+        assert!(g.model_mass.wait_sent(Duration::from_secs(5)), "the weighing did not finish");
     };
     engine.open_sync(file.clone(), None);
+    wait_for_jobs();
     assert_eq!(jobs(), (1, 1), "the file's own values are checked and weighed");
     engine.poll_background();
 
@@ -411,6 +413,7 @@ async fn no_file_evidence_is_started_or_shown_while_the_view_previews_other_valu
     let (status, _) = post(crate::http::handle_params, &engine, json!({"values": {}, "settle": true})).await;
     assert_eq!(status, StatusCode::OK);
     engine.wait_for_build().await.unwrap();
+    wait_for_jobs();
     assert_eq!(jobs(), (2, 2));
     assert_eq!(state_json(&engine).await["showsFile"], json!(true));
     let _ = std::fs::remove_dir_all(dir);

@@ -1,3 +1,5 @@
+use crate::load::{Stamp, canonical, stamp};
+use ink_core::save::{Loader, Save, Saver};
 use serde_json::{Map, Value as J};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -124,40 +126,9 @@ pub fn in_dir(dir: &Path) -> Result<Option<(Arc<Families>, u128)>, String> {
     read_full_index(dir).map_err(|(message, _)| message)
 }
 
-#[cfg(unix)]
-type Stamp = (u64, std::time::SystemTime, i64, i64);
-#[cfg(not(unix))]
-type Stamp = (u64, std::time::SystemTime);
-/// The file itself, however its path is spelled.
-#[cfg(unix)]
-type Id = (u64, u64);
-#[cfg(not(unix))]
-type Id = PathBuf;
-
-fn file_id_stamp(path: &Path) -> Result<Option<(Id, Stamp)>, Failed> {
-    let meta = match std::fs::metadata(path) {
-        Ok(m) if m.is_file() => m,
-        Ok(_) => return Ok(None),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err((format!("cannot read {}: {e}", crate::shown(path)), None)),
-    };
-    #[cfg(unix)]
-    let (id, stamp): (Id, Stamp) = {
-        use std::os::unix::fs::MetadataExt;
-        // Match the viewer's change detection even when a sync restores mtime.
-        ((meta.dev(), meta.ino()), (meta.len(), meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.ctime(), meta.ctime_nsec()))
-    };
-    #[cfg(not(unix))]
-    let (id, stamp): (Id, Stamp) = {
-        let p = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        (p, (meta.len(), meta.modified().unwrap_or(std::time::UNIX_EPOCH)))
-    };
-    Ok(Some((id, stamp)))
-}
-
 type Failed = (String, Option<u128>);
-/// Each index file's last read: its stamp, content key and parse, and the lock its readers take in turn.
-type Kept<T> = Mutex<Option<HashMap<Id, (Option<(Stamp, u128, Arc<T>)>, Arc<Mutex<()>>)>>>;
+/// Each index file's last read, by its real path: its stamp, content key and parse, and the lock its readers take in turn.
+type Kept<T> = Mutex<Option<HashMap<PathBuf, (Option<(Option<Stamp>, u128, Arc<T>)>, Arc<Mutex<()>>)>>>;
 
 /// A directory's index, parsed once per change of the file. Kept by the file itself, however an
 /// import spells its path (a catalog's index is reached from many directories): its stamp is that
@@ -166,24 +137,34 @@ type Kept<T> = Mutex<Option<HashMap<Id, (Option<(Stamp, u128, Arc<T>)>, Arc<Mute
 /// repair for the bytes that failed.
 fn read_kept<T>(all: &Kept<T>, dir: &Path, parse: impl FnOnce(Vec<u8>, &dyn Fn(String) -> Failed, &Path) -> Result<T, Failed>) -> Result<Option<(Arc<T>, u128)>, Failed> {
     let path = dir.join(INDEX);
-    let Some((id, stamp)) = file_id_stamp(&path)? else { return Ok(None) };
-    let kept = || {
-        let mut all = all.lock().unwrap_or_else(|e| e.into_inner());
-        let (read, reading) = all.get_or_insert_with(HashMap::new).entry(id.to_owned()).or_default();
-        read.as_ref().filter(|r| r.0 == stamp).map(|r| (r.2.clone(), r.1)).ok_or_else(|| reading.clone())
+    let now = match stamp(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Ok(None) if !path.is_file() => return Ok(None),
+        now => now.map_err(|e| (format!("cannot read {}: {e}", crate::shown(&path)), None))?,
     };
-    let reading = match kept() {
+    let id = canonical(&path);
+    let kept = |same: &dyn Fn(&(Option<Stamp>, u128, Arc<T>)) -> bool| {
+        let mut all = all.lock().unwrap_or_else(|e| e.into_inner());
+        let (read, reading) = all.get_or_insert_with(HashMap::new).entry(id.clone()).or_default();
+        read.as_ref().filter(|r| same(r)).map(|r| (r.2.clone(), r.1)).ok_or_else(|| reading.clone())
+    };
+    let unchanged = |r: &(Option<Stamp>, u128, Arc<T>)| now.is_some() && r.0 == now;
+    let reading = match kept(&unchanged) {
         Ok(known) => return Ok(Some(known)),
         Err(reading) => reading,
     };
     let _one = reading.lock().unwrap_or_else(|e| e.into_inner());
-    if let Ok(known) = kept() {
+    if let Ok(known) = kept(&unchanged) {
         return Ok(Some(known));
     }
     let bytes = crate::load::read_file(&path).map_err(|e| (format!("cannot read {}: {e}", crate::shown(&path)), None))?;
     let key = crate::Doc::content_key(&bytes);
-    let parsed = Arc::new(parse(bytes, &|message| (message, Some(key)), &path)?);
-    all.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(id, (Some((stamp, key, parsed.clone())), reading.clone()));
+    // Touched, or with no stamp to tell: what the same bytes parsed to.
+    let parsed = match kept(&|r| r.1 == key) {
+        Ok((parsed, _)) => parsed,
+        Err(_) => Arc::new(parse(bytes, &|message| (message, Some(key)), &path)?),
+    };
+    all.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(id, (Some((now, key, parsed.clone())), reading.clone()));
     Ok(Some((parsed, key)))
 }
 
@@ -700,6 +681,13 @@ pub(crate) fn read_index(dir: &Path) -> Result<Option<(Arc<FamilyIndex>, u128)>,
     })
 }
 
+/// Whether the file draws a family, and by itself the first part of it.
+pub(crate) fn is_template(path: &Path) -> bool {
+    let stem = path.file_stem().and_then(|s| s.to_str());
+    let index = path.parent().and_then(|dir| read_index(dir).ok()?);
+    index.zip(stem).is_some_and(|((families, _), stem)| families.first_of_family(stem).is_some())
+}
+
 pub(crate) fn has_member(path: &Path) -> Result<bool, String> {
     if path.extension().is_none_or(|x| x != "ink") {
         return Ok(false);
@@ -717,6 +705,18 @@ pub struct Member {
     pub index: PathBuf,
     pub content: u128,
     pub record: J,
+}
+
+impl Save for Member {
+    fn save(&self, w: &mut Saver) {
+        let Member { family, name, index, content, record } = self;
+        ink_core::saved!(to w; family, name, index, content);
+        w.bytes(&serde_json::to_vec(record).expect("JSON"));
+    }
+    fn load(r: &mut Loader) -> Option<Member> {
+        let (family, name, index, content) = Save::load(r)?;
+        Some(Member { family, name, index, content, record: serde_json::from_slice(r.bytes()?).ok()? })
+    }
 }
 
 pub fn member_of(path: &Path) -> Result<Option<Member>, String> {

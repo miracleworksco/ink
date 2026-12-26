@@ -216,7 +216,9 @@ fn excess_pressure_area_cannot_certify_a_close_displacement_limit() {
     let a = first(&fresh(&sc, ["require", &f]).any());
     assert!(a["status"] == "fails" && (n(&a["value"]) / 0.0001088 - 1.0).abs() < 0.01, "{a}");
     let unloaded = first(&fresh(&sc, ["require", &f, "--param", "pressure-value=0"]).any());
-    assert_eq!(unloaded["status"], "fails", "{unloaded}");
+    assert_eq!(unloaded["status"], "unknown", "{unloaded}");
+    assert!(unloaded["value"].is_null(), "{unloaded}");
+    assert_eq!(unloaded["unavailable"], "study s has no load", "{unloaded}");
 }
 
 #[test]
@@ -340,4 +342,17 @@ fn a_region_a_micron_under_a_face_holds_the_face() {
     };
     let (face, slab) = (tube("(face tube (normal 0 0 1))"), tube("(- 7.999999 z)"));
     assert!((slab / face - 1.0).abs() < 1e-4 && (face / (64.0 * std::f64::consts::PI) - 1.0).abs() < 0.002, "{slab} and {face}");
+}
+
+#[test]
+fn solve_explains_why_an_unloaded_bar_has_no_safety_factor() {
+    let sc = Scratch::new("st-unloaded");
+    let f = sc.model(
+        "bar.ink",
+        r#"(import "std")
+(study press (shape (box 12 4 4)) (elastic (material aluminum-6061))
+  (fix wall (+ x 5)) (res 1))"#,
+    );
+    let sol = fresh(&sc, ["solve", &f]).ok();
+    assert_eq!(sol["results"]["min_safety_factor"]["unavailable"], "study press has no load");
 }

@@ -65,8 +65,9 @@ pub fn prove_empty_within(tape: &Arc<Tape>, except: Option<&Except>, ctx: &Ctx, 
 
 /// `prove_empty_within`, or `None` where its search would end on `boxes` rather than its own course: an answer
 /// given is the one any larger budget gives.
-pub fn prove_empty_unlimited_within(tape: &Arc<Tape>, ctx: &Ctx, lo: V3, hi: V3, res: Option<f64>, floor: f64, tol: f64, boxes: usize) -> Option<Proof> {
-    let (proof, _, limited) = empty_within(tape, None, ctx, lo, hi, res, floor, tol, boxes, true);
+#[allow(clippy::too_many_arguments)]
+pub fn prove_empty_unlimited_within(tape: &Arc<Tape>, except: Option<&Except>, ctx: &Ctx, lo: V3, hi: V3, res: Option<f64>, floor: f64, tol: f64, boxes: usize) -> Option<Proof> {
+    let (proof, _, limited) = empty_within(tape, except, ctx, lo, hi, res, floor, tol, boxes, true);
     (!limited).then_some(proof)
 }
 
@@ -379,35 +380,45 @@ pub(super) type Witness = (V3, At, f64);
 
 pub(super) type Pieces = (Kept, Kept, Option<(Kept, Kept)>);
 
+/// A tape of the search's, and of one cut down for a box the room it takes ([`crate::memory::Held`]); or, where there was no
+/// room for it, how it is cut down again each time it is read. Either way it is the same tape.
 #[derive(Clone)]
-pub(super) struct Kept(Arc<std::sync::Mutex<(Arc<Tape>, Vec<Vec<u8>>)>>);
+pub(super) struct Kept(Arc<As>);
+
+enum As {
+    Here { tape: Arc<Tape>, _room: Option<crate::memory::Held> },
+    Cut { from: Kept, ctx: Arc<Ctx>, b: [I; 3] },
+}
+
+/// Room for a tape of so many bytes, where there is any.
+pub(super) type Room = fn(usize) -> Option<crate::memory::Held>;
 
 impl Kept {
     pub(super) fn of(t: &Arc<Tape>) -> Kept {
-        Kept::after(t, Vec::new())
+        Kept(Arc::new(As::Here { tape: t.clone(), _room: None }))
     }
 
-    pub(super) fn after(from: &Arc<Tape>, steps: Vec<Vec<u8>>) -> Kept {
-        let steps = steps.into_iter().filter(|ch| ch.iter().any(|&c| c != BOTH)).collect();
-        Kept(Arc::new(std::sync::Mutex::new((from.clone(), steps))))
+    /// `t`: `from`, which is what this one reads as, cut down by its choices over `b` in `ctx`.
+    pub(super) fn cut(&self, from: &Arc<Tape>, t: &Arc<Tape>, ctx: &Arc<Ctx>, b: [I; 3], room: Room) -> Kept {
+        if Arc::ptr_eq(from, t) {
+            return self.clone();
+        }
+        Kept(Arc::new(match room(t.bytes()) {
+            Some(held) => As::Here { tape: t.clone(), _room: Some(held) },
+            None => As::Cut { from: self.clone(), ctx: ctx.clone(), b },
+        }))
     }
 
     pub(super) fn tape(&self) -> Arc<Tape> {
-        let mut k = self.0.lock().unwrap();
-        for ch in std::mem::take(&mut k.1) {
-            k.0 = k.0.narrowed(&ch);
+        match &*self.0 {
+            As::Here { tape, .. } => tape.clone(),
+            As::Cut { from, ctx, b } => {
+                let from = from.tape();
+                let mut ch = vec![BOTH; from.len()];
+                ink_core::eval::eval_interval(&from, ctx, *b, Some(&mut ch));
+                from.narrowed(&ch)
+            }
         }
-        k.0.clone()
-    }
-
-    fn read(&self) -> Arc<Tape> {
-        let k = self.0.lock().unwrap();
-        k.1.iter().fold(k.0.clone(), |t, ch| t.narrowed(ch))
-    }
-
-    #[cfg(test)]
-    pub(super) fn held(&self) -> *const Tape {
-        Arc::as_ptr(&self.0.lock().unwrap().0)
     }
 }
 
@@ -422,6 +433,7 @@ pub(super) struct Empty {
     pub(super) read: [bool; 3],
     pub(super) finest: f64,
     pub(super) sections: std::sync::Mutex<HashMap<String, Vec<Section>>>,
+    pub(super) room: Room,
 }
 
 pub(super) struct Section {
@@ -442,6 +454,7 @@ impl Empty {
             read: tape.space_read(),
             finest,
             sections: Default::default(),
+            room: crate::memory::Held::new,
         }
     }
 

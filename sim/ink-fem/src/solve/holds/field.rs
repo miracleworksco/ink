@@ -140,8 +140,14 @@ pub(super) fn field_holds(st: &Study, cells: &Cells, field: &[usize], held_parts
                     if all_in {
                         (vec![1.0; pts.len()], vec![[0.0; 3]; pts.len()], (0..pts.len()).map(|_| Faces { planes: Vec::new(), any: false, read: Vec::new() }).collect())
                     } else {
-                        let (share, faces) = region_faces(rt, ctx, &pts, size, c.lam.is_none(), false);
-                        let shares = share.iter().map(|x| x.0.clamp(0.0, 1.0)).collect();
+                        let (share, mut faces) = region_faces(rt, ctx, &pts, size, c.lam.is_none(), false);
+                        let mut shares: Vec<f64> = share.iter().map(|x| x.0.clamp(0.0, 1.0)).collect();
+                        // Read off tangent planes, a region a gap away from a curved part in the same sample overlaps it.
+                        for k in (0..pts.len()).filter(|&k| c.mask >> k & 1 == 1 && mat[k].0 > 0.0 && mat[k].0 < 1.0) {
+                            if shares[k] > 0.0 && shares[k] < 1.0 && clear_of(rt, tape, ctx, pts[k], sub) {
+                                (shares[k], faces[k]) = (0.0, Faces { planes: Vec::new(), any: false, read: Vec::new() });
+                            }
+                        }
                         (shares, share.iter().map(|x| x.1).collect(), faces)
                     }
                 })
@@ -460,6 +466,24 @@ pub(super) fn touches(st: &Study, cells: &Cells, tables: &std::collections::Hash
             overlap(rt, c.tape.as_deref().unwrap_or(&s.shape), ctx, lo, hi, size / K as f64 * f64::EPSILON.sqrt())
         })
     })
+}
+
+/// Whether bounds show that the region holds none of the material in the sample of side `sub` about `p`.
+fn clear_of(rt: &Tape, shape: &Tape, ctx: &Ctx, p: V3, sub: f64) -> bool {
+    const LEAST: f64 = 1.0 / 16.0;
+    let mut open = vec![(p, 0.5)];
+    while let Some((p, half)) = open.pop() {
+        let b: [interval::I; 3] = p.map(|v| interval::I::new(v - half * sub, v + half * sub));
+        if eval_interval(rt, ctx, b, None).lo > 0.0 || eval_interval(shape, ctx, b, None).lo > 0.0 {
+            continue;
+        }
+        if half <= LEAST {
+            return false;
+        }
+        let q = 0.5 * half;
+        open.extend((0..8).map(|k| (std::array::from_fn(|a| p[a] + if k >> a & 1 == 1 { q * sub } else { -q * sub }), q)));
+    }
+    true
 }
 
 /// Region and material overlap, certified by intervals on boxes halved down to

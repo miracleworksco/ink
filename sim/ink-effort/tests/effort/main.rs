@@ -1,5 +1,5 @@
 //! The effort plug's tests, one program: its plug on the examples (plug), its force and moment
-//! books (books), and what is typed on a turning shaft's bearing (typed_on_a_shaft).
+//! books (books), what is typed on a turning shaft's bearing (typed_on_a_shaft), and what a load leaves out of a wire (wires).
 
 use std::path::Path;
 
@@ -7,6 +7,7 @@ mod between;
 mod books;
 mod plug;
 mod typed_on_a_shaft;
+mod wires;
 
 static REGISTRY: ink_lang::Registry = ink_lang::Registry::new(&[&ink_dynamics::Dynamics]);
 

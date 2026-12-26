@@ -4,6 +4,14 @@ use crate::Effort;
 use crate::num::{norm3, round3};
 use ink_dynamics::v3::{add, cross, sub};
 
+pub(super) struct Books {
+    ctx: ink_dynamics::Ctx,
+    gravity: Option<[u64; 3]>,
+    notes: Vec<String>,
+    forces: usize,
+    moments: usize,
+}
+
 /// Count the balance only after both the residual and its comparison band can be evaluated.
 fn imbalance(left: [f64; 3], tolerance: f64, checked: &std::cell::Cell<usize>) -> Option<f64> {
     let residual = norm3(left);
@@ -27,7 +35,22 @@ impl<'a> Effort<'a> {
         if run.weightless {
             return vec![];
         }
-        let params = self.view.borrow().ctx.params.clone();
+        // Each coverage row counts the same independent checks on this run.
+        // Do not remember an empty answer asked before the run started.
+        let view = self.view.borrow();
+        let gravity = ink_dynamics::gravity(&view.doc);
+        let bits = gravity.map(|g| g.map(f64::to_bits));
+        if let Some(b) = self.books.get()
+            && b.gravity == bits
+            && b.ctx.same_values(&view.ctx)
+        {
+            self.balanced.set(self.balanced.get() + b.forces);
+            self.balanced_moments.set(self.balanced_moments.get() + b.moments);
+            return b.notes.clone();
+        }
+        let ctx = view.ctx.clone();
+        drop(view);
+        let params = &ctx.params;
         let dir = |v: [f64; 3]| {
             let n = norm3(v).max(1e-300);
             format!("({}, {}, {})", round3(v[0] / n), round3(v[1] / n), round3(v[2] / n))
@@ -44,7 +67,7 @@ impl<'a> Effort<'a> {
                 continue;
             }
             for division in &self.divided {
-                let Some(Ok(([given, needed, given_m, needed_m], axis))) = division.books(run, m.t, &params) else { continue };
+                let Some(Ok(([given, needed, given_m, needed_m], axis))) = division.books(run, m.t, params) else { continue };
                 // The joint's own drive carries its axis component.
                 let across = |v: [f64; 3], turns: bool| match axis {
                     Some((turn, u)) if turn == turns => {
@@ -53,8 +76,8 @@ impl<'a> Effort<'a> {
                     }
                     _ => v,
                 };
-                let thrust = division.shares(run, m.t, &params).and_then(Result::ok).and_then(|(_, thrust)| thrust).unwrap_or(0.0);
-                let moved: f64 = division.share_moves(run, m.t, &params).iter().map(|(_, t)| t.abs()).sum();
+                let thrust = division.shares(run, m.t, params).and_then(Result::ok).and_then(|(_, thrust)| thrust).unwrap_or(0.0);
+                let moved: f64 = division.share_moves(run, m.t, params).iter().map(|(_, t)| t.abs()).sum();
                 let (left, scale) = (across(sub(needed, given), false), norm3(needed).max(norm3(given)));
                 if (norm3(left) - thrust).abs() > 1e-3 * scale + moved + 1e-6 {
                     note(
@@ -99,7 +122,7 @@ impl<'a> Effort<'a> {
                 let mut given = [0.0; 6];
                 let mut whole = true;
                 for (d2, k2) in self.divided.iter().filter_map(|d2| Some((d2, d2.supports.iter().position(|s| s == support)?))) {
-                    match d2.given(run, m.t, &params, k2) {
+                    match d2.given(run, m.t, params, k2) {
                         Some(share) => (0..6).for_each(|i| given[i] += share[i]),
                         None => whole = false,
                     }
@@ -156,9 +179,12 @@ impl<'a> Effort<'a> {
         }
         // Each joint's reaction against weight + loads + coupling pulls - m a, at most 33 moments. Skipped: a
         // carried belt, a moving shape, an acceleration jump.
-        let gravity = ink_dynamics::gravity(&self.view.borrow().doc).unwrap_or([0.0; 3]);
+        let gravity = gravity.unwrap_or([0.0; 3]);
         let every = (run.at.len() / 33).max(1);
-        for (_, m) in run.at.iter().step_by(every).filter(|(_, m)| m.unsolved.is_none()) {
+        let some = || run.at.iter().step_by(every).map(|(_, m)| m).filter(|m| m.unsolved.is_none());
+        // Read at every spin's own angle, not as the run read them: each is worked out anew, so all at once.
+        run.model.make_ready(&some().map(|m| m.t).collect::<Vec<_>>());
+        for m in some() {
             for (r, reaction) in run.model.reactions.iter().enumerate() {
                 if self.massless_under(run, r).is_some() || run.model.reaction_refused_lossless(r, m).is_some() || reaction.path == self.target {
                     continue;
@@ -222,7 +248,11 @@ impl<'a> Effort<'a> {
                 }
             }
         }
-        worst.into_iter().map(|(_, _, said)| said).collect()
+        let notes: Vec<_> = worst.into_iter().map(|(_, _, said)| said).collect();
+        if self.books.get().is_none() {
+            let _ = self.books.set(Books { ctx, gravity: bits, notes: notes.clone(), forces: self.balanced.get(), moments: self.balanced_moments.get() });
+        }
+        notes
     }
 
     /// Joint-moments `books` balanced: (forces, moments).

@@ -28,6 +28,43 @@ fn the_shelf_study_converges_in_equilibrium_under_its_weight_and_takes_probes() 
 }
 
 #[test]
+fn each_strength_and_stiffness_answer_shows_the_load_with_its_direction() {
+    let sc = Scratch::new("study-load-answers");
+    let f = sc.model(
+        "loads.ink",
+        r#"(import "std")
+(study press (shape (box 12 4 4)) (elastic (E 70000MPa) (nu 0) (yield 200MPa))
+  (fix wall (+ x 5)) (load weight (force 0 0 24.525N) (region (- 5 x)))
+  (load pull (force 0 -2.4525N 0) (region (- 4 x))) (res 1))
+(require stiff (max-displacement press < 1mm))
+(require strong (min-safety-factor press > 1))"#,
+    );
+    let solve = fresh(&sc, ["solve", &f, "--plain"]).run().stdout;
+    let answers = fresh(&sc, ["require", &f, "--plain"]).run().stdout;
+    for load in ["weight: force (0, 0, 24.52) N", "pull: force (0, -2.453, 0) N"] {
+        assert!(solve.contains(load), "{solve}");
+        assert_eq!(answers.matches(load).count(), 2, "{answers}");
+    }
+}
+
+#[test]
+fn a_failed_case_shows_its_own_load() {
+    let sc = Scratch::new("study-case-load");
+    let f = sc.model(
+        "cases.ink",
+        r#"(import "std")
+(param weight 1 (cases -400))
+(study press (shape (box 12 4 4)) (elastic (E 70000MPa) (nu 0))
+  (fix wall (+ x 5)) (load tip (force 0 0 (* weight 1N)) (region (- 5 x))) (res 1))
+(require stiff (max-displacement press < 0.01mm))"#,
+    );
+    let a = first(&fresh(&sc, ["require", &f]).any());
+    assert_eq!(a["status"], "fails", "{a}");
+    assert_eq!(a["setup"], "tip: force (0, 0, -400) N", "{a}");
+    assert_eq!(a["at_values_result"]["setup"], "tip: force (0, 0, 1) N", "{a}");
+}
+
+#[test]
 fn whole_part_two_reversed_mirrors_win_on_a_two_span_beam() {
     let sc = Scratch::new("st-two-spans");
     let f = sc.model(
@@ -49,6 +86,7 @@ fn whole_part_two_reversed_mirrors_win_on_a_two_span_beam() {
     assert!(n(&b["factor"]) < 10.0 && n(&b["symmetric_factor"]) > 10.0, "{b}");
     let a = first(&fresh(&sc, ["require", &f]).any());
     assert!(a["status"] == "fails" && has(&a["estimate"], "three grids converging"), "{a}");
+    assert!(has(&a["setup"], "6 supports and loads in all, see ink solve FILE --study s --plain"), "{a}");
 }
 
 #[test]
@@ -94,7 +132,10 @@ fn whole_part_reflection_checks_loads_and_free_turns() {
     assert_eq!(sol["results"]["buckling"]["sectors_solved"], 8, "{}", pretty(&sol));
     assert_eq!(first(&fresh(&sc, ["require", &model]).any())["status"], "holds");
     let unloaded = sc.model("unloaded.ink", &octant.replace("(pressure -1MPa)", "(pressure 0)"));
-    assert_eq!(first(&fresh(&sc, ["require", &unloaded]).any())["status"], "holds");
+    let unloaded = first(&fresh(&sc, ["require", &unloaded]).any());
+    assert_eq!(unloaded["status"], "unknown", "{unloaded}");
+    assert!(unloaded["value"].is_null(), "{unloaded}");
+    assert_eq!(unloaded["unavailable"], "study s has no load", "{unloaded}");
     for (name, case, reason) in [
         ("free support", octant.replace("(res 0.5)", "(fix guide (- x 0.1) (slide 0 1 0)) (res 0.5)"), "free motion on a support that may touch the mirror"),
         ("gravity", octant.replace("(res 0.5)", "(gravity 0 0 -9.81m/s2) (res 0.5)"), "gravity acts across"),
@@ -237,6 +278,7 @@ fn whole_part_elastic_and_modal_claims_count_an_unheld_piece() {
     for a in answer["requirements"].as_array().unwrap() {
         assert_eq!(a["status"], "unknown", "{}", pretty(a));
         assert!(has(&a["unavailable"], "512.0 mm^3 of material is not connected to any fix and was dropped"), "{}", pretty(a));
+        assert_eq!(has(&a["setup"], "foot held in x, y and z. gravity applied."), a["name"] == "buckle", "{a}");
     }
 }
 
@@ -466,6 +508,9 @@ fn a_pinned_column_buckles_where_euler_says() {
         let a = d["requirements"].as_array().and_then(|r| r.iter().find(|r| r["name"] == name.as_str())).unwrap_or_else(|| panic!("{name}: {}", pretty(&d)));
         let (x, lo, hi) = (n(&a["value"]), n(&a["band"]["low"]), n(&a["band"]["high"]));
         eprintln!("{name}: {x} (band {lo} to {hi}) against {want}");
+        let setup = a["setup"].as_str().unwrap();
+        assert_eq!(setup.contains("pin mean motion held in x, y and z, free to turn"), name.starts_with("pp"), "{a}");
+        assert!(setup.contains("free to slide") && setup.contains("3 supports and loads in all"), "{a}");
         // Engesser/Cowper shear-corrected Euler buckling; 0.5% fixed-pinned tol at nu=0.45 for clamped-face Poisson stiffening.
         let within = if name == "fp45" { 5e-3 } else { 1e-3 };
         assert!((x - want).abs() < within * want && lo < x && x < hi, "{name}: {x} (band {lo} to {hi}) against {want}: {}", pretty(a));

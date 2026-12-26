@@ -35,6 +35,39 @@ fn a_simulated_motion_says_which_coordinates_are_simulated_and_how() {
 }
 
 #[test]
+fn parts_a_simulation_moves_are_asked_whether_they_clash() {
+    let w = Scratch::new("dyn-simulated-clearance");
+    // A block carried round over a table by a free spin, past a post it meets a quarter turn on.
+    let model = |post: &str| {
+        format!(
+            concat!(
+                "(import \"std\")\n(gravity 0 0 0)\n(t-span 0 0.3s)\n(body tab (shape (cylinder-z 100 10)) (attr mass 1kg))\n",
+                "(body part (shape (box 80 80 80)) (attr mass 1kg))\n(body post (shape (box 20 20 20)))\n",
+                "(assembly (rig (a 0deg)) (instance tab tab (at) (turn z a)) (instance p part (at (move 100 0 60) (frame-of tab))))\n",
+                "(assembly root (instance m (rig (simulate 0deg 1500deg/s))) (instance post post (at (move 0 {} 60))))\n"
+            ),
+            post
+        )
+    };
+    for (post, overlapping, verdict) in [("300", 0, "incomplete"), ("100", 1, "failed")] {
+        let f = w.model("carried.ink", &model(post));
+        let d = w.ink(["interfere", &f]).any();
+        assert!(d["error"].is_null() && d["by_estimate"]["overlapping"] == overlapping && d["undecided_pairs"] == 0, "post at {post}: {}", pretty(&d));
+        assert!(d["verdict"] == verdict, "a simulated motion is an estimate, post at {post}: {}", pretty(&d));
+    }
+}
+
+#[test]
+fn the_simulated_arm_ink_ships_with_has_every_pair_of_its_parts_answered() {
+    let d = Scratch::new("dyn-shipped-arm").ink(["interfere", &crate::common::root("examples/simulated-arm.ink")]).any();
+    assert!(
+        d["error"].is_null() && d["by_estimate"]["pairs"] == 10 && d["by_estimate"]["overlapping"] == 0 && d["undecided_pairs"] == 0 && d["overlapping_pairs"] == 0,
+        "{}",
+        pretty(&d)
+    );
+}
+
+#[test]
 fn a_simulations_springs_give_each_joints_following_error_and_ringing_mm_a_slide() {
     let w = Scratch::new("dyn-effort-springs");
     let spring = w.model(
@@ -325,4 +358,515 @@ fn a_simulated_part_is_shown_clear_between_the_simulations_steps() {
     assert!((0.34..0.36).contains(&t), "{}", pretty(&d));
     let d = sc.ink(["require", &sc.model("aside.ink", &src.replace("ASIDE", "30"))]).any();
     assert_eq!(statuses(&d)["clear"], "holds estimate", "{}", pretty(&d));
+}
+
+/// A solver reads what has no value as 0: a load that was refused weighed nothing, and the motor was "verified". Every
+/// simulation asks for all it reads before it starts.
+#[test]
+fn a_simulation_of_what_is_refused_gives_no_number() {
+    let w = Scratch::new("dyn-refused");
+    let no = "(estimate-when 1 0 \"stop unavailable\")";
+    let rig = |car: &str, more: &str| {
+        format!(
+            "(import \"std\")\n(gravity 0m/s2 0m/s2 -9.81m/s2)\n(t-span 0 1s)\n(body base (shape (box 10 10 10)) (attr density 1g/cm3))\n(body car (shape {car}) (attr density 1g/cm3))\n\
+             (assembly (rig (q 0)) (instance base base) (instance s car (at) (slide z q) (effort-limits -1N 1N)))\n{more}\n"
+        )
+    };
+    let driven = "(assembly root (instance r (rig (* 2 (/ t 1s)))))";
+    let car = "(move (box 10 10 10) 0 0 20)";
+    let bar = "(import \"std\")\n(def domain (move (box 40 4 20) 20 0 0))\n(study s (shape domain) (elastic (E 2000MPa) (nu 0.3)) (fix wall (- x 1)) (load tip (force 0 0 -200N) (region (- (+ 37 NO) x))) (res 2))\n(topology layout (study s) (volume-fraction 0.4) (iterations 2) (filter 5))\n";
+    let feed = "(import \"std\")\n(def bore (max (- (len2 y z) (+ 1 NO)) (- (abs x) 10)))\n(flow feed (shape bore) (fluid (density 0.87g/cm3) (viscosity 40mPa*s)) (inlet in (region (+ x 9.5)) (flow-rate 2000mm3/s)) (outlet out (region (- 9.5 x))) (res 0.5))\n";
+    let magnet = "(import \"std\")\n(body disc (shape (cylinder-z 10 5)) (attr density 7.5g/cm3) (attr magnetic (permanent-magnet (cylinder 10mm 5mm) (remanence 1.45))))\n(body mark (shape (box 1 1 1)) (frame centre (at)))\n(assembly root (instance low disc) (instance high disc (at (move 0 0 (* 40 NO)))) (instance mark mark (at (move 0 0 20))))\n(magnetics bias (region (sphere 1mm) (frame-of root/mark centre)))\n";
+    let simulated = format!("(def q (simulate 5))\n(assembly root (instance r (rig q)))\n(command root/r/s (* 1N {no}))");
+    for (what, ask, text) in [
+        ("a shape", vec!["effort"], rig(&format!("(select {no} {car} (move (box 30 10 10) 0 0 20))"), driven)),
+        ("a load", vec!["effort"], rig(car, &format!("{driven}\n(load push root/r/s (force 0 0 (* 0.5N {no})))"))),
+        ("a command", vec!["bounds", "--t", "1", "--target", "root/r/s"], rig(car, &simulated)),
+        ("a command", vec!["effort"], rig(car, &simulated)),
+        ("a load's region", vec!["topology"], bar.replace("NO", no)),
+        ("a fluid's shape", vec!["flow", "--setup"], feed.replace("NO", no)),
+        ("a magnet's place", vec!["magnetics"], magnet.replace("NO", no)),
+    ] {
+        let f = w.model("refused.ink", &text);
+        let d = w.ink([ask[0], &f].iter().chain(&ask[1..])).err();
+        assert!(s(&d["error"]["message"]).contains("stop unavailable"), "{what}, {ask:?}: {}", pretty(&d));
+    }
+}
+
+#[test]
+fn a_wire_that_hangs_from_a_simulated_part_does_not_simulate_it_without_end() {
+    let w = Scratch::new("dyn-simulated-wire");
+    // A 0.5 g block on a slide, hanging on a spring of 1 N/mm: 0.0005 kg x 9.81 m/s2 = 0.0049 N, so it gives 0.0049 mm.
+    let model = |slide: &str, wire: &str, u: &str, rest: &str| {
+        format!(
+            concat!(
+                "(import \"std\")\n(gravity 0 9.81m/s2 0)\n(t-span 0 1s)\n",
+                "(body p (shape (box-bounds -2 2 -2 2 -4 0)) (attr mass 0.5g) (port e (at) (pins a) (lead 4)))\n",
+                "(assembly (h (u 0))\n  (instance a p (at (rot-y 90)) (slide y u) (limits -2 2) {})\n  (instance b p (at (rot-y -90) (move 100 0 0)))\n  {})\n",
+                "(assembly root (instance c (h {})))\n{}\n"
+            ),
+            slide, wire, u, rest
+        )
+    };
+    let wire = "(wiring w (wire l a/e b/e (fep-wire 24) (length 130)))";
+    let asked = "(springs)\n(require give (value (following-error root/c/a) < 1))";
+    for (what, wire) in [("bare", ""), ("wired", wire)] {
+        let f = w.model("sprung.ink", &model("(stiffness 1N/mm)", wire, "(/ t 1s)", asked));
+        let d = w.ink(["require", &f, "--name", "give"]).ok();
+        let give = claim(&d, "give");
+        assert!(verdict(give) == "holds estimate" && close(n(&give["value"]), 0.0005 * 9.81, 0.03), "{what}: {}", pretty(give));
+        w.ink(["interfere", &f]).ok();
+    }
+    // A coordinate that is simulated itself: no such wire is laid yet, which is a refusal and no crash.
+    let f = w.model("falls.ink", &model("(effort-limits -1N 1N)", wire, "(simulate 1)", ""));
+    let d = w.ink(["effort", &f]).err();
+    assert!(s(&d["error"]["message"]).contains("is not proven bounded"), "{}", pretty(&d));
+}
+
+#[test]
+fn spring_travel_leaves_only_the_released_joints_limits_open() {
+    let w = Scratch::new("spring-travel");
+    // Gravity adds 0.4905 mm to a 0.01 mm command.
+    let src = r#"(import "std")
+(gravity 0 9.81m/s2 0)
+(t-span 0 1s)
+(body block (shape (box 4 4 4)) (attr mass 0.5g))
+(def drive (* 0.01 (/ t 1s)))
+(assembly (axis (u 0))
+  (instance a block (at) (slide y u) (limits -2 0.3) (speed-limits -1mm/s 1mm/s) (stiffness 0.01N/mm))
+  OTHER)
+(assembly root (instance h (axis drive)))
+(springs)"#;
+    let single = src.replace("OTHER", "");
+    let f = w.model("travel.ink", &format!("{single}\n(require loaded (value (+ drive (following-error root/h/a)) <= 0.3))"));
+    let d = w.ink(["require", &f]).ok();
+    assert_eq!(claim(&d, "loaded")["status"], "fails", "{}", pretty(&d));
+    // The rigid drive shares the released drive's command and limits. A reused
+    // expression must still have its own verdict in an unfiltered run.
+    let rigid = "(instance b block (at (move 10 0 0)) (slide y u) (limits -2 0.3) (speed-limits -1mm/s 1mm/s))";
+    let f = w.model("shared.ink", &src.replace("OTHER", rigid));
+    let d = w.ink(["require", &f, "--imports"]).ok();
+    for kind in ["limits", "speed-limits"] {
+        let a = claim(&d, &format!("{kind}:root/h/a"));
+        assert_eq!(a["status"], "unknown", "{}", pretty(&d));
+        assert!(a.to_string().contains("following-error root/h/a"));
+        assert_eq!(claim(&d, &format!("{kind}:root/h/b"))["status"], "holds");
+    }
+    let named = w.model("named.ink", &single.replace("(axis (u 0))", "axis").replace("slide y u", "slide y drive").replace("(axis drive)", "axis"));
+    let d = w.ink(["require", &named, "--name", "limits:axis/a"]).ok();
+    assert_eq!(claim(&d, "limits:axis/a")["status"], "unknown");
+    assert!(claim(&d, "limits:axis/a").to_string().contains("following-error root/h/a"));
+    let over = w.model("over.ink", &single.replace("(* 0.01", "(* 2"));
+    let d = w.ink(["require", &over, "--name", "*limits:root/h/a"]).ok();
+    for name in ["limits:root/h/a", "speed-limits:root/h/a"] {
+        assert_eq!(claim(&d, name)["status"], "fails");
+    }
+}
+
+#[test]
+fn spring_limits_follow_the_coupled_placement_of_a_shared_definition() {
+    let w = Scratch::new("spring-coupled-travel");
+    let src = r#"(import "std")
+(t-span 0 1s)
+(body b (shape (box 1 1 1)))
+(assembly axle (instance drum b (at) (turn z 0) (limits -1 1)))
+(assembly root
+  (instance motor b (at) (turn z 0) (stiffness 20000N*mm))
+  (instance left axle (at (move 100 0 0)))
+  (instance right axle (at (move 200 0 0)))
+  (relate motor left/drum (belt-drive 10 20 50N 0.95 (tensile-stiffness 1000N))))
+(springs)"#;
+    let f = w.model("belt.ink", &format!("{src}\n(require limits:root/motor (value 1 > 0))"));
+    let d = w.ink(["require", &f]).ok();
+    let row = claim(&d, "limits:axle/drum");
+    assert_eq!(row["status"], "unknown");
+    assert!(row.to_string().contains("following-error root/left/drum"));
+    assert_eq!(claim(&d, "limits:root/motor")["status"], "holds");
+    let bench = src.replace("assembly root", "assembly bench");
+    let f = w.model("bench.ink", &format!("{bench}\n(assembly root (instance b b))"));
+    let d = w.ink(["require", &f, "--name", "limits:axle/drum"]).ok();
+    assert_eq!(claim(&d, "limits:axle/drum")["status"], "unknown");
+    assert!(claim(&d, "limits:axle/drum").to_string().contains("bench/left/drum"));
+}
+
+#[test]
+fn limits_in_an_unplaced_assembly_leave_a_rigid_frames_verdict_alone() {
+    let w = Scratch::new("spring-unplaced-limit");
+    let f = w.model(
+        "unit.ink",
+        r#"(import "std")
+(t-span 0 1s)
+(body b (shape (box 1 1 1)))
+(assembly loose (instance a b (at) (slide x 0) (limits -1 1) (stiffness 1N/mm)))
+(assembly root (instance b b (at (move 2 0 0))))
+(springs)
+(require fixed (value (nth (get (frame-of root/b) "origin") 0) > 1))"#,
+    );
+    let d = w.ink(["require", &f]).ok();
+    assert_eq!(claim(&d, "limits:loose/a")["status"], "unknown");
+    assert_eq!(claim(&d, "fixed")["status"], "holds");
+}
+
+#[test]
+fn spring_clearance_keeps_a_commanded_clash_but_cannot_clear_a_gap() {
+    let w = Scratch::new("spring-clearance");
+    let src = r#"(import "std")
+(gravity 0 9.81m/s2 0)
+(t-span 0 1s)
+(body block (shape (box 4 4 4)) (attr mass 0.5g))
+(body stop (shape (box 2 2 2)) (attr mass 0.05g))
+(assembly (axis (u 0))
+  (instance a block (at) (slide y u) (limits -2 2) (stiffness 0.01N/mm)))
+(assembly root
+  (instance h (axis (* 0.01 (/ t 1s))))
+  (instance stop stop (at (move 0 3.25 0))))
+(springs)"#;
+    let f = w.model("block.ink", src);
+    let d = w.ink(["interfere", &f]).ok();
+    assert_eq!(d["all_pairs_proven_clear"], false);
+    assert_eq!(d["pairs"][0]["status"], "unknown");
+    let proof = w.ink(["check", &f, "--stage", "proof"]).ok();
+    assert_eq!(proof["verdict"], "incomplete");
+    assert!(proof["not_checked"].to_string().contains("This file simulates springs"));
+    let rigid = w.model("rigid.ink", &src.replace("(springs)", ""));
+    assert_eq!(w.ink(["interfere", &rigid]).ok()["all_pairs_proven_clear"], true);
+    let held = w.model("held.ink", &src.replace(" (stiffness 0.01N/mm)", ""));
+    assert_eq!(w.ink(["interfere", &held]).ok()["all_pairs_proven_clear"], true);
+    assert!(w.ink(["check", &f]).ok()["warnings"].to_string().contains("simulates springs"));
+    let hit = w.model("hit.ink", &src.replace("(* 0.01 (/ t 1s))", "(+ 0.4905 (* 0.01 (/ t 1s)))"));
+    assert_eq!(w.ink(["interfere", &hit]).ok()["overlapping_pairs"], 1);
+    let close = w.ink(["distance", &hit, "root/h/a", "root/stop", "--min-clearance", "0", "--accuracy", "0.5"]).ok();
+    assert_eq!(close["overlapping"], true);
+    assert_eq!(close["clearance"]["status"], "unknown");
+    let ask = w.model(
+        "ask.ink",
+        &format!(
+            "{src}
+(body envelope (shape (shape-of root/h/a)))
+(require through-envelope (disjoint (shape-of envelope) (shape-of root/stop)))
+(def here (get (frame-of root/h/a) \"origin\"))
+(fn apart (a) (distance a (get (frame-of root/stop) \"origin\")))
+(require centers (value (let ((o here)) (apart o)) > 3))
+(require outside-stop (range (shape-of root/h/a) 0.1 100 (shape-of root/stop)))
+(require gap (clearance (shape-of root/h/a) (shape-of root/stop) 0.1))
+(require free (disjoint (shape-of root/h/a) (probe 0 2.25 0)))
+(require placed (clearance (place (box 4 4 4) (frame-of root/h/a)) (shape-of root/stop) 0.1))"
+        ),
+    );
+    let d = w.ink(["require", &ask]).ok();
+    for n in ["gap", "free", "placed", "centers", "outside-stop", "through-envelope"] {
+        assert_eq!(claim(&d, n)["status"], "unknown", "{}", pretty(&d));
+    }
+    assert_eq!(w.ink(["interfere", &f, "--min-clearance", "0.1"]).ok()["verdict"], "incomplete");
+    for (gap, status) in [("0.1", "unknown"), ("1", "fails")] {
+        let d = w.ink(["distance", &f, "root/h/a", "root/stop", "--min-clearance", gap]).ok();
+        assert_eq!(d["clearance"]["status"], status, "{}", pretty(&d));
+    }
+    let keep = w.ink(["interfere", &f, "--target", "root/h/a", "--keepout-box", "away:4,4,4:6,6,6"]).ok();
+    assert_eq!(keep["verdict"], "incomplete");
+    let cable = w.model("cable.ink", &src.replace("3.25", "7.1").replace("(attr mass 0.05g)", "(attr flexible-cable true)"));
+    let d = w.ink(["check", &cable, "--cable-clearance", "4"]).ok();
+    assert_eq!(d["cable_clearance"]["findings"][0]["status"], "unknown", "{}", pretty(&d));
+}
+
+#[test]
+fn spring_clearance_keeps_fixed_pairs_and_rigid_riders() {
+    let w = Scratch::new("spring-riders");
+    let f = w.model(
+        "nested.ink",
+        r#"(import "std")
+(t-span 0 1s)
+(body b (shape (box 1 1 1)))
+(assembly cart (instance a b) (instance b b (at (move 5 0 0))))
+(assembly (axis (u 0)) (instance inner cart (at) (slide y u) (stiffness 1N/mm)))
+(assembly root
+  (instance outer (axis (/ t 1s)) (at) (slide x (/ t 1s)))
+  (instance stop b (at (move 10 0 0)))
+  (instance wall b (at (move 20 0 0))))
+(springs)"#,
+    );
+    let clear = |pair: &str| w.ink(["interfere", &f, "--target", pair]).ok()["all_pairs_proven_clear"].clone();
+    assert_eq!(clear("root/outer/inner/a,root/outer/inner/b"), true);
+    assert_eq!(clear("root/stop,root/wall"), true);
+    assert_eq!(clear("root/outer/inner/a,root/stop"), false);
+    let d = w.ink(["interfere", &f, "--min-clearance", "0.1"]).ok();
+    assert_eq!(d["pairs_unchecked_by_springs"], 4, "{}", pretty(&d));
+    assert_eq!(d["undecided_pairs"], 4);
+    assert_eq!(d["min_clearance"]["undecided"], 4);
+    assert_eq!(d["pairs"].as_array().unwrap().len(), 0);
+    let d = w.ink(["distance", &f, "root/outer/inner/a", "root/outer/inner/b", "--min-clearance", "1"]).ok();
+    assert_eq!(d["clearance"]["status"], "holds", "{}", pretty(&d));
+}
+
+#[test]
+fn spring_clearance_distinguishes_a_distance_from_world_coordinates() {
+    let w = Scratch::new("spring-distance");
+    let src = r#"(import "std")
+(t-span 0 1s)
+(body b (shape (box 1 1 1)))
+(assembly cart (instance a b) (instance b b (at (move 5 0 0))))
+(assembly root (instance fixed cart) (instance slide cart (at) (slide x 0) (stiffness 1N/mm)))
+(springs)
+(require distance-on-cart (value (distance (get (frame-of root/slide/a) "origin") (get (frame-of root/slide/b) "origin")) > 4))
+(require field-on-cart (range (shape-of root/slide/a) 1 10 (shape-of root/slide/b)))
+(require moving (value (+ (nth (get (frame-of root/slide/a) "origin") 0) (nth (get (frame-of root/slide/b) "origin") 0)) > 4))
+(require still (value (+ (nth (get (frame-of root/fixed/a) "origin") 0) (nth (get (frame-of root/fixed/b) "origin") 0)) > 4))"#;
+    let f = w.model("cart.ink", src);
+    let d = w.ink(["require", &f]).ok();
+    for n in ["distance-on-cart", "field-on-cart", "still"] {
+        assert_eq!(claim(&d, n)["status"], "holds", "{}", pretty(&d));
+    }
+    assert_eq!(claim(&d, "moving")["status"], "unknown", "{}", pretty(&d));
+    let shadow = w.model("shadow.ink", &src.replace("(springs)", "(springs)\n(fn distance (a b) (+ (nth a 0) (nth b 0)))"));
+    assert_eq!(claim(&w.ink(["require", &shadow]).ok(), "distance-on-cart")["status"], "unknown");
+}
+
+#[test]
+fn spring_clearance_follows_a_local_seat_but_not_an_outer_move() {
+    let w = Scratch::new("spring-seat");
+    let f = w.model(
+        "turn.ink",
+        r#"(import "std")
+(t-span 0 1s)
+(body b (shape (box 1 1 1)))
+(body (bar (x 0)) (shape (box (+ x 1) 1 1)))
+(body (rated (n 0)) (shape (box 1 1 1)) (attr rating n))
+(assembly (axis (u 0))
+  (instance rotor b (at) (turn z u) (stiffness 20000N*mm))
+  (instance local b (at (move 8 0 0) (frame-of rotor)))
+  (instance rated (rated u) (at (move 12 0 0) (frame-of rotor)))
+  (instance outer b (at (frame-of rotor) (move 8 0 0)))
+  (let ((width-add u) (alias width-add)) (instance bound (bar alias) (at (move 14 0 0) (frame-of rotor))))
+  (for width-add (vec u) (instance looped (bar width-add) (at (move 16 0 0) (frame-of rotor))))
+  (instance hidden (bar u) (at (move 10 0 0) (frame-of rotor))))
+(assembly root (instance a (axis 0)))
+(springs)"#,
+    );
+    for (part, clear) in [("local", true), ("rated", true), ("outer", false), ("hidden", false), ("bound", false), ("looped", false)] {
+        let pair = format!("root/a/rotor,root/a/{part}");
+        let d = w.ink(["interfere", &f, "--target", &pair]).ok();
+        assert_eq!(d["all_pairs_proven_clear"], clear, "{part}: {}", pretty(&d));
+    }
+}
+
+#[test]
+fn spring_clearance_does_not_assume_a_coupled_assembly_is_fixed() {
+    let w = Scratch::new("spring-belt");
+    let f = w.model(
+        "belt.ink",
+        r#"(import "std")
+(t-span 0 1s)
+(body b (shape (box 1 1 1)))
+(assembly (wheel (w 0)) (instance drum b (at) (turn z w)))
+(assembly (axis (a 0))
+  (instance motor b (at) (turn z a) (stiffness 20000N*mm))
+  (instance wheel (wheel (/ a 2)) (at (move 100 0 0)))
+  (relate motor wheel (belt-drive 10 20 50N 0.95)))
+(assembly root (instance h (axis (/ t 1s))) (instance stop b (at (move 200 0 0))))
+(springs)"#,
+    );
+    let d = w.ink(["interfere", &f, "--target", "root/h/wheel/drum,root/stop"]).ok();
+    assert_eq!(d["pairs"][0]["status"], "unknown");
+}
+
+#[test]
+fn spring_clearance_uses_the_assembly_being_checked() {
+    let w = Scratch::new("spring-target");
+    let unit = r#"(import "std")
+(t-span 0 1s)
+(body b (shape (box 1 1 1)))
+(assembly (axis (u 0))
+  (instance a b (at) (slide y u) (stiffness 1N/mm))
+  (instance stop b (at (move 1.25 0 0))))
+(springs)"#;
+    w.model("unit.ink", unit);
+    let bench = w.model("bench.ink", &format!("{unit}\n(assembly bench (instance h (axis (/ t 1s))))"));
+    let proof = w.ink(["check", &bench, "--stage", "proof"]).ok();
+    assert_eq!(proof["verdict"], "incomplete");
+    assert!(proof["not_checked"].to_string().contains("This file simulates springs"));
+    let outer = r#"(import "std")
+(import "unit.ink" as m)
+(t-span 0 1s)
+(assembly root (instance h (m.axis (/ t 1s))))"#;
+    let imported = w.model("imported.ink", outer);
+    assert_eq!(w.ink(["interfere", &imported]).ok()["all_pairs_proven_clear"], true);
+    let enabled = w.model("enabled.ink", &format!("{outer}\n(springs)"));
+    for (file, target) in [(&bench, "axis"), (&enabled, "m.axis")] {
+        let d = w.ink(["interfere", file, "--target", target]).ok();
+        assert_eq!(d["pairs"][0]["status"], "unknown", "{}", pretty(&d));
+    }
+}
+
+#[test]
+fn spring_clearance_distinguishes_identical_commanded_fields() {
+    let w = Scratch::new("spring-identical");
+    let f = w.model(
+        "copy.ink",
+        r#"(import "std")
+(t-span 0 1s)
+(body b (shape (box 1 1 1)))
+(assembly root
+  (instance fixed b (at))
+  (instance sprung b (at) (slide y 0) (stiffness 1N/mm))
+  (instance stop b (at (move 4 0 0))))
+(springs)
+(def moving (shape-of root/sprung))
+(require rigid (disjoint (shape-of root/fixed) (shape-of root/stop)))
+(require soft (disjoint moving (shape-of root/stop)))"#,
+    );
+    let d = w.ink(["require", &f]).ok();
+    assert_eq!(claim(&d, "rigid")["status"], "holds");
+    assert_eq!(claim(&d, "soft")["status"], "unknown");
+}
+
+#[test]
+fn spring_clearance_does_not_assume_a_field_or_frame_is_fixed() {
+    let w = Scratch::new("spring-field");
+    let f = w.model(
+        "belt.ink",
+        r#"(import "std")
+(t-span 0 1s)
+(body b (shape (box 1 1 1)))
+(body (belt (x 0)) (shape (box (+ 1 x) 1 1)))
+(assembly (axis (u 0))
+  (instance a b (at) (slide y u) (stiffness 1N/mm))
+  (instance b b (at (move 5 0 0)))
+  (instance bar b (at (frame-of a) (frame-of b)))
+  (instance tip b (frame-of bar))
+  (instance span (belt u) (at (move 10 0 0))))
+(assembly root (instance h (axis (/ t 1s))) (instance stop b (at (move 20 0 0))))
+(springs)"#,
+    );
+    for target in ["root/h/tip,root/stop", "root/h/span,root/stop"] {
+        let d = w.ink(["interfere", &f, "--target", target]).ok();
+        assert_eq!(d["pairs"][0]["status"], "unknown", "{}", pretty(&d));
+    }
+}
+
+#[test]
+fn spring_clearance_neither_clears_a_seated_screw_nor_calls_it_a_clash() {
+    let w = Scratch::new("spring-fastener");
+    w.model("parts/fastener/T4762-M4x12.json", r#"{"family":"ISO4762","kind":"screw","geometry":{"size":"M4","length":12},"dimensions":{"d":4,"p":0.7,"dk":7,"b":12,"r":0.2}}"#);
+    w.model(
+        "parts/fastener/T4762-M4x12.ink",
+        r#"(import "std")
+(def record (read-json "T4762-M4x12.json"))
+(body part (shape (min (extrude-z (circle-2d 3.5) 0 4) (extrude-z (circle-2d 2) -12 0.5))) (frame seat (at (rot-x 180))))"#,
+    );
+    let src = |plate: &str, screw: &str| {
+        format!(
+            r#"(import "std")
+(import "parts/fastener/T4762-M4x12.ink" as m4)
+(body plate (shape (subtract (move (box 20 20 10) 0 0 -5) (extrude-z (circle-2d 1.65) -11 1))) (frame hole (at)))
+(body b (shape (box 1 1 1)))
+(assembly root (instance plate plate {plate}) (instance screw m4.part {screw}) (instance block b (at (move 50 0 0)) (slide y 0) (stiffness 1N/mm)))
+(t-span 0 1s)
+(require fit (within-ratings root))"#
+        )
+    };
+    // On its own spring, on a fixed plate's frame, on a sprung plate's frame.
+    for (k, (plate, screw)) in
+        [("", "(at) (slide z 0) (stiffness 1N/mm)"), ("", "(frame-of plate hole)"), ("(at) (slide z 0) (stiffness 1N/mm)", "(frame-of plate hole)")].into_iter().enumerate()
+    {
+        let rigid = w.model(&format!("rigid{k}.ink"), &src(plate, screw));
+        assert_eq!(w.ink(["interfere", &rigid]).ok()["auto_fastener_contact_pairs"], 1);
+        let f = w.model(&format!("sprung{k}.ink"), &format!("{}\n(springs)", src(plate, screw)));
+        let d = w.ink(["interfere", &f, "--target", "root/plate,root/screw"]).ok();
+        assert_eq!(d["overlapping_pairs"], 0, "{k}: {}", pretty(&d));
+        assert_eq!(d["pairs"][0]["status"], if k == 0 { "unknown" } else { "holds" }, "{k}: {}", pretty(&d));
+        let d = w.ink(["require", &f]).ok();
+        assert_eq!(d["placement"]["clashes"].as_array().map_or(0, Vec::len), 0, "{k}: {}", pretty(&d));
+        assert_ne!(d["verdict"], "passed", "{k}: {}", pretty(&d));
+    }
+    let plate = src("", "(frame-of plate hole)").replace("(body plate ", "(body (plate (width 19)) ").replace("(box 20", "(box width");
+    for (i, child) in ["(plate 20)", "plate", "(plate (+ 18 2))"].iter().enumerate() {
+        let model = plate.replace("instance plate plate", &format!("instance plate {child}"));
+        for declared in [false, true] {
+            let contact = if declared { "(contact plate screw (cylinder-z 2.1 30))" } else { "" };
+            let model = model.replace("(instance block", &format!("{contact} (instance block"));
+            let file = w.model(&format!("plate-{i}-{declared}.ink"), &format!("{model}\n(springs)"));
+            let d = w.ink(["interfere", &file, "--target", "root/plate,root/screw"]).ok();
+            assert_eq!(d["all_pairs_proven_clear"], true, "{}", pretty(&d));
+            assert_eq!(d["auto_fastener_contact_pairs"], usize::from(!declared));
+        }
+    }
+    let astray = w.model("astray.ink", &format!("{}\n(springs)", src("", "(at (move 4 0 0) (frame-of plate hole))")));
+    assert_eq!(w.ink(["interfere", &astray, "--target", "root/plate,root/screw"]).ok()["overlapping_pairs"], 1);
+}
+
+#[test]
+fn spring_clearance_covers_an_imported_assembly_nothing_places() {
+    let w = Scratch::new("spring-unplaced");
+    w.model(
+        "unit.ink",
+        r#"(import "std")
+(body b (shape (box 1 1 1)))
+(assembly axis
+  (instance a b (at) (slide y 0) (stiffness 1N/mm))
+  (instance stop b (at (move 1.25 0 0))))
+(def m.b (shape-of axis/a))
+(fn field-value () (shape-of m.b))"#,
+    );
+    let bench = w.model(
+        "unused.ink",
+        r#"(import "std")
+(import "unit.ink" as m)
+(t-span 0 1s)
+(assembly root (for i (range 300) (instance s-$i m.b (at (move (* i 10) 0 0)))))
+(springs)"#,
+    );
+    let proof = w.ink(["check", &bench, "--stage", "proof"]).ok();
+    assert!(proof["checks"]["load"].get("spring_motion").is_none());
+    let d = &proof["checks"]["clearance"];
+    assert_eq!(d["pairs_apart_by_bounding_boxes"], 44850, "{}", pretty(d));
+    assert_eq!(d["undecided_pairs"], 0);
+    let src = r#"(import "std")
+(import "unit.ink" as m)
+(t-span 0 1s)
+(assembly bench (instance s1 m.b (at)) (instance s2 m.b (at (move 10 0 0))))
+(def moving (shape-of m.axis/a))
+(require soft (disjoint moving (shape-of m.axis/stop)))
+(require field (disjoint (m.field-value) (shape-of m.axis/stop)))
+(require free (disjoint (shape-of m.axis/a) (probe 0 0.75 0)))"#;
+    let rigid = w.model("rigid.ink", src);
+    let f = w.model("sprung.ink", &format!("{src}\n(springs)"));
+    for (file, status) in [(&rigid, "holds"), (&f, "unknown")] {
+        let d = w.ink(["require", file]).ok();
+        for n in ["soft", "free", "field"] {
+            assert_eq!(claim(&d, n)["status"], status, "{}", pretty(&d));
+        }
+    }
+    assert!(w.ink(["check", &f]).ok()["warnings"].to_string().contains("simulates springs"));
+    for target in [None, Some("m.axis")] {
+        let mut ask = vec!["check", &f, "--stage", "proof"];
+        ask.extend(target.iter().flat_map(|t| ["--target", t]));
+        let proof = w.ink(ask).ok();
+        assert_ne!(proof["verdict"], "passed");
+        assert!(proof["not_checked"].to_string().contains("simulates springs"), "{}", pretty(&proof));
+    }
+}
+
+#[test]
+fn spring_clearance_does_not_assume_a_belt_or_harness_is_fixed() {
+    let w = Scratch::new("spring-made");
+    let src = r##"(import "std")
+(t-span 0 1s)
+(body b (shape (box 1 1 1)))
+(body wheel (shape (extrude-z (gt-pulley-teeth-2d 20 2 0) -3.5 3.5)))
+(def pair (wire-bundle (cable-port (vec 0 40 12) (vec 1 0 0) 4 (vec 0 1 0)) (cable-port (vec 80 40 12) (vec -1 0 0) 4 (vec 0 1 0)) inf 2.5 .8 .35 8 (vec "#C42A1E" "#1C1D20")))
+(assembly root
+  (instance motor wheel (at) (turn z 0) (stiffness 20000N*mm))
+  (instance far wheel (at (move 100 0 0)) (turn z 0))
+  (instance stop b (at (move 50 0 0)))
+  (instance wall b (at (move 50 -40 0)))
+  (drive belt (timing-belt gt2-2mm 6) (pulley motor 20) (pulley far 20) (teeth 120) (attr density 1.31g/cm3))
+  (harness loom (vec pair)))"##;
+    let rigid = w.model("rigid.ink", src);
+    let f = w.model("sprung.ink", &format!("{src}\n(springs)"));
+    for (part, status) in [("root/belt", "unknown"), ("root/loom/wire-1", "unknown"), ("root/wall", "holds")] {
+        let pair = format!("{part},root/stop");
+        assert_eq!(w.ink(["interfere", &rigid, "--target", &pair]).ok()["all_pairs_proven_clear"], true, "{part}");
+        let d = w.ink(["interfere", &f, "--target", &pair]).ok();
+        assert_eq!(d["all_pairs_proven_clear"], status == "holds", "{part}: {}", pretty(&d));
+    }
 }

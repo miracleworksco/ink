@@ -1,5 +1,6 @@
 use crate::mesh::analysis::{Mesh, find};
 use ink_core::V3;
+use ink_core::hash::MixHash;
 use ink_core::v3::{cross, dot, norm, normal, sub};
 use std::collections::HashMap;
 
@@ -14,7 +15,7 @@ pub(super) fn key(a: u32, b: u32) -> u64 {
 }
 
 pub(super) fn weld(m: &Mesh) -> Solid {
-    let (mut ids, mut pts) = (HashMap::with_capacity(m.verts.len()), vec![]);
+    let (mut ids, mut pts) = (HashMap::<_, _, MixHash>::with_capacity_and_hasher(m.verts.len(), MixHash::default()), vec![]);
     let map: Vec<Option<u32>> = m
         .verts
         .iter()
@@ -39,7 +40,7 @@ pub(super) fn weld(m: &Mesh) -> Solid {
     let mut s = Solid { pts, tris, shells: None };
     let flat: Vec<bool> = s.tris.iter().map(|t| s.degenerate(t)).collect();
     let mut shell: Vec<u32> = (0..s.tris.len() as u32).collect();
-    let mut edges: HashMap<u64, (i32, u32, Option<u32>)> = HashMap::with_capacity(s.tris.len() * 2);
+    let mut edges: HashMap<u64, (i32, u32, Option<u32>), MixHash> = HashMap::with_capacity_and_hasher(s.tris.len() * 2, MixHash::default());
     for (i, t) in s.tris.iter().enumerate() {
         for e in 0..3 {
             let (a, b) = (t[e], t[(e + 1) % 3]);

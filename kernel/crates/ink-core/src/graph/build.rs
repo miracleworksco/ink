@@ -1,4 +1,6 @@
-use super::{ALIAS, BinOp, FIXED, Graph, MARKED, Node, NodeId, OWNED, PARTIAL, REAL, UnOp, Var, bin_f64, exact_bin, exact_un, lost, un_f64, undefined_bin, undefined_un, wild};
+use super::{
+    ALIAS, BinOp, FIXED, Graph, MARKED, NUMBER, Node, NodeId, OWNED, PARTIAL, REAL, UnOp, Var, bin_f64, exact_bin, exact_un, lost, un_f64, undefined_bin, undefined_un, wild,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Key {
@@ -40,13 +42,8 @@ impl Graph {
         }
         let fixed = and_fixed != 0 && matches!(n, Node::Un(..) | Node::Bin(..) | Node::Select(..) | Node::Tag(..));
         let n = if !fixed && or_flags & REAL != 0 {
-            n.map(|c| match self.flagged(c, REAL) {
-                true => {
-                    let v = self.constant_value(c).expect("a constant");
-                    self.number(v)
-                }
-                false => c,
-            })
+            let spatial = ch[..k].iter().any(|&c| self.vars(c) & super::VAR_SPATIAL != 0);
+            n.map(|c| if self.flagged(c, REAL) { self.beside(c, spatial) } else { c })
         } else {
             n
         };
@@ -179,7 +176,7 @@ impl Graph {
 
     /// What `var_mask` holds of a node, `VAR_UNKNOWN` past it.
     pub(super) fn vars(&self, n: NodeId) -> u8 {
-        self.var_mask.get(n as usize).copied().unwrap_or(super::VAR_UNKNOWN)
+        self.var_mask.get(n as usize).map_or(super::VAR_UNKNOWN, |v| v & !super::WRITTEN)
     }
 
     pub fn constant(&mut self, v: f64) -> NodeId {
@@ -321,7 +318,75 @@ impl Graph {
 
     pub(super) fn hides(&self, n: NodeId) -> bool {
         let f = self.flags[n as usize];
-        f & MARKED != 0 || (self.strict && f & (FIXED | PARTIAL) == FIXED | PARTIAL)
+        let lacking = f & (FIXED | PARTIAL) == FIXED | PARTIAL;
+        if lacking && !self.strict {
+            self.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        f & MARKED != 0 || (self.strict && lacking)
+    }
+
+    /// Whether what was made since it last said the same is as `strict` would have made it.
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// `roots` say where something is, not how a field runs: a root of a negative in
+    /// them, or arithmetic on infinity, has no result (`is_number`), through every
+    /// rewrite. `since`: how many nodes there were before they were made.
+    pub fn read_as_numbers(&mut self, roots: &[NodeId], since: usize) {
+        let mut stack = roots.to_vec();
+        let mut seen = super::HashSet::default();
+        while let Some(n) = stack.pop() {
+            let node = self.nodes[n as usize];
+            if matches!(node, Node::Const(_) | Node::Var(_)) || !seen.insert(n) {
+                continue;
+            }
+            let (ch, k) = node.children();
+            if self.vars(n) & super::VAR_SPATIAL == 0 && self.may_be_no_number(node) {
+                self.mark_number(n, since);
+            }
+            stack.extend(&ch[..k]);
+        }
+    }
+
+    fn may_be_no_number(&self, node: Node) -> bool {
+        let infinite = |n: NodeId| match self.nodes[n as usize] {
+            Node::Const(v) => v.is_infinite(),
+            Node::Un(UnOp::Exp, _) => true,
+            _ => self.flagged(n, PARTIAL),
+        };
+        match node {
+            Node::Un(op, a) => op == UnOp::Sqrt || infinite(a),
+            Node::Bin(_, a, b) => infinite(a) || infinite(b),
+            _ => false,
+        }
+    }
+
+    fn mark_number(&mut self, n: NodeId, since: usize) {
+        for n in [n, self.numeric(n)] {
+            if !self.flagged(n, NUMBER) {
+                self.flags[n as usize] |= NUMBER;
+                self.owned_late += u32::from((n as usize) < since);
+            }
+        }
+    }
+
+    /// What `make` makes of a node rewritten: a number still, if it was one.
+    pub(super) fn as_was(&mut self, was: NodeId, make: impl FnOnce(&mut Self) -> NodeId) -> NodeId {
+        if !self.is_number(was) {
+            return make(self);
+        }
+        let (strict, since) = (std::mem::replace(&mut self.strict, true), self.nodes.len());
+        let n = make(self);
+        self.strict = strict;
+        if self.may_be_no_number(self.nodes[n as usize]) {
+            self.mark_number(n, since);
+        }
+        n
+    }
+
+    pub fn is_number(&self, n: NodeId) -> bool {
+        self.flagged(n, NUMBER)
     }
 
     pub fn may_lack_a_result(&self, n: NodeId) -> bool {
@@ -331,7 +396,7 @@ impl Graph {
     pub(super) fn un_value(&mut self, op: UnOp, a: NodeId) -> NodeId {
         if let Some(v) = self.constant_value(a)
             && undefined_un(op, v).is_none()
-            && !(self.strict && op == UnOp::Sqrt && v < 0.0)
+            && !(self.strict && op == UnOp::Sqrt && self.negative(a))
         {
             if self.is_exact(a) {
                 if let Some(x) = exact_un(op, v) {
@@ -365,7 +430,7 @@ impl Graph {
         let (ca, cb) = (self.constant_value(a), self.constant_value(b));
         let (ea, eb) = (self.is_exact(a), self.is_exact(b));
         if let (Some(x), Some(y)) = (ca, cb) {
-            if (ea || eb) && undefined_bin(op, x, y).is_none() {
+            if (ea || eb) && !self.no_float(a) && !self.no_float(b) && undefined_bin(op, x, y).is_none() {
                 // Arithmetic on a term of x, y, z or t: exact, or the band its rounding leaves.
                 if let Some(v) = exact_bin(op, x, y) {
                     return self.exact_number(v);
@@ -481,7 +546,8 @@ impl Graph {
 
     pub fn select(&mut self, c: NodeId, a: NodeId, b: NodeId) -> NodeId {
         if let Some(v) = self.constant_value(c) {
-            let chosen = if v < 0.0 { a } else { b };
+            let below = self.stands_for(c).and_then(|e| e.ratio).map_or(v < 0.0, |r| r.n < 0);
+            let chosen = if below { a } else { b };
             return self.keeping_inputs(chosen, &[c, chosen]);
         }
         let (nc, na, nb) = (self.numeric(c), self.numeric(a), self.numeric(b));
@@ -497,6 +563,10 @@ impl Graph {
             self.intern(Node::Select(nc, na, nb))
         };
         self.keeping_inputs(value, &[c, a, b])
+    }
+
+    pub fn tag_id(&self, name: &str) -> Option<u32> {
+        self.tag_index.get(name).copied()
     }
 
     pub fn tag(&mut self, name: &str, a: NodeId) -> NodeId {

@@ -65,6 +65,7 @@ struct OverlapRow {
     witness: Option<J>,
     parted_by: Option<J>,
     t: Option<f64>,
+    first_clash: Option<J>,
 }
 
 struct GroupAgg {
@@ -78,6 +79,11 @@ struct GroupAgg {
 
 fn round3(x: f64) -> f64 {
     (x * 1e3).round() / 1e3
+}
+
+/// No more than was found: a depth says "at least".
+fn down(x: f64) -> f64 {
+    ink::claims::sig_down(x).parse().unwrap_or(x)
 }
 
 fn matches_filter(a: &str, b: &str, filter_lower: &str) -> bool {
@@ -163,7 +169,8 @@ fn build_groups(overlaps: &[OverlapRow], common_root: Option<&str>) -> (Vec<J>, 
                 "sample_pair": agg.sample_pair,
             });
             if agg.has_depth {
-                o["max_depth_mm"] = json!(round3(agg.max_depth_mm));
+                o["max_depth_mm"] = json!(down(agg.max_depth_mm));
+                o["depth_is"] = json!("at least");
             }
             if let Some(vol) = agg.max_overlap_mm3 {
                 o["max_overlap_mm3"] = json!(round3(vol));
@@ -177,7 +184,8 @@ fn build_groups(overlaps: &[OverlapRow], common_root: Option<&str>) -> (Vec<J>, 
 fn top_overlap_json(row: &OverlapRow) -> J {
     let mut o = json!({ "pair": [&row.a, &row.b] });
     if let Some(d) = row.depth_mm {
-        o["depth_mm"] = json!(round3(d));
+        o["depth_mm"] = json!(down(d));
+        o["depth_is"] = json!("at least");
     }
     if let Some(v) = row.overlap_mm3 {
         o["overlap_mm3"] = json!(round3(v));
@@ -190,6 +198,9 @@ fn top_overlap_json(row: &OverlapRow) -> J {
     }
     if let Some(t) = row.t {
         o["t"] = json!(round3(t));
+    }
+    if let Some(first) = &row.first_clash {
+        o["first_clash"] = first.clone();
     }
     o
 }
@@ -293,7 +304,16 @@ fn format_interfere(mut answer: J, opts: &ClashFormatOpts) -> Option<J> {
                 let overlap_mm3 = row.get("overlap_volume").and_then(|v| v.get("estimate")).and_then(J::as_f64);
                 let witness = row.get("witness").cloned();
                 let t = row.get("t").and_then(J::as_f64).or_else(|| row.get("one_moment").and_then(J::as_f64));
-                overlaps.push(OverlapRow { a: a.to_string(), b: b.to_string(), depth_mm, overlap_mm3, witness, parted_by: row.get("parted_by").cloned(), t });
+                overlaps.push(OverlapRow {
+                    a: a.to_string(),
+                    b: b.to_string(),
+                    depth_mm,
+                    overlap_mm3,
+                    witness,
+                    parted_by: row.get("parted_by").cloned(),
+                    t,
+                    first_clash: row.get("first_clash").cloned(),
+                });
             }
             Some("unknown") => {
                 undecided_count += 1;

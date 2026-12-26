@@ -1,6 +1,6 @@
 use crate::model::spin::{departs, hypot_up};
 use crate::model::{Num, Turn};
-use ink_core::eval::{Ctx, Inputs, eval_interval, eval_interval_rates};
+use ink_core::eval::{Ctx, Inputs, eval_interval, eval_interval_cases, eval_interval_rates};
 use ink_core::interval::{I, add_o, add_up, div_o, hull, mag, meet, mul_o, mul_up, sub_o};
 
 pub(super) const ZERO: I = I { lo: 0.0, hi: 0.0 };
@@ -144,7 +144,10 @@ pub(super) fn read(n: &Num, over: &Ctx, at: &Ctx) -> Option<Over> {
             let origin = [I::point(0.0); 3];
             let (v, d) = eval_interval_rates(t, over, origin, &Inputs { t: true, params: Vec::new() });
             let m = eval_interval(t, at, origin, None);
-            Some(Over { v, m, d: d.first().copied().unwrap_or(I::ENTIRE) })
+            let d = d.first().copied().unwrap_or(I::ENTIRE);
+            // No rate: a join lies in the step. Each side's own value there, then both (`Num::over_sides`).
+            let sides = |x: I, c: &Ctx| if d.is_finite() { x } else { meet(x, eval_interval_cases(t, c, origin)) };
+            Some(Over { v: sides(v, over), m: sides(m, at), d })
         }
         Num::S(..) => None,
     }

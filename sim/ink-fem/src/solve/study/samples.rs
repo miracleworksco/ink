@@ -1,8 +1,9 @@
 //! A cell's samples: where each reads its material, the pieces a cut cell splits into, and the fix values,
 //! regions and faces they meet.
 
-use crate::cells::{AIR, K, MATERIAL, PROPERTY, THIN, pieces, sample_chords, sample_chords_with_grads, thin_and_resolved};
+use crate::cells::{AIR, K, MATERIAL, PROPERTY, THIN, sample_chords, sample_chords_with_grads, thin_and_resolved};
 use crate::eval::{Ctx, eval_points};
+use crate::gaps::Around;
 use crate::occupancy::{Classified, Cov, at_xi, occupied_spread, occupied_spread_with_raw, spread_moments};
 use crate::octree::Cell;
 use crate::surface::{Facet, part_surface, part_surface_filtered, surface_samples};
@@ -260,8 +261,13 @@ impl<'a> Study<'a> {
         }
         let [(thin_m, resolved_m), (thin_a, resolved_a)] = thin_and_resolved(occ, &chords, size);
         let air_narrowest = chords.iter().filter_map(|c| c[1]).min_by(f64::total_cmp);
+        let ctr = at_xi(pts[0], size, self.xis[0].map(|v| -v));
+        let around = Around { shape: &s.shape, local: Some(&self.local), ctx, ctr, size };
+        // Each sample's own material: its share's middle.
+        let within = |i: usize| (occ[i].0 > 0.0).then(|| std::array::from_fn(|a| pts[i][a] + (occ[i].1[a] - self.xis[i][a]) * 0.5 * size));
+        let (masks, gap) = around.pieces(material, &(0..pts.len()).map(within).collect::<Vec<_>>());
         let mut kept = Vec::new();
-        for mask in pieces(material) {
+        for mask in masks {
             let in_piece = |i: usize| mask >> i & 1 == 1;
             // A piece with no confirmed solid point is never read at air: it stays unresolved
             // (`PROPERTY`), so refinement splits it and `material_held` cannot clear it.
@@ -314,6 +320,7 @@ impl<'a> Study<'a> {
                 sub,
                 thinnest: (0..64).filter(|&i| in_piece(i)).filter_map(|i| chords[i][0]).chain(air_narrowest).min_by(f64::total_cmp),
                 lam: None,
+                gap: gap.clone(),
             });
         }
         kept
@@ -333,6 +340,19 @@ impl<'a> Study<'a> {
         self.held_t.store(t.to_bits(), Ordering::Relaxed);
     }
 
+    /// Compare the temperatures the solver actually imposes, including the initial state.
+    pub(in crate::solve) fn temperatures(&self, values: impl Iterator<Item = f64>) {
+        if self.ndof == 1 && !self.thermal_drive.load(Ordering::Relaxed) {
+            for t in values {
+                let first = self.first_temperature.get_or_init(|| self.s.transient.map_or(t, |tr| tr.initial));
+                if t != *first {
+                    self.thermal_drive.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+        }
+    }
+
     pub(in crate::solve) fn values_at(&self, fx: &Fix, pts: &[V3]) -> Vec<[f64; 3]> {
         let t = f64::from_bits(self.held_t.load(Ordering::Relaxed));
         let at = (t.to_bits() != self.ctx.t.to_bits()).then(|| Ctx { t, ..self.ctx.clone() });
@@ -348,6 +368,7 @@ impl<'a> Study<'a> {
                 }
             }
         }
+        self.temperatures(out.iter().map(|v| v[0]));
         out
     }
 

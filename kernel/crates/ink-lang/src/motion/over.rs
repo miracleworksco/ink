@@ -33,7 +33,7 @@ pub(super) fn shown_over(v: &mut ModelView, claim: &Claim, bound: Option<u32>, s
         let tk = v.doc.g.var(Var::Param(k));
         let g = &mut v.doc.g;
         let Some(asked) = with_nodes(claim, &mut |n| g.subst(n, &[(Var::T, tk)])) else { return Over::Not };
-        let (ctx, motion, boxes) = (v.ctx.clone(), v.motion.take(), std::mem::replace(&mut v.search_boxes, BETWEEN_BOXES));
+        let (ctx, motion, boxes) = (v.ctx.clone(), v.motion.take(), v.give_boxes(BETWEEN_BOXES));
         v.ctx.params[k as usize] = ink_core::eval::span_mid(s);
         v.ctx.p_spans = v.ctx.p_spans.clone().with_band(k, s);
         let r = claims::decide(v, asked, opts);
@@ -50,8 +50,13 @@ pub(super) fn shown_over(v: &mut ModelView, claim: &Claim, bound: Option<u32>, s
         None => (f, limit),
     };
     let over = Ctx { t_span: Some(s), ..v.ctx.clone() };
-    let iv = ink_core::eval::eval_interval(&Tape::new(&v.doc.g, node), &over, [interval::I::point(0.0); 3], None);
-    match (ink_kernel::ranged::Comparison { cmp, bound: limit, tol }).holds_on(iv) {
+    let (tape, at) = (Tape::new(&v.doc.g, node), [interval::I::point(0.0); 3]);
+    let holds = |iv| ink_kernel::ranged::Comparison { cmp, bound: limit, tol }.holds_on(iv);
+    // Across a join (a clamp's end: no rate over the step) by cases too: a slope of either side in all its terms at
+    // once. Plain bounds pair one term's side with another's, and a smoothstep's rate, 0 on both sides, reads as
+    // several times its peak.
+    let joined = || ink_kernel::motion::rate(&tape, &v.ctx, at, s).is_none();
+    match holds(ink_core::eval::eval_interval(&tape, &over, at, None)) || joined() && holds(ink_core::eval::eval_interval_cases(&tape, &over, at)) {
         true => Over::Shown,
         false => Over::Not,
     }
@@ -141,7 +146,7 @@ pub(super) fn banded(v: &mut ModelView, claim: &Claim, roots: &[u32], t: f64, sp
                     ink_core::eval::eval_interval(&tape, &over, [interval::I::point(0.0); 3], None)
                 }),
             };
-            if real.is_some_and(|iv| comparison.fails_on(iv)) || real.is_some() && x.is_nan() {
+            if real.is_some_and(|iv| comparison.fails_on(iv)) {
                 return Some(Check { accuracy: None, ..checked(Status::Fails, Evidence::Value(x)) });
             }
             Some(x)

@@ -4,6 +4,7 @@ use super::super::contour::split_quads;
 use super::super::proof::{CROSSED, Part, resolve_untried, sheet, split, ways_along, ways_along_with_origin};
 use super::super::report::Ran;
 use super::super::search::{finest_length, lattice_points, search};
+use super::super::solid::Solid;
 use super::super::{Limit, mesh_checked};
 use crate::octree::{Cell, Grid, Local};
 use ink_core::V3;
@@ -22,6 +23,16 @@ fn cell_0(g: &Graph, f: ink_core::graph::NodeId) -> (Brick, bool) {
     let b = first_brick(&tape, &ctx, &Grid::new([0.0; 3], 1.0));
     let drawn = !b.open.iter().any(|o| o.0 == 0);
     (b, drawn)
+}
+
+#[test]
+fn a_ray_on_an_index_boundary_still_finds_the_face_it_crosses() {
+    let verts = [[-1., 48., -1.], [4., 48., -1.], [-1., 53., -1.], [-1., 48., 4.]];
+    let tris = [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
+    // Strictly inside the tetrahedron. At y = 49, y / 49 rounds to 1 but y * (1 / 49) falls just below.
+    let p = [0., 49., 0.];
+    let solid = Solid::new_for_queries(&verts, &tris, 49., &[p], 0.).unwrap();
+    assert_eq!(solid.inside(&verts, &tris, p), Some(true));
 }
 
 #[test]

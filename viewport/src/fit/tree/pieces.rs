@@ -100,7 +100,7 @@ impl TreeBuilder<'_> {
         }
     }
     /// The step's form over its operands' (`algebra_one_into`); where it has none, exact, an
-    /// unknown jet, else its 2-jet at `pt_ei` made global. Its jet kept where `jet` asks (its
+    /// unknown jet, else its 2-jet at the box's middle made global. Its jet kept where `jet` asks (its
     /// constant's where `fold` and the form is one).
     #[inline]
     fn form_into(&mut self, x: &Step, k: i32, (a, b, c3): (&Piece, &Piece, &Piece), jet: bool, fold: bool, p: &mut Piece) {
@@ -109,15 +109,15 @@ impl TreeBuilder<'_> {
                 let j = if fold && !p.f.jet && !p.f.bad && p.f.k == 0.0 && p.f.deg == 0 {
                     jconst(p.f.p[0])
                 } else {
-                    jet_step(x, k, self.l.jet_of(a), self.l.jet_of(b), self.l.jet_of(c3), &self.pt_ei)
+                    jet_step(x, k, self.l.jet_of(a), self.l.jet_of(b), self.l.jet_of(c3), &self.c)
                 };
                 p.j_idx = self.l.push_jet(j);
             }
         } else if self.exact {
             p.f = One { jet: true, ..Default::default() };
         } else {
-            let j = jet_step(x, k, self.l.jet_of(a), self.l.jet_of(b), self.l.jet_of(c3), &self.pt_ei);
-            let gp = to_global(&j, &self.pt_ei);
+            let j = jet_step(x, k, self.l.jet_of(a), self.l.jet_of(b), self.l.jet_of(c3), &self.c);
+            let gp = to_global(&j, &self.c);
             let gd = deg_of(&gp);
             p.f = One { p: gp, k: 0.0, q_idx: NO_Q, deg: gd, jet: true, bad: !finite(&j) };
             p.j_idx = self.l.push_jet(j);
@@ -161,7 +161,7 @@ impl TreeBuilder<'_> {
             return false;
         }
         let mut r = Piece { j_idx: self.l.push_jet(rj), ..Piece::default() };
-        r.f.p = to_global(&rj, &self.pt_ei);
+        r.f.p = to_global(&rj, &self.c);
         r.f.deg = deg_of(&r.f.p);
         r.f.jet = true;
         let Some(input) = self.outer_samples(pp, a) else { return false };
@@ -400,7 +400,7 @@ impl TreeBuilder<'_> {
                                 } else if p.f.jet {
                                     self.l.jet_of(p)[0]
                                 } else {
-                                    eval(self.pt_ei)
+                                    eval(self.c)
                                 }
                             };
                             self.piece(pp, cur, i, branch(&x, at(a), at(b)), &d, 1, true, pa, pb, pa, -1);
@@ -529,7 +529,7 @@ impl TreeBuilder<'_> {
             p.hi = self.c[ax] + self.h[ax];
             if jet {
                 let mut jt = [0.0; 10];
-                jt[0] = self.pt_ei[ax];
+                jt[0] = self.c[ax];
                 jt[x.op as usize] = 1.0;
                 p.j_idx = self.l.push_jet(jt);
             }

@@ -8,12 +8,16 @@ impl Doc {
         }
     }
 
+    pub(super) fn scoped_field(&self, written: &str) -> Option<usize> {
+        if written.contains('/') || self.files[self.scope.file as usize].objects.contains_key(written) {
+            return None;
+        }
+        self.def_index_of(written)
+    }
+
     pub(super) fn scoped_items(&mut self, written: &str) -> Result<(String, Vec<Item>), String> {
-        if !self.files[self.scope.file as usize].objects.contains_key(written)
-            && !written.contains('/')
-            && let Some(v) = self.def(written)
-        {
-            return Ok((written.to_string(), Self::field_items(written, v)?));
+        if let Some(i) = self.scoped_field(written) {
+            return Ok((written.to_string(), Self::field_items(written, &self.defs[i].1)?));
         }
         let path = self.resolve(written)?;
         let items = self.items(&path)?;
@@ -21,10 +25,59 @@ impl Doc {
     }
 
     pub fn items(&mut self, target: &str) -> Result<Vec<Item>, String> {
+        let mut items = self.target_items(target)?;
+        // A wire's assembly may be turned in this particular placement.
+        // Keep its gravity condition on the item, including pair checks.
+        for group in &self.placed_wires {
+            for it in &mut items {
+                if group.wires.iter().any(|w| w.path == it.label) {
+                    it.shape = self.g.select(group.guard, it.shape, it.shape);
+                }
+            }
+        }
+        Ok(items)
+    }
+
+    /// What a target with a `*` in it names: the highest placements whose paths it matches, or where it matches none the
+    /// bodies and assemblies called so. A `*` stands for any run of characters.
+    pub fn targets_like(&mut self, target: &str) -> Result<Vec<String>, String> {
+        let labels: Vec<String> = self.default_items()?.into_iter().map(|i| i.label).collect();
+        let mut named: Vec<String> = Vec::new();
+        for label in &labels {
+            let ends = label.match_indices('/').map(|(at, _)| at).chain([label.len()]);
+            let path = ends.map(|end| &label[..end]).find(|path| crate::matches(target, path));
+            if let Some(path) = path
+                && named.last().is_none_or(|last| last != path)
+                && !named.iter().any(|n| n == path)
+            {
+                named.push(path.to_string());
+            }
+        }
+        let own = self.bodies.iter().map(|b| b.name.as_str()).chain(self.assemblies.iter().map(|a| a.name.as_str()));
+        if named.is_empty() {
+            // (What is made in one has its name before its own: the highest is meant here too.)
+            let highest = |n: &&str| crate::matches(target, n) && !n.match_indices('/').any(|(at, _)| crate::matches(target, &n[..at]));
+            named = own.clone().filter(highest).map(String::from).collect();
+        }
+        if named.is_empty() {
+            let near = crate::nearest(target, "its parts, bodies and assemblies", labels.iter().map(String::as_str).chain(own));
+            return Err(format!("nothing placed, no body and no assembly matches '{target}': {near}"));
+        }
+        Ok(named)
+    }
+
+    fn target_items(&mut self, target: &str) -> Result<Vec<Item>, String> {
+        if target.contains('*') {
+            let mut items: Vec<Item> = Vec::new();
+            for name in self.targets_like(target)? {
+                items.extend(self.target_items(&name)?);
+            }
+            return Ok(items);
+        }
         let parts: Vec<&str> = target.split('/').collect();
         if parts.len() == 1 {
             if let Some(b) = self.body(target) {
-                let (name, shape, attrs) = (b.name.clone(), b.shape, b.attrs.clone());
+                let (name, shape, attrs) = (b.name.clone(), b.shape, self.body_attrs(b));
                 let id = self.identity();
                 return Ok(vec![Item { label: name.clone(), shape, attrs, instance: Some((name, id)), links: Vec::new() }]);
             }
@@ -45,7 +98,11 @@ impl Doc {
         }
         let mut xf = self.identity();
         let mut above: Vec<Link> = Vec::new();
+        let mut owner = None;
         for (k, seg) in parts[1..].iter().enumerate() {
+            if self.mass_owner(&asm_name).is_some() {
+                owner = Some(asm_name.clone());
+            }
             let asm = self.assembly(&asm_name).unwrap();
             let inst = asm
                 .instances
@@ -60,10 +117,10 @@ impl Doc {
                 if !last {
                     return Err(format!("'{seg}' is a body, with no instances"));
                 }
-                return Ok(vec![Item { label: target.to_string(), shape: b.shape, attrs: b.attrs.clone(), instance: Some((child, xf)), links: above }]);
+                return Ok(vec![Item { label: target.to_string(), shape: b.shape, attrs: self.weighed_attrs(b, owner.as_deref()), instance: Some((child, xf)), links: above }]);
             }
             if last {
-                let items = self.flatten(&child, &xf, target, &above)?;
+                let items = self.flatten_weighed(&child, &xf, target, &above, owner.as_deref())?;
                 return self.held_once(items);
             }
             asm_name = child;
@@ -99,7 +156,15 @@ impl Doc {
     }
 
     pub(super) fn flatten(&mut self, asm: &str, parent: &Xf, prefix: &str, links: &[Link]) -> Result<Vec<Item>, String> {
+        self.flatten_weighed(asm, parent, prefix, links, None)
+    }
+
+    fn flatten_weighed(&mut self, asm: &str, parent: &Xf, prefix: &str, links: &[Link], owner: Option<&str>) -> Result<Vec<Item>, String> {
+        let owner = self.mass_owner(asm).or(owner);
         let a = self.assembly(asm).unwrap();
+        if a.unlaid {
+            return Err(format!("the wires of '{asm}' are not laid: this design places it nowhere. Ask of it where it is placed, or of the file it is written in"));
+        }
         let insts: Vec<(String, String, Xf, Option<Joint>, Vec<Rest>, Vec<String>)> =
             a.instances.iter().map(|i| (i.name.clone(), i.child.clone(), i.at, i.joint.clone(), i.on.clone(), i.reads.clone())).collect();
         let mut out = Vec::new();
@@ -109,9 +174,9 @@ impl Doc {
             let mut path = links.to_vec();
             path.push(Link { path: label.clone(), at, joint, on, reads });
             if let Some(b) = self.body(&child) {
-                out.push(Item { label, shape: b.shape, attrs: b.attrs.clone(), instance: Some((child, xf)), links: path });
+                out.push(Item { label, shape: b.shape, attrs: self.weighed_attrs(b, owner), instance: Some((child, xf)), links: path });
             } else {
-                out.extend(self.flatten(&child, &xf, &label, &path)?);
+                out.extend(self.flatten_weighed(&child, &xf, &label, &path, owner)?);
             }
         }
         Ok(out)
@@ -162,7 +227,7 @@ impl Doc {
         self.placed
             .get(&w)
             .copied()
-            .or_else(|| self.placed_fields.iter().filter(|(k, x)| **x == w && k.0 != w).map(|(k, _)| Placed { shape: k.0, at: k.1 }).min_by_key(|p| p.shape))
+            .or_else(|| self.placed_fields.iter().filter(|(k, x)| **x == w && k.0 != w).map(|(k, _)| Placed { shape: k.0, at: k.1 }).min_by_key(|p| (p.shape, p.at.r, p.at.t)))
     }
 
     pub fn placements(&self) -> Vec<(NodeId, Placed)> {
@@ -179,7 +244,7 @@ impl Doc {
             }
             i += 1;
         }
-        out.sort_unstable_by_key(|x| (x.0, x.1.shape));
+        out.sort_unstable_by_key(|x| (x.0, x.1.shape, x.1.at.r, x.1.at.t));
         out.dedup_by_key(|x| x.0);
         out
     }

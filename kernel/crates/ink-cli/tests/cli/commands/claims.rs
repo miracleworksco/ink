@@ -253,6 +253,42 @@ fn own_runs_only_the_files_claims_and_check_imports_says_where_each_is_written()
 }
 
 #[test]
+fn what_ink_claims_of_an_imported_unit_is_asked_where_the_unit_is_placed() {
+    let s = Scratch::new("own-placed");
+    let unit = |name: &str| {
+        let slide = "(assembly root (instance m b (at) (slide x (* 3mm (/ t 1s))) (limits 0 2)))";
+        s.model(name, &format!("(import \"std\") (t-span 0 1s) (body b (shape (box 1 1 1))) {slide} (require wide (value 1 > 2))"));
+    };
+    unit("axis.ink");
+    unit("spare.ink");
+    let imports = "(import \"std\") (import \"axis.ink\" as axis) (import \"spare.ink\" as spare) (t-span 0 1s)";
+    let top = s.model("top.ink", &format!("{imports} (assembly root (instance arm axis.root))"));
+    let run = s.ink(["require", &top, "--require-proven"]).any();
+    let rows: Vec<(&str, String)> = run["requirements"].as_array().unwrap().iter().map(|a| (a["name"].as_str().unwrap(), verdict(a))).collect();
+    // Its author's own claims, and the unit placed nowhere, are counted alone.
+    assert!(rows == [("limits:axis.root/m", "fails".to_string())] && run["all_yes"] == false && run["imported_not_run"] == 3, "{}", pretty(&run));
+    assert_eq!(ink(["require", &top, "--name", "limits:axis.root/m"])["counts"]["no"], 1);
+}
+
+#[test]
+fn a_placed_unit_is_asked_over_the_machines_motion() {
+    let s = Scratch::new("machine-span");
+    // On its limit at 4 s: clear over its own second, past it over the machine's five.
+    let slide = "(assembly root (instance m b (at) (slide x (* 0.5mm (/ t 1s))) (limits 0 2)))";
+    let unit = s.model("axis.ink", &format!("(import \"std\") (t-span 0 1s) (body b (shape (box 1 1 1))) {slide}"));
+    let verdict_of = |args: &[&str]| {
+        let run = s.ink(args).any();
+        run["requirements"].as_array().unwrap().iter().map(verdict).collect::<Vec<_>>()
+    };
+    assert_eq!(verdict_of(&["require", &unit]), ["holds"]);
+    for (span, said) in [("(t-span 0 5s)", "fails"), ("(t-span 0 3s)", "holds"), ("", "holds")] {
+        let top = s.model("top.ink", &format!("(import \"std\") {span} (import \"axis.ink\" as axis) (assembly root (instance arm axis.root))"));
+        assert_eq!(verdict_of(&["require", &top]), [said], "{span}");
+        assert_eq!(verdict_of(&["require", &top, "--imports"]), [said], "{span}");
+    }
+}
+
+#[test]
 fn a_pin_raised_off_its_seat_is_not_seated() {
     let src = std::fs::read_to_string(root("examples/frames.ink")).unwrap();
     let (seat, aloft) = ("(at (move hole-x hole-y 4))", "(at (move hole-x hole-y 104))");
@@ -698,6 +734,40 @@ fn declared_case_starts_at_the_runs_moment_after_an_imported_span() {
     );
     let all = s.ink(["require", &m, "--imports"]).ok();
     assert_eq!(all["placement"]["clashes"], json!(["root/a and root/b overlap in solid"]), "{all}");
+}
+
+#[test]
+fn a_stop_preparing_an_imports_motion_keeps_finished_claims() {
+    // The stop is process-wide. Trigger it at a row boundary instead of racing a timer.
+    const CHILD: &str = "INK_TEST_STOP_IMPORT";
+    if std::env::var_os(CHILD).is_none() {
+        this_binary(std::thread::current().name().unwrap(), &[(CHILD, "1"), ("INK_NO_CACHE", "1")]);
+        return;
+    }
+    let s = Scratch::new("import-stop");
+    s.model("clock.ink", "(t-span 5s 6s) (require tick (value t >= 5s))");
+    let file = s.model(
+        "main.ink",
+        r#"(import "std")
+        (body piece (shape (box 2 2 2)))
+        (assembly root (instance a piece) (instance b piece (at (move 0 0 2))) (contact a b (sphere 4)))
+        (require first (value 2 < 1))
+        (import "clock.ink" as clock)
+        (require last (value 1 < 2))"#,
+    );
+    let mut v = ink::view::ModelView::load_for_claims(ink::registry(), std::path::Path::new(&file), &[], 0.0).unwrap();
+    v.set_claim_scope(&ink::view::ClaimScope { by_file: true, ..Default::default() }).unwrap();
+    let report = ink::claims::run_asserts_with(&mut v, &[], false, Default::default(), None, |a| {
+        if a.name == "first" {
+            ink::stop::now();
+        }
+        None
+    })
+    .unwrap();
+    let rows = &report.asserts;
+    assert_eq!(rows.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["first", "clock.tick", "last"]);
+    assert_eq!(rows[0].check.status, ink::claims::Status::Fails);
+    assert!(rows[1].check.stopped() && rows[2].check.stopped());
 }
 
 #[test]

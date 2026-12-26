@@ -149,7 +149,61 @@ struct Clear<'a> {
 
 type Near = (V3, V3, At);
 
-type Pair = (Arc<Tape>, Arc<Tape>, Option<Flat>);
+type Tapes = (Arc<Tape>, Arc<Tape>, Option<Flat>);
+
+/// Siblings share their parent's local formulas. When there is no room
+/// to keep another pair, remember how to cut it from its parent instead.
+/// The gap can shrink during a minimum-distance query: replay the original
+/// gap and scope, including any projection, for both search and witnesses.
+type Pair = Arc<Saved>;
+
+enum Saved {
+    Ready { tapes: Tapes, _room: Option<crate::memory::Held> },
+    Cut { parent: Pair, b: [I; 3], ctx: Arc<Ctx>, gap: f64, flat: bool },
+}
+
+impl Saved {
+    fn read(&self) -> Tapes {
+        let (parent, bx, ctx, gap, flat) = match self {
+            Self::Ready { tapes, .. } => return tapes.clone(),
+            Self::Cut { parent, b, ctx, gap, flat } => (parent, *b, ctx, *gap, *flat),
+        };
+        let (a, b, projected) = parent.read();
+        let (a, b, f) = match projected {
+            Some(f) => (a, b, f),
+            None => {
+                let (a, b) = Clear::near(bx, ctx, gap, &a, &b).expect("an open box");
+                if !flat {
+                    return (a, b, None);
+                }
+                let f = Flat::of(&a, &b, ctx, bx, grow_box(bx, gap)).expect("the same projection");
+                (a, b, f)
+            }
+        };
+        let (sa, sb) = Clear::near(bx, ctx, f.distance(gap), &f.a, &f.b).expect("an open projection");
+        (a, b, Some(Flat { a: sa, b: sb, ..f }))
+    }
+
+    fn root(a: &Arc<Tape>, b: &Arc<Tape>) -> Pair {
+        Arc::new(Self::Ready { tapes: (a.clone(), b.clone(), None), _room: None })
+    }
+
+    fn save(n: &search::Node<Pair>, gap: f64, prev: &Tapes, tapes: Tapes, room: impl FnOnce(usize) -> Option<crate::memory::Held>) -> Pair {
+        let same = match (&prev.2, &tapes.2) {
+            (None, None) => Arc::ptr_eq(&prev.0, &tapes.0) && Arc::ptr_eq(&prev.1, &tapes.1),
+            (Some(a), Some(b)) => Arc::ptr_eq(&a.a, &b.a) && Arc::ptr_eq(&a.b, &b.b),
+            _ => false,
+        };
+        if same {
+            return n.state.clone();
+        }
+        let bytes = tapes.0.bytes() + tapes.1.bytes() + tapes.2.as_ref().map_or(0, |f| f.a.bytes() + f.b.bytes());
+        Arc::new(match room(bytes) {
+            Some(held) => Self::Ready { tapes, _room: Some(held) },
+            None => Self::Cut { parent: n.state.clone(), b: n.b, ctx: n.ctx.clone(), gap, flat: tapes.2.is_some() },
+        })
+    }
+}
 
 const SPAN_DEPTH: u32 = 40;
 
@@ -163,6 +217,11 @@ struct Flat {
 }
 
 impl Flat {
+    fn distance(&self, d: f64) -> f64 {
+        use ink_core::interval::{add_up, mul_up, sqrt_up};
+        if self.gap2 > 0.0 { sqrt_up(add_up(mul_up(d, d), -self.gap2)).min(d) } else { d }
+    }
+
     fn of(sa: &Arc<Tape>, sb: &Arc<Tape>, ctx: &Ctx, bx: [I; 3], grown: [I; 3]) -> Option<Flat> {
         let (ta, tb) = (signed(sa, ctx, grown), signed(sb, ctx, bx));
         let (ca, cb) = (ta.conjuncts(), tb.conjuncts());
@@ -172,32 +231,46 @@ impl Flat {
             let (span, rest): (Vec<&(usize, bool, u8)>, Vec<_>) = cs.iter().partition(|c| c.2.count_ones() == 1 && still[c.2.trailing_zeros() as usize]);
             (rest.iter().map(|c| (c.0, c.1)).collect(), span.iter().map(|c| (c.0, c.1)).collect())
         };
-        let ((ra, pa), (rb, pb)) = loop {
-            let (a, b) = (split(&ca, still), split(&cb, still));
-            if !a.0.is_empty() && !b.0.is_empty() {
-                break (a, b);
-            }
-            still[still.iter().position(|&s| s)?] = false;
-        };
-        if !still.contains(&true) {
-            return None;
-        }
         let scoped = |t: &Tape, terms: &[(usize, bool)]| {
             !terms.is_empty() && {
                 let t = t.cone_terms(terms);
                 !scope::read_params(&t, ctx).is_empty() || scope::spans_t(&t, ctx)
             }
         };
-        if scoped(&ta, &pa) || scoped(&tb, &pb) {
-            return None;
-        }
-        let depths = still.map(|s| if s { SPAN_DEPTH } else { 0 });
-        let gap2 = match (contract_to(&ta, ctx, grown, depths, false), contract_to(&tb, ctx, bx, depths, false)) {
-            (Some(na), Some(nb)) => (0..3).filter(|&k| still[k]).fold(0.0, |sum: f64, k| {
+        // Whether both have a point at one place along the axis. A slot's two sides reach over what lies between them, and
+        // are as far from it as they are: that is seen only where the axis is halved too.
+        let met = |k: usize, x: I| {
+            let only = |cs: &[(usize, bool, u8)]| -> Vec<(usize, bool)> { cs.iter().filter(|c| c.2 == 1 << k).map(|c| (c.0, c.1)).collect() };
+            let at = |t: &Tape, terms: &[(usize, bool)], x: f64| {
+                terms.is_empty() || inside(eval_point(&t.cone_terms(terms), ctx, std::array::from_fn(|j| if j == k { x } else { bx[j].mid() })))
+            };
+            let (a, b) = (only(&ca), only(&cb));
+            [x.lo, x.lo + 0.25 * (x.hi - x.lo), x.mid(), x.hi - 0.25 * (x.hi - x.lo), x.hi].into_iter().any(|x| at(&ta, &a, x) && at(&tb, &b, x))
+        };
+        let (ra, rb, gap2) = 'still: loop {
+            let ((ra, pa), (rb, pb)) = loop {
+                let (a, b) = (split(&ca, still), split(&cb, still));
+                if !a.0.is_empty() && !b.0.is_empty() {
+                    break (a, b);
+                }
+                still[still.iter().position(|&s| s)?] = false;
+            };
+            if !still.contains(&true) || scoped(&ta, &pa) || scoped(&tb, &pb) {
+                return None;
+            }
+            let depths = still.map(|s| if s { SPAN_DEPTH } else { 0 });
+            let (Some(na), Some(nb)) = (contract_to(&ta, ctx, grown, depths, false), contract_to(&tb, ctx, bx, depths, false)) else { break (ra, rb, f64::INFINITY) };
+            let mut gap2 = 0.0;
+            for k in (0..3).filter(|&k| still[k]) {
                 let g = (nb[k].lo - na[k].hi).max(na[k].lo - nb[k].hi).next_down();
-                if g > 0.0 { (sum + (g * g).next_down()).next_down() } else { sum }
-            }),
-            _ => f64::INFINITY,
+                if g > 0.0 {
+                    gap2 = f64::next_down(gap2 + f64::next_down(g * g));
+                } else if !met(k, I::new(na[k].lo.max(nb[k].lo), na[k].hi.min(nb[k].hi).max(na[k].lo.max(nb[k].lo)))) {
+                    still[k] = false;
+                    continue 'still;
+                }
+            }
+            break (ra, rb, gap2);
         };
         Some(Flat { a: Arc::new(ta.cone_terms(&ra)), b: Arc::new(tb.cone_terms(&rb)), still, gap2 })
     }
@@ -209,9 +282,10 @@ impl search::Question for Clear<'_> {
 
     fn test(&self, n: &search::Node<Self::State>) -> search::Test<Self::State, Near> {
         let (bx, ctx) = (n.b, &*n.ctx);
-        match &n.state {
+        let prev = n.state.read();
+        let test = match &prev {
             (fa, fb, Some(f)) => self.ask(bx, ctx, (fa, fb), (&f.a, &f.b), Some(f)),
-            (fa, fb, None) => match self.near(bx, ctx, self.d, fa, fb) {
+            (fa, fb, None) => match Self::near(bx, ctx, self.d, fa, fb) {
                 None => search::Test::Settled,
                 Some((sa, sb)) => match self.ask(bx, ctx, (&sa, &sb), (&sa, &sb), None) {
                     open @ search::Test::Open { .. } => match Flat::of(&sa, &sb, ctx, bx, grow_box(bx, self.d)) {
@@ -221,12 +295,20 @@ impl search::Question for Clear<'_> {
                     t => t,
                 },
             },
+        };
+        match test {
+            search::Test::Settled => search::Test::Settled,
+            search::Test::Found(w) => search::Test::Found(w),
+            search::Test::Open { bound, smear, state } => {
+                let state = Saved::save(n, self.d, &prev, state, crate::memory::Held::new);
+                search::Test::Open { bound, smear, state }
+            }
         }
     }
 
     fn seek(&self, n: &search::Node<Self::State>) -> Option<Near> {
         let (bx, ctx) = (n.b, &*n.ctx);
-        let (sa, sb, _) = &n.state;
+        let (sa, sb, _) = &n.state.read();
         if !bx.iter().all(|x| x.lo.is_finite() && x.hi.is_finite()) {
             return None;
         }
@@ -257,7 +339,7 @@ impl search::Question for Clear<'_> {
 }
 
 impl Clear<'_> {
-    fn near(&self, bx: [I; 3], ctx: &Ctx, d: f64, sa: &Arc<Tape>, sb: &Arc<Tape>) -> Option<(Arc<Tape>, Arc<Tape>)> {
+    fn near(bx: [I; 3], ctx: &Ctx, d: f64, sa: &Arc<Tape>, sb: &Arc<Tape>) -> Option<(Arc<Tape>, Arc<Tape>)> {
         // Where faces meet and cancel the field is 0 on their plane, and no box across it bounds above 0.
         let none = |t: &Tape, b: [I; 3], r: I| r.none_inside() || (!r.all_inside() && ink_core::sign::none_inside_where_faces_meet(t, ctx, b));
         let mut chb = vec![BOTH; sb.len()];
@@ -271,17 +353,17 @@ impl Clear<'_> {
         Some((sa.narrowed(&cha), sb.narrowed(&chb)))
     }
 
-    fn ask(&self, bx: [I; 3], ctx: &Ctx, full: (&Arc<Tape>, &Arc<Tape>), asked: (&Arc<Tape>, &Arc<Tape>), flat: Option<&Flat>) -> search::Test<Pair, Near> {
-        use ink_core::interval::{add_up, lipschitz, mul_up, norm, sqrt_up};
+    fn ask(&self, bx: [I; 3], ctx: &Ctx, full: (&Arc<Tape>, &Arc<Tape>), asked: (&Arc<Tape>, &Arc<Tape>), flat: Option<&Flat>) -> search::Test<Tapes, Near> {
+        use ink_core::interval::{add_up, lipschitz, mul_up, norm};
         use search::Test::{Open, Settled};
         let (still, gap2) = flat.map_or(([false; 3], 0.0), |f| (f.still, f.gap2));
         let d2 = mul_up(self.d, self.d);
         if gap2 >= d2 {
             return Settled;
         }
-        let d = if gap2 > 0.0 { sqrt_up(add_up(d2, -gap2)).min(self.d) } else { self.d };
+        let d = flat.map_or(self.d, |f| f.distance(self.d));
         let (sa, sb) = match flat {
-            Some(_) => match self.near(bx, ctx, d, asked.0, asked.1) {
+            Some(_) => match Self::near(bx, ctx, d, asked.0, asked.1) {
                 Some(x) => x,
                 None => return Settled,
             },
@@ -568,7 +650,7 @@ fn start_searches(ways: &[Way], ctx: &Arc<Ctx>, d: f64, finest: f64) -> (Vec<Arc
         .zip(&near)
         .map(|(w, a)| {
             let q = clear_for(w, a, d);
-            search::Search::new(&q, vec![search::Node { b: q.region, ctx: ctx.clone(), state: (a.clone(), w.covered.clone(), None) }], search::Precision::holds(finest))
+            search::Search::new(&q, vec![search::Node { b: q.region, ctx: ctx.clone(), state: Saved::root(a, &w.covered) }], search::Precision::holds(finest))
         })
         .collect();
     (near, searches)
@@ -776,4 +858,64 @@ pub(super) fn min_distance_now(ways: &[Way], ctx: &Ctx, far: f64, seed: Option<(
     let u = best(&ended).map(|(_, u)| u);
     let lower = u.as_ref().map_or(0.0, |u| u.bound.clamp(0.0, d));
     MinDistance { lower, upper, ended: Some(u.map_or(Ended::Finest, |u| u.ended)), res: res(&searches), tested: total_tested(&searches) }
+}
+
+#[test]
+fn waiting_clearances_replay_the_parent_cut_over_its_own_span() {
+    use crate::test_fields::B;
+    use ink_core::graph::Var;
+    // A row of blocks moving along a bar. Each box sees a different
+    // fraction of the row. Keeping all those fractions pins a program per box.
+    let mut g = B::new();
+    let x = g.v(Var::X);
+    let t = g.v(Var::T);
+    let along = g.0.sub(x, t);
+    let mut row = (0..32).map(|i| g.slab(along, i as f64, 0.25)).collect::<Vec<_>>();
+    while row.len() > 1 {
+        row = row.chunks_exact(2).map(|p| g.0.min(p[0], p[1])).collect();
+    }
+    let field = row[0];
+    let bar = g.cuboid([16., 0., 0.], [16., 1., 1.]);
+    let a = Arc::new(g.tape(field));
+    let w = Way { grown: a.clone(), covered: Arc::new(g.tape(bar)), lo: [0., -1., -1.], hi: [32., 1., 1.], swapped: false };
+    let q = clear_for(&w, &a, 0.1);
+    let root = Saved::root(&a, &w.covered);
+    let ctx = Arc::new(Ctx { t_span: Some((0., 1.)), ..Ctx::new(0.5, vec![]) });
+    let waiting: Vec<_> = (1..31)
+        .map(|i| {
+            let bx = [I::new(i as f64, (i + 1) as f64), I::new(-1., 1.), I::new(-1., 1.)];
+            let n = search::Node { b: bx, ctx: ctx.clone(), state: root.clone() };
+            let (sa, sb) = Clear::near(bx, &ctx, q.d, &a, &w.covered).unwrap();
+            let state = Saved::save(&n, q.d, &root.read(), (sa, sb, None), |_| None);
+            (bx, state)
+        })
+        .collect();
+    for (bx, state) in waiting {
+        assert!(matches!(*state, Saved::Cut { .. }));
+        let (local, other, _) = state.read();
+        let (sa, sb) = Clear::near(bx, &ctx, q.d, &a, &w.covered).unwrap();
+        assert!(local.same(&sa));
+        assert!(other.same(&sb));
+        assert!(local.len() < a.len(), "{} {}", local.len(), a.len());
+    }
+}
+
+#[test]
+fn replaying_a_projection_keeps_the_original_gap() {
+    use crate::test_fields::B;
+    // Only the grown box reaches the other block, both before and after projection.
+    let mut g = B::new();
+    let a = g.cuboid([2.75, 0., 0.], [1.; 3]);
+    let b = g.cuboid([0.; 3], [1.; 3]);
+    let (a, b) = (Arc::new(g.tape(a)), Arc::new(g.tape(b)));
+    let bx = [I::new(-1., 1.); 3];
+    let ctx = Arc::new(Ctx::new(0., vec![]));
+    let n = search::Node { b: bx, ctx: ctx.clone(), state: Saved::root(&a, &b) };
+    let (sa, sb) = Clear::near(bx, &ctx, 1., &a, &b).unwrap();
+    let f = Flat::of(&sa, &sb, &ctx, bx, grow_box(bx, 1.)).unwrap();
+    let (pa, pb) = Clear::near(bx, &ctx, f.distance(1.), &f.a, &f.b).unwrap();
+    let tapes = (sa, sb, Some(Flat { a: pa.clone(), b: pb.clone(), ..f }));
+    let saved = Saved::save(&n, 1., &n.state.read(), tapes, |_| None);
+    let projected = saved.read().2.unwrap();
+    assert!(projected.a.same(&pa) && projected.b.same(&pb));
 }

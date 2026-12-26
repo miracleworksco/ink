@@ -25,7 +25,7 @@ pub(super) struct Shared {
 }
 
 pub(crate) enum Sprung {
-    Spring { i: usize, k: f64 },
+    Spring { sim: Arc<simulate::Simulation>, i: usize, k: f64 },
     No,
 }
 
@@ -37,14 +37,22 @@ pub(crate) fn with_springs(sim: Option<Result<Arc<simulate::Simulation>, String>
 }
 
 impl Sprung {
-    pub(crate) fn of(sim: &simulate::Simulation, commanded: bool, path: &str) -> Result<Sprung, String> {
-        if commanded {
+    pub(crate) fn of(sim: &Result<Arc<simulate::Simulation>, String>, model: &Model, a: usize) -> Result<Sprung, String> {
+        let sim = sim.as_ref().map_err(Clone::clone)?;
+        if model.commanded(a) {
             return Ok(Sprung::No);
         }
+        let path = model.actuators[a].path.as_str();
         let sm = sim.model();
         if let Some(j) = sm.released().iter().position(|r| r.0 == path) {
+            // A simulated deflection cannot restore the load evidence missing
+            // from the rigid model. This also applies to effort and RMS claims.
+            if let Some(why) = &model.actuators[a].unverified_load {
+                return Err(why.clone());
+            }
+            let sim = sim.followed(path)?;
             let (i, _) = sim.released(path)?;
-            return Ok(Sprung::Spring { i, k: sm.released_stiffness(j) });
+            return Ok(Sprung::Spring { sim, i, k: sm.released_stiffness(j) });
         }
         let behind = sm.springs_behind(path);
         if behind.is_empty() {
@@ -58,8 +66,14 @@ impl Sprung {
     }
 }
 
-pub(crate) fn spring_effort(sim: &simulate::Simulation, i: usize, k: f64, t: f64) -> Result<f64, String> {
-    Ok(-k * sim.at(i, t)?[0])
+/// A simulated value as ink reads one, and how far that is from it: ink has no number under 1e-100 in size but 0, and
+/// the first touch of a push that builds from nothing gives one.
+pub(crate) fn readable(x: f64) -> (f64, f64) {
+    if x.abs() < 1.0 && ink_core::graph::wild(x) { (0.0, 1e-100) } else { (x, 0.0) }
+}
+
+pub(crate) fn spring_effort(sim: &simulate::Simulation, i: usize, k: f64, t: f64) -> Result<(f64, f64), String> {
+    Ok(readable(-k * sim.at(i, t)?[0]))
 }
 
 pub(crate) fn spring_steps(model: &Model, a: usize, sim: &simulate::Simulation, i: usize, k: f64, span: (f64, f64), tol: f64) -> Steps {
@@ -76,7 +90,7 @@ pub(crate) fn spring_steps(model: &Model, a: usize, sim: &simulate::Simulation, 
         .map(|w| (w[0], w[1]))
         .filter(|&s| {
             let t = ink_core::eval::span_mid(s);
-            spring_effort(sim, i, k, t).is_ok_and(|e| {
+            spring_effort(sim, i, k, t).is_ok_and(|(e, _)| {
                 (model.limit_undecided(a, s, e, tol) || model.rating_dip(a, s, e, tol)) && {
                     use ink_core::interval::{I, add_o, sub_o};
                     let m = model.at(t);
@@ -91,6 +105,7 @@ pub(crate) fn spring_steps(model: &Model, a: usize, sim: &simulate::Simulation, 
         ends,
         unchecked: Vec::new(),
         loose,
+        strays: Vec::new(),
         basis: "its spring's force, measured at the efforts' steps (each moment an actuator's limit may jump a step of its own) and where it turns \
                 back (its extremes), each the middle of a step of its own: an estimate between them; a step a limit may jump in across it is loose"
             .into(),
@@ -104,9 +119,8 @@ impl Shared {
 
     pub(super) fn sprung(&self, a: usize) -> Result<Sprung, Refused> {
         let Some(sim) = self.springs() else { return Ok(Sprung::No) };
-        let sim = sim?;
         let (model, index) = self.model()?;
-        Ok(Sprung::of(&sim, model.commanded(index[a]), &self.paths[a])?)
+        Ok(Sprung::of(&sim, model, index[a])?)
     }
 
     pub(super) fn check(&self, checks: &EffortChecks, a: usize) -> Option<Refused> {
@@ -150,9 +164,12 @@ fn refusal(e: ink_lang::InkError) -> Refused {
 pub(super) const FIXED_SHORTFALL: &str = "where a fixed-effort drive's required effort differs from its rating within the rounding of its load (its effort claim \
      is unknown there), the motion is that drive's to that rounding, and this is read to the shortfall's share of its own rounding either way";
 
-pub(super) fn unmeasured<'a>(names: impl IntoIterator<Item = &'a String>) -> Option<String> {
+/// Why an answer is short of its accuracy, whatever that says: masses not measured to it, and wires it leaves out.
+pub(super) fn unmeasured<'a>(names: impl IntoIterator<Item = &'a String>, wires: Option<String>) -> Option<String> {
     let names: Vec<&str> = names.into_iter().map(String::as_str).collect();
-    (!names.is_empty()).then(|| format!("masses it rests on are not measured to 2%: {}", names.join("; ")))
+    let masses = (!names.is_empty()).then(|| format!("masses it rests on are not measured to 2%: {}", names.join("; ")));
+    let said: Vec<String> = masses.into_iter().chain(wires).collect();
+    (!said.is_empty()).then(|| said.join(". And "))
 }
 
 pub(super) fn unseparated(model: &Model) -> Option<String> {

@@ -193,3 +193,27 @@ fn a_parameter_jump_forks_again_at_the_next_point() {
         assert_eq!(run.eval(b), I::new(x.min(1.0 - x), x.max(1.0 - x)));
     }
 }
+
+#[test]
+fn an_obstacle_uses_the_unforked_bound_only_when_the_fork_did_not_clear_it() {
+    let mut g = Graph::new();
+    let (x, y) = (g.var(Var::X), g.var(Var::Y));
+    let step = g.un(UnOp::Floor, x);
+    let quarter = g.constant(0.25);
+    let d = g.sub(step, quarter);
+    let distance = g.un(UnOp::Abs, d);
+    let field = g.sub(distance, y);
+    let tape = Tape::new(&g, field);
+    let ctx = Ctx { t_span: Some((0., 1.)), ..Ctx::new(0.5, vec![]) };
+    let bound = obstacle_bounds(&tape, &ctx);
+    for reach in [0., 0.5] {
+        let b = [I::new(0.9, 1.1), I::point(reach), I::point(0.)];
+        let forked = eval_interval(&tape, &ctx, b, None);
+        let first = crate::eval::eval_interval_scope_once(&tape, &ctx, b);
+        assert_ne!(first, forked);
+        let cell = crate::sign::obstacle_cells(&tape, &ctx)(b);
+        assert_eq!(cell.bound, bound(b));
+        assert_eq!(cell.air(), crate::sign::air(&tape, &ctx, b) || crate::sign::none_inside_where_faces_meet(&tape, &ctx, b));
+        assert_eq!(bound(b), if reach == 0. { forked } else { first });
+    }
+}

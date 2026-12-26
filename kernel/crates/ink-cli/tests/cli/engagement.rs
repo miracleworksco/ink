@@ -80,13 +80,15 @@ fn a_sheave_is_held_to_its_rope_all_along_the_arc_it_wraps() {
 }
 
 /// A 92 tooth GT2 loop on std's 24 and 60 tooth pulleys (assemblies/drives.rs's FILLED loop); `case` 1 grinds three
-/// of the motor pulley's teeth off below its root, 150..195 degrees, inside the arc the belt wraps over the motion.
+/// of the motor pulley's teeth off below its root, 150..195 degrees, inside the arc the belt wraps over the motion;
+/// 2 drills a set screw's hole that nicks one side of its first tooth.
 const BELT: &str = "(import \"std\")\n(t-span 0 2s)\n(param case 0)\n(def ca (sync-belt-center-distance 2 24 60 92))\n\
     (fn wedge (a b) (let ((p (deg->rad a)) (q (deg->rad b))) (max (- (* x (sin p)) (* y (cos p))) (- (* y (cos q)) (* x (sin q))))))\n\
     (fn pulley (n)\n  (min (extrude-z (gt-pulley-teeth-2d n 2 0) -3.5 3.5)\n\
     \x20      (move (cylinder-z (+ 1.2 (/ n pi)) 1) 0 0 4) (move (cylinder-z (+ 1.2 (/ n pi)) 1) 0 0 -4)))\n\
     (def ground (max (extrude-z (ring-2d 6 9) -3.5 3.5) (wedge 150 195)))\n\
-    (body small (shape (if case (subtract (pulley 24) ground) (pulley 24))) (attr density 2.7g/cm3))\n\
+    (def screw (move (cylinder-x 0.15 20) 10 0.25 0))\n\
+    (body small (shape (subtract (pulley 24) (nth (vec (move (sphere 1) 99 0 0) ground screw) case))) (attr density 2.7g/cm3))\n\
     (body large (shape (pulley 60)) (attr density 2.7g/cm3))\n(def s (* 15 (/ t 1s)))\n\
     (assembly root\n  (instance motor small (at) (turn z (* (/ 180 pi) (/ s (/ 24 pi)))))\n  (instance driven large (at (move ca 0 0)))\n\
     \x20 (drive belt (timing-belt gt2-2mm 6) (pulley motor 24) (pulley driven 60) (teeth 92) (advance s) (attr density 1.31g/cm3)))\n";
@@ -100,4 +102,131 @@ fn a_pulley_missing_teeth_does_not_hold_its_belt() {
     // The belt drawn round it still touches it at the teeth that are left: what fails is that its teeth repeat.
     let ground = drive_claims(&s, &[&m, "--param", "case=1"], "drive:root/belt/");
     assert!(ground["support-motor"] == "fails" && ground["seats-motor"] == "holds" && ground["support-driven"] == "holds", "{ground:?}");
+    // The belt is phased by a whole tooth, not by the nicked one, whose middle is off.
+    let nicked = drive_claims(&s, &[&m, "--param", "case=2"], "drive:root/belt/");
+    assert!(nicked["seats-motor"] == "holds" && nicked["seats-driven"] == "holds", "{nicked:?}");
+}
+
+#[test]
+fn lead_counts_the_screw_once_even_when_its_nut_shares_the_record() {
+    let s = Scratch::new("drive-lead");
+    s.model("pair.json", r#"{"geometry":{"lead":8,"pitch":4,"starts":2}}"#);
+    s.model(
+        "pair.ink",
+        r#"(import "std") (def spec (read-json "pair.json"))
+        (body screw (shape (cylinder-z 4 20)))
+        (body nut (shape (extrude-z (ring-2d 5 8) 0 8)))
+        (assembly root (instance shaft screw) (instance carriage nut))"#,
+    );
+    let model = s.model(
+        "drive.ink",
+        r#"(import "std") (import "pair.ink" as p)
+        (param advance 4)
+        (assembly root (instance axis p.root)
+            (relate axis axis/carriage (lambda (fa fb sa sb) (relation lead-screw (data lead advance)))))"#,
+    );
+    let wrong = s.ink(["check", &model, "--stage", "proof"]).any();
+    assert_eq!(wrong["verdict"], "failed", "{wrong}");
+    let detail = wrong["blockers"][0]["detail"].as_str().unwrap();
+    assert!(["root/axis/shaft", "8 mm per turn", "4 mm per turn"].iter().all(|w| detail.contains(w)), "{detail}");
+    let right = s.ink(["check", &model, "--stage", "proof", "--param", "advance=-8.000000000000004"]).any();
+    assert_eq!(right["checks"]["load"]["verdict"], "passed", "{right}");
+    assert!(!right["headline"].as_str().unwrap().contains("not looked at"), "a lead its record settles leaves nothing to say: {right}");
+}
+
+#[test]
+fn coupling_bores_are_named_once_without_a_fit_verdict() {
+    let s = Scratch::new("drive-bores");
+    s.model("coupling/hub.json", r#"{"name":"Shaft Coupler","geometry":{"bore-radius":3.175}}"#);
+    s.model(
+        "coupling/hub.ink",
+        r#"(import "std") (def spec (read-json "hub.json"))
+        (body half (shape (extrude-z (ring-2d 3.175 6) 0 2)))
+        (assembly root (instance a half) (instance b half (at (move 0 0 2))))"#,
+    );
+    let model = s.model(
+        "drive.ink",
+        r#"(import "std") (import "coupling/hub.ink" as c)
+        (body shaft (shape (cylinder-z 3.175 10)))
+        (assembly root (instance a shaft) (instance b shaft (at (move 0 0 60)))
+            (instance hub c.root) (instance second c.root (at (move 0 0 60)))
+            (relate a b (lambda (fa fb sa sb) (relation shaft-coupling))))"#,
+    );
+    let proof = s.ink(["check", &model, "--stage", "proof"]).any();
+    assert_eq!(proof["verdict"], "passed", "{proof}");
+    let questions: Vec<_> = proof["not_checked"].as_array().unwrap().iter().filter(|q| q["ask"].as_str().unwrap().contains("shaft couplings")).collect();
+    assert_eq!(questions.len(), 1, "{proof}");
+    let line = questions[0]["why_not"].as_str().unwrap();
+    for path in ["root/hub", "root/second"] {
+        assert_eq!(line.matches(path).count(), 1, "{line}");
+        assert!(line.contains(&format!("{path} (6.35 mm and 6.35 mm)")), "{line}");
+    }
+    let open = "the fit of 1 shaft coupling";
+    let strict = s.ink(["check", &model, "--stage", "proof", "--require-proven"]).any();
+    for proof in [&proof, &strict] {
+        assert!(proof["verdict"] == "passed" && proof["headline"] == format!("passed what was asked; not looked at: {open}"), "{proof}");
+    }
+    let two = s.model("two.ink", &format!("{} (assembly bare (instance shaft shaft))", std::fs::read_to_string(&model).unwrap()));
+    let covered = |target: &str| s.ink(["check", &two, "--stage", "proof", "--target", target]).any()["covered"].clone();
+    let (drive, bare) = (covered("root"), covered("bare"));
+    assert!(drive["nothing_open_in_it"] == false && drive["note"].as_str().unwrap().contains(open), "{drive}");
+    assert_eq!(bare["nothing_open_in_it"], true, "{bare}");
+}
+
+/// A drive built of the user's own parts carries no record to compare: the proof asks for the comparison and guesses no size.
+#[test]
+fn a_drive_of_unrecorded_parts_is_named_as_not_compared() {
+    let s = Scratch::new("drive-unrecorded");
+    let model = s.model(
+        "drive.ink",
+        r#"(import "std")
+        (body rod (shape (cylinder-z 4 40)))
+        (body block (shape (extrude-z (ring-2d 5 8) 0 8)))
+        (body sleeve (shape (extrude-z (ring-2d 4 8) 0 20)))
+        (assembly root
+            (instance motor rod (at (move 0 0 -40))) (instance joint sleeve (at (move 0 0 -10))) (instance screw rod) (instance nut block (at (move 0 0 20)))
+            (relate motor screw (lambda (fa fb sa sb) (relation shaft-coupling)))
+            (relate screw nut (lambda (fa fb sa sb) (relation lead-screw (data lead 8)))))"#,
+    );
+    let proof = s.ink(["check", &model, "--stage", "proof"]).any();
+    let said = |ask: &str| {
+        let rows: Vec<_> = proof["not_checked"].as_array().unwrap().iter().filter(|q| q["ask"].as_str().unwrap().contains(ask)).collect();
+        assert_eq!(rows.len(), 1, "{ask}: {proof}");
+        rows[0]["why_not"].as_str().unwrap().to_owned()
+    };
+    let lead = said("screw lead");
+    assert!(["root/screw", "root/nut", "the 8 mm per turn", "compared with nothing"].iter().all(|w| lead.contains(w)), "{lead}");
+    let fit = said("shaft couplings");
+    assert!(fit.contains("root/motor to root/screw") && fit.contains("No coupling with recorded bores was found"), "{fit}");
+    assert!(proof["checks"]["load"]["drive_fit"].is_null(), "{proof}");
+    let line = proof["coverage_line"].as_str().unwrap();
+    assert!(line.contains("1 screw lead, 1 coupling link"), "{line}");
+    assert_eq!(proof["headline"], "incomplete; not looked at: the lead of 1 screw drive, the fit of 1 shaft coupling", "{proof}");
+    let source = std::fs::read_to_string(&model).unwrap();
+    let unstated = s.model("unstated.ink", &source.replace("(relation lead-screw (data lead 8))", "(relation lead-screw)"));
+    let proof = s.ink(["check", &unstated, "--stage", "proof"]).any();
+    assert!(proof["not_checked"].to_string().contains("The drive from root/screw to root/nut states no lead"), "{proof}");
+}
+
+/// Every top-level assembly a proof covers has its drives compared, whether or not one is called root.
+#[test]
+fn a_wrong_lead_fails_in_whichever_assembly_it_stands() {
+    let s = Scratch::new("drive-tops");
+    s.model("screw.json", r#"{"geometry":{"lead":4}}"#);
+    s.model(
+        "screw.ink",
+        r#"(import "std") (def spec (read-json "screw.json"))
+        (body screw (shape (cylinder-z 4 40))) (body nut (shape (extrude-z (ring-2d 5 8) 0 8)))"#,
+    );
+    let drive = |name: &str, lead: u32| {
+        format!("(assembly {name} (instance s p.screw) (instance n p.nut (at (move 0 0 20))) (relate s n (lambda (fa fb sa sb) (relation lead-screw (data lead {lead})))))")
+    };
+    for (file, main) in [("mixed", "root"), ("separate", "first")] {
+        let m = s.model(&format!("{file}.ink"), &format!(r#"(import "std") (import "screw.ink" as p) {} {}"#, drive(main, 4), drive("second", 8)));
+        let wrong = |more: &[&str]| {
+            let proof = s.ink([&["check", &m, "--stage", "proof"], more].concat()).any();
+            proof["checks"]["load"]["drive_fit"].as_array().map_or(0, Vec::len)
+        };
+        assert_eq!((wrong(&[]), wrong(&["--target", "second"]), wrong(&["--target", main])), (1, 1, 0), "{file}");
+    }
 }

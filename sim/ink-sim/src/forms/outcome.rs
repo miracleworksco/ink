@@ -70,6 +70,55 @@ pub(super) fn stress_read(metric: &str, cells: f64, climbed: f64, recovery: Stre
 }
 
 impl SolvedStudy {
+    /// The loaded rounds the cells read only in part, where `metric` may be past its value `x`; and apart, the one `at` is on.
+    fn unread_rounds(&self, metric: &str, x: f64, at: Option<V3>) -> (Vec<ink_fem::UnreadRounds>, Option<ink_fem::UnreadRounds>) {
+        let over = |points: &[V3]| self.yield_at(points);
+        match metric {
+            "max-stress" => self.sol.unread_rounds(x, at, None),
+            "min-safety-factor" => self.sol.unread_rounds(1.0 / x, at, Some(&over)),
+            _ => (Vec::new(), None),
+        }
+    }
+
+    /// What `metric` leaves out at `rounds`, the highest first.
+    fn left_at(&self, metric: &str, rounds: &[ink_fem::UnreadRounds]) -> crate::lang::Excluded {
+        let sig = crate::lang::claims::sig;
+        let r = &rounds[0];
+        let h = self.sol.h;
+        // The tightest one's cells, on which a claim's coarsest grid, of cells four times as large, reads it too.
+        let small = rounds.iter().map(ink_fem::UnreadRounds::read_on).fold(f64::INFINITY, f64::min);
+        let regions: Vec<String> = rounds
+            .iter()
+            .take(3)
+            .map(|r| {
+                let side = |a: usize| format!("{:.4} {:.4}", r.lo[a] - r.cell - r.radius, r.hi[a] + r.cell + r.radius);
+                format!("(refine (box-bounds {} {} {}) {})", side(0), side(1), side(2), ink_fem::sig_down(small))
+            })
+            .collect();
+        let more = if rounds.len() > 3 { format!(", and {} more like them", rounds.len() - 3) } else { String::new() };
+        // Local cells go no smaller than an eighth of the study's.
+        let res = if small < h / 8.0 { format!(" with (res {})", ink_fem::sig_down(8.0 * small)) } else { String::new() };
+        crate::lang::Excluded {
+            possible: false,
+            key: "unread-rounds",
+            value: if metric == "min-safety-factor" { 1.0 / r.most.value } else { r.most.value },
+            at: Some(r.most.at),
+            what: format!(
+                "a peak that may be higher than the one read, at a loaded round of radius {} mm, {} of its {} mm cells: cells so large to a round read its peak up to {} times too low",
+                sig(r.radius),
+                sig(r.radius / r.cell),
+                r.cell,
+                sig(r.under_read())
+            ),
+            decide: format!(
+                "split the cells there alone, in the study: {}{more}{res}. That reads the peak there; its three grids may want the cells finer again before they settle a limit near it",
+                regions.join(" ")
+            ),
+            // (its grid error is in the times it may be read too low)
+            singular: true,
+        }
+    }
+
     /// Uncached: `Outcome::metric` goes through `measured`.
     pub(super) fn measure(&self, metric: &str) -> Option<Measured> {
         let sol = &self.sol;
@@ -250,7 +299,43 @@ impl SolvedStudy {
         let finer = curved.is_none() && stepped.is_none();
         let read_x = measured.as_ref().ok().map(|m| m.0);
         let band = measured.as_ref().ok().and_then(|_| self.buckling_band(metric).or_else(|| self.bound_band(metric)).or_else(|| self.time_band(metric)));
+        if stress_metric
+            && sol.h <= self.judge
+            && measured.is_ok()
+            && let Some(load) = self.small_load(metric)
+        {
+            excluded.push(load);
+        }
         let unbounded = self.unbounded(metric, &excluded, at);
+        let mut round = None;
+        if stress_metric
+            && curved.is_none()
+            && sol.h <= self.judge
+            && let Ok((x, _)) = measured
+        {
+            // Even three matching grids can omit the same cut. No finite
+            // multiplier on the read is justified without its root radius.
+            if let Some((p, cell)) = sol.loaded_groove() {
+                excluded.push(crate::lang::Excluded {
+                    possible: false,
+                    key: "unread-groove",
+                    value: if metric == "max-stress" { f64::INFINITY } else { 0.0 },
+                    at: Some(p),
+                    what: format!("a possible stress peak at a shallow groove near [{:.4}, {:.4}, {:.4}] that the {cell} mm cells cannot bound", p[0], p[1], p[2]),
+                    decide: "refine the cells at the groove until they resolve its width and root radius, or remove the groove".into(),
+                    singular: true,
+                });
+            }
+            let (away, own) = self.unread_rounds(metric, x, at);
+            if !away.is_empty() {
+                excluded.push(self.left_at(metric, &away));
+            }
+            round = own.map(|r| {
+                let mut counted = self.left_at(metric, std::slice::from_ref(&r));
+                counted.what = format!("{} (it is the peak read, and coarser grids read theirs elsewhere, so they do not judge it)", counted.what);
+                Box::new(crate::lang::PeakRound { on: r.on, counted })
+            });
+        }
         let extent = matches!(metric, "min-buckling-factor" | "min-frequency").then(|| sol.mode_extent(1)).flatten();
         let cells = || ink_fem::cells_of(sol.h, sol.report.refine_depth);
         Some(Measured {
@@ -261,17 +346,17 @@ impl SolvedStudy {
             warnings: self.kinematics_warning().into_iter().chain(beside).chain(sol.report.warnings.iter().cloned()).chain(sol.report.incomplete.iter().map(|e| e.reason(&sol.report))).collect(),
             excluded,
             unseen: curved
-                .or(sol.report.glued
+                .or(sol.report.glued.map(ink_fem::told_gap)
                 .map(|(n, at, width)| {
-                    // A claim's coarsest grid, four of its cells, must part it too (`parting_cell`).
                     let part = ink_fem::parting_cell(width, sol.h);
+                    let between = sol.report.glued_between.as_ref().map(|[a, b]| format!(" between '{a}' and '{b}'")).unwrap_or_default();
                     let (what, fix) = if part > 0.0 {
-                        let res = ink_fem::sig_down(part / 4.0);
-                        (format!("a gap about {width} mm wide at {at:?}"), format!("to part it, refine to (res {res}) or finer (its coarsest grid, four times as coarse, then parts it), or close the gap in the model"))
+                        let res = ink_fem::sig_down(ink_fem::claim_res(width, sol.h));
+                        (format!("a gap{between} about {width} mm wide at {at:?}"), format!("to part a gap so wide on every grid a claim reads, refine to (res {res}) or finer (finer still where it narrows further), or close the gap in the model"))
                     } else if width > 0.0 {
-                        (format!("a gap about {width} mm wide at {at:?}, within the step its width is read on,"), "close the gap in the model, or widen it: no cells are sure to part it".into())
+                        (format!("a gap{between} about {width} mm wide at {at:?}, within the step its width is read on,"), "close the gap in the model, or widen it: no cells are sure to part it".into())
                     } else {
-                        (format!("a gap or hairline whose sides bounds do not show joined, at {at:?},"), "join the pieces with overlapping material, or open the gap".into())
+                        (format!("a gap or hairline{between} whose sides bounds do not show joined, at {at:?},"), "join the pieces with overlapping material, or open the gap".into())
                     };
                     format!(
                         "{what} that its {} glue shut ({n} cells hold material on both sides of air too thin for their samples to part): it solved the part with the gap filled; {fix}",
@@ -280,10 +365,9 @@ impl SolvedStudy {
                 })
                 .or_else(|| {
                     sol.report.thin_left.map(|(n, at)| {
-                        format!(
-                            "a feature thinner than two of its {} left: {n} cells, one centred at {at:?}, hold material or air too thin for them beyond a taper's edge (a fin, a web or a ligament, held too stiff and read only in part; a slit or a clearance, its sides moved as one)",
-                            cells()
-                        )
+                        let what = ink_fem::thin_left_what(n, at, &cells(), sol.report.thin_gap);
+                        let fix = sol.report.thin_gap.map(|w| format!("; to read it, refine to (res {}) or finer, or widen it", ink_fem::sig_down(ink_fem::settling_res(w)))).unwrap_or_default();
+                        format!("a feature thinner than two of its cells: {what}{fix}")
                     })
                 })
                 .or_else(|| sol.report.material_left.map(|(n, at)| ink_fem::material_left_what(n, at, &cells())))
@@ -301,6 +385,8 @@ impl SolvedStudy {
             }),
             unbounded,
             extent,
+            widely: self.widely(metric),
+            round,
             read_error: stress_read(
                 metric,
                 peak_surface.map_or(f64::INFINITY, |(_, (r, h))| r / h),
@@ -318,6 +404,7 @@ impl SolvedStudy {
                     }
                 })),
             proven: false,
+            setup: None,
             held: None,
             band,
         })
@@ -338,6 +425,9 @@ impl Outcome for SolvedStudy {
     }
 
     fn undecided(&self, result: &str) -> Option<String> {
+        if let Some(why) = self.no_response() {
+            return Some(why.into());
+        }
         if let Some(why) = self.dropped_material().or_else(|| self.sol.report.incomplete.first().map(|e| e.reason(&self.sol.report))) {
             return Some(why);
         }

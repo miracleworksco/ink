@@ -3,7 +3,7 @@
 
 use super::bounds::{bounds_quick, focus, max_extent};
 use super::empty::lattice;
-use super::proof::{Ended, Verdict, at_moment, box_samples, contract_in_promises, grow_box, in_span, intersect_boxes, signed};
+use super::proof::{Ended, Verdict, at_moment, box_samples, contract_in_promises, in_span, intersect_boxes, signed};
 use crate::scope::{self, At};
 use crate::search;
 use fail::{any_ray_looks_solid, certify_bridge_fail, certify_overhang_fail, descend_to_underside, step_into_solid, witness_contexts};
@@ -13,7 +13,7 @@ use ink_core::eval::{Ctx, eval_interval, eval_point, eval_points};
 use ink_core::interval::{I, add_o, mul_o, sub_o};
 use ink_core::sign::inside;
 use ink_core::tape::{BOTH, Tape};
-use shifts::{box_corners, support_envelope, unit_dir_bounds};
+use shifts::{support_envelope, unit_dir_bounds};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use support::{Support, overhang_directions};
@@ -161,7 +161,7 @@ fn prove_print_now(spec: &PrintSpec, ctx: &Ctx, lo: V3, hi: V3, res: Option<f64>
     let root_node = search::Node {
         b: root,
         ctx: ctx.clone(),
-        state: BoxState { local_shape: q.spec.shape.clone(), local_region: q.spec.region.clone(), local_exclude: q.spec.exclude.clone() },
+        state: BoxState { near: q.spec.shape.clone(), local_shape: q.spec.shape.clone(), local_region: q.spec.region.clone(), local_exclude: q.spec.exclude.clone() },
     };
     let mut s = search::Search::new(&q, vec![root_node], search::Precision::holds(1.5 * finest));
     let mut outcome = s.finish(&q, boxes);
@@ -195,6 +195,8 @@ fn prove_print_now(spec: &PrintSpec, ctx: &Ctx, lo: V3, hi: V3, res: Option<f64>
 
 #[derive(Clone)]
 struct BoxState {
+    /// The shape as it is wherever what holds the box up is looked for.
+    near: Arc<Tape>,
     local_shape: Arc<Tape>,
     local_region: Option<Arc<Tape>>,
     local_exclude: Option<Arc<Tape>>,
@@ -218,7 +220,16 @@ impl PrintQuestion {
         intersect_boxes(b, self.region_box)
     }
 
-    fn prove_box_for(&self, part: &Arc<Tape>, local_region: Option<&Tape>, local_exclude: Option<&Arc<Tape>>, ctx: &Ctx, mut b: [I; 3], union_depth: u32) -> Option<bool> {
+    fn prove_box_for(
+        &self,
+        f: &Arc<Tape>,
+        part: &Arc<Tape>,
+        local_region: Option<&Tape>,
+        local_exclude: Option<&Arc<Tape>>,
+        ctx: &Ctx,
+        mut b: [I; 3],
+        union_depth: u32,
+    ) -> Option<bool> {
         if crate::stop::reached() {
             return None;
         }
@@ -272,7 +283,6 @@ impl PrintQuestion {
                 return Some(true);
             }
         }
-        let f = &self.spec.shape;
         let bed_lo = bed_iv.lo;
         let h_hi = h_iv.hi;
         let delta = self.tol;
@@ -285,8 +295,8 @@ impl PrintQuestion {
         if union_depth < 3
             && let TopOp::Or(a, b_part) = split_top(&f_b)
         {
-            if let Some(ok_a) = self.prove_box_for(&a, local_region, local_exclude, ctx, b, union_depth + 1)
-                && let Some(ok_b) = self.prove_box_for(&b_part, local_region, local_exclude, ctx, b, union_depth + 1)
+            if let Some(ok_a) = self.prove_box_for(f, &a, local_region, local_exclude, ctx, b, union_depth + 1)
+                && let Some(ok_b) = self.prove_box_for(f, &b_part, local_region, local_exclude, ctx, b, union_depth + 1)
             {
                 return Some(ok_a && ok_b);
             }
@@ -302,36 +312,12 @@ impl PrintQuestion {
         let t_max = s_iv.lo;
         if t_max > 0.0 {
             let dirs = overhang_directions(&f_b, f, ctx, b, t_max, h_hi, bed_lo);
-            let solid_pts: Vec<V3> = {
-                let mut pts = Vec::with_capacity(4);
-                let c: V3 = std::array::from_fn(|k| b[k].mid());
-                if inside(eval_point(&f_b, ctx, c)) {
-                    pts.push(c);
-                }
-                for p in box_corners(b) {
-                    if pts.len() >= 4 {
-                        break;
-                    }
-                    if inside(eval_point(&f_b, ctx, p)) {
-                        pts.push(p);
-                    }
-                }
-                pts
-            };
             let mut tried = 0usize;
             for d in dirs {
                 if crate::stop::reached() {
                     return None;
                 }
-                let blocked = solid_pts.iter().any(|&p| {
-                    let s_max = h_hi.min((p[2] - bed_lo - delta).max(0.0));
-                    s_max > 0.0
-                        && [s_max, 0.5 * s_max, 0.25 * s_max].into_iter().any(|s_check| {
-                            let q = [p[0] + s_check * d[0], p[1] + s_check * d[1], p[2] + s_check * d[2]];
-                            q[2] - bed_lo > delta && !inside(eval_point(f, ctx, q)) && eval_interval(f, ctx, grow_box(q.map(I::point), delta), None).none_inside()
-                        })
-                });
-                if blocked {
+                if support.falls_short(d, h_hi) {
                     continue;
                 }
                 let mut nodes = if tried < 3 { 20usize } else { 1usize };
@@ -481,17 +467,18 @@ impl search::Question for PrintQuestion {
         } else {
             None
         };
-        if let Some(exact) = self.prove_box_for(&local_shape, local_region.as_deref(), local_exclude.as_ref(), ctx, b, 0) {
+        let h_iv = eval_interval(&self.spec.height, ctx, b, None);
+        let s_iv = eval_interval(&self.spec.slope, ctx, b, None);
+        let env = support_envelope(b, h_iv, s_iv, self.spec.bridge.as_ref().map(|bq| bq.size_bounds(ctx, b)), self.tol);
+        let near = env.map_or_else(|| n.state.near.clone(), |env| focus(&n.state.near, ctx, env.map(|a| a.lo), env.map(|a| a.hi)));
+        if let Some(exact) = self.prove_box_for(&near, &local_shape, local_region.as_deref(), local_exclude.as_ref(), ctx, b, 0) {
             if !exact {
                 self.used_tol.store(true, Ordering::Relaxed);
             }
             return Settled;
         }
-        let h_iv = eval_interval(&self.spec.height, ctx, b, None);
-        let s_iv = eval_interval(&self.spec.slope, ctx, b, None);
-        let bridge_bounds = self.spec.bridge.as_ref().map(|bq| bq.size_bounds(ctx, b));
-        let still = support_envelope(b, h_iv, s_iv, bridge_bounds, self.tol).map_or([false; 3], |env| {
-            let mut read = signed(&self.spec.shape, ctx, env).space_read();
+        let still = env.map_or([false; 3], |env| {
+            let mut read = signed(&near, ctx, env).space_read();
             for tape in self.spec.overhang_tapes().into_iter().chain(self.spec.bridge_tapes()).chain(local_region.as_deref()).chain(local_exclude.as_deref()) {
                 let r = tape.space_read();
                 for k in 0..3 {
@@ -534,16 +521,12 @@ impl search::Question for PrintQuestion {
             let at_mid = scope::middle(ctx, ctx.t_span.is_some()).point();
             let in_mask =
                 local_region.as_deref().is_none_or(|r| inside(eval_point(r, &at_mid, c))) && local_exclude.as_deref().is_none_or(|ex| !inside(eval_point(ex, &at_mid, c)));
-            if c[2] - bed_hi > self.tol
-                && in_mask
-                && inside(eval_point(&local_shape, &at_mid, c))
-                && !any_ray_looks_solid(&self.spec.shape, &at_mid, c, bed_hi, s_iv.hi, h_iv.lo, self.tol)
-            {
+            if c[2] - bed_hi > self.tol && in_mask && inside(eval_point(&local_shape, &at_mid, c)) && !any_ray_looks_solid(&near, &at_mid, c, bed_hi, s_iv.hi, h_iv.lo, self.tol) {
                 bound = -1.0;
             }
         }
         let space: V3 = std::array::from_fn(|k| if still[k] { 0.0 } else { 0.5 * (n.b[k].hi - n.b[k].lo) });
-        Open { bound, smear: search::Smear { space, params, t, still }, state: BoxState { local_shape, local_region, local_exclude } }
+        Open { bound, smear: search::Smear { space, params, t, still }, state: BoxState { near, local_shape, local_region, local_exclude } }
     }
 
     fn seek(&self, n: &search::Node<BoxState>) -> Option<PrintWitness> {

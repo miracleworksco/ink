@@ -349,7 +349,7 @@ fn a_slow_load_stops_at_the_time_limit() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to time limits in a load (grid-bake, INK_DEADLINE)"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to time limits in a load (grid-bake, INK_DEADLINE)")]
 fn a_grid_baked_past_the_time_limit_stops_the_load() {
     let s = Scratch::new("bake-limit");
     let f = s.model("bake.ink", "(import \"std\")\n(def g (grid-bake (sphere 5) (res 0.05)))\n(body b (shape g))\n");
@@ -390,7 +390,7 @@ fn a_grid_baked_past_the_time_limit_stops_the_load() {
 const STOP_SHARES: [f64; 2] = [0.15, 0.25];
 
 #[test]
-#[ignore = "slow: owed for a change to time limits in a load (cases)"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to time limits in a load (cases)")]
 fn cases_past_the_time_limit_are_not_loaded_and_said() {
     let s = Scratch::new("text-cases-limit");
     let f = s.model("slow.ink", SLOW_CASES);

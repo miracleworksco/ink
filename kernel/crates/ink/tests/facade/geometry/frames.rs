@@ -754,9 +754,9 @@ fn motion_diagnostics_name_every_mismatch() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to motion: frames, rates, ranged params over t (tests/motion)"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to motion: frames, rates, ranged params over t (tests/motion)")]
 fn motion_models_hold_or_fail_as_declared() {
-    use ink::claims::{ClaimOptions, run_asserts};
+    use ink::claims::{ClaimOptions, Evidence, run_asserts};
     let dir = Path::new(ROOT).join("tests/motion");
     let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "ink")).collect();
     files.sort();
@@ -774,6 +774,14 @@ fn motion_models_hold_or_fail_as_declared() {
     let r = run_asserts(&mut v, Some("sweeps-post"), false, ClaimOptions::default()).unwrap();
     let t = r.asserts[0].check.motion.as_ref().unwrap().motion.t.unwrap();
     assert!((t - 0.5).abs() > 0.48, "{t}");
+    let mut v = load_motion(&dir.join("jump-across-t-and-p.ink")).unwrap();
+    let r = run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
+    let (clear, ramp) = (&r.asserts[0].check, &r.asserts[1].check);
+    assert!(clear.status == ink::claims::Status::Unknown, "{clear:?}");
+    assert!(matches!(&clear.evidence, Evidence::NotCovered(why) if why.contains("joint 'root/arm' jumps")), "{clear:?}");
+    let motion = &clear.motion.as_ref().unwrap().motion;
+    assert!(motion.undecided.iter().any(|&(lo, hi)| (lo..=hi).contains(&0.45)), "{motion:?}");
+    assert!(ramp.holds_guaranteed(), "{ramp:?}");
     let mut v = load_motion(&dir.join("shared-drive.ink")).unwrap();
     let r = run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
     let (clear, hits) = (&r.asserts[0].check, &r.asserts[1].check);

@@ -1,18 +1,25 @@
-use super::compile::{LazyPass, Marches, Pass, Walk, formula_stages, sheets_pass};
+use super::compile::{LazyPass, Marches, Pass, SplitSheets, Walk, formula_stages, sheets_pass};
 use super::shots::{CLEAR, Cam, Lit};
 use super::{
-    AO_PASS, Counts, F_BETWEEN, F_MARCH, F_PROOF, F_WALK, FORMULA_SLOTS, FRAME_PASSES, LEFT_BYTES, Ladder, MOVING_EYE, MOVING_ROUNDS, PASS_NAMES, Passes, Set, Stage, looks, shots,
+    AO_PASS, Counts, F_BETWEEN, F_MARCH, F_PROOF, F_WALK, FORMULA_SLOTS, FRAME_PASSES, LEFT_BYTES, Ladder, MOVING_EYE, MOVING_ROUNDS, PASS_NAMES, Passes, RoundsUsed, Set, Stage,
+    looks, shots,
 };
 use crate::frame;
 use crate::scene::Scene;
 use crate::shapes::Cross;
 
 impl Passes {
-    fn ensure_lazy<'a>(&'a self, lazy: &'a LazyPass) -> &'a Pass {
+    pub(super) fn ensure_lazy<'a>(&'a self, lazy: &'a LazyPass) -> &'a Pass {
         lazy.get_or_init(&self.device, self.checked, |p| {
             let pre = self.pre.borrow();
             *p.group.borrow_mut() = Some(self.group(&self.device, &pre, &p.pipeline, &p.bindings));
         })
+    }
+
+    /// The first walk's clear walls' pass, made now if it is not yet.
+    pub(super) fn make_sheets(&self) {
+        let (cross, walk) = &self.walk[0];
+        self.ensure_walk_sheets(walk, *cross);
     }
 
     fn ensure_walk_sheets<'a>(&'a self, w: &'a Walk, cross: Cross) -> &'a Pass {
@@ -23,6 +30,12 @@ impl Passes {
             *p.group.borrow_mut() = Some(self.group(&self.device, &pre, &p.pipeline, &p.bindings));
             p
         })
+    }
+
+    /// The clear walls' two passes, where they are sampled and some of what is shown clear is drawn from formulas, or no
+    /// other pass is there for what is not.
+    pub(super) fn split_now(&self) -> Option<&SplitSheets> {
+        self.split.as_ref().filter(|_| (self.sheet_formulas.get() || self.lean_sheets.is_none()) && self.march_now == crate::shapes::March::Sampling)
     }
 
     pub(super) fn pick(&self, k: usize) -> &Pass {
@@ -80,6 +93,48 @@ impl Passes {
         self.moving.set(moving);
     }
 
+    /// A moving picture runs as many formula rounds as `used` has, and counts what it takes for the next (`Counts::rounds`). None: all.
+    pub(crate) fn set_rounds(&self, used: Option<RoundsUsed>) {
+        self.rounds.set(used);
+    }
+
+    /// A set of rows of a moving picture is drawn by its own passes, some of them formulas': `set_rounds` holds, and they are counted.
+    pub(crate) fn counts_rounds(&self) -> bool {
+        self.formula.is_some() && self.moving.get() && self.moving_ready()
+    }
+
+    /// A moving picture's clear walls and ghosts are traced for one pixel in each block of `1 << log` a side, the one `at`; the
+    /// rest are given theirs (lit/veil_fill.wgsl). Only where `fill_ready`, till it is set again.
+    pub fn set_coarse(&self, log: u32, at: (u32, u32)) {
+        self.coarse.set(if log > 0 { log << 1 | at.0 << 3 | at.1 << 5 } else { 0 });
+    }
+
+    /// The shaders `set_coarse` wants are made: a moving picture's own, and those that fill in.
+    pub fn fill_ready(&self) -> bool {
+        let own = match self.split_now() {
+            Some(s) => s.moving_ready(self.marches_left()),
+            None => !self.sheet_formulas.get() && self.sheets_fast.as_ref().is_some_and(LazyPass::made),
+        };
+        own && self.moving.get() && self.moving_ready() && self.fill.iter().all(LazyPass::made)
+    }
+
+    /// Gives the pixels between those traced theirs.
+    fn fill_between(&self, c: &mut wgpu::ComputePass) {
+        if self.coarse.get() == 0 {
+            return;
+        }
+        let run = |c: &mut wgpu::ComputePass, p: &Pass| {
+            c.set_pipeline(&p.pipeline);
+            c.set_bind_group(0, p.group.borrow().as_ref().expect("bound"), &[]);
+        };
+        run(c, self.ensure_lazy(&self.fill[1]));
+        c.dispatch_workgroups(1, 1, 1);
+        for pass in &self.fill[2..] {
+            run(c, self.ensure_lazy(pass));
+            c.dispatch_workgroups_indirect(&self.fargs, frame::F_SHEETS_ARGS);
+        }
+    }
+
     pub fn moving(&self) -> bool {
         self.moving.get()
     }
@@ -111,6 +166,13 @@ impl Passes {
         if self.model_eye.get() == Some(eye) {
             return;
         }
+        // Only the viewer can reuse a placement. Public set also updates the CPU copy.
+        if self.model_eye.get().is_some()
+            && let Some(update) = &self.eye_update
+            && update.write(&self.device, queue, s, eye)
+        {
+            return;
+        }
         s.set_eye(eye);
         queue.write_buffer(&self.inst, 0, bytemuck::cast_slice(&s.inst));
         if s.moving.is_some() && !s.moment.is_empty() {
@@ -128,8 +190,13 @@ impl Passes {
             Set::Rows { from, rows } => [from, rows, 0, ladder.first],
             Set::Listed { from, n } => [from, 0, n, ladder.first],
         };
-        let r =
-            frame::Round { head, more: ladder.more, pool: ladder.pool, shares: ladder.shares, spare: [self.parity.get() | self.round_flags.get(), self.lod_rad.get().to_bits()] };
+        let r = frame::Round {
+            head,
+            more: ladder.more,
+            pool: ladder.pool,
+            shares: ladder.shares,
+            spare: [self.parity.get() | self.round_flags.get() | if self.film.get() { frame::ROUND_FILM } else { 0 } | self.coarse.get(), self.lod_rad.get().to_bits()],
+        };
         queue.write_buffer(&self.round, 0, bytemuck::bytes_of(&r));
     }
 
@@ -252,14 +319,15 @@ impl Passes {
         let split = std::env::var_os("WFH_FORMULA_SPLIT").is_some();
         // (A moving picture's: its rows a ray a 2x2 quad for the lamp.)
         let fast = match pixels {
-            Set::Rows { from, rows } if self.moving.get() => Some((w.div_ceil(2).div_ceil(8), rows.min(h.saturating_sub(from)).div_ceil(2).div_ceil(8))),
+            Set::Rows { from, rows } if self.moving.get() && self.moving_ready() => Some((w.div_ceil(2).div_ceil(8), rows.min(h.saturating_sub(from)).div_ceil(2).div_ceil(8))),
             _ => None,
         };
         let rounds = |enc: &mut wgpu::CommandEncoder, lamp: bool, clock: &mut dyn FnMut(usize, bool, bool) -> Option<wgpu::ComputePassTimestampWrites<'a>>| {
             let Some(f) = self.formula.as_ref() else {
                 return;
             };
-            let n = if fast.is_some() { f.rounds.min(MOVING_ROUNDS) } else { f.rounds };
+            let counted = self.rounds.get().filter(|_| fast.is_some());
+            let n = if fast.is_some() { f.rounds.min(counted.map_or(MOVING_ROUNDS, |c| c.most[usize::from(lamp)])) } else { f.rounds };
             let stages: Vec<&Marches> = formula_stages(self.march_now).iter().map(|k| f.marches.iter().find(|m| m.stage == *k).expect("made")).collect();
             let mut steps: Vec<(usize, &Pass, Option<u64>)> = Vec::new();
             for r in 0..n {
@@ -316,6 +384,10 @@ impl Passes {
                     run(&mut c, p, at);
                 }
             }
+            // (Into the words of `left` that a ray's work is counted in where that is asked: common.wgsl `count_work`.)
+            if counted.is_some() {
+                enc.copy_buffer_to_buffer(&self.fatom, 4 * frame::F_USED, &self.left, 4 + 4 * u64::from(lamp), 4);
+            }
         };
         let sheets = light.flags & CLEAR != 0 && light.clear != looks::NO_TREE;
         for (p, name) in PASS_NAMES.into_iter().enumerate().take(if colour { FRAME_PASSES } else { 2 }) {
@@ -340,19 +412,47 @@ impl Passes {
                     drop(c);
                     rounds(enc, false, clock);
                 }
+                1 if sheets && let Some(split) = self.split_now() => {
+                    let run = |c: &mut wgpu::ComputePass, p: &LazyPass, at: Option<u64>| {
+                        set(c, self.ensure_lazy(p));
+                        match at {
+                            Some(at) => c.dispatch_workgroups_indirect(&self.fargs, at),
+                            None => c.dispatch_workgroups(1, 1, 1),
+                        }
+                    };
+                    let k = match pixels {
+                        Set::Rows { .. } => {
+                            let k = usize::from(fast.is_some() && split.moving_ready(self.marches_left()));
+                            run(&mut c, if self.coarse.get() == 0 { &split.plan[0] } else { &self.fill[0] }, None);
+                            run(&mut c, &split.tiles[k], Some(frame::F_SHEETS_ARGS));
+                            k
+                        }
+                        Set::Listed { .. } => {
+                            set(&mut c, self.ensure_lazy(&split.listed));
+                            c.dispatch_workgroups(w8, h8, 1);
+                            0
+                        }
+                    };
+                    if self.marches_left() && (k == 1 || !self.film.get()) {
+                        run(&mut c, &split.plan[1], None);
+                        run(&mut c, &split.left[k], Some(frame::F_PAINT_ARGS));
+                    }
+                    self.fill_between(&mut c);
+                }
                 1 if sheets => {
                     let lean = !self.sheet_formulas.get();
-                    let pass = match self.sheets_fast.as_ref().filter(|_| fast.is_some() && lean) {
+                    let pass = match self.sheets_fast.as_ref().filter(|p| fast.is_some() && lean && (self.clear || p.made())) {
                         Some(moving) => self.ensure_lazy(moving),
                         None => self.lean_sheets.as_ref().filter(|_| lean).unwrap_or_else(|| self.pick(1)),
                     };
                     match pixels {
                         // (A set of rows: a group a tile the eye's pass listed, and no other.)
                         Set::Rows { .. } => {
-                            set(&mut c, &self.plan_sheets);
+                            set(&mut c, if self.coarse.get() == 0 { &self.plan_sheets } else { self.ensure_lazy(&self.fill[0]) });
                             c.dispatch_workgroups(1, 1, 1);
                             set(&mut c, pass);
                             c.dispatch_workgroups_indirect(&self.fargs, frame::F_SHEETS_ARGS);
+                            self.fill_between(&mut c);
                         }
                         Set::Listed { .. } => {
                             let listed = pass.listed.as_ref().map_or(pass, |l| self.ensure_lazy(l));
@@ -385,7 +485,17 @@ impl Passes {
 impl Counts {
     pub fn of(b: &[u8]) -> Counts {
         let w = |k: usize| u32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap());
-        Counts { left: w(0), beyond: w(3), unsure: [w(11), w(12)], deferred: w(13), proving: w(14), charged: (16..16 + 64).map(|k| w(k) as u64).sum(), shade_deferred: w(4) != 0 }
+        Counts {
+            left: w(0),
+            beyond: w(3),
+            unsure: [w(11), w(12)],
+            deferred: w(13),
+            proving: w(14),
+            charged: (16..16 + 64).map(|k| w(k) as u64).sum(),
+            shade_deferred: w(4) != 0,
+            sheets_left: w(15),
+            rounds: [w(1), w(2)].map(|n| n & 0xff),
+        }
     }
 }
 

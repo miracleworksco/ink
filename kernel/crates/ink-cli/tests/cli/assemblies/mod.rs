@@ -4,6 +4,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 mod analysis;
+mod cable_chains;
 mod drives;
 mod interference;
 mod relations;

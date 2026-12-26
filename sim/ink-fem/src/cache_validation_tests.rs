@@ -188,6 +188,20 @@ fn sampled() -> usize {
     crate::solve::sampling::TIMES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[test]
+fn cells_distinguish_shape_and_material_even_on_the_same_grid() {
+    let bar = Bar { layered: true, ..Bar::BORED };
+    let (mut setup, ctx) = bar.setup();
+    let key = |s: &Setup| SetupRef::from(s).cells_mem_key(&ctx).unwrap();
+    let first = key(&setup);
+    // Change only the tape, leaving both the grid bounds and the constant shortcuts alone.
+    setup.shape = Bar { half: 1.7, ..bar }.setup().0.shape;
+    assert_ne!(first, key(&setup));
+    setup.shape = bar.setup().0.shape;
+    setup.coef = Bar { e: 2000.0, ..bar }.setup().0.coef;
+    assert_ne!(first, key(&setup));
+}
+
 /// A solve whole (its fields, cells, report and all), its timings and whether it was cached apart.
 fn as_solved(mut sol: Solution) -> String {
     (sol.report.cached, sol.report.setup_ms, sol.report.solve_ms) = (false, 0.0, 0.0);
@@ -244,6 +258,17 @@ fn the_cells_a_setup_kept_serve_its_solve() {
         assert_eq!(as_set_up(again), as_set_up(landing));
         assert_eq!(solved_report(&setup, &ctx).map(|r| r.reactions), Some(sol.report.reactions.clone()));
 
+        // A different load needs its own landing, reactions and solution, but no new cells.
+        let (loaded, ctx) = study(Bar { push: -2.0, ..Bar::BORED });
+        let (kept, before) = (entries("cells"), sampled());
+        let landing = set_up_cached(&loaded, &ctx).unwrap();
+        assert!(!landing.report.cached && solved_report(&loaded, &ctx).is_none());
+        let changed = solve_cached_checked(&loaded, &ctx).unwrap();
+        assert!(!changed.report.cached);
+        assert_eq!((entries("cells"), sampled()), (kept, before), "a load edit sampled the cells again");
+        assert_eq!(as_set_up(landing), as_set_up(set_up(&loaded, &ctx).unwrap()));
+        alike(changed, solve_checked(&loaded, &ctx).unwrap(), "a changed load");
+
         // What the cells sample, changed after the setup: sampled anew, never the setup's cells.
         let changed = [
             ("a shape dimension", Bar { half: 1.7, ..Bar::BORED }),
@@ -251,7 +276,6 @@ fn the_cells_a_setup_kept_serve_its_solve() {
             ("the material", Bar { e: 2000.0, ..Bar::BORED }),
             ("a material's layers", Bar { layered: true, ..Bar::BORED }),
             ("a hold", Bar { held_past: 0.6, ..Bar::BORED }),
-            ("a load", Bar { push: -2.0, ..Bar::BORED }),
         ];
         for (what, bar) in changed {
             let (setup, ctx) = study(bar);
@@ -326,7 +350,7 @@ fn a_stop_while_the_cells_are_sampled_keeps_none() {
         *THEN.lock().unwrap() = Some(pass);
         assert!(solve_cached_checked(&setup, &ctx).is_err_and(|e| e.is_stopped()));
         ink_kernel::stop::reset();
-        assert_eq!(entries("cells") + entries("setups") + entries("studies"), 0, "a stopped setup left an entry");
+        assert_eq!(entries("cells") + entries("cell-batches") + entries("setups") + entries("studies"), 0, "a stopped setup left an entry");
     }
     *THEN.lock().unwrap() = None;
     // So the solve after samples its own, and answers as a cold one.

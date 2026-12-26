@@ -55,15 +55,20 @@ fn sum_store(i: u32, v: vec4f) {
 //W: fn src_meta(i: u32, g: G) {
 //W:   var t = 1e30;
 //W:   var inst = -1;
+//W:   // A packed guess shares the display hit. A missing answer or a veil in place of
+//W:   // the solid hit needs the original G-buffer instead (reproj_seed.wgsl).
+//W:   var blocker = 0xffff0000u;
 //W:   if (g.flags & UNFINISHED) == 0u {
 //W:     t = g.t;
 //W:     inst = g.inst;
+//W:     blocker = g.sun & 0xffff0000u;
 //W:     if (g.flags & 1u) != 0u {
 //W:       let vt = veil[i].front_t;
 //W:       let vi = veil[i].front_inst;
 //W:       let tint = veil[i].tint;
 //W:       if vi >= 0 && (inst < 0 || (vt < t && max(tint.x, max(tint.y, tint.z)) < VEIL_KEY_TINT)) {
 //W:         t = vt;
+//W:         blocker = 0xffff0000u;
 //W:         inst = vi & ~i32(UNSURE_HIT | VEIL_EXIT);
 //W:       }
 //W:     }
@@ -72,7 +77,7 @@ fn sum_store(i: u32, v: vec4f) {
 //W:     }
 //W:   }
 //W:   image[lay.sum_at + 2u * i] = bitcast<u32>(t);
-//W:   image[lay.sum_at + 2u * i + 1u] = bitcast<u32>(inst);
+//W:   image[lay.sum_at + 2u * i + 1u] = select(bitcast<u32>(inst), u32(inst + 1) | blocker, cam.right.w == 1.0);
 //W: }
 fn sky_rough_at(idx: u32) -> vec3f {
   return bitcast<vec3f>(tables[(lay.sky >> 2u) + idx].xyz);
@@ -719,6 +724,7 @@ fn shade(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_ind
 //K: }
 fn shade_pixel(px: vec2u) {
   let i = px.y * cam.width + px.x;
+//W:   var stand_in = false;
   let g = gbuf[i];
 //W:   if lit.sample == 0u {
 //W:     src_meta(i, g);
@@ -732,6 +738,17 @@ fn shade_pixel(px: vec2u) {
     if lit.sample == 1u {
       sum_store(i, vec4f(0.0));
     }
+//W:     // (A browser's is presented as it is. So the samples that did finish; or
+//W:     // else what was found behind the box it waits for, marked a stand-in:
+//W:     // display.wgsl `STAND_IN`.)
+//W:     let a = sum_load(i);
+//W:     if lit.sample > 1u && a.w > 0.0 {
+//W:       image[i] = pack4x8unorm(vec4f(a.xyz / a.w, 1.0));
+//W:       return;
+//W:     }
+//W:     stand_in = true;
+//W:   }
+//W:   if (g.flags & UNFINISHED) != 0u && !stand_in {
     return;
   }
   let d = pixel_dir(px);
@@ -814,6 +831,10 @@ fn shade_pixel(px: vec2u) {
     let lighting = g.sun;
     var direct = lighting;
     direct &= LAMP_MASK;
+//W:     // (No lamp's ray was sent from what stands in: it is not in a shadow.)
+//W:     if stand_in {
+//W:       direct = 1u;
+//W:     }
     let shadowed = (lit.flags & SHADOW) != 0u && (direct == 0u || direct == 3u);
     let sunlit = !shadowed && dot(seen.n, lit.sun.xyz) > 0.0;
     c = shade_solid(s, v, seen.n, ground, sunlit, shadowed, 0.0, lighting);
@@ -877,6 +898,10 @@ fn shade_pixel(px: vec2u) {
 //I:   let vig = select(0.05, 0.11, lay.spare0 == 1u);
 //I:   c *= 1.0 - vig * smoothstep(0.08, 0.5, dot(vg, vg));
   var shown = curve(c * lit.exposure);
+//W:   if stand_in {
+//W:     image[i] = (pack4x8unorm(vec4f(shown, 0.0)) & 0x00ffffffu) | (1u << 24u);
+//W:     return;
+//W:   }
   // At rest the window draws the picture again from eyes moved by parts of
   // a pixel and shows the mean (view.rs): each pixel becomes the share of
   // it each thing covers, as the screen's colours are mixed.

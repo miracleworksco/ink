@@ -19,6 +19,33 @@ impl Doc {
         Ok(child)
     }
 
+    /// A relation may be to the sliding assembly. Only the member carrying both
+    /// marks rides the track. Never take its extent from the box of the assembly.
+    pub(crate) fn member_frames(&mut self, e: &Sexp, on: &[(usize, String)], names: [String; 2]) -> R<Value> {
+        let [(depth, path)] = on else { return Ok(Value::list(vec![])) };
+        if self.building.is_none() || *depth != self.asm_depth {
+            return Err(self.err(e, "member-frames needs an end of the relation being built"));
+        }
+        let child = self.end_child(path).map_err(|m| self.err(e, m))?;
+        // The kind runs in its own file, but the instance belongs to the caller.
+        let local = std::mem::replace(&mut self.local_assembly, self.building.as_ref().map(|b| b.asm.name.clone().into()));
+        let placement = self.frame_of(path, None);
+        self.local_assembly = local;
+        let (at, _) = placement.map_err(|m| self.err(e, m))?;
+        let members = if self.body(&child).is_some() {
+            vec![(child, at)]
+        } else {
+            self.flatten(&child, &at, path, &[]).map_err(|m| self.err(e, m))?.into_iter().filter_map(|i| i.instance).collect()
+        };
+        let mut found = Vec::new();
+        for (child, at) in members {
+            let b = self.body(&child).unwrap();
+            let [Some(a), Some(z)] = names.each_ref().map(|name| b.frames.iter().find(|(n, _)| n == name).map(|(_, xf)| *xf)) else { continue };
+            found.push(Value::list([a, z].map(|xf| Value::Frame(self.compose(&xf, &at), Arc::from([]))).to_vec()));
+        }
+        Ok(Value::list(found))
+    }
+
     fn end_attrs(&mut self, c: &Sexp, path: &str) -> R<Value> {
         let ch = self.end_child(path).map_err(|e| self.err(c, e))?;
         let Some(body) = self.body(&ch) else {
@@ -27,6 +54,9 @@ impl Doc {
         let mark = self.lists.mark();
         let mut m = serde_json::Map::new();
         for (k, v) in body.attrs.clone().iter() {
+            if k == "color" {
+                self.load_reads.read_color.set(true);
+            }
             let x = self.attr_json(c, path, k, v)?;
             m.insert(k.clone(), x);
         }
@@ -95,9 +125,7 @@ impl Doc {
             }
             if let Some(name) = rest[0].sym() {
                 let child = me.end_child(&me.name_of(p)?).map_err(|m| me.err(p, m))?;
-                let frames = me.frames_of(&child);
-                let Some((_, xf)) = frames.iter().find(|(n, _)| n == name) else { return Err(me.err(&rest[0], Self::no_frame(&child, name, &frames))) };
-                let mut xf = *xf;
+                let mut xf = me.named_frame(&child, name).map_err(|m| me.err(&rest[0], m))?;
                 if rest.len() > 1 {
                     me.own_frame = true;
                     let step = me.eval_at(&rest[1..], &mut me.arg_env());
@@ -165,6 +193,46 @@ impl Doc {
         };
         let (need_a, need_b) = (uses_param(&f, 2), uses_param(&f, 3));
         let ((fa, sa), (fb, sb)) = (read(self, &pa, &la, need_a)?, read(self, &pb, &lb, need_b)?);
+        let args = vec![fa, fb, Value::Field(sa, None), Value::Field(sb, None)];
+        let asm = self.building.as_ref().unwrap().asm.name.clone();
+        let (r, claims) = self.relation_claims(c, kind, usage, (&asm, &pa, &pb), self.claim_site(c), f, args)?;
+        let site = format!("{}:{}", self.file, c.line);
+        // Copied out of the kind's value, which goes: its lists stay counted as they are.
+        self.env_copied(&r.data, c)?;
+        self.text(r.kind.len() + r.zone.as_ref().map_or(0, |z| z.0.len()), c)?;
+        let kind = Kind {
+            name: r.kind.clone(),
+            skipped: r.zone.as_ref().map(|z| z.0.clone()),
+            mend: None,
+            claims,
+            data: r.data.clone(),
+            clauses: r.clauses.clone(),
+            site,
+            unasked: false,
+            wiring: false,
+        };
+        let back = |me: &mut Self, z: NodeId, l: &Option<Xf>| {
+            let Some(l) = l else { return z };
+            let Value::Field(z, _) = me.to_world(&Value::Field(z, None), l) else { unreachable!("a placed field is a field") };
+            z
+        };
+        let zone = r.zone.as_ref().map(|z| z.1).map(|z| Zone { a: back(self, z.a, &la), b: z.b.map(|zb| back(self, zb, &lb)) });
+        self.building.as_mut().unwrap().asm.relations.push(Relation { a: pa, b: pb, zone, kind: Some(Arc::new(kind)) });
+        Ok(())
+    }
+
+    // A proof can ask an existing kind of two placed parts without adding a
+    // relation to the assembly (which would change what drives or touches it).
+    pub(super) fn relation_claims(
+        &mut self,
+        c: &Sexp,
+        kind: &Sexp,
+        usage: &str,
+        (asm, pa, pb): (&str, &str, &str),
+        (file, line, scope): (Arc<str>, u32, Scope),
+        f: Callable,
+        mut args: Vec<Value>,
+    ) -> R<(Arc<RelationValue>, Vec<String>)> {
         let before: HashSet<usize> = self.materialized.borrow().keys().copied().collect();
         let (moved, banded) = (self.load_t.len(), self.covered.len());
         let takes = match &f {
@@ -172,10 +240,9 @@ impl Doc {
             Callable::User(_, d) => d.params.len(),
             Callable::Builtin(_) => 4,
         };
-        let mut args = vec![fa, fb, Value::Field(sa, None), Value::Field(sb, None)];
         if takes == 6 {
-            args.push(self.end_attrs(c, &pa)?);
-            args.push(self.end_attrs(c, &pb)?);
+            args.push(self.end_attrs(c, pa)?);
+            args.push(self.end_attrs(c, pb)?);
         }
         let r = match self.call(&f, args, kind)? {
             Value::Relation(r) => r,
@@ -197,17 +264,32 @@ impl Doc {
             new.dedup();
             new
         };
-        let asm = self.building.as_ref().unwrap().asm.name.clone();
-        let (file, line, scope) = self.claim_site(c);
+        if r.kind == "lead-screw" && !r.claims.iter().any(|x| x.0 == "on-thread") {
+            self.dropped_limits.entry(asm.into()).or_default().push((
+                format!("{pa}~{pb}/on-thread"),
+                UncheckedClaim {
+                    name: "relate".into(),
+                    file: file.clone(),
+                    line,
+                    reason: "thread travel needs the usable ends of one screw and one nut. Mark screw-start and screw-end on the screw and nut-start and nut-end on the nut",
+                    claim: "nut stays on the screw thread",
+                    declared_at: None,
+                },
+            ));
+        }
         let mut claims = Vec::new();
-        for (n, v, lo, hi, tol) in &r.claims {
+        for (n, v, lo, hi, (tol, strict)) in &r.claims {
             let name = format!("relate:{asm}/{pa}~{pb}/{n}");
             if self.asserts.iter().any(|x| x.name == name) {
                 return Err(self.err(c, format!("'{pa}' and '{pb}' are related twice with a claim '{n}'")));
             }
             let (l, h) = (self.g.bin_real(BinOp::Sub, *v, *lo), self.g.bin_real(BinOp::Sub, *hi, *v));
-            let claim = Claim::Value(self.g.min(l, h), Cmp::Ge, 0.0);
-            let text = format!("{} {pa}~{pb}: lo <= {n} <= hi, as value = min({n} - lo, hi - {n}) >= 0", r.kind);
+            let (cmp, lt, gt) = if *strict { (Cmp::Gt, "<", ">") } else { (Cmp::Ge, "<=", ">=") };
+            let claim = Claim::Value(self.g.min(l, h), cmp, 0.0);
+            let mut text = format!("{} {pa}~{pb}: lo {lt} {n} {lt} hi, as value = min({n} - lo, hi - {n}) {gt} 0", r.kind);
+            if r.kind == "gear-mesh" && n == "faces-meet" {
+                text.push_str(". Positive axial overlap alone establishes neither full face engagement nor torque capacity");
+            }
             let terms = vec![(n.clone(), *v), ("lo".into(), *lo), ("hi".into(), *hi)];
             self.asserts.push(AssertDef {
                 name: name.clone(),
@@ -225,19 +307,7 @@ impl Doc {
             });
             claims.push(name);
         }
-        let site = format!("{}:{}", self.file, c.line);
-        // Copied out of the kind's value, which goes: its lists stay counted as they are.
-        self.env_copied(&r.data, c)?;
-        self.text(r.kind.len() + r.zone.as_ref().map_or(0, |z| z.0.len()), c)?;
-        let kind = Kind { name: r.kind.clone(), skipped: r.zone.as_ref().map(|z| z.0.clone()), claims, data: r.data.clone(), clauses: r.clauses.clone(), site };
-        let back = |me: &mut Self, z: NodeId, l: &Option<Xf>| {
-            let Some(l) = l else { return z };
-            let Value::Field(z, _) = me.to_world(&Value::Field(z, None), l) else { unreachable!("a placed field is a field") };
-            z
-        };
-        let zone = r.zone.as_ref().map(|z| z.1).map(|z| Zone { a: back(self, z.a, &la), b: z.b.map(|zb| back(self, zb, &lb)) });
-        self.building.as_mut().unwrap().asm.relations.push(Relation { a: pa, b: pb, zone, kind: Some(Arc::new(kind)) });
-        Ok(())
+        Ok((r, claims))
     }
 
     pub(crate) fn optional_clauses(
@@ -297,10 +367,10 @@ impl Doc {
     }
 
     pub(crate) fn eval_relation(&mut self, e: &Sexp, args: &[Sexp], env: &mut Env) -> R<Value> {
-        let usage = "(relation NAME [(zone WHAT ZA [ZB])] (claim NAME VALUE LO HI [(accuracy x)]) ... \
+        let usage = "(relation NAME [(zone WHAT ZA [ZB])] (claim NAME VALUE LO HI [(accuracy x) | (strict)]) ... \
                      [(data KEY VALUE ...)] [CLAUSE ...] [(optional CLAUSE)]), the value of a kind for (relate A B KIND): overlap of A and B \
                      inside ZA (in A's coordinates) and ZB (in B's) is intended, WHAT saying what that leaves unchecked; each claim LO <= \
-                     VALUE <= HI is a value claim (numbers, params, t, frames), allowing VALUE x past them with (accuracy x); data is shown with the \
+                     VALUE <= HI is a value claim (numbers, params, t, frames), allowing VALUE x past them with (accuracy x), excluding equality with (strict); data is shown with the \
                      pair; CLAUSE a package's, refused where no package this ink loads owns it, (optional CLAUSE) left out there";
         let Some((n, clauses)) = args.split_first() else { return Err(self.err_hint(e, "bad relation", Some(usage.into()))) };
         let kind = match &n.k {
@@ -344,8 +414,9 @@ impl Doc {
                         Ok(f)
                     };
                     let (v, lo, hi) = (f(v)?, f(lo)?, f(hi)?);
-                    let tol = tol.first().map(|t| self.accuracy_clause(t, None, env)).transpose()?;
-                    r.claims.push((name, v, lo, hi, tol));
+                    let strict = matches!(tol.first().and_then(Sexp::head_args), Some(("strict", [])));
+                    let tol = if strict { None } else { tol.first().map(|t| self.accuracy_clause(t, None, env)).transpose()? };
+                    r.claims.push((name, v, lo, hi, (tol, strict)));
                 }
                 (Some("data"), kvs) if kvs.len() % 2 == 0 && !data => {
                     data = true;

@@ -1,5 +1,5 @@
 use super::{Graph, Node, NodeId, VAR_PARAM, VAR_SPATIAL, VAR_T, VAR_UNKNOWN, VAR_X, VAR_Y, VAR_Z, Var};
-use rustc_hash::FxHashMap as HashMap;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 impl Graph {
     /// `n` with the tags round it peeled off: the node they name.
@@ -9,6 +9,34 @@ impl Graph {
             n = a;
         }
         n
+    }
+
+    /// Whether `a` and `b` are one expression, but for their tags and for the params that `alike` says stand for each other.
+    /// (`bin` orders the terms of a sum by what they are, whatever their params' numbers.)
+    pub fn same_but_params(&self, a: NodeId, b: NodeId, alike: impl Fn(u32, u32) -> bool) -> bool {
+        let (mut todo, mut seen) = (vec![(a, b)], HashSet::default());
+        while let Some((a, b)) = todo.pop() {
+            let (a, b) = (self.peel_tags(a), self.peel_tags(b));
+            if a == b || !seen.insert((a, b)) {
+                continue;
+            }
+            let bare = |n: NodeId| match self.nodes[n as usize].map(|_| 0) {
+                Node::Within(lo, hi, v, _) => Node::Within(lo, hi, v, 0),
+                n => n,
+            };
+            let same = match (bare(a), bare(b)) {
+                (Node::Var(Var::Param(j)), Node::Var(Var::Param(k))) => alike(j, k),
+                // One float can stand for two decimals written apart.
+                (Node::Const(x), Node::Const(y)) => x.to_bits() == y.to_bits() && self.real_of(a) == self.real_of(b),
+                (x, y) => x == y,
+            };
+            if !same {
+                return false;
+            }
+            let ((ca, n), (cb, _)) = (self.nodes[a as usize].children(), self.nodes[b as usize].children());
+            todo.extend(ca[..n].iter().copied().zip(cb[..n].iter().copied()));
+        }
+        true
     }
 
     /// Sorted ascending: a valid evaluation order.

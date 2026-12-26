@@ -97,7 +97,7 @@ fn simplified_mesh_stays_closed_and_within_tolerance() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to tape simplification or thin walls"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to tape simplification or thin walls")]
 fn simplified_thin_walls_stay_apart() {
     let (h, tol) = (0.25, 0.01);
     let (fine, s, _, _) = simplified("(shell (sphere 10) 0.4)", h, tol, true);
@@ -211,7 +211,7 @@ fn points_read_alike_in_any_lanes() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to the mesher's proofs (a cost regression, not an answer)"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to the mesher's proofs (a cost regression, not an answer)")]
 fn a_meshs_proofs_make_a_tape_per_block_and_none_per_cell() {
     let (t, c) = body_field("(body b (shape (sweep (rounded-rect-2d 6 3 0.8) (helix-points 25 15 1 60) (vec 0 0 1))))");
     let limit = mesh::Limit { bricks: usize::MAX, search: 1e7 };

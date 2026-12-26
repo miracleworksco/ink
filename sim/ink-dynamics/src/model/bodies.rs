@@ -21,15 +21,31 @@ pub(super) fn weigh(v: &mut ModelView, shape: NodeId, rho: Option<NodeId>, inert
     if limit.reached() { Err(Stopped) } else { Ok(mass) }
 }
 
-pub(super) fn strip_cut(v: &mut ModelView, c: &Carried) -> (f64, NodeId) {
+pub(super) fn strip_cut(v: &mut ModelView, c: &Carried, rho: NodeId) -> (f64, NodeId, NodeId) {
     let length = v.doc.scalar(c.length, &v.ctx);
     let g = &mut v.doc.g;
     let x = g.var(Var::X);
-    let l = g.constant(length);
+    // Only mass is used. Stack identical pitches on the first one, counting
+    // the last partial pitch once more up to the cut, at the original phase.
+    let (span, density) = if !g.depends_on(rho, |v| v == Var::X)
+        && let Some(pitch) = g.repeat_pitch(c.profile, x)
+        && length >= pitch
+        && length / pitch < (1u64 << 52) as f64
+    {
+        let n = (length / pitch).floor();
+        let remainder = g.constant((-n).mul_add(pitch, length));
+        let before_cut = g.sub(x, remainder);
+        let (more, full) = (g.constant(n + 1.), g.constant(n));
+        let copies = g.select(before_cut, more, full);
+        (pitch, g.mul(rho, copies))
+    } else {
+        (length, rho)
+    };
+    let l = g.constant(span);
     let (before, after) = (g.neg(x), g.sub(x, l));
     let ends = g.max(before, after);
     let cut = g.max(c.profile, ends);
-    (length, cut)
+    (length, cut, density)
 }
 
 /// Material station m sits at a = m + shift - start along a piece, so at fixed m:
@@ -39,22 +55,12 @@ pub(super) fn strip(
     label: &str,
     c: &Carried,
     xf: &ink_lang::Xf,
-    rho: NodeId,
-    preweighed: Option<(f64, Option<Measured>)>,
+    mass_per_mm: f64,
     along: &[usize],
     eps: &[u32],
     of: Vec<usize>,
     tracker: &mut Tracker,
-) -> Result<Option<(Strip, Vec<[[NodeId; 3]; 2]>, Measured)>, Stopped> {
-    let (length, m) = match preweighed {
-        Some((length, Some(m))) => (length, m),
-        Some((_, None)) => return Ok(None),
-        None => {
-            let (length, cut) = strip_cut(v, c);
-            let Some(m) = weigh(v, cut, Some(rho), true)? else { return Ok(None) };
-            (length, m)
-        }
-    };
+) -> (Strip, Vec<[[NodeId; 3]; 2]>) {
     let d = &mut v.doc;
     let x = d.g.var(Var::X);
     let speed = d.derivative(c.shift, Var::T);
@@ -107,7 +113,7 @@ pub(super) fn strip(
     let num = |n: NodeId| Num::of(g, n);
     let strip = Strip {
         label: label.to_string(),
-        mass: if length > 0.0 { m.sums[0] / length } else { 0.0 },
+        mass: mass_per_mm,
         err: 0.0,
         shift: num(c.shift),
         length: num(c.length),
@@ -122,7 +128,7 @@ pub(super) fn strip(
         of,
         apart: false,
     };
-    Ok(Some((strip, ends, m)))
+    (strip, ends)
 }
 
 struct FrameSample {
@@ -394,6 +400,33 @@ impl Model {
         self.moments.lock().unwrap().clear();
         self.swept.lock().unwrap().clear();
         self.static_bodies.take();
+    }
+
+    /// What a spin leaves unknown of the bodies' departures from round, each alone at the far side of it (`Body::moved`).
+    #[cfg(test)]
+    pub(crate) fn unknown_sources(&self) -> Vec<(usize, (f64, V3, M3))> {
+        self.bodies.iter().enumerate().flat_map(|(i, b)| b.moved().split_off(b.measure.len()).into_iter().map(move |far| (i, far))).collect()
+    }
+
+    /// The body's departure from round known to no nearer than this, its first moment (g mm) and its second (g mm^2).
+    #[cfg(test)]
+    pub(crate) fn unknow(&mut self, label: &str, by: [f64; 2]) {
+        self.bodies.iter_mut().find(|b| b.label == label).unwrap_or_else(|| panic!("no moving body {label}")).unknown = by;
+        self.moments.lock().unwrap().clear();
+        self.swept.lock().unwrap().clear();
+        self.static_bodies.take();
+    }
+
+    /// Body `i` with this mass, centre and inertia, and what it had.
+    #[cfg(test)]
+    pub(crate) fn weigh(&mut self, i: usize, (mass, center, inertia): (f64, V3, M3)) -> (f64, V3, M3) {
+        let b = &mut self.bodies[i];
+        let had = (b.mass, b.center, b.inertia);
+        (b.mass, b.center, b.inertia) = (mass, center, inertia);
+        self.moments.lock().unwrap().clear();
+        self.swept.lock().unwrap().clear();
+        self.static_bodies.take();
+        had
     }
 
     /// The body's mass not measured: as a density published with no bounds leaves it.

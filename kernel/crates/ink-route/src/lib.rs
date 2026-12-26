@@ -10,19 +10,21 @@ mod elastic;
 pub mod folds;
 pub mod loose;
 pub mod moving;
+mod ruled;
 mod slack;
-pub use bunch::{Bunch, DRAWN, stands};
+pub use bunch::{Bunch, DRAWN, ON, is_on, mouth, neat, rim, stands, straight};
 use ink_core::V3;
 use ink_core::eval::{self, Ctx, eval_point};
 use ink_core::graph::{BinOp, Graph, NodeId, UnOp, Var};
 use ink_core::interval::{self, I};
 use ink_core::tape::{self, Tape};
 use ink_core::v3::{add, cross, direction, dot, mid, norm, scale, sub, unit};
+pub use ruled::{Never, never, too_short};
 pub use slack::{MOST_ARCS, Why, path_length};
 use std::sync::Arc;
 
 /// Where a wire ends: its point, the way it leaves, how far it goes straight, and how the row of pins runs.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Port {
     pub point: V3,
     pub exit: V3,
@@ -45,9 +47,16 @@ pub struct Piece {
     pub arc: Option<(V3, V3, f64, f64)>,
 }
 
+// Round boxes out and distances down at the scale of their operands.
+const ROUND: f64 = 1e-10;
+
 impl Piece {
     pub fn length(self) -> f64 {
         self.arc.map_or_else(|| norm(sub(self.b, self.a)), |(_, _, r, angle)| r * angle)
+    }
+
+    fn sagitta(self) -> f64 {
+        self.arc.map_or(0., |(_, _, r, angle)| 2. * r * libm::sin(angle * 0.25).powi(2))
     }
 
     fn split(self) -> (Self, Self) {
@@ -56,17 +65,46 @@ impl Piece {
             None => mid(self.a, self.b),
             Some((c, axis, r, angle)) => {
                 half.arc = Some((c, axis, r, angle / 2.0));
-                add(c, scale(unit(add(sub(self.a, c), sub(self.b, c))), r))
+                // A nearly straight arc can lose its whole bow when the
+                // radius is added back to a distant centre.
+                add(mid(self.a, self.b), scale(unit(cross(sub(self.b, self.a), axis)), self.sagitta()))
             }
         };
         (Self { b: centre, ..half }, Self { a: centre, ..half })
     }
 
+    /// How far a point is from it.
+    pub fn away(self, p: V3) -> f64 {
+        let ends = norm(sub(p, self.a)).min(norm(sub(p, self.b)));
+        match self.arc {
+            None => {
+                let along = sub(self.b, self.a);
+                let at = (dot(sub(p, self.a), along) / dot(along, along)).clamp(0., 1.);
+                if at.is_finite() { norm(sub(p, add(self.a, scale(along, at)))) } else { ends }
+            }
+            Some((c, axis, r, angle)) => {
+                let (from, to) = (sub(self.a, c), sub(p, c));
+                let turned = libm::atan2(dot(cross(from, to), axis), dot(from, to)).rem_euclid(std::f64::consts::TAU);
+                let up = dot(to, axis);
+                if turned <= angle { libm::hypot(norm(sub(to, scale(axis, up))) - r, up) } else { ends }
+            }
+        }
+    }
+
+    /// It in pieces of at most `most` each.
+    pub fn cuts(self, most: f64) -> Vec<Self> {
+        if !(self.length() > most) {
+            return vec![self];
+        }
+        let (a, b) = self.split();
+        [a.cuts(most), b.cuts(most)].concat()
+    }
+
     // Each point of an arc (< pi) is within the sagitta of its chord.
     pub fn bounds(self, pad: f64) -> [I; 3] {
-        let sag = self.arc.map_or(0.0, |(_, _, r, angle)| 2.0 * r * libm::sin(angle * 0.25).powi(2));
+        let sag = self.sagitta();
         std::array::from_fn(|i| {
-            let e = sag + pad + 1e-10 * (1.0 + self.a[i].abs() + self.b[i].abs() + self.length());
+            let e = sag + pad + ROUND * (1.0 + self.a[i].abs() + self.b[i].abs() + self.length());
             I::new(self.a[i].min(self.b[i]) - e, self.a[i].max(self.b[i]) + e)
         })
     }
@@ -134,6 +172,60 @@ fn apart(a: Piece, b: Piece, gap: f64, local: f64, depth: u32) -> bool {
         let (l, r) = b.split();
         apart(a, l, gap, local, depth - 1) && apart(a, r, gap, local - l.length(), depth - 1)
     }
+}
+
+/// How near two paths come, by their middle lines, and where on the first, if that is under `most`.
+pub fn nearest(a: &[Piece], b: &[Piece], most: f64) -> Option<(f64, V3)> {
+    // To a hundredth of a micron: a bend this near its chord is taken for it.
+    const FINE: f64 = 1e-5;
+    fn off(p: Piece) -> f64 {
+        p.arc.map_or(0.0, |(_, _, r, angle)| r * (1.0 - libm::cos(0.5 * angle)))
+    }
+    fn within(a: Piece, b: Piece, best: &mut (f64, V3)) {
+        let ((chords, at), x, y) = (between([a.a, a.b], [b.a, b.b]), off(a), off(b));
+        if chords - x - y >= best.0 {
+            return;
+        }
+        if x + y <= FINE {
+            if chords < best.0 {
+                *best = (chords, at);
+            }
+            return;
+        }
+        let ([p, q], other, turned) = if x > y { (a.split().into(), b, false) } else { (b.split().into(), a, true) };
+        for half in [p, q] {
+            if turned { within(other, half, best) } else { within(half, other, best) }
+        }
+    }
+    let boxes = |path: &[Piece]| -> Vec<[I; 3]> { path.iter().map(|p| p.bounds(0.0)).collect() };
+    let (of_a, of_b, mut best) = (boxes(a), boxes(b), (most, [f64::NAN; 3]));
+    for (p, x) in a.iter().zip(&of_a) {
+        for (q, y) in b.iter().zip(&of_b) {
+            if (0..3).all(|i| x[i].lo - y[i].hi < best.0 && y[i].lo - x[i].hi < best.0) {
+                within(*p, *q, &mut best);
+            }
+        }
+    }
+    (best.0 < most).then_some(best)
+}
+
+/// How near two segments come, and where on the first.
+fn between([a, b]: [V3; 2], [c, d]: [V3; 2]) -> (f64, V3) {
+    let foot = |p: V3, [a, b]: [V3; 2]| {
+        let (u, w) = (sub(b, a), sub(p, a));
+        let along = if dot(u, u) > 0.0 { (dot(w, u) / dot(u, u)).clamp(0.0, 1.0) } else { 0.0 };
+        (norm(sub(w, scale(u, along))), add(a, scale(u, along)))
+    };
+    let ends = [(foot(a, [c, d]).0, a), (foot(b, [c, d]).0, b), foot(c, [a, b]), foot(d, [a, b])];
+    let ends = ends.into_iter().min_by(|x, y| x.0.total_cmp(&y.0)).expect("four ends");
+    // Within both, where they are not parallel.
+    let (u, v, w) = (sub(b, a), sub(d, c), sub(c, a));
+    let n = cross(u, v);
+    let nn = dot(n, n);
+    let (s, t) = (dot(cross(w, v), n), dot(cross(w, u), n));
+    let inside = |x: f64| (0.0..=nn).contains(&x);
+    let apart = dot(w, n).abs() / nn.sqrt();
+    if nn > 0.0 && inside(s) && inside(t) && apart < ends.0 { (apart, add(a, scale(u, s / nn))) } else { ends }
 }
 
 /// What is wrong with a finished wire by itself.
@@ -246,6 +338,92 @@ struct Router {
 /// Cells of space a piece's clearance by the field's sign may take before it is called blocked.
 const SOLID_CELLS: usize = 1 << 14;
 
+/// Whether no material of the solid lies within `reach` of the piece, shown in at most `cells` cells of space, over all of a context's
+/// stretch of time: not shown is not the same as blocked.
+pub fn shown_clear(field: &Tape, ctx: &Ctx, p: Piece, reach: f64, cells: usize) -> bool {
+    blockage(field, ctx, p, reach, cells, Check::Clearance).is_none()
+}
+
+enum Check {
+    // Only an interior cell can refuse a fixed lead early.
+    Material,
+    // Every unresolved cell counts against a clearance proof.
+    Clearance,
+    // Refine in space down to the uncertainty left by motion. At a
+    // single pose or the last time slice, only the cell budget limits it.
+    Refine(f64),
+    // Try subdivision alone before searching for flush cuts.
+    Moving,
+}
+
+fn finest(reach: f64) -> f64 {
+    reach / 64.
+}
+
+fn blockage(field: &Tape, ctx: &Ctx, p: Piece, reach: f64, most: usize, check: Check) -> Option<V3> {
+    let floor = if let Check::Refine(by) = check { by } else { finest(reach) };
+    let count_open = !matches!(check, Check::Material);
+    let seams = !matches!(check, Check::Moving);
+    // Allow for rounding in both the cell and the distance to the
+    // chord. A circle also spends precision on its radius, which can
+    // dwarf the entire piece. Then the chord alone gives the bound.
+    let error = ROUND * (1. + norm(p.a) + norm(p.b) + p.length() + reach);
+    let sag = p.sagitta();
+    let circle = p.arc.filter(|&(_, _, r, _)| sag > ROUND * r);
+    let near = |x: V3| -> f64 {
+        let (d, w) = (sub(p.b, p.a), sub(x, p.a));
+        let t = (dot(w, d) / dot(d, d).max(1e-300)).clamp(0.0, 1.0);
+        let chord = norm(sub(w, scale(d, t))) - sag;
+        let Some((c, axis, r, _)) = circle else { return chord };
+        let q = sub(x, c);
+        let h = dot(q, axis);
+        let ring = libm::hypot(norm(sub(q, scale(axis, h))) - r, h);
+        chord.max(ring - ROUND * r)
+    };
+    let bound = ink_core::sign::obstacle_cells(field, ctx);
+    let mut cells = vec![p.bounds(reach)];
+    let mut spent = 0;
+    while let Some(cell) = cells.pop() {
+        spent += 1;
+        if spent > most {
+            return count_open.then(|| std::array::from_fn(|i| 0.5 * (cell[i].lo + cell[i].hi)));
+        }
+        let centre: V3 = std::array::from_fn(|i| 0.5 * (cell[i].lo + cell[i].hi));
+        let half = error + 0.5 * (0..3).map(|i| (cell[i].hi - cell[i].lo).powi(2)).sum::<f64>().sqrt();
+        let d = near(centre);
+        if d - half > reach {
+            continue;
+        }
+        let obstacle = bound(cell);
+        let v = obstacle.bound;
+        if v.lo > 0.0 {
+            continue;
+        }
+        // Material throughout a cell wholly within reach of a line (an arc's distance here is only a bound).
+        if v.hi < 0.0 && p.arc.is_none() && d + half <= reach {
+            return Some(centre);
+        }
+        let k = (0..3).max_by(|&i, &j| (cell[i].hi - cell[i].lo).total_cmp(&(cell[j].hi - cell[j].lo))).unwrap();
+        let (lo, hi) = (cell[k].lo, cell[k].hi);
+        let m = 0.5 * (lo + hi);
+        if !(lo < m && m < hi) || hi - lo < floor {
+            if !count_open {
+                continue;
+            }
+            return Some(centre);
+        }
+        // A cut that ends flush with a face leaves a sheet of zeros there, and no material.
+        if seams && hi - lo < reach && obstacle.air() {
+            continue;
+        }
+        let (mut a, mut b) = (cell, cell);
+        a[k] = I::new(lo, m);
+        b[k] = I::new(m, hi);
+        cells.extend([a, b]);
+    }
+    None
+}
+
 struct RouteState {
     last_blocker: usize,
     slots: Vec<I>,
@@ -253,101 +431,72 @@ struct RouteState {
 }
 
 impl Router {
-    fn clear(&self, field: &Tape, p: Piece, reach: f64, depth: u32, slots: &mut Vec<I>) -> bool {
-        if self.by_solid {
-            let (a, b) = (eval_point(field, &self.ctx, p.a), eval_point(field, &self.ctx, p.b));
-            // The value's proof holds by the solid too: where its box holds no material, no material is in reach.
-            return a > 0.0 && b > 0.0 && ((a > reach && b > reach && self.clear_rec(field, p, reach, depth, slots)) || self.clear_solid(field, p, reach));
-        }
-        if !(eval_point(field, &self.ctx, p.a) > reach && eval_point(field, &self.ctx, p.b) > reach) {
+    fn clear(&self, field: &Tape, p: Piece, reach: f64, motion: f64, slots: &mut Vec<I>) -> bool {
+        let depth = 13;
+        let (a, b) = (eval_point(field, &self.ctx, p.a), eval_point(field, &self.ctx, p.b));
+        if !(a > 0. && b > 0.) {
             return false;
         }
-        self.clear_rec(field, p, reach, depth, slots)
+        if a > reach && b > reach {
+            if self.clear_rec(field, p, reach, depth, slots) {
+                return true;
+            }
+            if motion > 0. && self.by_solid && self.clear_by_slope(field, p, reach, depth) {
+                return true;
+            }
+        }
+        if !self.by_solid {
+            return false;
+        }
+        if motion > 0. {
+            // Most pieces clear by subdivision alone. When motion still
+            // dominates a cell this small, halve time first.
+            if blockage(field, &self.ctx, p, reach, SOLID_CELLS, Check::Moving).is_none() {
+                return true;
+            }
+            if motion > finest(reach) {
+                return false;
+            }
+        }
+        blockage(field, &self.ctx, p, reach, SOLID_CELLS, Check::Refine(motion)).is_none()
     }
 
-    /// No material within reach of the piece: its padded box cut into cells of space, the longest side halved,
-    /// each dropped where the field shows no material in it or the cell lies farther than reach from the piece.
+    /// Centre of the first cell that could not be cleared. Split the padded box along its longest side,
+    /// dropping each cell where the field shows no material or the cell lies farther than reach from the piece.
     /// A cell still open at a sixty-fourth of the reach, or past SOLID_CELLS, is blocked: this can refuse a
     /// clear piece, never pass a blocked one.
-    fn clear_solid(&self, field: &Tape, p: Piece, reach: f64) -> bool {
-        self.blocked_at(field, p, reach).is_none()
+    fn blocked_at(&self, field: &Tape, p: Piece, reach: f64) -> Option<V3> {
+        blockage(field, &self.ctx, p, reach, SOLID_CELLS, Check::Clearance)
     }
 
-    /// Where a piece is blocked by `clear_solid`'s rule: the middle of the cell that could not be cleared.
-    fn blocked_at(&self, field: &Tape, p: Piece, reach: f64) -> Option<V3> {
-        let floor = reach / 64.0;
-        // The least distance from x to the piece: a line's, or for an arc the more of its circle's and its
-        // chord's less the sagitta, each no more than the arc's.
-        let near = |x: V3| -> f64 {
-            let seg = |a: V3, b: V3| {
-                let (d, w) = (sub(b, a), sub(x, a));
-                let t = (dot(w, d) / dot(d, d).max(1e-300)).clamp(0.0, 1.0);
-                norm(sub(w, scale(d, t)))
-            };
-            match p.arc {
-                None => seg(p.a, p.b),
-                Some((c, axis, r, angle)) => {
-                    let q = sub(x, c);
-                    let h = dot(q, axis);
-                    let ring = libm::hypot(norm(sub(q, scale(axis, h))) - r, h);
-                    let sag = 2.0 * r * libm::sin(angle * 0.25).powi(2);
-                    ring.max(seg(p.a, p.b) - sag)
-                }
-            }
-        };
-        let mut cells = vec![p.bounds(reach)];
-        let mut spent = 0;
-        while let Some(cell) = cells.pop() {
-            spent += 1;
-            if spent > SOLID_CELLS {
-                return Some(std::array::from_fn(|i| 0.5 * (cell[i].lo + cell[i].hi)));
-            }
-            let v = eval::eval_interval(field, &self.ctx, cell, None);
-            if v.lo > 0.0 {
-                continue;
-            }
-            let centre: V3 = std::array::from_fn(|i| 0.5 * (cell[i].lo + cell[i].hi));
-            let half = 0.5 * (0..3).map(|i| (cell[i].hi - cell[i].lo).powi(2)).sum::<f64>().sqrt();
-            let d = near(centre);
-            if d - half > reach {
-                continue;
-            }
-            // Material throughout a cell wholly within reach of a line (an arc's distance here is only a bound).
-            if v.hi < 0.0 && p.arc.is_none() && d + half <= reach {
-                return Some(centre);
-            }
-            let k = (0..3).max_by(|&i, &j| (cell[i].hi - cell[i].lo).total_cmp(&(cell[j].hi - cell[j].lo))).unwrap();
-            let (lo, hi) = (cell[k].lo, cell[k].hi);
-            if hi - lo < floor {
-                return Some(centre);
-            }
-            // A cut that ends flush with a face leaves a sheet of zeros there, and no material.
-            if hi - lo < reach && (ink_core::sign::air(field, &self.ctx, cell) || ink_core::sign::none_inside_where_faces_meet(field, &self.ctx, cell)) {
-                continue;
-            }
-            let m = 0.5 * (lo + hi);
-            let (mut a, mut b) = (cell, cell);
-            a[k] = I::new(lo, m);
-            b[k] = I::new(m, hi);
-            cells.extend([a, b]);
+    // Where the box around a wire catches a corner of another, bound
+    // the field along the arc instead. Its Lipschitz bound on the whole
+    // expanded box covers every point within reach of the arc.
+    fn clear_by_slope(&self, field: &Tape, p: Piece, reach: f64, depth: u32) -> bool {
+        let slope = interval::lipschitz(&eval::eval_interval_grad(field, &self.ctx, p.bounds(reach)));
+        let need = interval::mul_o(I::point(reach), I::point(slope)).hi;
+        need.is_finite() && self.above(field, p, need.max(reach), depth)
+    }
+
+    fn above(&self, field: &Tape, p: Piece, need: f64, depth: u32) -> bool {
+        if eval::eval_interval(field, &self.ctx, p.bounds(0.), None).lo > need {
+            return true;
         }
-        None
+        let (l, r) = p.split();
+        depth > 0 && eval_point(field, &self.ctx, l.b) > need && self.above(field, l, need, depth - 1) && self.above(field, r, need, depth - 1)
     }
 
     fn clear_rec(&self, field: &Tape, p: Piece, reach: f64, depth: u32, slots: &mut Vec<I>) -> bool {
         // Test the field on the centreline and the solid on the expanded
         // box. A user field need not be a Euclidean distance function.
         let expanded = p.bounds(reach);
-        if eval::eval_interval_plain_in(field, &self.ctx, expanded, None, slots).lo > reach {
-            return true;
-        }
-        let lower = eval::eval_interval(field, &self.ctx, expanded, None).lo;
+        let lower = eval::eval_interval_plain_in(field, &self.ctx, expanded, None, slots).lo;
         if lower > reach {
             return true;
         }
         if lower > 0.0 {
             let core = p.bounds(0.0);
-            if eval::eval_interval_plain_in(field, &self.ctx, core, None, slots).lo > reach || eval::eval_interval(field, &self.ctx, core, None).lo > reach {
+            if eval::eval_interval_plain_in(field, &self.ctx, core, None, slots).lo > reach {
                 return true;
             }
         }
@@ -479,7 +628,7 @@ impl Router {
             return None;
         }
         let sub = f.simplify(choices);
-        paths.iter().find_map(|path| path.iter().enumerate().find(|&(_, &p)| !self.clear(&sub, p, reach, 13, slots)).map(|(i, p)| (i, *p)))
+        paths.iter().find_map(|path| path.iter().enumerate().find(|&(_, &p)| !self.clear(&sub, p, reach, 0., slots)).map(|(i, p)| (i, *p)))
     }
 
     fn is_blocked_route(&self, state: &mut RouteState, paths: &[Vec<Piece>]) -> bool {
@@ -631,6 +780,140 @@ impl Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_reach_box_of_half_a_bow_can_extend_past_the_whole_bows_box() {
+        let h = 5. / std::f64::consts::SQRT_2;
+        let p = Piece { a: [-h, 0., 0.], b: [h, 0., 0.], arc: Some(([0., h, 0.], [0., 0., 1.], 5., std::f64::consts::FRAC_PI_2)) };
+        let reach = 0.2;
+        let edge = p.bounds(reach)[1].lo - 1e-8;
+        assert!(p.split().0.bounds(reach)[1].lo < edge);
+        // The plane just beyond the bow can be discarded on the first
+        // box, but is needed by clear_rec on a half of the bow.
+        let mut g = Graph::new();
+        let (x, y) = (g.var(Var::X), g.var(Var::Y));
+        let [edge, scale, two] = [edge, 1e10, 2.].map(|v| g.constant(v));
+        let d = g.sub(y, edge);
+        let plane = g.mul(scale, d);
+        let twice = g.mul(two, x);
+        let (a, b) = (g.add(x, two), g.sub(two, twice));
+        let wedge = g.max(a, b);
+        let field = g.min(plane, wedge);
+        let router = Router { fields: vec![], ctx: Ctx::new(0., vec![]), radius: reach, gap: 0., bend: 1., by_solid: false };
+        assert!(!router.clear(&Tape::new(&g, field), p, reach, 0., &mut Vec::new()));
+    }
+
+    #[test]
+    fn clearance_along_the_wire_accounts_for_the_slope_of_the_field() {
+        let mut g = Graph::new();
+        let (x, y) = (g.var(Var::X), g.var(Var::Y));
+        let plane = g.sub(x, y);
+        let field = Tape::new(&g, plane);
+        let router = Router { fields: vec![], ctx: Ctx::new(0., vec![]), radius: 0.2, gap: 0., bend: 1., by_solid: true };
+        // Both centrelines read above 0.2. The plane is only that
+        // value divided by sqrt(2) away, and clips the second wire.
+        for (value, clear) in [(0.3, true), (0.25, false)] {
+            let path = Piece { a: [value, 0., 0.], b: [value + 1., 1., 0.], arc: None };
+            assert_eq!(router.clear_by_slope(&field, path, 0.2, 13), clear);
+            assert_eq!(router.clear(&field, path, 0.2, 0.01, &mut Vec::new()), clear);
+        }
+    }
+
+    #[test]
+    fn a_motion_that_two_things_share_is_counted_once() {
+        // A plane that stays 8 mm below the wire: what it is moved by and moved back by is the same, written two ways.
+        let mut g = Graph::new();
+        let (y, t) = (g.var(Var::Y), g.var(Var::T));
+        let [two, far, eight] = [2., 50., 8.].map(|x| g.constant(x));
+        let twice = g.mul(two, t);
+        let [once, sin, cos] = [(UnOp::Sin, twice), (UnOp::Sin, t), (UnOp::Cos, t)].map(|(op, x)| g.un(op, x));
+        let product = g.mul(sin, cos);
+        let again = g.mul(two, product);
+        let still = g.sub(once, again);
+        let moved = g.mul(far, still);
+        let plane = g.add(y, eight);
+        let shaken = g.add(plane, moved);
+        let ctx = Ctx { t_span: Some((0., 0.3)), ..Ctx::new(0., vec![]) };
+        let wire = |y: f64| Piece { a: [0., y, 0.], b: [1., y, 0.], arc: None };
+        let clear = |y: f64| shown_clear(&Tape::new(&g, shaken), &ctx, wire(y), 1., SOLID_CELLS);
+        assert_eq!([0., -7.5].map(clear), [true, false]);
+    }
+
+    #[test]
+    fn a_wire_along_a_sloping_face_can_be_closer_than_a_search_cell() {
+        let mut g = Graph::new();
+        let (x, y) = (g.var(Var::X), g.var(Var::Y));
+        let edge = g.sub(x, y);
+        let half = g.constant(0.5);
+        let face = g.mul(edge, half);
+        let field = Tape::new(&g, face);
+        let router = Router { fields: vec![], ctx: Ctx::new(0., vec![]), radius: 1., gap: 0., bend: 1., by_solid: true };
+        for (distance, clear) in [(1.01, true), (0.999, false)] {
+            let x = distance * std::f64::consts::SQRT_2;
+            let path = Piece { a: [x, 0., 0.], b: [x + 0.25, 0.25, 0.], arc: None };
+            for motion in [0., 0.001] {
+                assert_eq!(router.clear(&field, path, 1. + motion, motion, &mut Vec::new()), clear);
+            }
+        }
+    }
+
+    #[test]
+    fn splitting_a_nearly_straight_arc_keeps_its_bow() {
+        // The bow of this 1 mm chord is 1.25e-9 mm, less than the
+        // spacing of doubles at the centre. It clips the plane.
+        let p = Piece { a: [-0.5, 0., 0.], b: [0.5, 0., 0.], arc: Some(([0., 1e8, 0.], [0., 0., 1.], 1e8, 1e-8)) };
+        let mut g = Graph::new();
+        let (y, at) = (g.var(Var::Y), g.constant(0.2 + 8e-10));
+        let plane = g.add(y, at);
+        let router = Router { fields: vec![], ctx: Ctx::new(0., vec![]), radius: 0.2, gap: 0., bend: 1., by_solid: true };
+        assert!(!router.clear(&Tape::new(&g, plane), p, 0.2, 0.01, &mut Vec::new()));
+    }
+
+    #[test]
+    fn an_arc_never_clears_a_solid_at_its_bow() {
+        let ctx = Ctx::new(0., vec![]);
+        for r in [1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9] {
+            let h = f64::sqrt(r * r - 0.25);
+            let angle = 2. * libm::asin(0.5 / r);
+            let p = Piece { a: [-0.5, 0., 0.], b: [0.5, 0., 0.], arc: Some(([0., h, 0.], [0., 0., 1.], r, angle)) };
+            // The centre of this speck is just within reach below
+            // the bow. Use the chord to find it independently.
+            for reach in [1e-6, 1.02e-6, 1e-5, 1e-4, 1e-3, 0.01, 0.2] {
+                let mut g = Graph::new();
+                let [x, y, z] = [Var::X, Var::Y, Var::Z].map(|v| g.var(v));
+                let at = g.constant(0.25 / (r + h) + 0.999 * reach);
+                let dy = g.add(y, at);
+                let [x, y, z] = [x, dy, z].map(|v| g.un(UnOp::Abs, v));
+                let xz = g.max(x, z);
+                let xyz = g.max(xz, y);
+                let width = g.constant(1e-4 * reach);
+                let block = g.sub(xyz, width);
+                let field = Tape::new(&g, block);
+                assert!(!shown_clear(&field, &ctx, p, reach, SOLID_CELLS), "radius {r}, reach {reach}");
+                assert!(shown_clear(&field, &ctx, p, reach / 2., SOLID_CELLS), "radius {r}, reach {reach}");
+            }
+        }
+    }
+
+    #[test]
+    fn motion_may_defer_a_flush_cut_but_never_pass_a_thin_wall() {
+        let mut g = Graph::new();
+        let x = g.var(Var::X);
+        let at = g.constant(0.125);
+        let (left, right) = (g.sub(x, at), g.sub(at, x));
+        let seam = g.max(left, right);
+        let thin = g.constant(1e-6);
+        let wall = g.sub(seam, thin);
+        let path = Piece { a: [-1., 0., 0.], b: [1., 0., 0.], arc: None };
+        let router = Router { fields: vec![], ctx: Ctx::new(0., vec![]), radius: 0.2, gap: 0., bend: 1., by_solid: true };
+        let clear = |f, motion| router.clear(&Tape::new(&g, f), path, 0.2, motion, &mut Vec::new());
+        assert!(!clear(seam, 0.1));
+        assert!(clear(seam, 0.001));
+        assert!(clear(seam, 0.));
+        assert!(!clear(wall, 0.1));
+        assert!(!clear(wall, 0.001));
+        assert!(!clear(wall, 0.));
+    }
 
     /// A wire with two bends is sound, and is not once anything of it is off: whichever engine lays one so, it is refused.
     #[test]

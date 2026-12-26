@@ -15,6 +15,10 @@ pub(super) struct Eval {
     pub(super) two_sided: bool,
     pub(super) tensions: Vec<f64>,
     pub(super) drives: Vec<[f64; 3]>,
+    /// What each stepped row needs for each sprung joint's give, and its speed (`springs::Give`).
+    pub(super) give: [Vec<Vec<f64>>; 2],
+    /// What a unit of each sprung joint's give changes of the inertia between two stepped rows (`springs::Give`).
+    pub(super) swung: Vec<(usize, usize, usize, f64)>,
     /// Each simulated coordinate a coupling's loss turns with.
     pub(super) turns: Vec<bool>,
     /// Each held coordinate, and the acceleration what drives it would give it free of its couplings' friction:
@@ -26,9 +30,16 @@ pub(super) struct Eval {
     /// Whether a coupling's load changes sign at these accelerations (power passes it neither way here): `left` is
     /// then what an acceleration costs to one side of the change, and to the other it costs another.
     pub(super) edge: bool,
+    /// What each row's drive loses to a written coordinate's acceleration (as `mss`), by coordinate.
+    pub(super) written: Vec<Vec<f64>>,
 }
 
 impl Eval {
+    /// What holds the sprung joints where they are (N/mm, N, or N mm): their springs, less what each asks more as it leans.
+    pub(super) fn held(&self, ns: usize) -> Vec<Vec<f64>> {
+        self.keff.iter().zip(&self.give[0][ns..]).map(|(k, more)| k.iter().zip(more).map(|(k, x)| k + 1e-6 * x).collect()).collect()
+    }
+
     /// The accelerations a change of the rows' drives (1e6 of an effort) gives, by the inertia the losses leave.
     pub(super) fn gives(&self) -> Option<Lu> {
         Lu::of(self.left.as_ref().unwrap_or(&self.mss).clone())
@@ -110,7 +121,7 @@ fn condensed(k: &[Vec<f64>], lay: &Layout) -> Vec<Vec<f64>> {
     (0..lay.w.len()).map(|i| (0..lay.w.len()).map(|j| kww[i][j] - lay.y.iter().enumerate().map(|(c, &y)| k[lay.w[i]][y] * cols[j][c]).sum::<f64>()).collect()).collect()
 }
 
-type Springy = (Vec<Vec<f64>>, bool, Vec<f64>, Vec<[f64; 3]>, f64);
+type Springy = (Vec<Vec<f64>>, bool, Vec<f64>, Vec<[f64; 3]>, f64, [Vec<Vec<f64>>; 2], Vec<(usize, usize, usize, f64)>);
 
 struct Balance {
     r: Vec<f64>,
@@ -125,6 +136,7 @@ struct Balance {
     /// couplings they feed (`charged`): read only where `State::reach` asks.
     felt: Vec<f64>,
     springy: Springy,
+    written: Vec<Vec<f64>>,
     closure: crate::couple::Closure,
 }
 
@@ -135,6 +147,8 @@ struct State<'a> {
     q: &'a [f64],
     rows: Vec<usize>,
     d: Vec<f64>,
+    /// How fast each released joint gives.
+    dv: Vec<f64>,
     /// A mass source this share of the way to the far side of its bounds (`Model::mass_sources` numbers them).
     moved: Option<(usize, f64)>,
     /// Whether `Balance::felt` is read.
@@ -142,14 +156,14 @@ struct State<'a> {
 }
 
 impl<'a> State<'a> {
-    fn of(model: &'a Model, lay: &'a Layout, t: f64, q: &'a [f64]) -> State<'a> {
+    fn of(model: &'a Model, lay: &'a Layout, t: f64, q: &'a [f64], v: &[f64]) -> State<'a> {
         let nq = model.coords.len();
         let rows = model.simulated.iter().map(|s| s.0).chain(lay.w.iter().map(|&j| nq + j)).collect();
-        let mut d = vec![0.0; lay.nr];
+        let (mut d, mut dv) = (vec![0.0; lay.nr], vec![0.0; lay.nr]);
         for (j, &w) in lay.w.iter().enumerate() {
-            d[w] = q[lay.ns + j];
+            (d[w], dv[w]) = (q[lay.ns + j], v[lay.ns + j]);
         }
-        State { model, lay, t, q, rows, d, moved: None, reach: false }
+        State { model, lay, t, q, rows, d, dv, moved: None, reach: false }
     }
 
     /// What is left of each row's drive, the simulated coordinates at `speed` and all at `acc`.
@@ -216,17 +230,33 @@ impl<'a> State<'a> {
             tol[i] = 16.0 * m.rounding(k) + 1e-14 * q.abs();
         }
         let lossy = 1.0 + m.sites.iter().map(|s| s.worst).fold(0.0, f64::max);
-        let mut springy: Springy = (Vec::new(), true, Vec::new(), Vec::new(), lossy);
+        let mut springy: Springy = (Vec::new(), true, Vec::new(), Vec::new(), lossy, [Vec::new(), Vec::new()], Vec::new());
         if lay.nr > 0 {
             let st = m.springs.as_ref().expect("the springs at a state of a model with springs");
-            held(model, st, &m.fr, lay, &mut self.d).map_err(Fail::Refused)?;
+            let fr: Vec<f64> = (0..lay.nr).map(|j| m.fr[j] + st.give.needs(nq + j, lay.w.iter().map(|&w| (w, self.d[w], self.dv[w]))).0).collect();
+            held(model, st, &fr, lay, &mut self.d).map_err(Fail::Refused)?;
             let fs = st.force(&self.d);
             for (j, &w) in lay.w.iter().enumerate() {
                 r[ns + j] = fs[w] - m.fr[w];
                 tol[ns + j] = 16.0 * m.noise_r[w] + 1e-14 * fs[w].abs();
             }
+            for (a, &k) in rows.iter().enumerate() {
+                let (need, size) = st.give.needs(k, lay.w.iter().map(|&w| (w, self.d[w], self.dv[w])));
+                r[a] -= need;
+                tol[a] += 16.0 * ROUNDING * size;
+            }
             let (tangent, two_sided) = st.tangent(&self.d);
-            springy = (condensed(&tangent, lay), two_sided, st.tensions(&self.d), st.drive.clone(), lossy);
+            let give = [&st.give.place, &st.give.speed].map(|of| rows.iter().map(|&k| lay.w.iter().map(|&w| of[k][w]).collect()).collect());
+            let row = |k: usize| rows.iter().position(|&r| r == k);
+            let mut swung: Vec<(usize, usize, usize, f64)> = Vec::new();
+            for &(w, k, l, x) in &st.give.inertia {
+                let (Some(j), Some(a), Some(b)) = (row(nq + w), row(k), row(l)) else { continue };
+                match swung.iter_mut().find(|s| (s.0, s.1, s.2) == (j - ns, a, b)) {
+                    Some(s) => s.3 += x,
+                    None => swung.push((j - ns, a, b, x)),
+                }
+            }
+            springy = (condensed(&tangent, lay), two_sided, st.tensions(&self.d), st.drive.clone(), lossy, give, swung);
         }
         for a in 0..n {
             let terms: Vec<f64> = lay.w.iter().enumerate().map(|(j, &w)| m.gm[rows[a]][nq + w] * acc[ns + j]).collect();
@@ -245,7 +275,8 @@ impl<'a> State<'a> {
                 (0..n).for_each(|b| (mss[a][b], mss[b][a]) = (0.0, 0.0));
             }
         }
-        Ok(Balance { r, tol, mss, locked, turns, loads, felt, springy, closure: m.closure })
+        let written = rows.iter().map(|&k| m.gm[k][..nq].to_vec()).collect();
+        Ok(Balance { r, tol, mss, locked, turns, loads, felt, springy, written, closure: m.closure })
     }
 }
 
@@ -259,7 +290,7 @@ fn finite(t: f64, q: &[f64], v: &[f64]) -> Result<(), Fail> {
 /// Each simulated coordinate a coupling's loss turns with at this state.
 pub(super) fn turning(model: &Model, lay: &Layout, t: f64, q: &[f64], v: &[f64]) -> Result<Vec<bool>, Fail> {
     finite(t, q, v)?;
-    State::of(model, lay, t, q).balance(&v[..lay.ns], &vec![0.0; lay.n()]).map(|b| b.turns)
+    State::of(model, lay, t, q, v).balance(&v[..lay.ns], &vec![0.0; lay.n()]).map(|b| b.turns)
 }
 
 /// A coupling's site, as the groups read it: the coordinates it turns with (written ones too), and the sites whose
@@ -358,7 +389,7 @@ pub(super) fn groups(model: &Model, lay: &Layout, t: f64, q: &[f64], v: &[f64]) 
 /// holds it while the first is not below zero nor the second above (between EB W and W / E on a screw).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn band(model: &Model, lay: &Layout, grip: &[Grip], t: f64, q: &[f64], v: &[f64], acc: &[f64], asked: &dyn Fn(usize) -> bool) -> Result<Vec<(usize, [f64; 3])>, Fail> {
-    let mut at = State::of(model, lay, t, q);
+    let mut at = State::of(model, lay, t, q, v);
     let speed = seen(grip, v, acc);
     (0..lay.ns)
         .filter(|&i| grip[i] == Grip::Held && asked(i))
@@ -379,7 +410,7 @@ pub(super) fn band(model: &Model, lay: &Layout, grip: &[Grip], t: f64, q: &[f64]
 /// that source changes of the efforts through the couplings' losses, where the ways are the same.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn left(model: &Model, lay: &Layout, grip: &[Grip], t: f64, q: &[f64], v: &[f64], acc: &[f64], moved: Option<(usize, f64)>) -> Result<Left, Fail> {
-    let mut at = State::of(model, lay, t, q);
+    let mut at = State::of(model, lay, t, q, v);
     (at.moved, at.reach) = (moved, true);
     at.balance(&seen(grip, v, acc), acc).map(|b| Left { ways: ways(&b.loads), r: b.r, tol: b.tol, felt: b.felt })
 }
@@ -420,10 +451,11 @@ pub(super) fn forces_of(model: &Model, lay: &Layout, grip: &[Grip], t: f64, q: &
     let held: Vec<usize> = (0..ns).filter(|&i| grip[i] == Grip::Held).collect();
     // The rows no acceleration is found for: a held coordinate's, and those of no part of this.
     let fixed: Vec<usize> = (0..n).filter(|&i| held.contains(&i) || part.is_some_and(|p| !p[i])).collect();
-    let mut at = State::of(model, lay, t, q);
+    let mut at = State::of(model, lay, t, q, v);
     let mut acc = guess.to_vec();
     held.iter().for_each(|&i| acc[i] = 0.0);
-    let Balance { mut r, tol: tol0, mut mss, mut locked, turns, closure, springy: (keff, two_sided, tensions, drives, lossy), .. } = at.balance(&seen(grip, v, &acc), &acc)?;
+    let Balance { mut r, tol: tol0, mut mss, mut locked, turns, closure, written, springy: (keff, two_sided, tensions, drives, lossy, give, swung), .. } =
+        at.balance(&seen(grip, v, &acc), &acc)?;
     let inertia: Vec<_> = (0..ns).map(|i| mss[i][i]).collect();
     for &i in &fixed {
         (0..n).for_each(|b| (mss[i][b], mss[b][i]) = (0.0, 0.0));
@@ -444,9 +476,12 @@ pub(super) fn forces_of(model: &Model, lay: &Layout, grip: &[Grip], t: f64, q: &
         mss: mss.clone(),
         keff: keff.clone(),
         two_sided,
+        give: give.clone(),
+        swung: swung.clone(),
         tensions: tensions.clone(),
         drives: drives.clone(),
         turns: turns.clone(),
+        written: written.clone(),
         watch: held.iter().zip(rest).map(|(&i, x)| (i, if inertia[i] > 0.0 { 1e6 * x / inertia[i] } else { 0.0 })).collect(),
     };
     let mut rest = apart(&mut r);

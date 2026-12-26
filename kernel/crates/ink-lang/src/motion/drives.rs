@@ -60,7 +60,7 @@ fn drive_over(v: &mut ModelView, claim: &Claim, roots: &[u32], span: (f64, f64),
     let moving = |n: u32| g.depends_on_t(n);
     let placed: Vec<(u32, crate::Placed)> =
         v.doc.placements().into_iter().filter(|(w, p)| reached.contains(w) && p.at.r.iter().flatten().chain(&p.at.t).any(|&n| moving(n)) && !g.depends_on_t(p.shape)).collect();
-    let mut shapes = Vec::new();
+    let (mut shapes, mut rows) = (Vec::new(), Vec::new());
     for (w, p) in placed {
         if ink_kernel::stop::reached() {
             return None;
@@ -68,6 +68,8 @@ fn drive_over(v: &mut ModelView, claim: &Claim, roots: &[u32], span: (f64, f64),
         let sym = symmetry(v, w, p.shape);
         if sym.order != Order::Of(1) {
             shapes.push((w, p, sym));
+        } else if let Some(pitch) = stand::row_pitch(v, p.shape) {
+            rows.push((w, p, pitch));
         }
     }
     let g = &v.doc.g;
@@ -86,7 +88,7 @@ fn drive_over(v: &mut ModelView, claim: &Claim, roots: &[u32], span: (f64, f64),
         if ink_kernel::stop::reached() {
             return None;
         }
-        let found = through(v, roots, &shapes, d, span, k).or_else(|| carried_round(v, claim, roots, &every, d, span, k));
+        let found = through(v, roots, &shapes, &rows, d, span, k).or_else(|| carried_round(v, claim, roots, &every, d, span, k));
         if let Some(x) = found {
             return (!ink_kernel::stop::reached()).then_some(x);
         }
@@ -366,8 +368,16 @@ pub(super) fn tries(v: &ModelView, roots: &[u32], k: u32) -> Option<Vec<u32>> {
     Some(tries)
 }
 
-fn through(v: &mut ModelView, roots: &[u32], shapes: &[(u32, crate::Placed, ink_core::symmetry::Symmetry)], d: u32, span: (f64, f64), k: u32) -> Option<Drive> {
-    use ink_core::period::{Shown, period_kept};
+fn through(
+    v: &mut ModelView,
+    roots: &[u32],
+    shapes: &[(u32, crate::Placed, ink_core::symmetry::Symmetry)],
+    rows: &[(u32, crate::Placed, f64)],
+    d: u32,
+    span: (f64, f64),
+    k: u32,
+) -> Option<Drive> {
+    use ink_core::period::{Coef, Shown, common_base, form, period_kept};
     use ink_core::symmetry::Order;
     let DriveParam { tn, by, range, ctx } = drive_param(v, d, span, k)?;
     let mut kept_ctx = ctx.clone();
@@ -411,21 +421,55 @@ fn through(v: &mut ModelView, roots: &[u32], shapes: &[(u32, crate::Placed, ink_
         also.extend(ink_kernel::rigid::simplified(&mut v.doc.g, &t, &ctx).unwrap_or(t.to_vec()));
         slack = interval::add_up(slack, moved);
     }
+    // A row slid along itself stands as a gear does, a pitch for a tooth. What it is moved by any other way is charged.
+    let mut slid: Vec<Coef> = Vec::new();
+    for &(w, p, pitch) in rows {
+        let (r, t) = (p.at.r.map(|row| row.map(|n| v.doc.g.replace(n, &by))), p.at.t.map(|n| v.doc.g.replace(n, &by)));
+        if r.iter().flatten().any(|&n| v.doc.g.depends_on(n, is_a)) {
+            continue;
+        }
+        let own: Vec<Option<Option<Coef>>> = (0..3)
+            .map(|j| {
+                let g = &mut v.doc.g;
+                let part: Vec<u32> = (0..3).map(|i| g.mul(r[i][j], t[i])).collect();
+                let sum = g.add(part[0], part[1]);
+                let sum = g.add(sum, part[2]);
+                form(&Tape::new(g, sum), Var::Param(k), &ctx)
+            })
+            .collect();
+        let [Some(Some(along)), Some(up), Some(out)] = own[..] else { continue };
+        let Some(round) = along.round(pitch) else { continue };
+        let rate = |c: Coef| interval::mag(c.value());
+        for c in [up, out].into_iter().flatten() {
+            slack = interval::add_up(slack, interval::mul_up(rate(c), interval::add_up(range.hi, -range.lo)));
+        }
+        rates.push((rate(along), 1.0));
+        slid.push(round);
+        let kd = kept_ctx.params.len().max(v.doc.params.len()) as u32;
+        kept_ctx.params.resize(kd as usize + 1, 0.0);
+        kept_ctx = kept_ctx.with_band(kd, (0.0, 0.0));
+        map.insert(w, v.doc.g.var(Var::Param(kd)));
+        kept.push((Var::Param(kd), None));
+    }
     let tops: Vec<u32> = roots.iter().map(|&n| v.doc.g.replace(n, &map)).chain(also).collect();
     if v.doc.g.reachable(&tops).contains(&tn) {
         return None;
     }
     let tapes: Vec<Tape> = tops.iter().map(|&n| Tape::new(&v.doc.g, n)).collect();
-    let Shown::Base(b) = period_kept(&tapes.iter().collect::<Vec<_>>(), Var::Param(k), &kept_ctx, &kept)? else { return None };
-    if let Some(window) = b.window((range.lo, range.hi)) {
-        return Some(Drive { node: d, window, range: (range.lo, range.hi), slack, travel: range.hi - range.lo });
+    if slid.is_empty() {
+        let Shown::Base(b) = period_kept(&tapes.iter().collect::<Vec<_>>(), Var::Param(k), &kept_ctx, &kept)? else { return None };
+        if let Some(window) = b.window((range.lo, range.hi)) {
+            return Some(Drive { node: d, window, range: (range.lo, range.hi), slack, travel: range.hi - range.lo });
+        }
     }
     let none: Vec<(Var, Option<ink_core::period::Coef>)> = kept.iter().map(|k| (k.0, None)).collect();
-    let (Shown::Base(turns), Shown::Base(rest)) =
-        (period_kept(&[], Var::Param(k), &kept_ctx, &kept)?, period_kept(&tapes.iter().collect::<Vec<_>>(), Var::Param(k), &kept_ctx, &none)?)
-    else {
-        return None;
-    };
+    let Shown::Base(turns) = period_kept(&[], Var::Param(k), &kept_ctx, &kept)? else { return None };
+    match period_kept(&tapes.iter().collect::<Vec<_>>(), Var::Param(k), &kept_ctx, &none)? {
+        Shown::Base(rest) => slid.push(rest),
+        Shown::Every if slid.is_empty() => return None,
+        Shown::Every => {}
+    }
+    let rest = common_base(&slid)?;
     nearly(turns.shift(), rest.shift(), (range.lo, range.hi)).map(|(window, off)| {
         let moved = rates.iter().fold(0.0, |sum, &(rate, reach)| interval::add_up(sum, interval::mul_up(interval::mul_up(2.0, interval::mul_up(off, rate)), reach)));
         Drive { node: d, window, range: (range.lo, range.hi), slack: interval::add_up(slack, moved), travel: range.hi - range.lo }
@@ -471,13 +515,12 @@ pub(super) fn sweeps(v: &mut ModelView, roots: &[u32], span: (f64, f64), far: f6
         if !claims::reads_t(v, &at.r.iter().flatten().chain(&at.t).copied().collect::<Vec<u32>>()) {
             continue;
         }
-        let local = match claims::reads_t(v, &[shape]) {
-            false => v.whole(shape).then(|| v.bounds(shape)).flatten(),
-            true => {
-                let over = Ctx { t: ink_core::eval::span_mid(span), t_span: Some(span), ..v.ctx.clone() };
-                v.at_point(over, |v| v.whole(shape).then(|| v.bounds(shape)).flatten())
-            }
-        };
+        // Travel divided by size is a shortcut for a rigid part. Bounding a
+        // deforming wire over the span can cost more than the search itself.
+        if claims::reads_t(v, &[shape]) {
+            continue;
+        }
+        let local = v.whole(shape).then(|| v.bounds(shape)).flatten();
         let Some((lo, hi, _)) = local else { continue };
         let Some(iso) = Isometry::over(&v.doc.g, &at.r, &at.t, &Ctx { t_span: Some(span), ..v.ctx.clone() }) else { continue };
         let Some(pieces) = swept(&v.doc.g, &v.ctx, &Sweep::from(&iso), (lo, hi), span, false) else { continue };

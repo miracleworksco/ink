@@ -3,6 +3,7 @@ use ink_lang::claims::Status;
 
 #[test]
 fn actuators_share_by_their_limits() {
+    let _joined = crate::model::own::joined();
     let src = format!(
         r#"(import "std") (gravity 0 -9.81m/s2 0) {BAR}
         (body disc (shape (cylinder-z 5 5)) (attr density 1g/cm3))
@@ -255,6 +256,7 @@ fn a_tiny_partial_with_a_real_load_peak_is_still_checked() {
 
 #[test]
 fn rounded_proportional_drives_leave_the_balance_undecided() {
+    let _joined = crate::model::own::joined();
     let a = "(instance a block (at) (slide x (+ x (* 0.1 y))) (effort-limits -10N 10N))";
     let b = "(instance b block (at) (slide x (+ (* 3 x) (* 0.3 y))) (effort-limits -10N 10N))";
     for (first, second) in [(a, b), (b, a)] {
@@ -331,4 +333,52 @@ fn a_crossed_limit_on_one_drive_leaves_another_drives_effort_and_unrelated_react
     assert!(bad.1 == Status::Unknown && bad.2.contains("cross"), "{cs:?}");
     assert_eq!(good.1, Status::Holds, "{cs:?}");
     assert_eq!(rx.1, Status::Holds, "{cs:?}");
+}
+
+/// A cable chain from a cart to a post, whichever of the two its drive says first, the post still or going some of the cart's way or
+/// the other: what of it lies still does so only by motions that cancel, to rounding (all 4096 steps loose where the cart came first).
+#[test]
+fn a_cable_chain_is_followed_whichever_end_is_written_first() {
+    let model = |share: f64, ends: [&str; 2]| {
+        let at = |end: &str| format!("(clamp {end} (axes (origin 0 0 0) (x 1 0 0) (z 0 0 1)))");
+        model(&format!(
+            r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 4s)
+            (body link (shape (box-bounds 0 20 -12 12 -6 6)) (attr mass 5g) (attr bend-radius 28) (frame hinge-a (at (rot-x -90)))
+              (frame hinge-b (at (rot-x -90) (move 20 0 0))))
+            (body block (shape (box 20 20 10)) (attr mass 20g))
+            (assembly (axis (s 0))
+              (instance cart block (at) (slide x s) (effort-limits -4N 4N))
+              (instance post block (at (move 0 60 0)) (slide x (* {share} s)))
+              (drive ch (cable-chain link 18) {} {}))
+            (assembly root (instance a (axis (* 100 (- 1 (cos (* 45deg/s t)))))))"#,
+            at(ends[0]),
+            at(ends[1])
+        ))
+    };
+    for share in [0.0, 0.25, -0.5] {
+        let [one, other] = [["post", "cart"], ["cart", "post"]].map(|ends| {
+            let m = model(share, ends);
+            let steps = m.steps((0.0, 4.0));
+            assert!(steps.loose.is_empty() && steps.ends.len() < 1000, "{share} {ends:?}: {} loose of {}", steps.loose.len(), steps.ends.len() - 1);
+            m.at(1.0).effort[0]
+        });
+        assert!((one - other).abs() < 1e-9 * one.abs(), "{share}: {one} N, {other} N");
+    }
+}
+
+/// A run its steps do not follow says what of it they do not.
+#[test]
+fn what_is_not_followed_is_named() {
+    let src = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 2s)
+        (body block (shape (box 20 20 10)) (attr mass 20g))
+        (assembly (bench (x 0) (y 0))
+          (instance slow block (at) (slide x x) (effort-limits -20N 20N))
+          (instance fast block (at (move 0 60 0)) (slide x y) (effort-limits -0.65N 0.65N)))
+        (assembly root (instance b (bench (* 5 (sin (* 1rad/s t))) (* 1e-3 (+ (sin (* 5000rad/s t)) (* 0.5 (cos (* 5000rad/s t))))))))"#;
+    let steps = model(src).steps((0.0, 2.0));
+    assert!(!steps.loose.is_empty() && steps.strays == ["root/b/fast"], "{} loose, {:?}", steps.loose.len(), steps.strays);
+    let checks = asserts_at(src, &[]);
+    let rating = &checks.iter().find(|a| a.name == "effort-limits:root/b/fast").unwrap().check;
+    let said = rating.motion.as_ref().and_then(|m| m.unsettled()).unwrap_or_default();
+    assert!(said.contains("or jumps: root/b/fast"), "{:?}: {said}", rating.status);
 }

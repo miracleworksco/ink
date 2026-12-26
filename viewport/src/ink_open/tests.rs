@@ -1,5 +1,5 @@
 use super::cells::{FrontierCell, TapeMemo, refused_formulas, subdivide_cell, subdivide_cell_par};
-use super::fit_pass::CANCEL_AT_CUT;
+use super::fit_pass::{CANCEL_AT_CUT, UPDATE_AT_ONCE};
 use super::motion::{initial_times, table_moments};
 use super::parts::limit_variants;
 use super::*;
@@ -41,7 +41,7 @@ fn fit_version_pins_its_output() {
     }
     let got: String = h.finalize()[..8].iter().map(|b| format!("{b:02x}")).collect();
     assert_eq!(opened.fit.bodies, 4);
-    assert_eq!(got, "c5c823c679f05e08", "the fitter's output changed: bump FIT_VERSION, then pin {got} here");
+    assert_eq!(got, "01cc4e0d8000a024", "the fitter's output changed: bump FIT_VERSION, then pin {got} here");
 }
 
 #[test]
@@ -233,7 +233,7 @@ fn bounded_refit_prioritizes_clear_and_heavy_bodies_over_tiny_ones() {
 }
 
 #[test]
-fn preview_open_uses_box_proxies_without_poisoning_cache() {
+fn a_preview_leaves_out_what_it_has_not_fitted_without_poisoning_the_cache() {
     let file = model(
         "preview-proxy",
         "(import \"std\")\n(body pin (shape (box 4 4 4)))\n(body ball (shape (sphere 8)))\n(assembly root (instance pin pin) (instance ball ball (at (move 20 0 0))))\n",
@@ -241,8 +241,8 @@ fn preview_open_uses_box_proxies_without_poisoning_cache() {
     let o = Options { fit_grid: 60.0, fit_seconds: 0.0, ..Options::default() };
     let cache = BodyCache::new();
 
-    // Phase 1: 0s preview budget emits lightweight 1-box AABB proxies for pending bodies
-    // with zero unfitted formula bloat and never inserts proxies into BodyCache.
+    // Phase 1: 0s preview budget draws nothing of pending bodies, neither the box of their bounds nor
+    // their unfitted formulas, and never inserts what stands for them into BodyCache.
     let prev = open_unless(&file, &o, Some(&cache), FitNow::PreviewFor(0.0), None).unwrap();
     assert_eq!(prev.fit.bodies, 0, "0s budget fits nothing: {:?}", prev.fit);
     assert_eq!(prev.fit.pending, 2, "both still bodies pending: {:?}", prev.fit);
@@ -250,7 +250,9 @@ fn preview_open_uses_box_proxies_without_poisoning_cache() {
     let names = prev.labels.clone();
     let (scene, tables, motion) = prev.scene().unwrap();
     assert_eq!(scene.marched, 0, "preview proxies must not emit marched formulas");
-    assert_eq!(scene.boxes, 2, "each pending body gets a 1-box AABB proxy");
+    assert_eq!(scene.boxes, 0, "the box of its bounds would pass for the ball");
+    let wide: Vec<f32> = scene.placing.iter().map(|p| p.bounds.1[0] - p.bounds.0[0]).collect();
+    assert!(wide[0] > 4.0 && wide[1] > 16.0, "{wide:?}: the picture is of the whole model's size all the same");
     let (bundle, _geo) = crate::bundle::encode("preview", &names, &scene, &tables, motion.as_ref(), crate::bundle::Frame::Gzipped).unwrap();
     assert_eq!(&bundle[0..4], b"INKB");
 
@@ -258,6 +260,102 @@ fn preview_open_uses_box_proxies_without_poisoning_cache() {
     let exact = open_unless(&file, &o, Some(&cache), FitNow::All, None).unwrap();
     assert_eq!((exact.fit.bodies, exact.fit.pending), (2, 0), "{:?}", exact.fit);
     assert_eq!(cache.len().0, 2);
+    std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+}
+
+/// An app's first picture may lack every body: what follows gives each its own shape while the model is still being
+/// fitted, however small that picture was, a painted one too, in its own colours from the first. And where they go.
+/// The last ones too are shown before the model's paints are worked out, however soon they were all fitted.
+#[test]
+fn an_apps_bodies_all_get_their_shapes_before_the_model_is_whole() {
+    // (It may be cancelled, and takes on three bodies: the tests that cancel an open at its third would stop this one.)
+    let _guard = cancel_cut_lock();
+    let file = model(
+        "preview-shapes",
+        "(import \"std\")\n(t-span 0 1s)\n(body ring (shape (torus-z 9 2)))\n(body wide (shape (torus-z 12 3)))\n(body painted (shape (torus-z 6 2)) (attr color (vec (* 0.1 x) 0.5 0.5)))\n\
+         (assembly root (instance ring ring) (instance wide wide (at (move 30 (* 9 (/ t 1s)) 0))) (instance painted painted (at (move 60 0 0))))\n",
+    );
+    let o = Options { fit_grid: 60.0, fit_seconds: 0.0, ..Options::default() };
+    for at_once in [true, false] {
+        let (mut shown, mut motion) = (None, None);
+        UPDATE_AT_ONCE.store(at_once, Ordering::Relaxed);
+        let last = open_progressive(&file, &o, &BodyCache::new(), 0.0, &Arc::default(), &|_| {}, |frame| {
+            match frame {
+                PreviewFrame::First(p) => {
+                    let keys = p.keys.clone();
+                    motion = p.motion.clone();
+                    let (scene, looks, _) = p.scene().unwrap();
+                    let painted: Vec<bool> = looks.irec.iter().map(|i| looks.looks[i[1] as usize][7] != 0.0).collect();
+                    assert_eq!(painted, [false, false, true]);
+                    // (Over the model's own span: the finished model may be patched onto this scene, and plays by it.)
+                    assert_eq!(scene.moving.as_ref().map(|m| (m.t0, m.t1)), Some((0.0, 1.0)));
+                    shown = Some((scene, keys));
+                }
+                PreviewFrame::Fitted(batch) => {
+                    let (scene, keys) = shown.as_mut().unwrap();
+                    // (As far as it moves by now, say.)
+                    scene.hi[2] = 99.0;
+                    assert!(batch.append(scene, keys).is_some(), "a patch onto {} boxes", scene.boxes);
+                    assert_eq!(scene.hi[2], 99.0, "it keeps the room it moves in");
+                }
+                PreviewFrame::Moving(moving) => {
+                    let hi = moving.bounds[1];
+                    assert!(motion.is_none() && hi[1] > 20.0, "{hi:?}: it moves in what is drawn");
+                    motion = Some(moving.motion);
+                }
+            }
+            Ok(())
+        });
+        UPDATE_AT_ONCE.store(false, Ordering::Relaxed);
+        let (scene, keys) = shown.expect("a first picture");
+        let boxes: Vec<usize> = scene.placing.iter().map(|p| p.boxes).collect();
+        assert!(boxes.len() == 3 && boxes.iter().all(|&n| n > 8), "{boxes:?}: bodies not shown yet");
+        let last = last.unwrap();
+        assert_eq!(last.fit.pending, 0);
+        for (k, key) in last.fit_keys.iter().enumerate() {
+            assert!(keys.bodies[k] == key.map(|key| (key, true)), "body {k} is drawn as it was fitted");
+        }
+        assert!(motion.is_some() && motion == last.motion, "the motion is known before the shapes are, and is the model's");
+    }
+    std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+}
+
+/// A part saved again before it was fitted is drawn by the stand-in it had, not as a box.
+#[test]
+fn a_save_does_not_turn_parts_back_into_boxes() {
+    let source = |x: u32| format!("(import \"std\")\n(body ring (shape (torus-z 9 2)))\n(assembly root (instance ring ring (at (move {x} 0 0))))\n");
+    let file = model("saved-again", &source(0));
+    let (o, cache) = (Options { fit_grid: 60.0, fit_seconds: 0.0, ..Options::default() }, BodyCache::new());
+    open_unless(&file, &o, Some(&cache), FitNow::For(0.0), None).unwrap();
+    std::fs::write(&file, source(5)).unwrap();
+    let again = open_unless(&file, &o, Some(&cache), FitNow::PreviewFor(0.0), None).unwrap();
+    assert_eq!(again.fit.pending, 1);
+    assert!(again.scene().unwrap().0.placing[0].boxes > 8);
+    std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+}
+
+/// A body with boxes no quadric fits is shown before their formula can be: each such box as the body's stand-in has it there.
+#[test]
+fn a_fits_refused_boxes_are_filled_in_by_its_stand_in() {
+    let file = model("filled", "(import \"std\")\n(body root (shape (max (cylinder-z 3 17) (twist-z (box 4 4 16) 300))))\n");
+    let o = Options { fit_grid: 12.0, ..Options::default() };
+    let of = |now| open_unless(&file, &o, None, now, None).unwrap().fitted;
+    let (exact, rough) = (of(FitNow::All), of(FitNow::For(0.0)));
+    let refused: Vec<usize> = exact.iter().map(|f| f.as_ref().map_or(0, |f| f.refused)).collect();
+    let k = refused.iter().position(|&n| n > 0).unwrap_or_else(|| panic!("a body with refused boxes: {refused:?}"));
+    let (exact, rough) = (exact[k].clone().unwrap(), rough[k].clone().unwrap());
+    assert_eq!(rough.refused, 0);
+    let f = super::fit_pass::filled(&exact, &rough);
+    let refused = |d: &Dump| d.cells.iter().filter(|c| d.programs[c.program as usize].closed != 3).map(|c| (c.lo, c.hi)).collect::<Vec<_>>();
+    assert!(refused(&f.store).is_empty());
+    // Every other box as it was, and most of those it refused with something in them, inside them.
+    let kept = exact.store.cells.len() - exact.refused;
+    let is = |a: &Dump, b: &Dump| a.cells.iter().filter(|c| b.cells.iter().any(|q| (q.lo, q.hi) == (c.lo, c.hi) && q.program == c.program)).count();
+    assert!(is(&exact.store, &f.store) >= kept);
+    let gaps = refused(&exact.store);
+    let has = |(lo, hi): &([f32; 3], [f32; 3])| f.store.cells.iter().any(|c| (0..3).all(|a| lo[a] <= c.lo[a] && c.hi[a] <= hi[a]));
+    let filled = gaps.iter().filter(|g| has(g)).count();
+    assert!(2 * filled > gaps.len(), "{filled} of {} filled", gaps.len());
     std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
 }
 
@@ -712,6 +810,31 @@ fn a_reopen_takes_its_paints_cells_from_the_cache() {
 }
 
 #[test]
+fn a_small_cut_in_a_large_scene_appends_the_changed_shape_even_with_the_same_bounds() {
+    let text = |r| plate_pin_ball(&format!("(subtract (cylinder-z 3 12) (cylinder-z {r} 16))"), "(box 20 10 4)");
+    let file = model("patch-cut", &text(1));
+    let options = Options { grid: 60.0, fit_grid: 60.0, ..Options::default() };
+    let cache = BodyCache::new();
+    let before = open_cached(&file, &options, Some(&cache)).unwrap();
+    let keys = before.keys.clone();
+    let (mut scene, _, _) = before.scene().unwrap();
+    // Pad the unused end to the former 64 MiB bank limit.
+    scene.surf.resize(1 << 24, 0.0);
+    let tail = scene.meta.len() + scene.tree.len() + scene.surf.len();
+    let pin = scene.placing[1];
+    std::fs::write(&file, text(2)).unwrap();
+    let after = open_cached(&file, &options, Some(&cache)).unwrap();
+    std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    assert_eq!(keys.changed(&after.keys), Some(vec![1]));
+    let (patched, _, _, patch) = after.scene_after(Some((scene, &keys))).unwrap();
+    let patch = patch.expect("a small change fits above 64 MiB");
+    assert_eq!(patch.at as usize, tail);
+    assert!(!patch.words.is_empty());
+    assert_eq!(patched.placing[1].bounds, pin.bounds);
+    assert_ne!(patched.placing[1].root, pin.root);
+}
+
+#[test]
 fn a_reload_patches_the_bodies_it_changed_alone() {
     let text = plate_pin_ball("(cylinder-z 2 12)", "(box 20 10 4)");
     let file = model("patch", &text);
@@ -763,6 +886,8 @@ fn a_reload_patches_the_bodies_it_changed_alone() {
     let (magic, version, manifest, bin) = crate::bundle::decode(&delta).unwrap();
     assert_eq!((&magic, version), (b"INKD", 2));
     assert_eq!((manifest["base_revision"].as_u64(), manifest["revision"].as_u64(), manifest["base_geo_words"].as_u64()), (Some(3), Some(4), Some(patch.at as u64)));
+    assert_eq!(manifest["geo_mode"], "append");
+    assert_eq!(manifest["patch_geo_bytes"], patch.words.len() * 4);
     assert!(manifest.get("compiled_groups").is_none() && manifest.get("interp").is_none(), "no shader code in a delta");
     assert_eq!(manifest["geo_bytes"].as_u64(), Some((patch.at as u64 + patch.words.len() as u64) * 4));
     assert_eq!(bin[..patch.words.len() * 4], *bytemuck::cast_slice::<u32, u8>(&patch.words));
@@ -882,6 +1007,65 @@ fn thin_parts_keep_both_faces_in_a_large_scene() {
 }
 
 #[test]
+fn a_body_past_the_window_is_opened_again_once_however_late_its_proof() {
+    // A rail to 0.8 m, its formula too long to be proved as it is bounded: taken to end within the kernel's window, then
+    // proved not to. Opened again for that, it is to be the last time, though no proof is ever back in time.
+    let links: String = (0..120).map(|k| format!(" (move (box 9 4 4) {} 0 0)", 7 * k)).collect();
+    let file = model("proved-late", &format!("(import \"std\")\n(body rail (shape (min{links})))\n(assembly root (instance rail rail))\n"));
+    let o = Options { grid: 100.0, fit: false, ..Options::default() };
+    let mut shown = Vec::new();
+    bodies::PROVE_LATE.store(true, Ordering::Relaxed);
+    let last = open_refining(&file, &o, &BodyCache::new(), false, &Arc::default(), |m| {
+        shown.push(m.dump.bodies[0].hi[0]);
+        if shown.len() < 4 { Ok(()) } else { Err("opened again and again".into()) }
+    });
+    bodies::PROVE_LATE.store(false, Ordering::Relaxed);
+    let last = last.map_err(|e| e.message).unwrap();
+    assert_eq!(last.fit.pending, 0);
+    assert!(last.dump.bodies[0].hi[0] > 830.0, "drawn as far as it goes: {:?}", last.dump.bodies[0].hi);
+    // (Shown once, cut at the window, while its proof was on its way.)
+    assert!(shown.len() == 1 && shown[0] < 510.0, "{shown:?}");
+    std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn an_apps_first_picture_waits_on_no_proof() {
+    // As the viewer's, its proof never back at once: a rail that ends in the window; one that goes on past it; and one that
+    // ends in it, with a piece of it far outside. Whatever is shown on the way, the open comes to what one that proves
+    // first makes.
+    let rail = |n: usize| (0..n).map(|k| format!(" (move (rotate-x (box 9 4 4) {k}) {} 0 0)", 7 * k)).collect::<String>();
+    // Whether each first picture goes as far as the model; none where the time a picture is given is enough for the proof too.
+    let cases = [(rail(20), 0.0, vec![true]), (rail(20), 30.0, vec![]), (rail(120), 0.0, vec![true]), (rail(120), 30.0, vec![])];
+    let apart = rail(20) + " (move (box 9 4 4) 800 0 0)";
+    for (links, budget, reach) in cases.into_iter().chain([(apart.clone(), 0.0, vec![false, true]), (apart, 30.0, vec![])]) {
+        let file =
+            model("app-proved-late", &format!("(import \"std\")\n(body rail (shape (min{links})) (attr color (vec (* 0.001 x) 0.5 0.5)))\n(assembly root (instance rail rail))\n"));
+        let o = Options { grid: 100.0, fit_grid: 100.0, fit_seconds: 0.0, ..Options::default() };
+        let whole = open_cached(&file, &o, Some(&BodyCache::new())).unwrap();
+        let mut firsts = Vec::new();
+        bodies::PROVE_LATE.store(true, Ordering::Relaxed);
+        let opened = open_progressive(&file, &o, &BodyCache::new(), budget, &Arc::default(), &|_| {}, |f| {
+            if let PreviewFrame::First(p) = f {
+                assert!(p.fit.pending > 0, "a first picture is not the last");
+                firsts.push(p.dump.bodies[0].hi == whole.dump.bodies[0].hi);
+            }
+            if firsts.len() < 4 { Ok(()) } else { Err("opened again and again".into()) }
+        });
+        bodies::PROVE_LATE.store(false, Ordering::Relaxed);
+        let opened = opened.unwrap();
+        assert_eq!(firsts, reach, "{links}, {budget} s");
+        assert_eq!((opened.fit.pending, opened.windowed.clone()), (0, whole.windowed.clone()));
+        let bytes = |m: Opened| {
+            let names = m.labels.clone();
+            let (s, t, motion) = m.scene().unwrap();
+            crate::bundle::encode("m", &names, &s, &t, motion.as_ref(), crate::bundle::Frame::Plain).unwrap().0
+        };
+        assert!(bytes(opened) == bytes(whole), "{reach:?}, {budget} s");
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    }
+}
+
+#[test]
 fn a_first_picture_waits_on_no_moving_shapes_bounds() {
     // A shape that reads t is boxed where the span starts for the first picture. Its bounds over
     // the span (seconds of proof on a turning pulley) settle after it, and what is made from them
@@ -927,7 +1111,6 @@ fn a_first_picture_waits_on_no_moving_shapes_bounds() {
 #[test]
 fn motion_cache_keeps_deterministic_unsplittable_spans_and_skips_timeouts() {
     use super::motion::table_moments_par;
-    use std::time::Instant;
 
     // A step jump cannot be refined below `min_span`, leaving `unchecked > 0` even when it
     // completes cleanly within the time budget: `timed_out` must be `false` so the table is kept.
@@ -936,13 +1119,12 @@ fn motion_cache_keeps_deterministic_unsplittable_spans_and_skips_timeouts() {
         let interp = a[0][0] + (b[0][0] - a[0][0]) * u;
         (m[0][0] - interp).abs()
     };
-    let (_, _, (_, unchecked), timed_out) = table_moments_par(vec![0.0, 1.0], 0.01, 5.0, Instant::now(), &step_at, &diff);
+    let (_, _, (_, unchecked), timed_out) = table_moments_par(vec![0.0, 1.0], 0.01, &|_| false, &step_at, &diff);
     assert!(unchecked > 0, "step discontinuity should leave an unsplittable span");
     assert!(!timed_out, "deterministic unsplittable span must not mark table timed_out");
 
-    // With an already-expired positive budget, refinement stops early and must report `timed_out = true`.
-    let expired = Instant::now() - std::time::Duration::from_secs(1);
-    let (_, _, _, timed_out) = table_moments_par(vec![0.0, 1.0], 0.01, 0.001, expired, &step_at, &diff);
+    // With its time already up, refinement stops early and must report `timed_out = true`.
+    let (_, _, _, timed_out) = table_moments_par(vec![0.0, 1.0], 0.01, &|_| true, &step_at, &diff);
     assert!(timed_out, "expired budget must report timed_out so partial tables are not cached");
 }
 
@@ -982,7 +1164,7 @@ fn scene_bounds_and_motion_bounds_ignore_non_finite_transforms() {
         look: [0.5; 6],
         finish: looks::Finish::default(),
         paint: Vec::new(),
-        info: BodyInfo { name: "b".into(), def_key: "b".into(), material: None, density_kg_m3: None, catalog: None, frames: Vec::new() },
+        info: BodyInfo { name: "b".into(), def_key: "b".into(), material: None, density_kg_m3: None, catalog: None, frames: Vec::new(), guess: None },
     };
     let ok = [1.0f32, 0.0, 0.0, 10.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
     let inf_xf = [1.0f32, 0.0, 0.0, f32::INFINITY, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
@@ -1002,7 +1184,7 @@ fn scene_bounds_and_motion_bounds_ignore_non_finite_transforms() {
         look: [0.5; 6],
         finish: looks::Finish::default(),
         paint: Vec::new(),
-        info: BodyInfo { name: "b".into(), def_key: "b".into(), material: None, density_kg_m3: None, catalog: None, frames: Vec::new() },
+        info: BodyInfo { name: "b".into(), def_key: "b".into(), material: None, density_kg_m3: None, catalog: None, frames: Vec::new(), guess: None },
     };
     let moved_ok = [1.0f32, 0.0, 0.0, 20.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
     let table = Table::from_tracks(vec![0.0, 1.0], vec![ok, inf_xf], vec![(vec![0], vec![ok, moved_ok]), (vec![1], vec![inf_xf, nan_xf])]);
@@ -1027,7 +1209,7 @@ fn keys_tell_apart_tapes_lowered_alike_but_promising_otherwise() {
             let k = g.constant(k);
             f = g.lipschitz(f, k);
         }
-        let info = BodyInfo { name: "b".into(), def_key: "b".into(), material: None, density_kg_m3: None, catalog: None, frames: Vec::new() };
+        let info = BodyInfo { name: "b".into(), def_key: "b".into(), material: None, density_kg_m3: None, catalog: None, frames: Vec::new(), guess: None };
         let tape = Arc::new(Tape::new(&g, f));
         bodies::Source { name: "b".into(), tape, timed: false, lo: [-4.0; 3], hi: [4.0; 3], look: [0.5; 6], finish: looks::Finish::default(), paint: Vec::new(), info }
     };

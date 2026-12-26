@@ -212,6 +212,7 @@ pub fn from_placed_parts(file: &Path, mut placed: Vec<PlacedPart>, time_span: Op
             part.catalog = p.catalog.take();
             part.frames = std::mem::take(&mut p.frames);
             part.placed_on = std::mem::take(&mut p.placed_on);
+            part.guess = p.guess.take();
             part.product = p.product.take();
             if let Some(pr) = &part.product {
                 product_index.entry(pr.id.clone()).or_default().push(i);

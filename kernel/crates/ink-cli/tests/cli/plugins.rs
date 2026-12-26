@@ -41,6 +41,43 @@ fn with(s: &Scratch, plugins: &str, args: &[&str]) -> Run {
 }
 
 #[test]
+fn old_electronics_warns_once_beside_the_answer() {
+    let s = Scratch::new("plugins-electronics");
+    mock(&s);
+    let home = s.path("home");
+    let exe = "electronics/bin/ink-electronics";
+    let dir = "home/.ink/plugins";
+    std::fs::create_dir_all(s.join(dir).join("electronics/bin")).unwrap();
+    std::fs::copy(s.join("plugin/bin/mock"), s.join(dir).join(exe)).unwrap();
+    let mut m = json!({"name":"electronics", "executable":exe, "commands":[{"name":"pcb", "help":"Boards", "reads_words":true}]});
+    let file = s.model(&format!("{dir}/ink-electronics.ink-plugin.json"), &m.to_string());
+    let check = || with(&s, "", &["pcb", "check"]);
+    let old = check();
+    assert_eq!(old.code, Some(0));
+    assert_eq!(old.stderr.lines().count(), 1);
+    assert!(old.stderr.contains("wrong pads") && old.stderr.contains("ink plugins install") && old.stderr.contains("build the board again"));
+
+    let mut srv = Server::start(&s.to_string_lossy(), &s, &[("INK_NO_PLUGINS", "0"), ("INK_PLUGINS", ""), ("HOME", &home)]);
+    for id in 1..=2 {
+        let (err, blocks) = srv.call(id, json!({"command":"pcb", "query":"check"}));
+        assert!(!err);
+        assert_eq!(blocks[0]["text"].as_str().unwrap().trim(), old.stdout.trim());
+        assert_eq!(blocks.len(), if id == 1 { 2 } else { 1 });
+        if id == 1 {
+            assert_eq!(blocks[1]["text"], old.stderr.trim());
+        }
+    }
+    srv.close();
+    for version in ["0.3.9", "0.3.10", "0.4.0", "unknown"] {
+        m["version"] = json!(version);
+        std::fs::write(&file, m.to_string()).unwrap();
+        let ran = check();
+        assert_eq!(ran.stdout, old.stdout);
+        assert_eq!(ran.stderr.is_empty(), version != "0.3.9", "{ran:?}");
+    }
+}
+
+#[test]
 fn only_diagnostics_report_a_missing_plugin_that_ink_replaces_entirely() {
     let s = Scratch::new("plugins-shadowed");
     let model = s.model("plate.ink", "(import \"std\") (body plate (shape (box 2 2 1)))");

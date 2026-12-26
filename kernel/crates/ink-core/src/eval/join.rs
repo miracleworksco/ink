@@ -1,5 +1,5 @@
 //! Whether a select's branches meet on its seam (`meet`, by exact forms) and
-//! whether an expression is continuous across a time span (`continuous`, by
+//! whether an expression is continuous across a time span (`time_continuity`, by
 //! exact one-sided limits).
 
 mod forms;
@@ -9,10 +9,11 @@ mod rounding_tests;
 #[cfg(test)]
 mod tests;
 
-pub(super) use piece::continuous;
+pub use piece::{ContinuityError, time_continuity};
 
 use super::context::{Ctx, eval_fixed, fixed};
-use super::range::eval_interval;
+use super::gradient::eval_interval_every;
+use super::range::{Floats, eval_interval};
 use super::seam::{float, int, zero};
 use crate::graph::{BinOp, UnOp, Var};
 use crate::interval::I;
@@ -293,40 +294,131 @@ fn exact_real_const(tape: &Tape, ctx: &Ctx, root: usize) -> bool {
 /// stays at `-2`, so the switch jumps by 2 — a discontinuity that pivot
 /// substitution would silently cross. Requiring every non-fixed SSA to have
 /// finite interval bounds rules it out.
+///
+/// One pass of the root's cone bounds every value it reads. Where that shows too little, each value is bounded
+/// by a cone of its own, which may read tighter.
 fn switch_continuous(tape: &Tape, ctx: &Ctx, b: [I; 3], root: usize) -> bool {
+    // What no bound mends, first: most switches that are refused are refused by an operation.
+    if !cone_all(tape, ctx, root, |k| continuous_op(tape.ssa[k].op)) {
+        return false;
+    }
+    let cone = tape.cone(root);
+    let all = eval_interval_every(&cone, ctx, b);
+    continuous_over(&cone, ctx, cone.ssa.len() - 1, |k| all[k]) || continuous_over(tape, ctx, root, |k| eval_interval(&tape.cone(k), ctx, b, None))
+}
+
+/// Whether every non-fixed value in `root`'s cone is finite by its `bound`, and every divisor off 0.
+fn continuous_over(tape: &Tape, ctx: &Ctx, root: usize, bound: impl Fn(usize) -> I) -> bool {
+    let finite = |v: I| v.lo.is_finite() && v.hi.is_finite();
     cone_all(tape, ctx, root, |k| {
-        let cone = tape.cone(k);
-        let v = eval_interval(&cone, ctx, b, None);
-        if !v.lo.is_finite() || !v.hi.is_finite() {
-            return false;
+        let ins = tape.ssa[k];
+        finite(bound(k))
+            && match ins.op {
+                // Division is continuous where the divisor stays finite and strictly bounded away from 0 across the
+                // box. For a fixed divisor (skipped by the loop), check its exact fixed value; for a non-fixed divisor
+                // (such as `(real c)` or a continuous expression), require a strictly finite nonzero interval bound
+                // over the box (its own cone is still walked by the loop).
+                Op::Bin(BinOp::Div) if fixed(tape, ctx, ins.b as usize) => {
+                    eval_fixed(tape, ctx, ins.b as usize, &mut HashMap::new(), None).is_some_and(|q| q.is_finite() && q != 0.0)
+                }
+                Op::Bin(BinOp::Div) => {
+                    let dv = bound(ins.b as usize);
+                    finite(dv) && (dv.lo > 0.0 || dv.hi < 0.0)
+                }
+                _ => true,
+            }
+    })
+}
+
+fn continuous_op(op: Op) -> bool {
+    match op {
+        Op::Const(_) | Op::Var(_) | Op::Tag(_) | Op::Real | Op::Frame => true,
+        Op::Un(op) => match op {
+            UnOp::Neg | UnOp::Abs | UnOp::Sqrt | UnOp::Square | UnOp::Exp | UnOp::Sin | UnOp::Cos | UnOp::Rad | UnOp::Deg => true,
+            UnOp::Floor | UnOp::Tan | UnOp::Ln => false,
+        },
+        Op::Bin(op) => match op {
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Min | BinOp::Max | BinOp::Emax | BinOp::Div => true,
+            BinOp::Atan2 | BinOp::Pow => false,
+        },
+        Op::Select | Op::Grid(..) | Op::Read | Op::Lipschitz | Op::Deriv(_) | Op::Within(_) | Op::CornerReach(..) => false,
+    }
+}
+
+/// Whether the value is continuous in t over `ctx.t_span` at every value of the ranged params, shown by its operations
+/// alone, so where a slope is infinite too (a square root from rest). `moves`: the params that move with t, each
+/// continuously. `joined`: the tag of a condition its select's branches were shown to meet at. False includes unproved
+/// cases.
+pub(super) fn unbroken(tape: &Tape, ctx: &Ctx, moves: &[u32], joined: Option<u32>) -> bool {
+    let at = [I::point(0.0); 3];
+    let mut moving = vec![false; tape.ssa.len()];
+    for (k, ins) in tape.ssa.iter().enumerate() {
+        let (args, n) = ins.args();
+        moving[k] = match ins.op {
+            Op::Var(Var::Param(p)) => moves.contains(&p),
+            Op::Var(v) => v == Var::T,
+            _ => args[..n].iter().any(|&a| moving[a as usize]),
+        };
+    }
+    let mut floats = Floats::new(tape, ctx, at);
+    let mut seen = vec![false; tape.ssa.len()];
+    let mut todo = vec![tape.ssa.len() - 1];
+    while let Some(k) = todo.pop() {
+        if !moving[k] || std::mem::replace(&mut seen[k], true) {
+            continue;
         }
         let ins = tape.ssa[k];
+        let (a, b, c) = (ins.a as usize, ins.b as usize, ins.c as usize);
+        let mut bound = |i: usize| floats.all(i).0;
+        // An overflow's infinity less another is 0, whatever the value was on its way there.
+        if !bound(k).is_finite() {
+            return false;
+        }
+        let mut apart = false;
         match ins.op {
-            Op::Const(_) | Op::Var(_) | Op::Tag(_) | Op::Real | Op::Frame => true,
-            Op::Un(op) => match op {
-                UnOp::Neg | UnOp::Abs | UnOp::Sqrt | UnOp::Square | UnOp::Exp | UnOp::Sin | UnOp::Cos | UnOp::Rad | UnOp::Deg => true,
-                UnOp::Floor | UnOp::Tan | UnOp::Ln => false,
-            },
-            Op::Bin(op) => match op {
-                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Min | BinOp::Max | BinOp::Emax => true,
-                BinOp::Div => {
-                    // Division is continuous where the divisor stays finite
-                    // and strictly bounded away from 0 across the box. For a
-                    // fixed divisor (skipped by the loop), check its exact
-                    // fixed value; for a non-fixed divisor (such as `(real c)`
-                    // or a continuous expression), require a strictly finite
-                    // nonzero interval bound over the box (its own cone is
-                    // still walked by the loop).
-                    if fixed(tape, ctx, ins.b as usize) {
-                        eval_fixed(tape, ctx, ins.b as usize, &mut HashMap::new(), None).is_some_and(|q| q.is_finite() && q != 0.0)
-                    } else {
-                        let dv = eval_interval(&tape.cone(ins.b as usize), ctx, b, None);
-                        dv.lo.is_finite() && dv.hi.is_finite() && (dv.lo > 0.0 || dv.hi < 0.0)
+            Op::Var(_) => {}
+            Op::Tag(_) | Op::Real | Op::Read | Op::Lipschitz => todo.push(a),
+            Op::Un(op) => {
+                match op {
+                    UnOp::Neg | UnOp::Abs | UnOp::Sqrt | UnOp::Square | UnOp::Exp | UnOp::Sin | UnOp::Cos | UnOp::Rad | UnOp::Deg => {}
+                    // Finite over the whole of its argument, it has no pole there.
+                    UnOp::Tan => {}
+                    UnOp::Ln => apart = !(bound(a).lo > 0.0),
+                    UnOp::Floor => {
+                        let x = bound(a);
+                        apart = x.lo.floor() != x.hi.floor();
                     }
                 }
-                BinOp::Atan2 | BinOp::Pow => false,
-            },
-            Op::Select | Op::Grid(..) | Op::Read | Op::Lipschitz | Op::Deriv(_) | Op::Within(_) | Op::CornerReach(..) => false,
+                todo.push(a);
+            }
+            Op::Bin(op) => {
+                match op {
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Min | BinOp::Max | BinOp::Emax => {}
+                    BinOp::Div => apart = moving[b] && bound(b).contains(0.0),
+                    BinOp::Atan2 => {
+                        let (y, x) = (bound(a), bound(b));
+                        apart = !(x.lo > 0.0 || y.lo > 0.0 || y.hi < 0.0 || y.lo >= 0.0 && x.hi < 0.0);
+                    }
+                    BinOp::Pow => apart = !(bound(a).lo > 0.0 || !moving[b] && bound(b).lo > 0.0),
+                }
+                todo.extend([a, b]);
+            }
+            Op::Select => {
+                let x = bound(a);
+                if x.hi < 0.0 {
+                    todo.push(b);
+                } else if x.lo >= 0.0 {
+                    todo.push(c);
+                } else {
+                    apart = moving[a] && !matches!(tape.ssa[a].op, Op::Tag(j) if Some(j) == joined) && !meet(tape, ctx, k, at);
+                    todo.extend([b, c]);
+                }
+            }
+            Op::Const(_) | Op::Frame | Op::Grid(..) | Op::Deriv(_) | Op::Within(_) | Op::CornerReach(..) => return false,
         }
-    })
+        if apart {
+            return false;
+        }
+    }
+    true
 }

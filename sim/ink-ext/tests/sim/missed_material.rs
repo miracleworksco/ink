@@ -270,6 +270,17 @@ fn a_foil_the_samples_miss_tying_a_narrow_slot_is_not_settled() {
         let (read, why) = said(&tied(0.25, &foil(0.25, 2.0, z, dy, 0.0), dy));
         assert!((read / bare - 1.0).abs() < 0.01 && missed_tie(&why), "{dy} off, at z {z}: read {read} for {bare}, {why:?}");
     }
+    // Between the foil and the wall it runs into lies a corner's air, 0.014 mm across, and no gap to stop at.
+    let (_, why) = said(&tied(0.25, &foil(0.25, 1.0, 0.3, 0.2, 0.0), 0.2));
+    assert!(missed_tie(&why), "0.2 off: {why:?}");
+    // Beside a true hairline, a saw cut through the tine the foil runs into: the slot's sides are parted, and the foil told.
+    for from in [0.325, 0.35] {
+        let cut = format!("(max (min root a b tie) (- 0 (box-bounds 9.645 9.647 {from} 5 -1.1 1.1)))");
+        let src = tied(0.25, &foil(0.25, 1.0, 0.3, 0.2, 0.0), 0.2);
+        assert!(src.contains("(min root a b tie)"), "{src}");
+        let (read, why) = said(&format!("(import \"std\")\n{}", src.replace("(min root a b tie)", &cut)));
+        assert!((read / 0.0002685 - 1.0).abs() < 0.01 && missed_tie(&why), "cut from {from}: {read}, {why:?}");
+    }
 }
 
 #[test]

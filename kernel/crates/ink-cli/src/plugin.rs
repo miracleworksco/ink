@@ -220,14 +220,55 @@ pub unsafe fn give_default_ink_path() {
     }
 }
 
+/// Warn once per process, including a long-lived MCP server. Only raise the minimum
+/// with the plugin manifest when a fix warrants reinstalling, never just for an Ink release.
+pub fn update_notice(p: &Plugin, c: &Cmd) -> Option<String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static WARNED: AtomicBool = AtomicBool::new(false);
+
+    if p.builtin.is_some() || p.name != "electronics" || c.name != "pcb" || !p.executable.ends_with("ink-electronics") {
+        return None;
+    }
+    // Before the chip pad check, the manifest had no version. Both installers
+    // copy it, but neither saves the source path.
+    let reason = match &p.version {
+        None => "is an old copy and can draw the wrong pads for a chip".to_string(),
+        Some(v) => {
+            let mut parts = v.split('.');
+            let mut number = || parts.next()?.parse::<u32>().ok();
+            let version = (number()?, number()?, number()?);
+            if parts.next().is_some() || version >= (0, 3, 10) {
+                return None;
+            }
+            format!("({v}) is older than Ink ({})", crate::VERSION)
+        }
+    };
+    (!WARNED.swap(true, Ordering::Relaxed))
+        .then(|| format!("This electronics plugin {reason}. Update your electronics source, run ink plugins install path/to/ink/electronics, then build the board again."))
+}
+
 /// `ink CMD ARGS...`: the executable's exit code, its output ink's.
 pub fn run(p: &Plugin, c: &Cmd, args: &[String]) -> i32 {
+    if let Some(line) = update_notice(p, c) {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "{line}");
+    }
     let args = match args.split_first() {
         Some((first, rest)) if first == "--" => rest,
         _ => args,
     };
-    match process(p, c).args(args).status() {
-        Ok(s) => s.code().unwrap_or(1),
+    let takes = crate::option_names(&c.name, args);
+    let args = &takes.as_ref().map_or_else(|| args.to_vec(), |t| crate::spelling::words(args, |k| t.contains(&k)));
+    let ran = match crate::spelling::compact(args, takes.is_some_and(|t| t.contains(&"json"))) {
+        Some(asked) => crate::spelling::print_compact({
+            let mut run = process(p, c);
+            run.args(asked);
+            run
+        }),
+        None => process(p, c).args(args).status().map(|s| s.code().unwrap_or(1)),
+    };
+    match ran {
+        Ok(code) => code,
         Err(e) => {
             let a = crate::Args::parse(std::slice::from_ref(&c.name));
             crate::fail(ink::InkError::msg(format!("plugin {} cannot run {}: {e}", p.name, p.executable.display())), &a)

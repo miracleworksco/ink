@@ -66,21 +66,31 @@ pub fn prove(tape: &Arc<Tape>, ctx: &Ctx, lo: V3, hi: V3, opts: &ProofOptions) -
 pub fn prove_except(tape: &Arc<Tape>, except: Option<&query::Except>, ctx: &Ctx, lo: V3, hi: V3, opts: &ProofOptions) -> Proof {
     let tapes = asked(tape, except);
     let (key, projected) = crate::cache::ask_region(crate::code(), "prove", &tapes, ctx, (lo, hi), |fp| opts.fingerprint(fp));
-    let p = crate::cache::answer_if(key, || prove_now(tape, except, &projected, lo, hi, opts), |p| !p.stopped());
+    let p = crate::cache::answer_if(key, || prove_now(tape, except, &projected, lo, hi, opts, None).expect("a search with no probe answers"), |p| !p.stopped());
     Proof { verdict: query::at_moment(p.verdict, ctx, &[tape]), ..p }
 }
 
 /// The answer `prove` gives (with `opts.boxes`), when a search of at most `probe` boxes reaches it: `None` where
 /// the probe's budget, not the search's own course, would end it. A budget only ever ends a search sooner, so a
 /// probe that ends on its own has run the rounds `opts.boxes` runs, to the same answer. That answer is read from
-/// and kept in `prove`'s own cache (a kept `Proof` reads back as `Some`).
-pub fn prove_unlimited_within(tape: &Arc<Tape>, ctx: &Ctx, lo: V3, hi: V3, opts: &ProofOptions, probe: usize) -> Option<Proof> {
-    let (key, projected) = crate::cache::ask_region(crate::code(), "prove", &asked(tape, None), ctx, (lo, hi), |fp| opts.fingerprint(fp));
+/// and kept in `prove`'s own cache (a kept `Proof` reads back as `Some`); that there is none is kept by the probe.
+pub fn prove_unlimited_within(tape: &Arc<Tape>, except: Option<&query::Except>, ctx: &Ctx, lo: V3, hi: V3, opts: &ProofOptions, probe: usize) -> Option<Proof> {
+    let (none, _) = crate::cache::ask_region(crate::code(), "prove unlimited within", &asked(tape, except), ctx, (lo, hi), |fp| {
+        opts.fingerprint(fp);
+        fp.word(probe as u64);
+    });
+    let (key, projected) = crate::cache::ask_region(crate::code(), "prove", &asked(tape, except), ctx, (lo, hi), |fp| opts.fingerprint(fp));
     let p = crate::cache::answer_if(
         key,
         || {
-            let tape = &query::focus(tape, &projected, lo, hi);
-            query::prove_empty_unlimited_within(tape, &projected, lo, hi, opts.res, opts.floor(), opts.tol, probe.min(opts.boxes))
+            if crate::cache::stored_answer::<()>(none).is_some() {
+                return None;
+            }
+            let p = prove_now(tape, except, &projected, lo, hi, opts, Some(probe));
+            if p.is_none() && !crate::stop::reached() {
+                crate::cache::answer(none, || ());
+            }
+            p
         },
         |p: &Option<Proof>| p.as_ref().is_some_and(|p| !p.stopped()),
     );
@@ -95,36 +105,50 @@ pub fn prove_key(tape: &Tape, except: Option<&query::Except>, ctx: &Ctx, lo: V3,
     crate::cache::ask_region(crate::code(), "prove", &asked(tape, except), ctx, (lo, hi), |fp| opts.fingerprint(fp)).0
 }
 
-fn prove_now(tape: &Arc<Tape>, except: Option<&query::Except>, ctx: &Ctx, lo: V3, hi: V3, opts: &ProofOptions) -> Proof {
+/// None where a `probe` is given and is spent first.
+fn prove_now(tape: &Arc<Tape>, except: Option<&query::Except>, ctx: &Ctx, lo: V3, hi: V3, opts: &ProofOptions, probe: Option<usize>) -> Option<Proof> {
     let tape = &query::focus(tape, ctx, lo, hi);
     let e = except.map(|e| query::Except { a: query::focus(&e.a, ctx, lo, hi), b: query::focus(&e.b, ctx, lo, hi) });
-    if let Some(p) = prove_by_slices(tape, e.as_ref(), ctx, lo, hi, opts) {
-        return p;
+    // Slices take as long as they take: a probe leaves what is asked in them to the whole search.
+    if let Some(of) = sliced(tape, e.as_ref(), ctx) {
+        if probe.is_some() {
+            return None;
+        }
+        if let Some(p) = prove_by_slices(tape, e.as_ref(), of, ctx, lo, hi, opts) {
+            return Some(p);
+        }
     }
-    query::prove_empty_within(tape, e.as_ref(), ctx, lo, hi, opts.res, opts.floor(), opts.tol, opts.boxes)
+    match probe {
+        Some(probe) => query::prove_empty_unlimited_within(tape, e.as_ref(), ctx, lo, hi, opts.res, opts.floor(), opts.tol, probe.min(opts.boxes)),
+        None => Some(query::prove_empty_within(tape, e.as_ref(), ctx, lo, hi, opts.res, opts.floor(), opts.tol, opts.boxes)),
+    }
 }
 
 /// Steps in t past which a shape is mostly its own motion: a routed cable that follows a part is ten thousand.
 const LONG_IN_TIME: usize = 2000;
 
-/// Proof over a motion a slice of it at a time, for a shape whose formulas of t are long: each slice works them out
-/// once (`Tape::held_in`, all they take over it), and is then a search of space alone, where the search of space and
-/// time together asks them all again in every box. A slice left open is halved, thrice at most; at one moment there
-/// is one. The motion is t, or the one param ranged. `None` where that proves nothing: only a proof is taken from
-/// it, as what a slice holds is more than the shape at any moment.
-fn prove_by_slices(tape: &Arc<Tape>, except: Option<&query::Except>, ctx: &Ctx, lo: V3, hi: V3, opts: &ProofOptions) -> Option<Proof> {
-    use ink_core::graph::Var;
+/// What a shape asked in slices (`prove_by_slices`) is sliced along: the one param ranged, or t (None). `None` where it is
+/// asked whole.
+fn sliced(tape: &Tape, except: Option<&query::Except>, ctx: &Ctx) -> Option<Option<(u32, (f64, f64))>> {
     use ink_core::tape::Op;
-    use rayon::prelude::*;
     let param = match ctx.p_spans.iter().collect::<Vec<_>>()[..] {
         [] => None,
         [p] if !p.derived && ctx.t_span.is_none() => Some((p.k, p.span)),
         _ => return None,
     };
     let steps = |t: &Tape| (0..t.ssa.len()).filter(|&i| t.axes_read(i) == 0 && !matches!(t.ssa[i].op, Op::Const(_) | Op::Frame)).count();
-    if asked(tape, except).iter().map(|t| steps(t)).max()? <= LONG_IN_TIME {
-        return None;
-    }
+    (asked(tape, except).iter().map(|t| steps(t)).max()? > LONG_IN_TIME).then_some(param)
+}
+
+/// Proof over a motion a slice of it at a time, for a shape whose formulas of t are long: each slice works them out
+/// once (`Tape::held_in`, all they take over it), and is then a search of space alone, where the search of space and
+/// time together asks them all again in every box. A slice left open is halved, thrice at most; at one moment there
+/// is one. The motion is t, or the one param ranged. `None` where that proves nothing: only a proof is taken from
+/// it, as what a slice holds is more than the shape at any moment.
+fn prove_by_slices(tape: &Arc<Tape>, except: Option<&query::Except>, param: Option<(u32, (f64, f64))>, ctx: &Ctx, lo: V3, hi: V3, opts: &ProofOptions) -> Option<Proof> {
+    use ink_core::graph::Var;
+    use ink_core::tape::Op;
+    use rayon::prelude::*;
     let (a, b) = param.map(|p| p.1).or(ctx.t_span).unwrap_or((ctx.t, ctx.t));
     let limit = crate::stop::Limit::current();
     let boxes = opts.boxes.min(1 << 14);
@@ -172,12 +196,14 @@ fn prove_by_slices(tape: &Arc<Tape>, except: Option<&query::Except>, ctx: &Ctx, 
     None
 }
 
+ink_core::saved! {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cmp {
     Lt,
     Le,
     Gt,
     Ge,
+}
 }
 
 impl Cmp {
@@ -541,9 +567,10 @@ fn value_span_now(tape: &Tape, ctx: &Ctx, at: V3, c: Comparison, opts: &ProofOpt
     {
         return ans;
     }
-    let q = ValueOver { tape, at, c, splits, spans_t, read_params, has_cases, proven: Mutex::new(None) };
+    let (root, clock) = clock_only(ctx);
+    let q = ValueOver { tape, at, c, splits, spans_t, read_params, has_cases, clock, proven: Mutex::new(None) };
     let p = search::Precision { finest: 0.0, splits: q.splits, maps: false, closing: false };
-    let mut s = search::Search::new(&q, vec![search::Node { b: at.map(I::point), ctx: Arc::new(ctx.clone()), state: () }], p);
+    let mut s = search::Search::new(&q, vec![search::Node { b: at.map(I::point), ctx: Arc::new(root), state: () }], p);
     let mut outcome = s.finish(&q, usize::MAX);
     if matches!(&outcome, search::Outcome::Unknown(u) if !u.stopped()) {
         s.hunt();
@@ -567,7 +594,26 @@ fn value_span_now(tape: &Tape, ctx: &Ctx, at: V3, c: Comparison, opts: &ProofOpt
     ValueSpan { status, range, witness, witness_bounds, pieces, ended, hunt, halvings: q.splits, on_limit: None }
 }
 
+/// The best-first search can have many distinct intervals open at once. When
+/// only one input varies, queue just that input as parameter zero. Evaluate
+/// in the original numbering, including all fixed inputs and witness keys.
+fn clock_only(ctx: &Ctx) -> (Ctx, Option<(&Ctx, u32)>) {
+    let mut spans = ctx.p_spans.iter();
+    if let Some(s) = spans.next()
+        && spans.next().is_none()
+        && !ctx.p_spans.has_derivations()
+        && ctx.params.len() > 1
+    {
+        let mut p_spans = ink_core::eval::ParamSpans::new([(0, s.band)]);
+        p_spans.set_span(0, s.span);
+        let root = Ctx { params: vec![ctx.params[s.k as usize]], p_spans, t: ctx.t, t_span: ctx.t_span };
+        return (root, Some((ctx, s.k)));
+    }
+    (ctx.clone(), None)
+}
+
 struct ValueOver<'a> {
+    clock: Option<(&'a Ctx, u32)>,
     tape: &'a Tape,
     at: V3,
     c: Comparison,
@@ -583,7 +629,17 @@ impl search::Question for ValueOver<'_> {
     type Witness = (At, f64, I);
 
     fn test(&self, n: &search::Node<()>) -> search::Test<(), (At, f64, I)> {
-        let (piece, origin) = (&*n.ctx, n.b);
+        let (mut piece, origin) = (&*n.ctx, n.b);
+        let mut full;
+        if let Some((base, k)) = self.clock {
+            full = base.clone();
+            full.t = piece.t;
+            full.t_span = piece.t_span;
+
+            full.params[k as usize] = piece.params[0];
+            full.p_spans.set_span(k, piece.p_spans.get(0).unwrap());
+            piece = &full;
+        }
         let iv = eval_interval_scope(self.tape, piece, origin, None);
         let bound = if self.c.holds_on(iv) || (!self.has_cases && iv.is_finite()) { iv } else { eval_interval_cases(self.tape, piece, origin) };
         if self.c.holds_on(bound) {
@@ -601,7 +657,7 @@ impl search::Question for ValueOver<'_> {
         let halvable_params = scope::halvable(&self.read_params, piece, self.splits);
         let t_halvable = piece.t_span.filter(|s| spans_t && s.0 < span_mid(*s) && span_mid(*s) < s.1);
         let axes = usize::from(t_halvable.is_some()) + halvable_params.len();
-        let (t, params) = if axes <= 1 {
+        let (t, params): (_, Vec<_>) = if axes <= 1 {
             (if t_halvable.is_some() { 1.0 } else { 0.0 }, halvable_params.into_iter().map(|k| (k, 1.0)).collect())
         } else {
             let t = match t_halvable {
@@ -625,10 +681,62 @@ impl search::Question for ValueOver<'_> {
         // neighbours. At machine precision the proof can stop and the
         // witness hunt still visits the other pieces.
         let bound = if iv.is_finite() { 0.0 } else { f64::NEG_INFINITY };
+        let params = if self.clock.is_some() { params.into_iter().map(|(_, weight)| (0, weight)).collect() } else { params };
         search::Test::Open { bound, smear: search::Smear { t, params, ..Default::default() }, state: () }
     }
 
     fn seek(&self, _: &search::Node<()>) -> Option<(At, f64, I)> {
         None
     }
+}
+
+#[test]
+fn queued_intervals_keep_one_value_and_witnesses_keep_the_original_parameter() {
+    use ink_core::graph::{Graph, Var};
+    let k = 8192;
+    let mut ctx = Ctx::new(0., vec![0.; k as usize + 1]);
+    ctx.params[0] = 4.;
+    ctx.params[k as usize] = 0.5;
+    ctx.p_spans = ink_core::eval::ParamSpans::new([(k, (-2., 2.))]);
+    ctx.p_spans.set_span(k, (0., 1.));
+    let (root, clock) = clock_only(&ctx);
+    assert_eq!(root.params, [0.5]);
+    assert_eq!(root.p_spans.iter().next().unwrap().band, (-2., 2.));
+    let mut g = Graph::new();
+    let (a, b) = (g.var(Var::Param(0)), g.var(Var::Param(k)));
+    let sum = g.add(a, b);
+    let tape = Tape::new(&g, sum);
+    let q = ValueOver {
+        tape: &tape,
+        at: [0.; 3],
+        c: Comparison::exact(Cmp::Le, 4.6),
+        splits: 8,
+        spans_t: false,
+        read_params: vec![k],
+        has_cases: false,
+        clock,
+        proven: Mutex::new(None),
+    };
+    let node = search::Node { b: [I::point(0.); 3], ctx: Arc::new(root), state: () };
+    let mut s = search::Search::new(&q, vec![node], search::Precision::holds(0.));
+    let search::Outcome::Found((at, value, _)) = s.finish(&q, 32) else { panic!("the upper half fails") };
+    assert_eq!(at.params, [(k, 0.75)]);
+    assert_eq!(value, 4.75);
+
+    // The first split is now in time. Reading the original span again
+    // would keep testing its midpoint and miss the upper half's witness.
+    let mut moving = ctx.clone();
+    moving.t_span = Some((0., 2.));
+    moving.t = 1.;
+    let (root, clock) = clock_only(&moving);
+    let t = g.var(Var::T);
+    let total = g.add(sum, t);
+    let tape = Tape::new(&g, total);
+    let q = ValueOver { tape: &tape, spans_t: true, clock, c: Comparison::exact(Cmp::Le, 5.9), ..q };
+    let node = search::Node { b: [I::point(0.); 3], ctx: Arc::new(root), state: () };
+    let mut s = search::Search::new(&q, vec![node], search::Precision::holds(0.));
+    let search::Outcome::Found((at, value, _)) = s.finish(&q, 32) else { panic!("the later half fails") };
+    assert_eq!(at.t, 1.5);
+    assert_eq!(at.params, [(k, 0.5)]);
+    assert_eq!(value, 6.);
 }

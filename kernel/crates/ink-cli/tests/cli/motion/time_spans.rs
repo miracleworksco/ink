@@ -80,6 +80,22 @@ fn t_span_is_refused_outside_assert_and_interfere_with_a_hint() {
 }
 
 #[test]
+fn a_box_found_at_load_holds_over_the_wider_span_of_an_import() {
+    let s = Scratch::new("motion-import-wider");
+    s.model("slider.ink", "(import \"std\")\n(t-span -1s 1s)\n(body block (shape (box 2 2 2)))\n(assembly slider (instance b block (at) (slide x (* 2mm/s t))))\n");
+    let m = s.model(
+        "design.ink",
+        "(import \"std\")\n(import \"slider.ink\" as m)\n(t-span 0 2s)\n\
+        (def reach (bounds (move (box 2 2 2) (* -2 (/ t 1s)) 0 0)))\n(body post (shape (box 2 2 2)))\n\
+        (assembly root (instance slider m.slider) (instance post post (at (move (nth (nth reach 1) 0) 4 0))))\n",
+    );
+    // The pair is asked from the import's -1 s to the design's 2 s, and what the design bounded holds from -1 s too.
+    let clear = s.ink(["interfere", &m]).ok();
+    assert_eq!(clear["verdict"], "passed", "{}", pretty(&clear));
+    assert_eq!(nums(&clear["verification_scope"]["t_span"]), [-1.0, 2.0], "{}", pretty(&clear));
+}
+
+#[test]
 fn an_imported_claim_is_checked_over_the_span_of_the_file_it_is_written_in() {
     let s = Scratch::new("motion-import-span");
     let ball = "(import \"std\")\n(t-span 0 1s)\n(body ball (shape (sphere 1)))\n(assembly root (instance b ball (at) (slide x (* 10mm/s t))))\n\

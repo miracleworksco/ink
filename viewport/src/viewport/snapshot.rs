@@ -13,6 +13,13 @@ pub(super) struct Snapshot {
     read: Option<(readback::Pending, u32)>,
 }
 
+impl Snapshot {
+    /// Some of it is drawn, or being drawn.
+    pub(super) fn under_way(&self) -> bool {
+        self.drawn > 0 || self.begun
+    }
+}
+
 pub(super) const SNAPSHOT_POLL: Duration = Duration::from_millis(2);
 
 impl Viewport {
@@ -33,7 +40,7 @@ impl Viewport {
         Ok(())
     }
 
-    /// Never waits. Gives the result once, and none while the loose wires shown are a guess (`ModelInfo::guessed`). Fails if the model, file or size changes before its pictures are drawn.
+    /// Never waits. Gives the result once, and none while what is shown is a guess or another build's (`ModelInfo::guessed`, `older`). Fails if the model, file or size changes before its pictures are drawn.
     pub fn poll_snapshot(&mut self) -> Option<Result<(Image, Option<FrameInfo>), String>> {
         let mut shot = match self.snapshot.take()? {
             Ok(shot) => shot,
@@ -44,7 +51,7 @@ impl Viewport {
             None => {
                 // Host ticks and live frames also poll pipelines between async snapshot bands.
                 // Once readback begins, the picture is fixed and swaps can resume.
-                self.v.snapshot_accumulating = shot.read.is_none();
+                self.v.snapshot_accumulating = (shot.begun || shot.drawn > 0) && shot.read.is_none();
                 self.snapshot = Some(Ok(shot));
             }
             Some(_) => self.v.drop_snapshot(),
@@ -77,6 +84,7 @@ impl Viewport {
             F::Bgra8Unorm | F::Bgra8UnormSrgb => true,
             f => return Err(format!("a snapshot reads back 8-bit RGBA or BGRA, not {f:?}")),
         };
+        self.v.stop_sliding();
         let (w, h) = self.v.size;
         let gpu = self.v.gpu.clone();
         let (tex, view) = readback::gpu_errors(&gpu.device, || {
@@ -99,9 +107,23 @@ impl Viewport {
     }
 
     fn step_snapshot(&mut self, shot: &mut Snapshot, wait: bool) -> Result<Option<(Image, Option<FrameInfo>)>, String> {
-        if self.v.guessed {
+        if let Some(why) = self.v.provisional {
             // A picture to keep is of the model itself.
-            return if wait || !self.refining() { Err("its loose wires have not settled".into()) } else { Ok(None) };
+            return if wait || !self.refining() { Err(format!("the model itself is not there yet: {why}")) } else { Ok(None) };
+        }
+        if shot.drawn == 0 && !shot.begun && self.strands.is_some() {
+            // Its strands as they are at the moment it is of, which `tick` holds till they are there.
+            self.follow_strands(self.v.time, if wait { None } else { Some(Duration::ZERO) });
+            if self.strands_behind() {
+                return Ok(None);
+            }
+            if let Some(why) = self.strands.as_ref().and_then(|s| s.failed().into_iter().next()) {
+                return Err(why);
+            }
+        }
+        // (Nor one with its ghosts' formulas a film, and one may be made while it is taken.)
+        if shot.drawn < shot.most && !shot.begun && !self.v.exact(wait) {
+            return Ok(None);
         }
         let gpu = self.v.gpu.clone();
         let size = (shot.tex.width(), shot.tex.height());

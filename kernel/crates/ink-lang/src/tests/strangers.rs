@@ -317,6 +317,10 @@ fn a_place_in_a_file_is_held_once_however_often_it_is_asked_for() {
     let place = || file.get("a").unwrap().get("b").unwrap();
     let (one, two) = (place(), place());
     assert!(one.same_place(&two) && !one.same_place(&file.get("a").unwrap()));
+    // Let go of altogether, what it was read through for stays.
+    let index = one.index_at().unwrap();
+    drop((one, two));
+    assert_eq!(place().index_at(), Some(index));
 }
 
 #[test]
@@ -357,7 +361,7 @@ fn every_long_step_of_a_load_stops_once_nobody_waits_for_it() {
     // What writes a value out: an error, a part's arguments, a body's attributes as a relation reads them.
     let long = d.def("ss").unwrap().clone();
     assert_eq!(d.said_text(&long, &at).unwrap_err().message, "cancelled");
-    assert_eq!(d.env_key(&vec![("a".into(), long.clone())], &at).unwrap_err().message, "cancelled");
+    assert_eq!(d.env_key(&vec![("a".into(), long.clone())], &[None], &at).unwrap_err().message, "cancelled");
     assert_eq!(d.form_text(&at).unwrap_err().message, "cancelled");
     let related = "(body p (shape x) (attr note v)) (assembly root (instance a p) (instance b p) (relate a b (lambda (f g u v m n) (relation ok))))";
     // A let reads past an error in a name nothing uses, but not past this one.

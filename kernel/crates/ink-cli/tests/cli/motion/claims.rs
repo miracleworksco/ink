@@ -43,7 +43,7 @@ fn how_a_claim_held_over_a_motion_is_said_with_its_moment() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to claims over a motion (t ranged or estimated)"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to claims over a motion (t ranged or estimated)")]
 fn claims_over_a_motion_are_proven_t_ranged_and_those_no_range_decides_are_estimates() {
     let s = Scratch::new("motion-measured");
     let sub = s.model(
@@ -310,11 +310,11 @@ fn a_claim_measured_over_a_motion_says_what_would_decide_it() {
 }
 
 #[test]
-fn a_value_on_its_bound_at_a_moment_holds_as_an_estimate() {
+fn a_value_on_its_bound_at_every_moment_holds() {
     let s = Scratch::new("motion-on-bound");
     let m = s.model("on-bound.ink", "(t-span 0.5s 1s)\n(require on-bound (value (- (+ 1e16 (/ t 1s)) (+ 1e16 (max (/ t 1s) 0))) >= 0))\n");
     let a = row(s.ink(["require", &m]));
-    assert!(verdict(&a) == "holds estimate", "{}", pretty(&a));
+    assert!(verdict(&a) == "holds", "{}", pretty(&a));
 }
 
 #[test]

@@ -307,8 +307,11 @@ impl Outcome for SolvedFlow {
             resolves: row.and_then(crate::command::Row::known).unwrap_or(0.0),
             unbounded: Some(NOT_CLASSIFIED.to_string()),
             extent: None,
+            widely: None,
+            round: None,
             read_error: None,
             proven: false,
+            setup: None,
             held: None,
             band,
         })

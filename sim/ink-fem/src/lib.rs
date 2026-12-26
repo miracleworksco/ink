@@ -8,6 +8,7 @@ mod cells;
 mod creases;
 mod eigen;
 mod element;
+mod gaps;
 mod hold;
 mod laminate;
 pub mod magnetostatics;
@@ -31,12 +32,12 @@ use ink_kernel::{cache, mesh, octree, query};
 
 pub use crate::cached::{set_up_cached, solve_cached_at, solve_cached_checked, solve_cached_with_hints, solved_report};
 pub use crate::cells::{VOID_SHARE, variation_resolved};
-pub use crate::creases::{Corners, surface_radius};
+pub use crate::creases::{Corners, UnreadRounds, surface_radius};
 use crate::eval::{Ctx, eval_interval};
 use crate::occupancy::tangent_offsets;
 pub use crate::report::{
-    Actor, Buckle, Footprint, HeldIssue, Incomplete, NamedMessage, Report, Subject, SurfaceMeasure, cells_of, interface_shared_what, interface_stepped_what, material_left_warning,
-    material_left_what, parting_cell, sig_down, spread_of, thin_left_warning,
+    Actor, Buckle, Footprint, HeldIssue, Incomplete, NamedMessage, Report, Subject, SurfaceMeasure, cells_of, claim_res, interface_shared_what, interface_stepped_what,
+    material_left_warning, material_left_what, parting_cell, settling_res, sig_down, spread_of, thin_left_warning, thin_left_what, told_gap,
 };
 pub use crate::solution::{
     Extreme, GridFields, Landing, Mixed, MixedCell, NearestSupport, RESOLVED_RADIUS_CELLS, RHS_SOURCE_MULTI, SUPPORT_MARGIN_MM, Solution, buckle_of_sum, merge_rhs_source,
@@ -401,6 +402,11 @@ impl RefinedSetup {
     }
 }
 
+enum Key {
+    Cells,
+    Solve { both_ways: bool },
+}
+
 impl SetupRef<'_> {
     pub fn tol(self) -> f64 {
         self.setup.tol
@@ -414,51 +420,11 @@ impl SetupRef<'_> {
         self.key_as(ctx, "", &[], true)
     }
 
-    /// Content key for in-memory `SampledCells` reuse across studies on the same `Doc`
-    /// (hashes only what `sampled()` reads: shape, material fields, fix geometry, grid, refinements).
+    /// Settled cells in memory and on disk. Use the full setup question without the loads:
+    /// classify, refine and settle precede landing. Keep the actual clipped, tagged shape
+    /// (pressure can affect the clip), the fix faces and the context their tapes read.
     pub fn cells_mem_key(self, ctx: &Ctx) -> Option<u128> {
-        let Setup { physics, shape, coef, coef_const, nu, strength, body, fixes, lo, hi, h, modes, density, transient, split_as, .. } = self.setup;
-        let is_const = |t: &Tape| t.forms.is_empty() && t.opaque.is_empty() && t.ssa.len() == 1 && matches!(t.ssa[0].op, ink_core::tape::Op::Const(_));
-        let mass_read = *modes > 0 || transient.is_some();
-        let mut fp = graph::Fingerprint::default();
-        fp.str("cells_mem");
-        fp.str(&format!("{physics:?} {coef_const:?} {lo:?} {hi:?} {h:?} {split_as:?}"));
-        let mut slots: Vec<Option<&Tape>> = vec![
-            Some(shape),
-            coef_const.is_none().then_some(&**coef),
-            nu.as_deref(),
-            strength.as_deref(),
-            body.as_ref().map(|b| &*b.0).filter(|t| !is_const(t)),
-            density.as_deref().filter(|t| mass_read && !is_const(t)),
-        ];
-        fp.word(fixes.len() as u64);
-        let mut faces = Vec::new();
-        for Fix { region, boundary, dofs, film, normal, free, .. } in fixes {
-            fp.str(&format!("{boundary:?} {dofs:?} {} {normal} {}", film.is_some(), free.is_empty()));
-            slots.push(Some(match region {
-                RegionSel::Field(t) => {
-                    fp.word(0);
-                    t
-                }
-                RegionSel::Face { shape, tag, normal, depth } => {
-                    fp.word(1).str(&format!("{normal:?} {depth:?}"));
-                    faces.push(*tag);
-                    shape
-                }
-            }));
-        }
-        fp.word(self.refinements.len() as u64);
-        for Refinement { region, res } in self.refinements {
-            fp.f64(*res);
-            slots.push(Some(region));
-        }
-        fp.word(slots.len() as u64);
-        slots.iter().for_each(|s| _ = fp.word(s.is_some() as u64));
-        let tapes: Vec<&Tape> = slots.into_iter().flatten().collect();
-        let ctx = ctx.project(&tapes);
-        let names = cache::question(&mut fp, &tapes, &ctx)?;
-        faces.iter().for_each(|&t| _ = fp.word(names.tag(t) as u64));
-        Some(cache::key(crate::code(), fp.value()))
+        self.question(ctx, "settled cells", &[], Key::Cells).map(|(key, _)| key)
     }
 
     /// Content key for multi-grid warm-starting across grid resolutions `h` (excludes `h`,
@@ -521,6 +487,10 @@ impl SetupRef<'_> {
     }
 
     fn key_as(&self, ctx: &Ctx, words: &str, tapes: &[&Tape], both_ways: bool) -> Option<(u128, Ctx)> {
+        self.question(ctx, words, tapes, Key::Solve { both_ways })
+    }
+
+    fn question(&self, ctx: &Ctx, words: &str, tapes: &[&Tape], key: Key) -> Option<(u128, Ctx)> {
         // Every field named, so one added must be keyed too.
         let Setup {
             physics,
@@ -546,9 +516,15 @@ impl SetupRef<'_> {
         } = self.setup;
         let mut fp = graph::Fingerprint::default();
         fp.str(words);
-        if both_ways {
-            fp.str("both ways");
-        }
+        let loads: &[Load] = match key {
+            Key::Cells => &[],
+            Key::Solve { both_ways } => {
+                if both_ways {
+                    fp.str("both ways");
+                }
+                loads
+            }
+        };
         let gravity = body.as_ref().map(|b| b.1);
         fp.str(&format!("{physics:?} {coef_const:?} {gravity:?} {lo:?} {hi:?} {h:?} {pressure_grid:?} {support_margin:?} {modes} {transient:?} {split_as:?}"));
         let mut slots: Vec<Option<&Tape>> = vec![Some(shape), Some(coef), nu.as_deref(), strength.as_deref(), density.as_deref(), body.as_ref().map(|b| &*b.0)];

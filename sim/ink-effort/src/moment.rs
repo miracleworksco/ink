@@ -12,6 +12,9 @@ impl<'a> Effort<'a> {
             return None;
         }
         let kin = self.kin()?;
+        if self.rates[k].is_some_and(|rate| self.reads_ranged(rate)) {
+            return None;
+        }
         let (rate, t) = (*kin.rate[k].get(moment)?, kin.t[moment]);
         let mut fact = Fact { about: about.clone(), unit: unit.into(), from: format!("the written motion of {}", self.target), ..Fact::default() };
         (fact.value, fact.strength, fact.covers) = (Some(rate), Some(Strength::Estimated), vec![("t".into(), Covers::One)]);
@@ -73,7 +76,7 @@ impl<'a> Effort<'a> {
                         ceil3(most.max(tension))
                     ));
                 }
-                fact.left_out.extend(unsettled_masses(run));
+                fact.left_out.extend(unsettled_masses(run).chain(run.model.any_wires()));
                 if !run.model.unseparated.is_empty() {
                     fact.left_out.push(format!("what these exert, moving with its joints through nothing declared: {}", run.model.unseparated.join(", ")));
                 }
@@ -128,21 +131,21 @@ impl<'a> Effort<'a> {
         let Some(rate) = rate else {
             return Some(open_fact(fact, undecided, format!("the speed of {path} is not a formula of t alone: its drive reads a value solved or simulated at a run")));
         };
-        if !self.view.borrow().ctx.p_spans.is_empty() {
+        if self.reads_ranged(rate) {
             return None;
         }
-        let (times, span): (Vec<f64>, _) = match self.run.get() {
+        let (times, span): (&[f64], _) = match self.run.get() {
             Some(Ok(run)) => {
                 if let Some(why) = self.other_moment(run, moment).filter(|_| early) {
                     return Some(open_fact(fact, undecided, why));
                 }
-                (run.at.iter().map(|(_, m)| m.t).collect(), run.span)
+                (self.times(run), run.span)
             }
             _ => match self.kin() {
-                Some(kin) => (kin.t.clone(), kin.span),
+                Some(kin) => (&kin.t, kin.span),
                 None if start_run => {
                     let run = self.run().as_ref().ok()?;
-                    (run.at.iter().map(|(_, m)| m.t).collect(), run.span)
+                    (self.times(run), run.span)
                 }
                 None => return None,
             },
@@ -157,7 +160,7 @@ impl<'a> Effort<'a> {
             let near: Vec<f64> = [moment.checked_sub(1), Some(moment + 1)].into_iter().flatten().filter_map(at).collect();
             (speed, near)
         };
-        match self.between(j, &times, moment, span) {
+        match self.between(j, times, moment, span) {
             Ok(between) => speed_band(&mut fact, speed.0, speed.1.into_iter(), between),
             Err(step) => return Some(open_fact(fact, undecided, jump_note(step))),
         }
@@ -267,12 +270,14 @@ impl Tool for AtMoment<'_> {
                 .filter_map(|i| run.at.get(i))
                 .filter(|(_, m)| m.unsolved.is_none())
                 .map(|(_, m)| m.rate[k]);
-            let times: Vec<f64> = run.at.iter().map(|(_, m)| m.t).collect();
-            match j.map_or(Ok(None), |j| self.effort.between(j, &times, self.moment, run.span)) {
+            match j.map_or(Ok(None), |j| self.effort.between(j, self.effort.times(run), self.moment, run.span)) {
                 Ok(between) => speed_band(&mut fact, m.rate[k], near, between),
                 Err(step) => return Some(open_fact(fact, undecided, jump_note(step))),
             }
             return Some(fact);
+        }
+        if let Some(why) = crate::backdriven(run, k, m, &fact.unit) {
+            return Some(open_fact(fact, Verdict::NotSettled(Unsettled::Lacks), why));
         }
         let x = m.effort[k];
         fact.value = Some(x);

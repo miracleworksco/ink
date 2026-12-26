@@ -127,12 +127,12 @@ export class AutoQuality {
     this.survival = false;
   }
 
-  /** One moving frame's say, at `tier`, by the scale `s` and smoothed time `ms` it left: the quality to move to, if any. */
-  judge(tier: ResolvedQualityTier, s: number, ms: number): ResolvedQualityTier | null {
+  /** One moving frame's say, at `tier`, by the scale `s` and smoothed time `ms` it left: the quality to move to, if any (`coarse`: none up, as only its ghosts traced coarser made room: `GhostGrain`). */
+  judge(tier: ResolvedQualityTier, s: number, ms: number, coarse = false): ResolvedQualityTier | null {
     if (this.hold > 0) this.hold--;
     const up = AUTO_UP[tier];
     const down = AUTO_DOWN[tier];
-    this.up = up && this.hold === 0 && s >= up.scale - 1e-6 && ms < up.ms ? this.up + 1 : 0;
+    this.up = up && !coarse && this.hold === 0 && s >= up.scale - 1e-6 && ms < up.ms ? this.up + 1 : 0;
     this.down = down && s <= down.scale + 1e-6 && ms > down.ms ? this.down + 1 : 0;
     if (tier === 'performance') {
       // (Below the cheapest quality: a deeper scale and fewer pixels of motion, till the scale recovers.)
@@ -154,6 +154,48 @@ export class AutoQuality {
     return up && this.up >= AUTO_UP_FRAMES ? up.to : null;
   }
 }
+
+/**
+ * How much coarser than its solid parts a moving picture's ghosts are traced: a pixel in each block of 1, 2 or 4 a side,
+ * the others filled in from those (lit/veil_fill.wgsl; the window's: viewer/view/pace.rs `with_ghosts`). Parts looked at
+ * among ghosts cost next to nothing and the ghosts, a faint film, nearly all: 71 of 75 ms of a robot close by on an M4.
+ */
+export class GhostGrain {
+  /** A block's side, its logarithm: a pixel each, till that has cost too much. */
+  log = 0;
+  private slow = 0;
+  private roomy = 0;
+
+  /** How many times less ghosts cost so than traced a pixel each (an M4: 5.5 to 7.2 at the coarsest). */
+  static readonly CHEAPER: readonly number[] = [1, 2.7, 6];
+
+  /** The most of its pixels each way such a picture may be drawn at: what is traced is put by in the veil's room past them. */
+  static readonly MOST: readonly number[] = [1, 0.85, 0.95];
+
+  /**
+   * A moving picture's say, drawn at `log` and quality `q`: the moving scale `s` it left, the milliseconds `ms` it is taken
+   * to cost at that and its ghosts' `part` of them. Returns the scale to go on at where the blocks get finer.
+   * Coarser where the solid parts are at under GRAIN_FINE_SCALE for the ghosts' sake; finer where they would still be above it.
+   */
+  judge(q: QualitySpec, s: number, ms: number, part: number): number | null {
+    this.slow = this.log < 2 && s < GRAIN_FINE_SCALE - 1e-6 && part > 0.5 ? this.slow + 1 : 0;
+    // (Four times as many traced pixels are at most four times the ghosts' cost.)
+    const fits = s * Math.sqrt((0.9 * q.fitMs) / Math.max(ms * (1 + 3 * part), 1e-3));
+    this.roomy = this.log > 0 && (fits >= GRAIN_FINE_SCALE + 0.1 || part < 0.12) ? this.roomy + 1 : 0;
+    if (this.slow >= AUTO_DOWN_FRAMES) {
+      this.log++;
+      this.slow = this.roomy = 0;
+      return null;
+    }
+    if (this.roomy >= AUTO_UP_FRAMES) {
+      this.log--;
+      this.slow = this.roomy = 0;
+      return Math.min(s, fits);
+    }
+    return null;
+  }
+}
+const GRAIN_FINE_SCALE = 0.6;
 
 // Moving pictures: slower than their quality's `slowMs` (60 fps) they shrink to the scale
 // predicted to take its `fitMs`, in steps of MOVING_STEP, never under its `floor`.

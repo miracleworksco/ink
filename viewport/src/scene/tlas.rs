@@ -218,7 +218,9 @@ pub(super) fn tlas(boxes: &[([f32; 3], [f32; 3])]) -> Vec<TNode> {
 }
 
 impl Scene {
-    pub fn place(&mut self, xf: &[[f32; 12]]) {
+    /// The bodies as they are at `t`, placed at `xf`.
+    pub fn place(&mut self, t: f64, xf: &[[f32; 12]]) {
+        self.turn_to(t);
         assert_eq!(xf.len(), self.inst_body.len(), "a placement for every placed body");
         self.xf.clear();
         self.xf.extend_from_slice(xf);
@@ -227,7 +229,8 @@ impl Scene {
 
     /// `place`, the top tree's boxes grown to where the bodies are now and nothing else of it made
     /// again: false, and the tree left, where it no longer holds the same bodies.
-    pub(crate) fn place_loosely(&mut self, xf: &[[f32; 12]]) -> bool {
+    pub(crate) fn place_loosely(&mut self, t: f64, xf: &[[f32; 12]]) -> bool {
+        self.turn_to(t);
         assert_eq!(xf.len(), self.inst_body.len(), "a placement for every placed body");
         self.xf.clear();
         self.xf.extend_from_slice(xf);
@@ -272,7 +275,7 @@ impl Scene {
                 s,
                 n: b.n,
                 anchor: b.anchor,
-                lo: [b.lo[0] as f32, b.lo[1] as f32, b.lo[2] as f32, f32::from(self.moves.get(i).copied().unwrap_or(false))],
+                lo: [b.lo[0] as f32, b.lo[1] as f32, b.lo[2] as f32, self.moves.get(i).map_or(0.0, |&m| f32::from(m) * (1.0 + self.turns.get(i).copied().unwrap_or(0.0)))],
                 unit: [b.unit[0] as f32, b.unit[1] as f32, b.unit[2] as f32, f32::from(self.placing[body as usize].deforming)],
                 root: b.root,
                 depth: b.depth,
@@ -300,7 +303,7 @@ impl Scene {
         world
     }
 
-    pub(super) fn place_current(&mut self) {
+    pub(crate) fn place_current(&mut self) {
         let world = self.place_bodies();
         let boxes: Vec<_> = world.iter().map(|w| (w.1, w.2)).collect();
         self.tlas = tlas(&boxes);
@@ -318,12 +321,20 @@ impl Scene {
     }
 
     pub fn set_eye(&mut self, eye: [f64; 3]) {
-        for (g, (inv, lo, unit)) in self.inst.iter_mut().zip(&self.to_body) {
-            for r in 0..3 {
-                let v = (inv[r * 4] * eye[0] + inv[r * 4 + 1] * eye[1] + inv[r * 4 + 2] * eye[2] + inv[r * 4 + 3] - lo[r]) / unit[r];
-                g.m[r][3] = v as f32;
-                g.s[r][3] = (v - g.m[r][3] as f64) as f32;
+        for (g, body) in self.inst.iter_mut().zip(&self.to_body) {
+            for (r, [hi, low]) in eye_in_body(body, eye).into_iter().enumerate() {
+                g.m[r][3] = hi;
+                g.s[r][3] = low;
             }
         }
     }
+}
+
+/// The last column of each instance's two matrices, in row order.
+pub(crate) fn eye_in_body((inv, lo, unit): &([f64; 12], [f64; 3], [f64; 3]), eye: [f64; 3]) -> [[f32; 2]; 3] {
+    std::array::from_fn(|r| {
+        let v = (inv[r * 4] * eye[0] + inv[r * 4 + 1] * eye[1] + inv[r * 4 + 2] * eye[2] + inv[r * 4 + 3] - lo[r]) / unit[r];
+        let hi = v as f32;
+        [hi, (v - hi as f64) as f32]
+    })
 }

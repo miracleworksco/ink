@@ -112,7 +112,7 @@ pub(super) struct Side {
     pub covered: Arc<Tape>,
     pub gap: f64,
     /// 0 on a contact zone's face is outside it, where the parts may overlap: only above 0 is clear of both.
-    strict: bool,
+    pub strict: bool,
 }
 
 /// A pair to be asked, before its tapes.
@@ -230,8 +230,26 @@ impl Plan {
 }
 
 /// Whether every side of a pair is shown to hold, outright, over cells of space and time that cover where and when it
-/// may not: in each, no point of `covered`, or none of `grown` within the gap.
+/// may not: in each, no point of `covered`, or none of `grown` within the gap. The answer is kept by all it is worked
+/// out from: the sides' tapes, the numbers they read, and where and when they are read.
 pub(super) fn covered(a: &Asked) -> bool {
+    let (Some(first), Some(last)) = (a.met.first(), a.met.last()) else { return covered_now(a) };
+    let tapes: Vec<&Tape> = a.sides.iter().flat_map(|s| s.grown.iter().chain([&s.covered])).map(|t| &**t).collect();
+    let (key, _) = crate::cache::ask_region(crate::code(), "covered", &tapes, &a.ready.over((first.0.0, last.0.1)), first.1, |fp| {
+        fp.word(a.sides.len() as u64);
+        for Side { grown, covered: _, gap, strict } in &a.sides {
+            fp.word(grown.is_some() as u64).f64(*gap).word(*strict as u64);
+        }
+        fp.word(a.met.len() as u64);
+        for ((from, to), (lo, hi)) in &a.met {
+            [from, to].into_iter().chain(lo).chain(hi).for_each(|x| _ = fp.f64(*x));
+        }
+    });
+    let limit = ink_kernel::stop::Limit::current();
+    crate::cache::answer_if(key, || covered_now(a), |_| !limit.reached())
+}
+
+pub(super) fn covered_now(a: &Asked) -> bool {
     struct Cell {
         s: (f64, f64),
         b: [I; 3],

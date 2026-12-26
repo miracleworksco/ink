@@ -332,7 +332,7 @@ fn the_reference_shows_what_ink_answers() {
 }
 
 #[test]
-#[ignore = "slow: owed when a change moves an answer or picture the guide shows"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed when a change moves an answer or picture the guide shows")]
 fn the_guide_shows_what_ink_answers() {
     docs_show_what_ink_answers(&["docs/GUIDE.md", "docs/guide/walkthrough.md"]);
 }
@@ -360,7 +360,7 @@ fn the_examples_index_lists_every_example() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to the docs' picture check"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to the docs' picture check")]
 fn a_picture_is_matched_to_its_shape() {
     let text = std::fs::read_to_string(root("docs/guide/walkthrough.md")).unwrap();
     let bracket = blocks(&text).into_iter().find(|b| b.marker.as_deref() == Some("file bracket.ink")).expect("the walkthrough writes bracket.ink").body;
@@ -414,9 +414,9 @@ fn task_examples() {
         r#"(import "std")
 (t-span 0 2s)
 (body plate (shape (box 20 20 4)) (frame tap (at (move 0 0 2))) (frame axle (at (move 40 0 0))))
-(body screw (shape (move (cylinder-z 2 4) 0 0 2)) (frame seat (at (rot-x 180))))
+(body pin (shape (move (cylinder-z 2 4) 0 0 2)) (frame seat (at (rot-x 180))))
 (body wheel (shape (cylinder-z 3 4)) (frame output (at (move 2 0 0))))
-(assembly root (instance base plate) (instance bolt screw (frame-of base tap) seat)
+(assembly root (instance base plate) (instance pin pin (frame-of base tap) seat)
 (instance rotor wheel (frame-of base axle) (turn z (* t 90deg/s))))
 (require size (value 1 < 2))"#,
     );

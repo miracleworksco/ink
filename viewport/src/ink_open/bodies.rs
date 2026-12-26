@@ -135,7 +135,7 @@ impl BodyInfo {
                 _ => None,
             },
         };
-        BodyInfo { name, def_key, material, density_kg_m3: g_mm3.map(|d| d * 1e6), catalog, frames }
+        BodyInfo { name, def_key, material, density_kg_m3: g_mm3.map(|d| d * 1e6), catalog, frames, guess: None }
     }
 }
 
@@ -211,7 +211,8 @@ pub(crate) fn items(doc: &mut ink::lang::Doc) -> Result<(Vec<ink::lang::Item>, S
     if !doc.bodies.is_empty() {
         return Ok((doc.default_items()?, "every body".into()));
     }
-    let ctx = doc.ctx(&[], doc.t_span.map_or(0.0, |s| s.0))?;
+    let fields: Vec<_> = doc.defs.iter().filter_map(|(_, v)| if let ink::lang::Value::Field(f, _) = v { Some(vec![*f]) } else { None }).collect();
+    let (ctx, _) = doc.pose(&[], doc.t_span.map_or(0.0, |s| s.0))?.each(doc, &fields);
     let space = |g: &ink::graph::Graph, f: ink::graph::NodeId| {
         use ink::graph::{Node, Var};
         g.reachable(&[f]).iter().any(|&n| matches!(g.nodes[n as usize], Node::Var(Var::X | Var::Y | Var::Z)))
@@ -497,36 +498,118 @@ pub(super) struct Unproven {
     pub(super) k: usize,
     tape: Arc<Tape>,
     window: (V, V),
-    proof: std::sync::mpsc::Receiver<ink::lang::Reach>,
+    /// On its way, or not begun.
+    proof: Option<std::sync::mpsc::Receiver<ink::lang::Reach>>,
+    /// Held while somebody waits for it (`begin`).
+    wanted: Option<Arc<()>>,
+    found: std::cell::OnceCell<ink::lang::Reach>,
+}
+
+/// When a still body is proved to end within the kernel's window. One whose proof is not at hand is taken
+/// to (`ExtractedBodies::unproven`).
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Prove {
+    /// Before anything is made of it.
+    Now,
+    /// Beside the rest, waited for no longer than `PROOF`.
+    Beside,
+    /// Once a first picture is up (`Unproven::begin`): it has every thread to itself. One that is kept is read back now.
+    After,
+    /// By the open that follows: a first picture has every thread to itself.
+    Later,
 }
 
 impl Unproven {
-    /// Waits for the proof: whether the body is whole in the box it was given, or none where it goes
-    /// past that and is to be opened again (the proof is kept).
-    pub(super) fn settle(&self, b: &Source, cx: &OpenCtx) -> Result<Option<bool>, String> {
-        use std::sync::mpsc::RecvTimeoutError::{Disconnected, Timeout};
-        let reach = loop {
-            match self.proof.recv_timeout(std::time::Duration::from_millis(50)) {
-                Ok(r) => break r,
-                Err(Timeout) => cx.check()?,
-                Err(Disconnected) => return Ok(Some(false)),
-            }
+    /// The proofs not begun of these, on their way from now, a few at a time: as many threads as a printer has parts, all
+    /// at once, held up whatever else the program was to answer. None is begun once nobody waits for it.
+    pub(super) fn begin(all: &mut [Unproven], cx: &OpenCtx) {
+        let wanted = Arc::new(());
+        let mut asked = std::collections::VecDeque::new();
+        for u in all.iter_mut().filter(|u| u.proof.is_none() && u.found.get().is_none()) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            asked.push_back((u.tape.clone(), u.window, tx));
+            (u.proof, u.wanted) = (Some(rx), Some(wanted.clone()));
+        }
+        if asked.is_empty() {
+            return;
+        }
+        let hands = rayon::current_num_threads().div_ceil(4).min(asked.len());
+        let (asked, ctx) = (Arc::new(std::sync::Mutex::new(asked)), Arc::new(cx.all.clone()));
+        let hand = |_: &usize| {
+            let (asked, ctx, wanted) = (asked.clone(), ctx.clone(), Arc::downgrade(&wanted));
+            let prove = move || {
+                crate::load::give_way();
+                let next = || asked.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+                while let Some((tape, window, tx)) = next().filter(|_| wanted.strong_count() > 0) {
+                    // (Whoever waits for one that panicked is told so by its end of the channel.)
+                    let reach = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ink::lang::reach_of(&tape, window, &ctx)));
+                    _ = reach.map(|reach| tx.send(reach));
+                }
+            };
+            std::thread::Builder::new().name("ink-open-reach".into()).stack_size(16 << 20).spawn(prove).is_ok()
         };
-        let found = bounds_within(&self.tape, self.window, reach, &cx.all).map(|(lo, hi, whole)| (padded(lo, hi), whole));
-        Ok(found.filter(|(at, _)| *at == (b.lo, b.hi)).map(|(_, whole)| whole))
+        if (0..hands).filter(hand).count() == 0 {
+            // (No thread to be had: `settle` proves them itself.)
+            all.iter_mut().filter(|u| u.wanted.is_some()).for_each(|u| u.proof = None);
+        }
+    }
+
+    /// Waits for the proof till `by`: whether it is there.
+    pub(super) fn wait(&self, by: std::time::Instant, cx: &OpenCtx) -> Result<bool, String> {
+        while let (None, Some(proof)) = (self.found.get(), &self.proof) {
+            let left = by.saturating_duration_since(std::time::Instant::now());
+            match proof.recv_timeout(left.min(std::time::Duration::from_millis(50))) {
+                Ok(r) => _ = self.found.set(r),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if left.is_zero() => return Ok(false),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => cx.check()?,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err("how far a body reaches could not be proved".into()),
+            }
+        }
+        Ok(true)
+    }
+
+    /// Waits for the proofs, on no thread they have work for (rayon's). Then says of each body whether it is whole in the box
+    /// it was given, or none where it goes past that and is to be opened again (the proof is kept).
+    pub(super) fn settle(all: &[Unproven], bodies: &[Source], cx: &OpenCtx) -> Result<Vec<(usize, Option<bool>)>, String> {
+        let mut proved = Vec::with_capacity(all.len());
+        for u in all {
+            while !u.wait(std::time::Instant::now() + std::time::Duration::from_secs(1), cx).map_err(|e| format!("{}: {e}", bodies[u.k].name))? {}
+            let reach = u.found.get().copied().unwrap_or_else(|| ink::lang::reach_of(&u.tape, u.window, &cx.all));
+            proved.push((u.k, &u.tape, u.window, reach));
+        }
+        let whole = |(k, tape, window, reach): (usize, &Arc<Tape>, _, _)| {
+            let found = bounds_within(tape, window, reach, &cx.all).map(|(lo, hi, whole)| (padded(lo, hi), whole));
+            (k, found.filter(|(at, _)| *at == (bodies[k].lo, bodies[k].hi)).map(|(_, whole)| whole))
+        };
+        Ok(proved.into_par_iter().map(whole).collect())
     }
 }
 
-/// How long a first picture waits for its still bodies' proofs that they are bounded.
-const PROOF: std::time::Duration = std::time::Duration::from_millis(300);
+/// A shorter formula than this is proved as it is bounded.
+const LONG: usize = 500;
 
-/// Proves how far a still body reaches, by `by`; else gives the proof as it goes on, on a thread of
-/// its own (none: it is done, and the kernel keeps it). A formula of 4,000 steps took 14 s to prove,
-/// and 0.03 s to bound in the kernel's window.
-fn proved_soon(tape: &Arc<Tape>, domain: (V, V), ctx: &Ctx, by: std::time::Instant) -> Option<std::sync::mpsc::Receiver<ink::lang::Reach>> {
-    if tape.len() < 500 {
-        return None;
-    }
+/// As near the window's side as this (mm), a body is taken to reach it.
+const EDGE: f64 = 0.01;
+
+/// How long an open waits for its still bodies' proofs that they are bounded.
+const PROOF: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// No proof is at hand in time, kept or not: as on a machine too slow or too busy to read one back within `PROOF`.
+#[cfg(test)]
+pub(super) static PROVE_LATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn prove_late() -> bool {
+    #[cfg(test)]
+    return PROVE_LATE.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(test))]
+    false
+}
+
+/// Proves how far a still body reaches, on a thread of its own (none: there is no thread to be had). A formula of 4,000
+/// steps took 14 s to prove, and 0.03 s to bound in the kernel's window. Bound it there first: what the two share is worked
+/// out once, by whichever comes first, and one that gives way holds the other up (a printer's bodies took 0.45 s to bound
+/// beside their proofs, 0.13 s before them).
+fn proving(tape: &Arc<Tape>, domain: (V, V), ctx: &Ctx) -> Option<std::sync::mpsc::Receiver<ink::lang::Reach>> {
     let (tx, rx) = std::sync::mpsc::channel();
     let (tape, ctx) = (tape.clone(), ctx.clone());
     std::thread::Builder::new()
@@ -537,10 +620,7 @@ fn proved_soon(tape: &Arc<Tape>, domain: (V, V), ctx: &Ctx, by: std::time::Insta
             tx.send(ink::lang::reach_of(&tape, domain, &ctx))
         })
         .ok()?;
-    match rx.recv_timeout(by.saturating_duration_since(std::time::Instant::now())) {
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Some(rx),
-        _ => None,
-    }
+    Some(rx)
 }
 
 fn spans(timed: bool, cx: &OpenCtx) -> bool {
@@ -548,8 +628,7 @@ fn spans(timed: bool, cx: &OpenCtx) -> bool {
 }
 
 /// `defer`: bound the bodies whose shapes read `t` where the span starts, and leave their bounds
-/// over it to `Settling`. `soon`: take a still body to end within the kernel's window where proving
-/// it takes long (`ExtractedBodies::unproven`).
+/// over it to `Settling`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn extract_bodies(
     doc: &mut ink::lang::Doc,
@@ -558,10 +637,9 @@ pub(super) fn extract_bodies(
     mut item_products: Vec<Option<Product>>,
     window_ends: &[f64],
     defer: bool,
-    soon: bool,
+    prove: Prove,
     cx: &OpenCtx,
 ) -> Result<ExtractedBodies, String> {
-    let by = std::time::Instant::now() + PROOF;
     let mut moments: Option<Vec<(f64, Ctx)>> = None;
     let mut unsolved = Unsolved::given(&cx.o.params);
     // Each body once, in the order the items first name it: its shape solved on t (the doc's to
@@ -583,7 +661,7 @@ pub(super) fn extract_bodies(
     cx.check()?;
     let timed: Vec<bool> = named.iter().map(|&(_, shape)| reads_t_any(doc, &[shape])).collect();
     let (g, domain) = (&doc.g, doc.domain());
-    let bounded = named
+    let mut bounded = named
         .par_iter()
         .zip(&timed)
         .map(|(&(_, shape), &is_timed)| {
@@ -599,17 +677,44 @@ pub(super) fn extract_bodies(
             {
                 return Ok((tape, Some((lo, hi, true)), true, None));
             }
-            if soon
+            // (A proof that is kept is read back however long that takes: it is no search.)
+            if matches!(prove, Prove::Beside | Prove::After)
                 && !spans(is_timed, cx)
-                && let Some(proof) = proved_soon(&tape, domain, &cx.all, by)
-                && let Some((lo, hi, _)) = ink::query::bounds_quick(&tape, &cx.all, domain.0, domain.1)
+                && tape.len() >= LONG
+                && !prove_late()
+                && let Some(reach) = ink::lang::reach_kept(&tape, domain, &cx.all)
             {
-                return Ok((tape, Some((lo, hi, true)), false, Some(proof)));
+                let b = bounds_within(&tape, domain, reach, &cx.all);
+                return Ok((tape, b, false, None));
+            }
+            if prove != Prove::Now
+                && !spans(is_timed, cx)
+                && tape.len() >= LONG
+                && let Some((lo, hi, _)) = ink::query::bounds_quick(&tape, &cx.all, domain.0, domain.1)
+                // (An app shows no body cut at the window's side, where it likely goes on: that is proved first.)
+                && !(defer && (0..3).any(|a| lo[a] <= domain.0[a] + EDGE || hi[a] >= domain.1[a] - EDGE))
+            {
+                let proof = if prove == Prove::Beside { proving(&tape, domain, &cx.all).map(Some) } else { Some(None) };
+                if let Some(proof) = proof {
+                    return Ok((tape, Some((lo, hi, true)), false, Some(proof)));
+                }
             }
             let b = body_bounds(&tape, domain, is_timed, cx)?;
             Ok((tape, b, false, None))
         })
         .collect::<Result<Vec<_>, String>>()?;
+    // Those proved in a moment are bounded by that. Waited for here: a proof has work for the threads above.
+    let by = std::time::Instant::now() + PROOF;
+    let mut soon = Vec::new();
+    for (n, (tape, .., proof)) in bounded.iter_mut().enumerate().filter(|_| !prove_late()) {
+        let reach = proof.as_ref().and_then(|p| p.as_ref()?.recv_timeout(by.saturating_duration_since(std::time::Instant::now())).ok());
+        if let Some(reach) = reach {
+            *proof = None;
+            soon.push((n, tape.clone(), reach));
+        }
+    }
+    let soon: Vec<(usize, Bounded)> = soon.into_par_iter().map(|(n, tape, reach)| (n, bounds_within(&tape, domain, reach, &cx.all))).collect();
+    soon.into_iter().for_each(|(n, b)| bounded[n].1 = b);
     let mut finish_notes: Vec<String> = Vec::new();
     let mut densities = HashMap::new();
     let mut bodies: Vec<Source> = Vec::new();
@@ -654,7 +759,7 @@ pub(super) fn extract_bodies(
             };
             settling.bodies.push(Unsettled { k: bodies.len(), tape: tape.clone(), grain, clear: look[5] });
         }
-        unproven.extend(proof.map(|proof| Unproven { k: bodies.len(), tape: tape.clone(), window: domain, proof }));
+        unproven.extend(proof.map(|proof| Unproven { k: bodies.len(), tape: tape.clone(), window: domain, proof, wanted: None, found: Default::default() }));
         body_of.push(Some(bodies.len() as u32));
         painted.push(paint);
         bodies.push(Source { name: key, tape, timed, lo, hi, look, finish, paint: Vec::new(), info });

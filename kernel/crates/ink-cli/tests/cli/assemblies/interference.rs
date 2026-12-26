@@ -35,7 +35,7 @@ fn a_contact_declared_above_a_target_holds_for_it() {
     let whole = run(&s, &["interfere", &w]);
     let zoned = |d: &Value| d["pairs"].as_array().unwrap().iter().all(|p| verdict(p) == "holds" && p["contact_zones"].as_array().is_some_and(|z| z.len() == 1));
     assert!(whole["overlapping_pairs"] == 0 && whole["pairs"].as_array().unwrap().len() == 3 && zoned(&whole), "{}", pretty(&whole));
-    for (target, n) in [("root/carried", 1), ("root/m", 2), ("root/m/p", 1), ("root/m/q", 1)] {
+    for (target, n) in [("root/carried", 1), ("root/m", 2), ("root/m/p", 1), ("root/m/q", 1), ("root/carried/a,root/carried/b", 1), ("root/m/q,root/m/p/a", 1)] {
         let d = run(&s, &["interfere", &w, "--target", target]);
         assert!(d["overlapping_pairs"] == 0 && d["pairs"].as_array().unwrap().len() == n && zoned(&d), "{target}: {}", pretty(&d));
         for (k, v) in full_pairs(&d) {
@@ -44,6 +44,7 @@ fn a_contact_declared_above_a_target_holds_for_it() {
     }
     let d = run(&s, &["interfere", &w, "--target", "pair"]);
     assert!(d["overlapping_pairs"] == 1, "{}", pretty(&d));
+    assert!(msg(&refused(&s, &["interfere", &w, "--target", "pair,root/m"])).contains("placed in no one assembly"));
 }
 
 #[test]

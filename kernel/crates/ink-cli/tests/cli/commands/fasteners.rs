@@ -173,6 +173,39 @@ fn a_contact_excuses_no_thread_the_screw_can_reach_but_its_own() {
     }
 }
 
+/// A catalog heat-set insert melts its knurl into the plastic, so that bite is no clash. Beyond the knurl, off its axis, in
+/// a hole too small for it or in metal, it is.
+#[test]
+fn a_catalog_heat_set_insert_holds_in_the_hole_its_maker_asks_for() {
+    let s = Scratch::new("fastener-insert");
+    s.model("parts/insert/TX-M3.ink", "(import \"std\")\n(def spec (read-json \"TX-M3.json\"))\n(body part (shape (extrude-z (ring-2d 1.5 2.3) 0 5.7)) (attr spec spec))\n");
+    s.model("parts/insert/TX-M3.json", r#"{"family": "heat-set", "geometry": {"outer-d": 4.6, "length": 5.7}, "installation": {"hole-diameter": 4}}"#);
+    let answer = |hole: f64, x: f64, material: &str| {
+        let m = s.model(
+            "boss.ink",
+            &format!(
+                "(import \"std\")\n(import \"parts/insert/TX-M3.ink\" as ins)\n\
+                 (body boss (shape (subtract (box-bounds -8 8 -8 8 -9 5.7) (extrude-z (circle-2d {}) -7 6))) (attr material \"{material}\"))\n\
+                 (assembly root (instance boss boss) (instance ins ins.part (at (move {x} 0 0))))\n",
+                hole / 2.0
+            ),
+        );
+        Ink::new(["interfere", &m]).any()
+    };
+    for hole in [4.0, 3.92] {
+        let d = answer(hole, 0.0, "petg");
+        let p = pair(&d, "root/boss", "root/ins");
+        assert!(d["all_pairs_proven_clear"] == true && p["auto_fastener_contact"] == true, "{hole}: {}", pretty(&d));
+    }
+    for (hole, x, material) in [(3.6, 0.0, "petg"), (4.0, 0.3, "petg"), (4.0, 0.0, "aluminum-6061")] {
+        let d = answer(hole, x, material);
+        assert_eq!(d["overlapping_pairs"], 1, "{hole} {x} {material}: {}", pretty(&d));
+        // In plastic it says which hole to drill. In metal no hole takes it.
+        let says = d["blockers"][0]["detail"].as_str().unwrap();
+        assert_eq!(says.contains("the hole its maker asks for") && says.contains("(heat-set RECORD HOLE-D)"), material == "petg", "{says}");
+    }
+}
+
 #[test]
 fn a_catalog_screw_overlapping_outside_its_zone_still_fails() {
     let s = Scratch::new("fastener-fails");
@@ -332,6 +365,34 @@ fn a_screw_past_the_end_of_a_modelled_blind_thread_clashes() {
     holds("at the runout", &ask(&blind(&cut(6.0)), 5.8));
     let d = ask(&blind(&cut(6.0)), 5.0);
     assert!(d["overlapping_pairs"] == 1 && pair(&d, "root/plate", "root/screw")["status"] == "fails", "{}", pretty(&d));
+}
+
+/// A thread turned in its insert until the two all but touch: clear by its own proof, too close for a short search and then
+/// asked of its zone before any long one, or found to overlap. The answer says which, and `require` places each alike.
+#[test]
+fn a_screw_turned_in_its_insert_says_which_way_it_holds() {
+    let s = Scratch::new("fastener-turned");
+    for (turn, by_zone, overlap) in [(0, false, None), (12, true, Some("unknown")), (90, true, Some("found"))] {
+        let m = s.model(
+            "turned.ink",
+            &format!(
+                "(import \"std\")\n(t-span 0 1s)\n\
+                 (body screw (shape (min (extrude-z (circle-2d 2.7) 0 3) (max (thread-iso 3 0.5) (slab-z -8 0.5))))\n\
+                 (attr spec (data family \"ISO4762\" dimensions (data d 3 p 0.5 dk 5.4 b 18))))\n\
+                 (body insert (shape (subtract (extrude-z (circle-2d 2.3) -6 -1) (thread-iso 3.05 0.5))))\n\
+                 (assembly root (instance insert insert) (instance screw screw (at (rot-z {turn}))))\n(require rated (within-ratings root))\n"
+            ),
+        );
+        let found = |p: &Value| p.get("allowed_overlap").map(|o| if o["witness"].is_array() { "found" } else { o["status"].as_str().unwrap() }.to_string());
+        let d = ink(["interfere", &m]);
+        let p = pair(&d, "root/insert", "root/screw");
+        assert!(d["pairs"].as_array().unwrap().len() == 1 && p["status"] == "holds" && d["all_pairs_proven_clear"] == true, "{turn}: {}", pretty(&d));
+        assert_eq!((p["auto_fastener_contact"] == true, found(p).as_deref()), (by_zone, overlap), "{turn}: {}", pretty(&d));
+        let placed = &Ink::new(["require", &m, "--name", "rated"]).any()["placement"];
+        assert!(placed["clashes"] == serde_json::json!([]) && placed.get("incomplete").is_none(), "{turn}: {}", pretty(placed));
+        let held: Vec<_> = placed["auto_fastener_contact"].as_array().into_iter().flatten().map(found).collect();
+        assert_eq!(held, by_zone.then(|| overlap.map(String::from)).into_iter().collect::<Vec<_>>(), "{turn}: {}", pretty(placed));
+    }
 }
 
 /// A screw in a nut holds by the nut's zone however deep the two threads sit in each other: deep enough to

@@ -13,11 +13,28 @@
 //! only from where that assembly is built (`building_target`), so it starts from the copy after
 //! the imports of a load without them (and that one from its copy) where no import built an
 //! assembly of either's name (as states, `Reload::with_states`, it differs from the start), and
-//! whether either claims materials. `INK_NO_CACHE` turns it off.
+//! whether either claims materials. Nor does a param's value given (`--param`) change what the imports
+//! make where none of them declares it (`Key::given`). The copy after a slow load's imports is written to disk too,
+//! for other processes (`stored`). `INK_NO_CACHE` turns it all off.
 
 use super::*;
+use load::Stamp;
 use rayon::prelude::*;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+
+pub(super) mod stored;
+
+thread_local! {
+    /// A standalone command needs no finished copy. Some commands reload with coordinates.
+    static ONE_SHOT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// On a thread dedicated to one command, keep only what its coordinate reload can reuse.
+/// The engine and the MCP worker answer more than one request and keep both copies.
+pub fn single_command(reload_coordinates: bool) {
+    ONE_SHOT.set(Some(reload_coordinates));
+}
 
 /// The file whose load this is: the first after `std` (`Doc::empty`).
 pub(super) const ROOT: u32 = 1;
@@ -49,65 +66,49 @@ pub(super) struct Key {
     given_dirs: Vec<PathBuf>,
     project: Option<Arc<Path>>,
     overrides: String,
+    /// The params given values, where only a param of one's name reads that: not at a case, which every text
+    /// param asks of, nor behind a namespace, which its whole file may (`draw_import`).
+    given: Option<Vec<String>>,
     claim_materials: bool,
     drawing: bool,
+    pose_wires: bool,
+    /// Its assemblies' wires are left out (`Reload::unwired`): no other load may start from such a copy.
+    unwired: bool,
     record_construction: bool,
     coordinates_of: Option<String>,
     states: bool,
     sweep: Option<Sweeping>,
+    weighing: bool,
+    as_measured: bool,
+    pub(super) downs: super::hung::Downs,
 }
 
 impl Key {
     /// The same load's forms but for the assembly it holds coordinates of (not as states: a
     /// package's form reads that as it loads, `Doc::states`), and whether its materials are
-    /// claimed: only the checks after its forms read that (`check_conditions`, its views).
+    /// claimed: only the checks after its forms read that (`check_conditions`, its views). And but for the
+    /// params it is given, and which way its assemblies hang.
     fn plain(&self) -> Key {
-        Key { coordinates_of: None, claim_materials: false, ..self.clone() }
+        Key { coordinates_of: None, claim_materials: false, overrides: String::new(), given: None, downs: Default::default(), ..self.clone() }
+    }
+
+    /// Whether its steps as far as a copy were those of a load without coordinates or params given: the copy
+    /// built no assembly it holds coordinates of, declared no param it is given, and hung no wires another way.
+    fn plain_so_far(&self, past: &Past) -> bool {
+        past.hung.as_ref().is_none_or(|d| *d == self.downs)
+            && self.coordinates_of.as_ref().is_none_or(|t| !past.defined.contains(t))
+            && self.given.as_ref().is_some_and(|g| g.iter().all(|n| !past.declared.contains(n)))
     }
 }
 
-#[cfg(unix)]
-type FileStamp = (u64, u64, u64, std::time::SystemTime, i64, i64);
-#[cfg(not(unix))]
-type FileStamp = (u64, std::time::SystemTime);
-
-fn file_stamp(path: &Path) -> Option<FileStamp> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Some((meta.dev(), meta.ino(), meta.len(), meta.modified().ok()?, meta.ctime(), meta.ctime_nsec()))
-    }
-    #[cfg(not(unix))]
-    {
-        Some((meta.len(), meta.modified().ok()?))
-    }
+/// Whether a file with this stamp was last changed well before `now`: changed after, it would have another.
+fn stamp_old_enough(stamp: &Stamp, now: std::time::SystemTime) -> bool {
+    [stamp.modified, stamp.changed].iter().all(|t| now.duration_since(*t).is_ok_and(|d| d.as_secs() >= 2))
 }
 
-fn stamp_old_enough(stamp: &FileStamp) -> bool {
-    let now = std::time::SystemTime::now();
-    #[cfg(unix)]
-    {
-        let mtime_ok = now.duration_since(stamp.3).is_ok_and(|d| d.as_secs() >= 2);
-        let ctime = std::time::UNIX_EPOCH + std::time::Duration::new(stamp.4.max(0) as u64, stamp.5.max(0) as u32);
-        let ctime_ok = now.duration_since(ctime).is_ok_and(|d| d.as_secs() >= 2);
-        mtime_ok && ctime_ok
-    }
-    #[cfg(not(unix))]
-    {
-        now.duration_since(stamp.1).is_ok_and(|d| d.as_secs() >= 2)
-    }
-}
-
-pub(super) struct Kept {
-    key: Key,
-    /// Wires in it are guessed (`Doc::guessed`): for a load that may guess alone.
-    guessed: bool,
-    /// After all the file's forms (`Doc::finished`), not after its imports.
-    whole: bool,
+ink_core::saved! {
+/// How far a copy's load had come, and what it had read: what a load that starts from it must have in common.
+struct Past {
     /// The file's text before the first form not run: all of it, after all its forms.
     text: String,
     /// Its top-level forms run.
@@ -115,15 +116,80 @@ pub(super) struct Kept {
     /// Each name looked up among the file's later definitions (`SourceFile::ahead`,
     /// `declared`) while they ran, with what it found: the rest of the file can change those.
     asked: Vec<(String, Option<u32>, bool)>,
-    /// Each file read but the file itself, its real path, its content key (`None`: absent), and metadata stamp.
-    reads: Vec<(PathBuf, PathBuf, Option<u128>, Option<FileStamp>)>,
+    /// Each file read but the file itself.
+    reads: Vec<Seen>,
     /// The assemblies built where they are defined (`Doc::defined`): a load with coordinates of
     /// none of them steps as a load without, as far as this copy.
     defined: Vec<String>,
+    /// The params declared by then in no namespace (`Key::plain_so_far`).
+    declared: Vec<String>,
+    /// Which way its wires hang, where it has any (`Doc::downs`).
+    hung: Option<super::hung::Downs>,
+}
+}
+
+struct Seen {
+    path: PathBuf,
+    real: PathBuf,
+    /// Its content key. `None`: absent.
+    content: Option<u128>,
+    stamp: Option<Stamp>,
+}
+
+impl Past {
+    /// Whether a file of this text, that defines what `root` does, begins as this one did.
+    fn begins(&self, root: &SourceFile, src: &str) -> bool {
+        src.starts_with(&self.text) && self.asked.iter().all(|(n, ahead, declared)| root.ahead.get(n) == ahead.as_ref() && root.declared.contains(n) == *declared)
+    }
+
+    /// Whether every file it read reads the same.
+    fn holds(&self) -> bool {
+        all_unchanged(&self.reads)
+    }
+}
+
+fn all_unchanged(reads: &[Seen]) -> bool {
+    let (next, same) = (AtomicUsize::new(0), AtomicBool::new(true));
+    ink_core::save::threads(reads.len() / 64, || {
+        while let Some(r) = reads.get(next.fetch_add(1, Relaxed)).filter(|_| same.load(Relaxed)) {
+            if !unchanged(r) {
+                same.store(false, Relaxed);
+            }
+        }
+    });
+    same.into_inner()
+}
+
+/// How its assemblies turn, and what is round them, as a load is told with `Origin::downs`: that has only their keys.
+type Told = (HashMap<String, std::sync::Arc<super::hung::Tilt>>, Vec<std::sync::Arc<super::hung::Round>>);
+
+pub(super) struct Kept {
+    key: Key,
+    told: Told,
+    /// After all the file's forms (`Doc::finished`), not after its imports.
+    whole: bool,
+    past: Past,
     polygons: profile::Solved,
     /// Its graph's nodes: its share of `NODES`.
     nodes: usize,
     doc: Mutex<Doc>,
+}
+
+impl Kept {
+    /// After all its forms, its wires hanging as the design places them.
+    pub(super) fn laid(&self) -> bool {
+        self.whole && matches!(self.key.downs, super::hung::Downs::Known(..))
+    }
+}
+
+#[cfg(test)]
+impl Kept {
+    pub(super) fn path(&self) -> &Path {
+        &self.key.path
+    }
+    pub(super) fn stamps(&self) -> impl Iterator<Item = &Option<Stamp>> {
+        self.past.reads.iter().map(|r| &r.stamp)
+    }
 }
 
 /// The copies kept, the last used last.
@@ -165,10 +231,9 @@ fn admit(k: std::sync::Arc<Kept>) {
 
 impl Kept {
     /// A load under `key` stands where this copy does after the same forms: its key's, or one
-    /// the same but for coordinates (`plain`), where neither load's coordinates are of an
-    /// assembly built by then (`building_target`: the one step coordinates change).
+    /// the same but for coordinates and params given (`plain`), where neither's changed a step by then.
     fn fits(&self, key: &Key) -> bool {
-        let plain_so_far = |k: &Key| k.coordinates_of.as_ref().is_none_or(|t| !self.defined.contains(t));
+        let plain_so_far = |k: &Key| k.plain_so_far(&self.past);
         self.key == *key || (self.key.plain() == key.plain() && plain_so_far(&self.key) && plain_so_far(key))
     }
 }
@@ -180,13 +245,16 @@ fn used(key: &Key) {
     all.append(&mut mine);
 }
 
-/// Each file read but the root, once, with its real path.
-fn reads_of(d: &Doc) -> Vec<(PathBuf, PathBuf, Option<u128>, Option<FileStamp>)> {
+/// Each file read but the root, once.
+fn reads_of(d: &Doc) -> Vec<Seen> {
     // Each once (a family's index is read for each member): a path read at two contents is
     // two entries, which no later load matches.
     let mut reads: Vec<_> = d.files_to_watch().skip(1).cloned().collect();
     reads.sort();
     reads.dedup();
+    // A file changed since the load began may be stamped as it is now and known by what it held: its bytes are
+    // compared each time instead.
+    let began = stored::Storing::began();
     // Resolve canonical paths on the load's thread so `LOADING`'s canonical cache hits in O(1).
     let with_real: Vec<(PathBuf, PathBuf, Option<u128>)> = reads
         .into_iter()
@@ -197,9 +265,9 @@ fn reads_of(d: &Doc) -> Vec<(PathBuf, PathBuf, Option<u128>, Option<FileStamp>)>
         .collect();
     with_real
         .into_par_iter()
-        .map(|(p, r, k)| {
-            let s = k.and_then(|_| file_stamp(&p));
-            (p, r, k, s)
+        .map(|(path, real, content)| {
+            let stamp = content.and_then(|_| load::stamp(&path).ok().flatten()).filter(|s| stamp_old_enough(s, began));
+            Seen { path, real, content, stamp }
         })
         .collect()
 }
@@ -209,13 +277,13 @@ fn real(path: &Path) -> PathBuf {
     canonical(path)
 }
 
-fn unchanged((path, was_real, key, saved_stamp): &(PathBuf, PathBuf, Option<u128>, Option<FileStamp>)) -> bool {
+fn unchanged(Seen { path, real: was_real, content: key, stamp: saved_stamp }: &Seen) -> bool {
     match key {
         Some(_) => {
             if let Some(saved) = saved_stamp
-                && let Some(now_stamp) = file_stamp(path)
+                && let Some(now_stamp) = load::stamp(path).ok().flatten()
                 && now_stamp == *saved
-                && stamp_old_enough(&now_stamp)
+                && stamp_old_enough(&now_stamp, std::time::SystemTime::now())
             {
                 return real(path) == *was_real;
             }
@@ -260,12 +328,18 @@ impl Doc {
             given_dirs: origin.import_dirs.clone(),
             project: origin.project.clone(),
             overrides: format!("{:?}", self.overrides),
+            given: self.overrides.iter().map(|(n, g)| (g.case.is_none() && !n.contains('.')).then(|| n.clone())).collect(),
             claim_materials: self.claim_materials,
             drawing: self.drawing.is_some(),
+            pose_wires: self.pose_wires(),
+            unwired: self.unwired(),
             record_construction: self.construction.is_some(),
             coordinates_of: self.coordinates_of.clone(),
             states: self.states,
             sweep: origin.sweep.clone(),
+            weighing: origin.weighing,
+            as_measured: origin.as_measured,
+            downs: origin.downs.clone(),
         })
     }
 
@@ -276,15 +350,21 @@ impl Doc {
         }
     }
 
+    /// Which way the wires hang in the copy kept of this very load, after all its forms, but for its having been told
+    /// that, and what it was told with it.
+    pub(super) fn hung_kept(key: &Key, origin: &Origin) -> Option<(super::hung::Downs, Told)> {
+        // (One with the wires laid of what the design places nowhere was asked for: it is no other load's.)
+        let asked = |k: &Kept| matches!(k.key.downs, super::hung::Downs::Known(_, super::hung::Lay::Asked));
+        let told = |k: &Kept| k.laid() && !asked(k) && k.past.text == origin.src && Key { downs: key.downs.clone(), ..k.key.clone() } == *key;
+        let k = kept().iter().rev().find(|k| told(k)).cloned()?;
+        k.past.holds().then(|| (k.key.downs.clone(), k.told.clone()))
+    }
+
     /// A copy of a load after all its forms that fits a load of `origin` under `key`, if one is
     /// kept: the same file, text and settings, every file it read reading the same.
     pub(super) fn finished(key: &Key, origin: &Origin) -> Option<Doc> {
-        // (A pass is there for what its forms come to.)
-        if origin.passes() {
-            return None;
-        }
-        let k = kept().iter().rev().find(|k| k.whole && k.key == *key && k.text == origin.src && (origin.read_as == As::Guess || !k.guessed)).cloned()?;
-        if !k.reads.par_iter().all(unchanged) {
+        let k = kept().iter().rev().find(|k| k.whole && k.key == *key && k.past.text == origin.src).cloned()?;
+        if !k.past.holds() {
             return None;
         }
         let mut d = k.doc.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -292,23 +372,25 @@ impl Doc {
         // This load's own source, with what the copy's had solved.
         k.polygons.copy_into(&origin.polygons);
         d.source = Some(origin.clone());
-        d.resumed = k.run;
+        d.resumed = k.past.run;
         Some(d)
     }
 
     /// A copy of this load after all its forms kept, for a load of the same text to start from.
     pub(super) fn keep_finished(&mut self, key: Key) {
-        if !self.refused.is_empty() || self.holds_source || self.passes() {
+        // A preview can finish after the settle it started. Never let it
+        // replace the settled drawing, even for the next preview.
+        if ONE_SHOT.get().is_some() || !self.refused.is_empty() || self.holds_source || self.guessed() > 0 {
             return;
         }
         let Some(source) = self.source.take() else { return };
         let polygons = profile::Solved::default();
         source.polygons.copy_into(&polygons);
         let (reads, text, run, nodes) = (reads_of(self), source.src.clone(), self.root_forms, self.g.nodes.len());
-        let doc = self.clone();
+        let (doc, told) = (self.clone(), (source.tilts.clone(), source.round.clone()));
         self.source = Some(source);
-        let defined = doc.defined.clone();
-        admit(std::sync::Arc::new(Kept { key, guessed: self.guessed() > 0, whole: true, text, run, asked: Vec::new(), reads, defined, polygons, nodes, doc: Mutex::new(doc) }));
+        let past = Past { text, run, asked: Vec::new(), reads, defined: doc.defined.clone(), declared: Vec::new(), hung: None };
+        admit(std::sync::Arc::new(Kept { key, told, whole: true, past, polygons, nodes, doc: Mutex::new(doc) }));
     }
 
     /// The loaded file's forms, run from where a kept copy stands when one fits, and a copy
@@ -319,11 +401,19 @@ impl Doc {
         let Some(upto) = forms.iter().rposition(|f| f.list().and_then(|l| l.first()).and_then(Sexp::sym) == Some("import")).map(|i| i + 1) else {
             return self.run_forms(forms, base);
         };
-        let from = self.resume(&key, src);
+        let from = match self.resume(&key, src) {
+            0 => self.resume_stored(&key, src),
+            n => n,
+        };
+        if from == 0
+            && let Some(o) = &self.source
+        {
+            o.polygons.read_ahead();
+        }
         (self.resumed, self.root_forms) = (from, forms.len());
         if from < upto {
             self.run_forms(&forms[from..upto], base)?;
-            if self.refused.is_empty() && !self.holds_source && !(self.passes() && self.guessed() > 0) {
+            if self.refused.is_empty() && !self.holds_source && self.guessed() == 0 {
                 self.keep(key, forms, src, upto);
             }
         }
@@ -332,37 +422,52 @@ impl Doc {
 
     /// Becomes the kept copy that fits this load, if one does: the forms it ran.
     fn resume(&mut self, key: &Key, src: &str) -> usize {
-        let Some(k) = kept().iter().rev().find(|k| !k.whole && k.fits(key) && (self.may_guess() && !self.passes() || !k.guessed) && src.starts_with(&k.text)).cloned() else {
+        let root = &self.files[ROOT as usize];
+        let Some(k) = kept().iter().rev().find(|k| !k.whole && k.fits(key) && k.past.begins(root, src)).cloned().filter(|k| k.past.holds()) else {
             return 0;
         };
-        let root = &self.files[ROOT as usize];
-        if !k.asked.iter().all(|(n, ahead, declared)| root.ahead.get(n) == ahead.as_ref() && root.declared.contains(n) == *declared) {
-            return 0;
+        if let Some(o) = &self.source {
+            k.polygons.copy_into(&o.polygons);
         }
-        if !k.reads.par_iter().all(unchanged) {
-            return 0;
-        }
-        let mut d = k.doc.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        used(&k.key);
+        let run = k.past.run;
+        // A coordinate reload in a single command can take the copy instead of making a third.
+        let d = if ONE_SHOT.get() == Some(true) && key.coordinates_of.is_some() {
+            kept().retain(|other| !Arc::ptr_eq(other, &k));
+            match Arc::try_unwrap(k) {
+                Ok(k) => k.doc.into_inner().unwrap_or_else(|e| e.into_inner()),
+                Err(k) => k.doc.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            }
+        } else {
+            used(&k.key);
+            k.doc.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        };
+        self.start_from(d);
+        run
+    }
+
+    /// Becomes `d`, a load of this file after its imports.
+    fn start_from(&mut self, mut d: Doc) {
         // This load's own, where the copy has its file's last text, and its settings (`Key::plain`).
         d.source = self.source.take();
         (d.coordinates_of, d.states, d.claim_materials) = (self.coordinates_of.take(), self.states, self.claim_materials);
+        // At a param's case the copy is this very load's (`Key::given`), and has worked out what the case is (`param_cases`).
+        if self.overrides.iter().all(|(_, g)| g.case.is_none()) {
+            d.overrides = std::mem::take(&mut self.overrides);
+        }
         d.files_read[0] = std::mem::take(&mut self.files_read[0]);
         d.sources_read[0] = self.sources_read[0];
         let (mine, root) = (Arc::make_mut(&mut self.files[ROOT as usize]), d.file_mut(ROOT));
         root.ahead = std::mem::take(&mut mine.ahead);
         root.declared = std::mem::take(&mut mine.declared);
-        if let Some(o) = &d.source {
-            k.polygons.copy_into(&o.polygons);
-        }
         *self = d;
-        k.run
+        self.settle_wanted();
     }
 
     fn keep(&mut self, key: Key, forms: &[Sexp], src: &str, run: usize) {
         let text = forms.get(run).map_or(src, |f| &src[..offset(src, f.line, f.col)]).to_string();
         let root = &self.files[ROOT as usize];
         let asked = self.root_asked.borrow().iter().map(|n| (n.clone(), root.ahead.get(n).copied(), root.declared.contains(n))).collect();
+        self.note_reads(&load::FilesRead::default());
         let reads = reads_of(self);
         let polygons = profile::Solved::default();
         if let Some(o) = &self.source {
@@ -370,9 +475,15 @@ impl Doc {
         }
         // Its parses only spare parsing a text twice in one load; its source is each load's own.
         let (parsed, source) = (std::mem::take(&mut self.parsed), self.source.take());
-        let doc = self.clone();
+        let mut doc = self.clone();
+        doc.forget_published();
         (self.parsed, self.source) = (parsed, source);
-        let (nodes, defined) = (doc.g.nodes.len(), doc.defined.clone());
-        admit(std::sync::Arc::new(Kept { key, guessed: self.guessed() > 0, whole: false, text, run, asked, reads, defined, polygons, nodes, doc: Mutex::new(doc) }));
+        let nodes = doc.g.nodes.len();
+        let declared = doc.params.iter().map(|p| &p.name).chain(doc.texts.iter().map(|t| &t.name)).filter(|n| !n.contains('.')).cloned().collect();
+        let hung = (doc.has_wires() || doc.assemblies.iter().any(|a| a.unlaid)).then(|| key.downs.clone());
+        let past = Past { text, run, asked, reads, defined: doc.defined.clone(), declared, hung };
+        let kept = std::sync::Arc::new(Kept { key, told: Default::default(), whole: false, past, polygons, nodes, doc: Mutex::new(doc) });
+        stored::store(&kept, self.registry);
+        admit(kept);
     }
 }

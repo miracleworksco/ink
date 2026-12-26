@@ -1,11 +1,7 @@
 use super::algebra::{Form, values_at};
-use super::memo::{AxisMemo, emit_cached};
-#[cfg(test)]
-use super::shorten::shorten_cow;
-use super::shorten::{shorten, shorten_into, shorten_len};
+use super::model::LANES;
 use super::tree::{Built, Table, TreeBuilder};
 use super::{Options, Step};
-use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Part {
@@ -13,16 +9,6 @@ pub struct Part {
     pub hi: [f32; 3],
     pub built: Built,
 }
-
-/// The points a box's jets are made at where its middle's will not do, its faces' middles, in turn.
-/// (Its edges' and corners', tried after them until 2026-12, solved 24 boxes more of a competition
-/// robot's 3.6 million, and 1 in 4,000 of a printer's lofted ducts': most of a minute of its fit.)
-const OTHERS: [usize; 6] = [4, 10, 12, 14, 16, 22];
-
-/// How many times running all of them may fail in a cell's boxes before no more are tried there: a
-/// surface no quadric is near is not one from another point, in any of a cell's 73 boxes. Tried in
-/// them all (before `sampled`), a lofted cover's fit took 1.8 times as long for 0.6% fewer refused.
-const FUTILE: u32 = 4;
 
 fn size(lo: [f32; 3], hi: [f32; 3]) -> f64 {
     let e = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
@@ -126,37 +112,69 @@ fn eighth(lo: [f32; 3], hi: [f32; 3], k: usize) -> ([f32; 3], [f32; 3]) {
     (std::array::from_fn(|a| if k >> a & 1 == 1 { m[a] } else { lo[a] }), std::array::from_fn(|a| if k >> a & 1 == 1 { hi[a] } else { m[a] }))
 }
 
-/// Reused for each cell, from shortening through the final fits.
-#[derive(Default)]
-pub struct ShortScratch {
-    cell: Vec<Step>,
-    depth: [Vec<Step>; 4],
-    attempts: Vec<Attempt>,
-    finished: Vec<Part>,
+pub(super) type Box3 = ([f32; 3], [f32; 3]);
+
+/// What a thread fits boxes with, kept from one to the next (`Tables`).
+pub type Work = Table;
+
+impl Work {
+    pub fn give_back(&mut self, s: Vec<Step>) {
+        self.formulas.push(s);
+    }
+
+    /// The formula in each of `boxes`, `LANES` at most: None where a box holds no surface, or its
+    /// steps, left as they are (false) where shortening leaves out fewer than `least`.
+    pub fn shortened(&mut self, ssa: &[Step], boxes: &[Box3], least: usize) -> [Option<(Vec<Step>, bool)>; LANES] {
+        self.bounds.over(ssa, boxes);
+        std::array::from_fn(|l| {
+            if l >= boxes.len() || !self.bounds.straddles(l) {
+                return None;
+            }
+            let mut s = self.formulas.pop().unwrap_or_default();
+            let was = self.bounds.shorten(ssa, l, least, &mut s);
+            Some((s, was))
+        })
+    }
+
+    /// The formula in each of `boxes` (`which` of them asked for), as short as each has it.
+    fn eighths(&mut self, ssa: &[Step], boxes: &[Box3; 8], which: impl Fn(usize) -> bool) -> [Option<Vec<Step>>; 8] {
+        let mut out: [Option<Vec<Step>>; 8] = Default::default();
+        let asked: Vec<usize> = (0..8).filter(|&k| which(k)).collect();
+        for ks in asked.chunks(LANES) {
+            let mut at = [boxes[ks[0]]; LANES];
+            for (at, &k) in at.iter_mut().zip(ks) {
+                *at = boxes[k];
+            }
+            for (&k, short) in ks.iter().zip(self.shortened(ssa, &at[..ks.len()], 1)) {
+                out[k] = short.map(|(mut s, was)| {
+                    if !was {
+                        s.clear();
+                        s.extend_from_slice(ssa);
+                    }
+                    s
+                });
+            }
+        }
+        out
+    }
 }
 
-/// Keep the formula only for a refused box, until `refit` knows whether it found
-/// a different problem to solve. A mirrored box has never been tried in place.
+/// Keep the formula only for a refused box, for `refit` to go on from. A mirrored box has never
+/// been tried in place.
 #[derive(Clone)]
 struct Attempt {
     part: Part,
     refused: Option<Box<[Step]>>,
 }
 
-impl Attempt {
-    fn empty(lo: [f32; 3], hi: [f32; 3]) -> Self {
-        Self { part: Part { lo, hi, built: Built { state: 2, ..Built::default() } }, refused: None }
-    }
-}
+type MirroredOctant = ([f32; 3], [f32; 3], Vec<Attempt>);
 
-type MirroredOctant = ([f32; 3], [f32; 3], Vec<Attempt>, bool);
-
-#[allow(clippy::too_many_arguments)]
-fn solve_box_in(ssa: &[Step], lo: [f32; 3], hi: [f32; 3], o: &Options, depth: u32, out: &mut Vec<Attempt>, t: &mut Table, bufs: &mut [Vec<Step>]) {
+fn solve_box_in(ssa: &[Step], lo: [f32; 3], hi: [f32; 3], o: &Options, depth: u32, out: &mut Vec<Attempt>, w: &mut Work) {
     let axes = active_axes(ssa);
-    let b = fit_whole(ssa, lo, hi, (o.tol * cell_size(axes, lo, hi)).max(o.least), t);
+    let b = fit_whole(ssa, lo, hi, (o.tol * cell_size(axes, lo, hi)).max(o.least), w);
     let m: [f32; 3] = std::array::from_fn(|a| (lo[a] + hi[a]) * 0.5);
     if b.state == 0 && depth > 0 && (0..3).all(|a| lo[a] < m[a] && m[a] < hi[a]) {
+        // (Along an axis the formula does not read, one half is the other moved.)
         let can_mirror = axes != 0b111
             && (0..3).all(|a| {
                 (axes & (1 << a)) != 0
@@ -166,53 +184,41 @@ fn solve_box_in(ssa: &[Step], lo: [f32; 3], hi: [f32; 3], o: &Options, depth: u3
                         (m[a] - lo[a]) == (hi[a] - m[a]) && can_halve_exact(lo[a], m[a], (depth - 1) as u8) && can_halve_exact(m[a], hi[a], (depth - 1) as u8)
                     }
             });
-        let mut parts = Vec::new();
-        let mut stuck = 0;
-        let mut fallback_buf = Vec::new();
-        let (cur_buf, rest_bufs): (&mut Vec<Step>, &mut [Vec<Step>]) = match bufs.split_first_mut() {
-            Some((first, rest)) => (first, rest),
-            None => (&mut fallback_buf, &mut []),
-        };
-        if can_mirror {
-            // Solve only the 1/2/4 canonical octants along active axes and mirror to inactive halves.
-            let mut solved: [Option<MirroredOctant>; 8] = Default::default();
-            for k in 0..8 {
-                let ck = k & (axes as usize);
-                let (clo, chi) = eighth(lo, hi, k);
-                if k == ck {
-                    let mut sub = Vec::new();
-                    match shorten_into(ssa, clo, chi, true, cur_buf) {
-                        None => sub.push(Attempt::empty(clo, chi)),
-                        Some((short, _)) => solve_box_in(short, clo, chi, o, depth - 1, &mut sub, t, rest_bufs),
-                    }
-                    let is_stuck = sub.len() == 1 && sub[0].part.built.state == 0;
-                    stuck += is_stuck as usize;
+        let first = |k: usize| if can_mirror { k & axes as usize } else { k };
+        let boxes = std::array::from_fn(|k| eighth(lo, hi, k));
+        let mut shorts = w.eighths(ssa, &boxes, |k| first(k) == k);
+        // (An eighth refused as it is, nothing found in it.)
+        let whole = |b: Box3, sub: &[Attempt]| matches!(sub, [a] if a.part.built.state == 0 && (a.part.lo, a.part.hi) == b);
+        let mut solved: [Option<MirroredOctant>; 8] = Default::default();
+        let (mut parts, mut stuck) = (Vec::new(), 0);
+        for k in 0..8 {
+            let (clo, chi) = boxes[k];
+            if first(k) == k {
+                let mut sub = Vec::new();
+                if let Some(short) = shorts[k].take() {
+                    solve_box_in(&short, clo, chi, o, depth - 1, &mut sub, w);
+                    w.give_back(short);
+                }
+                stuck += whole((clo, chi), &sub) as usize;
+                if can_mirror {
                     parts.extend(sub.iter().cloned());
-                    solved[ck] = Some((clo, chi, sub, is_stuck));
-                } else if let Some((ref tlo, ref thi, ref sub, is_stuck)) = solved[ck] {
-                    stuck += is_stuck as usize;
-                    for Attempt { part: p, .. } in sub {
-                        let mut q = p.clone();
-                        for a in 0..3 {
-                            if (axes & (1 << a)) == 0
-                                && let Some((d, idx)) = locate_dyadic(tlo[a], thi[a], p.lo[a], p.hi[a])
-                            {
-                                (q.lo[a], q.hi[a]) = apply_dyadic(clo[a], chi[a], d, idx);
-                            }
+                    solved[k] = Some((clo, chi, sub));
+                } else {
+                    parts.append(&mut sub);
+                }
+            } else if let Some((tlo, thi, sub)) = &solved[first(k)] {
+                stuck += whole((*tlo, *thi), sub) as usize;
+                for Attempt { part: p, .. } in sub {
+                    let mut q = p.clone();
+                    for a in 0..3 {
+                        if (axes & (1 << a)) == 0
+                            && let Some((d, idx)) = locate_dyadic(tlo[a], thi[a], p.lo[a], p.hi[a])
+                        {
+                            (q.lo[a], q.hi[a]) = apply_dyadic(clo[a], chi[a], d, idx);
                         }
-                        parts.push(Attempt { part: q, refused: None });
                     }
+                    parts.push(Attempt { part: q, refused: None });
                 }
-            }
-        } else {
-            for k in 0..8 {
-                let (clo, chi) = eighth(lo, hi, k);
-                let before = parts.len();
-                match shorten_into(ssa, clo, chi, true, cur_buf) {
-                    None => parts.push(Attempt::empty(clo, chi)),
-                    Some((short, _)) => solve_box_in(short, clo, chi, o, depth - 1, &mut parts, t, rest_bufs),
-                }
-                stuck += (parts.len() == before + 1 && parts.last().is_some_and(|p: &Attempt| p.part.built.state == 0)) as usize;
             }
         }
         if stuck < 8 {
@@ -220,40 +226,16 @@ fn solve_box_in(ssa: &[Step], lo: [f32; 3], hi: [f32; 3], o: &Options, depth: u3
             return;
         }
     }
-    out.push(Attempt { refused: (b.state == 0).then(|| ssa.into()), part: Part { lo, hi, built: b } });
+    if b.state != 2 {
+        out.push(Attempt { refused: (b.state == 0).then(|| ssa.into()), part: Part { lo, hi, built: b } });
+    }
 }
 
 pub(super) fn fit_whole(ssa: &[Step], lo: [f32; 3], hi: [f32; 3], tol: f64, t: &mut Table) -> Built {
     #[cfg(test)]
     BUILT.with(|b| b.borrow_mut().push((size(lo, hi), ssa.len())));
-    let truth = std::cell::OnceCell::new();
-    let builder = |t: &mut Table, tol: f64, ei: usize, strict: bool| {
-        let mut b = TreeBuilder::new(ssa, lo, hi, tol);
-        (b.ei, b.strict, b.truth) = (ei, strict, Some(&truth));
-        b.build(t)
-    };
-    let mut b = builder(t, tol, 13, false);
-    if b.state == 0
-        && let Some(whole) = sampled(ssa, lo, hi, tol, if t.rough { f64::INFINITY } else { LEAN })
-    {
-        return whole;
-    }
-    let mut k = 0;
-    while t.futile < FUTILE && k < OTHERS.len() && b.state == 0 && (b.why == 1 || b.why == 4) {
-        let tol = tol * if b.why == 4 { 0.5 } else { 1.0 };
-        let mut r = builder(t, tol, OTHERS[k], false);
-        if r.state != 0 {
-            r = builder(t, tol, OTHERS[k], true);
-        }
-        if r.state != 0 || (b.why == 1 && r.why != 1) {
-            b = r;
-        }
-        k += 1;
-    }
-    if k > 0 {
-        t.futile = if b.state == 0 { t.futile + 1 } else { 0 };
-    }
-    b
+    let b = TreeBuilder::new(ssa, lo, hi, tol).build(t);
+    if b.state == 0 { sampled(ssa, lo, hi, tol, if t.rough { f64::INFINITY } else { LEAN }).unwrap_or(b) } else { b }
 }
 
 /// How far a quadric's normal may be from the formula's, radians. A mirror turns its reflection by
@@ -268,7 +250,7 @@ pub(super) const LEAN: f64 = std::f64::consts::FRAC_PI_2 / 128.0 / 4.0;
 /// The tree above is built of the formula's own steps, each a quadric or near one, so a rounding
 /// worked out through a quotient, a clamp or a root of its own fails it however smooth it comes out:
 /// this looks at what comes out. A box an edge crosses fails here, and is cut. (Of a printer's
-/// 839,000 refused boxes it leaves 119,000, for half the time. By place alone, at random points of
+/// 839,000 refused boxes it left 119,000, for half the time. By place alone, at random points of
 /// the boxes it fitted, 84 of 31 million were on the wrong side by over the tolerance, half of them
 /// slivers where the formula itself jumps.)
 fn sampled(ssa: &[Step], lo: [f32; 3], hi: [f32; 3], tol: f64, lean: f64) -> Option<Built> {
@@ -385,140 +367,94 @@ pub fn fit_exact(ssa: &[Step], lo: [f32; 3], hi: [f32; 3], tol: f64, surfaces: u
     b.build(t)
 }
 
-struct ShortBox {
-    lo: [f32; 3],
-    hi: [f32; 3],
-    ssa: Vec<Step>,
-}
-
-fn short_box(ssa: &[Step], lo: [f32; 3], hi: [f32; 3], depth: u32, out: &mut Vec<ShortBox>) {
-    let Some(mine) = shorten(ssa, lo, hi) else { return };
+/// The box's formula (`ssa`, as short as the box has it) where it is no shorter in the boxes below
+/// it, else those, each its own.
+fn short_box(ssa: Vec<Step>, lo: [f32; 3], hi: [f32; 3], depth: u32, w: &mut Work, out: &mut Vec<(Part, Vec<Step>)>) {
     if depth > 0 {
-        let kids: [([f32; 3], [f32; 3]); 8] = std::array::from_fn(|k| eighth(lo, hi, k));
-        let sum: usize = kids.iter().map(|&(l, h)| shorten_len(ssa, l, h)).sum();
-        if sum * 2 <= mine.len() * 8 {
-            for &(l, h) in &kids {
-                short_box(ssa, l, h, depth - 1, out);
+        let kids: [Box3; 8] = std::array::from_fn(|k| eighth(lo, hi, k));
+        let shorts = w.eighths(&ssa, &kids, |_| true);
+        let sum: usize = shorts.iter().flatten().map(Vec::len).sum();
+        if sum * 2 <= ssa.len() * 8 {
+            for ((l, h), short) in kids.into_iter().zip(shorts) {
+                if let Some(short) = short {
+                    short_box(short, l, h, depth - 1, w, out);
+                }
             }
             return;
         }
+        shorts.into_iter().flatten().for_each(|s| w.give_back(s));
     }
-    out.push(ShortBox { lo, hi, ssa: mine });
+    out.push((Part { lo, hi, built: Built::default() }, ssa));
 }
 
-/// The parts a cell was solved in (`res`) into `fin`, each left unknown fitted again in the boxes
-/// below it its formula is shortest in (`short_box`), or empty where none holds the surface.
-fn refit(short: &[Step], res: impl IntoIterator<Item = Attempt>, o: &Options, t: &mut Table, fin: &mut Vec<Part>) {
-    for Attempt { part: mut p, refused } in res {
-        if p.built.state != 0 {
+/// How many times a refused box is cut again. (Twice: a printer's fit takes 8% longer, for a seventh
+/// less of its surface left to its formulas.)
+const AGAIN: u32 = 1;
+
+/// How many of a cell's refused boxes may be fitted again for nothing, running, before the rest are left.
+const FUTILE: u32 = 4;
+
+/// The parts a cell was solved in (`res`), each left unknown fitted again in the boxes below it its
+/// formula is shortest in (`short_box`), or left out where none holds the surface.
+fn refit(cell: &[Step], res: Vec<Attempt>, o: &Options, w: &mut Work) -> Vec<Part> {
+    let mut fin = Vec::with_capacity(res.len());
+    let mut futile = 0;
+    for Attempt { part: p, refused } in res {
+        if p.built.state != 0 || futile >= FUTILE {
             fin.push(p);
             continue;
         }
-        let mut sh = Vec::new();
-        short_box(short, p.lo, p.hi, o.cuts, &mut sh);
-        if sh.is_empty() {
-            p.built.state = 2;
+        let (tried, own) = match refused {
+            Some(own) => (true, own.into_vec()),
+            None => match w.shortened(cell, &[(p.lo, p.hi)], 1) {
+                [Some((s, was)), ..] => (false, if was { s } else { cell.to_vec() }),
+                _ => continue,
+            },
+        };
+        let mut below = Vec::new();
+        short_box(own, p.lo, p.hi, o.cuts.min(AGAIN), w, &mut below);
+        if below.is_empty() {
+            continue;
+        }
+        // (The box itself, tried already.)
+        if tried && matches!(&below[..], [(q, _)] if (q.lo, q.hi) == (p.lo, p.hi)) {
             fin.push(p);
             continue;
         }
-        // short_box can return the same box with precisely the steps already
-        // exhausted by fit_whole, including all its alternative sample points.
-        if let [q] = &sh[..]
-            && q.lo.map(f32::to_bits) == p.lo.map(f32::to_bits)
-            && q.hi.map(f32::to_bits) == p.hi.map(f32::to_bits)
-            && refused.is_some_and(|tried| super::memo::same_steps(&tried, &q.ssa))
-        {
-            fin.push(p);
-            continue;
+        let before = fin.len();
+        let mut solved = false;
+        for (q, short) in below {
+            let built = fit_whole(&short, q.lo, q.hi, (o.tol * cell_size(active_axes(&short), q.lo, q.hi)).max(o.least), w);
+            w.give_back(short);
+            solved |= built.state != 0;
+            if built.state != 2 {
+                fin.push(Part { built, ..q });
+            }
         }
-        for q in sh {
-            let built = fit_whole(&q.ssa, q.lo, q.hi, (o.tol * cell_size(active_axes(&q.ssa), q.lo, q.hi)).max(o.least), t);
-            fin.push(Part { lo: q.lo, hi: q.hi, built });
+        if solved {
+            futile = 0;
+        } else {
+            // (One box to march, not each of its parts.)
+            fin.truncate(before);
+            fin.push(p);
+            futile += 1;
         }
     }
+    fin
 }
 
-/// `fit_cell`, deduplicating cells whose formula (before or after shortening) omits at least one
-/// coordinate axis via `memo`, streaming each resulting `(lo, hi, &Built)` straight into `on_part`
-/// with zero `Built` cloning on cache hits and zero per-cell scratch allocations.
-#[allow(clippy::too_many_arguments)]
-pub fn fit_cell_with(
-    ssa: &[Step],
-    prog_id: u32,
-    prog_axes: u8,
-    lo: [f32; 3],
-    hi: [f32; 3],
-    o: &Options,
-    t: &mut Table,
-    memo: &AxisMemo,
-    short_sc: &mut ShortScratch,
-    mut on_part: impl FnMut([f32; 3], [f32; 3], &Built, Option<u64>),
-) {
-    if prog_axes != 0b111
-        && let Some(hit) = memo.get_prog(prog_id, prog_axes, lo, hi)
-    {
-        emit_cached(&hit, prog_axes, lo, hi, &mut on_part);
-        return;
-    }
-    let Some((short, shortened)) = shorten_into(ssa, lo, hi, true, &mut short_sc.cell) else {
-        if prog_axes != 0b111 {
-            memo.put_prog(prog_id, prog_axes, lo, hi, [0; 3], Arc::from([]));
-        }
-        return;
-    };
-    let axes = if shortened { active_axes(short) } else { prog_axes };
-    if shortened
-        && axes != 0b111
-        && let Some(hit) = memo.get_short(short, axes, lo, hi)
-    {
-        emit_cached(&hit, axes, lo, hi, &mut on_part);
-        return;
-    }
-    let (res, fin) = (&mut short_sc.attempts, &mut short_sc.finished);
-    res.clear();
-    (t.rough, t.futile) = (o.rough, if o.rough { FUTILE } else { 0 });
-    solve_box_in(short, lo, hi, o, o.cuts, res, t, &mut short_sc.depth);
-    fin.clear();
-    refit(short, res.drain(..), o, t, fin);
+/// A cell's boxes, from its formula as short as the cell has it.
+pub fn fit_cell(ssa: &[Step], lo: [f32; 3], hi: [f32; 3], o: &Options, w: &mut Work) -> Vec<Part> {
+    let mut res = Vec::new();
+    w.rough = o.rough;
+    solve_box_in(ssa, lo, hi, o, o.cuts, &mut res, w);
+    let mut fin = refit(ssa, res, o, w);
     if o.rough {
         for p in fin.iter_mut().filter(|p| p.built.state == 0) {
-            p.built = flat(short, p.lo, p.hi);
+            p.built = flat(ssa, p.lo, p.hi);
         }
+        fin.retain(|p| p.built.state != 2);
     }
-    if axes != 0b111 {
-        if shortened {
-            if let Some((max_depth, cached)) = AxisMemo::build_cached(axes, lo, hi, fin) {
-                if prog_axes == axes {
-                    memo.put_prog(prog_id, prog_axes, lo, hi, max_depth, cached.clone());
-                } else if prog_axes != 0b111
-                    && let Some((pmd, pcached)) = AxisMemo::build_cached(prog_axes, lo, hi, fin)
-                {
-                    memo.put_prog(prog_id, prog_axes, lo, hi, pmd, pcached);
-                }
-                memo.put_short(short, axes, lo, hi, max_depth, cached);
-            }
-        } else if let Some((max_depth, cached)) = AxisMemo::build_cached(prog_axes, lo, hi, fin) {
-            memo.put_prog(prog_id, prog_axes, lo, hi, max_depth, cached);
-        }
-    }
-    for p in fin.iter() {
-        on_part(p.lo, p.hi, &p.built, None);
-    }
-    fin.clear();
-}
-
-/// A cell's boxes, fitted from its formula shortened for the cell first. The cut prunes a body's
-/// tape, which cannot see into a fillet's `corner-reach`: lowered, that is the whole gradient of
-/// both sides and both evaluated again at shifted points. A CANivore cell at its case's rounded
-/// corners was given 14,194 steps (3,663 `select`s), 161 of them left on the cell, and each of
-/// its 16 to 21 tree builds walked them all.
-#[cfg(test)]
-pub fn fit_cell(ssa: &[Step], lo: [f32; 3], hi: [f32; 3], o: &Options, t: &mut Table) -> Vec<Part> {
-    let Some(own) = shorten_cow(ssa, lo, hi) else { return Vec::new() };
-    let mut res = Vec::new();
-    solve_box_in(&own, lo, hi, o, o.cuts, &mut res, t, &mut ShortScratch::default().depth);
-    let mut fin = Vec::with_capacity(res.len());
-    refit(&own, res, o, t, &mut fin);
     fin
 }
 
@@ -589,11 +525,10 @@ mod tests {
         assert_eq!(parts[0].built.state, 0);
         assert_eq!(BUILT.with(|b| b.take()).len(), 1, "the same refused fit was attempted twice");
 
-        // Even with the same bounds, a different formula must get its own fit.
-        let tried = Attempt { part: parts[0].clone(), refused: Some(waves().into()) };
-        let mut fin = Vec::new();
+        // One with none of its own (a mirrored box) gets its cell's, and its own fit.
+        let tried = Attempt { part: parts[0].clone(), refused: None };
         let plane = [Step { op: 3, ..Step::default() }];
-        refit(&plane, [tried], &o, t, &mut fin);
+        let fin = refit(&plane, vec![tried], &o, t);
         assert_eq!(fin, fit_cell(&plane, lo, hi, &o, t));
         assert_eq!(fin[0].built.state, 1);
     }
@@ -601,11 +536,13 @@ mod tests {
     #[test]
     fn each_box_is_fitted_with_its_formula_shortened_for_it() {
         let (lo, hi) = ([-1.0f32; 3], [1.0f32; 3]);
-        let o = Options::default();
-        let tables = super::super::tree::Tables::default();
+        let o = Options { tol: 0.1, cuts: 3, ..Options::default() };
+        let tables = crate::fit::tree::Tables::default();
         let fit = |s: &[Step]| {
             BUILT.with(|b| b.borrow_mut().clear());
-            let parts = fit_cell(s, lo, hi, &o, &mut tables.lend());
+            let mut w = tables.lend();
+            let [Some((short, true)), ..] = w.shortened(s, &[(lo, hi)], s.len().min(20)) else { return (fit_cell(s, lo, hi, &o, &mut w), BUILT.with(|b| b.take())) };
+            let parts = fit_cell(&short, lo, hi, &o, &mut w);
             (parts, BUILT.with(|b| b.take()))
         };
         let (alone, _) = fit(&waves());

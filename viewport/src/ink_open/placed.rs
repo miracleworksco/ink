@@ -2,7 +2,7 @@
 //! Shared by the BOM and viewport. Member indices refer to the original Item slice,
 //! so even duplicate labels retain their own shape, configuration and mounting.
 
-use ink::lang::{Assembly, Body, Doc, Item};
+use ink::lang::{Assembly, Body, Doc, Item, Value};
 use std::collections::{BTreeMap, HashMap};
 
 pub fn definition(b: &Body) -> String {
@@ -26,6 +26,11 @@ pub trait Records {
     fn spec(body: &Body) -> Option<Self::Record>;
     fn same(a: &Self::Record, b: &Self::Record) -> bool;
     fn assembly(&mut self, a: &Assembly, spec: Option<Self::Record>) -> Option<Self::Record>;
+    /// What a body that is no part to buy or make is: `is_reference`.
+    fn reference() -> Self::Other {
+        Self::Other::default()
+    }
+    /// What else is no part to buy or make: solder.
     fn exclude(&self, _it: &Item) -> Option<Self::Other> {
         None
     }
@@ -59,6 +64,16 @@ pub struct Batch<R> {
     pub order: Vec<usize>,
 }
 
+/// Said of products counted from pieces that are `Batch::uneven`.
+pub const UNEVEN: &str = "its loose pieces do not make full sets, and this is the fewest it can be: check how many to buy";
+
+impl<R> Batch<R> {
+    /// Whether its pieces make unlike sets, as two stators and one rotor do: they may be of more products than its units.
+    pub fn uneven(&self) -> bool {
+        self.units.windows(2).any(|u| u[0].missing != u[1].missing)
+    }
+}
+
 pub struct Placed<R, O> {
     /// One anchor item per circuit placement, before any component expansion.
     pub boards: Vec<usize>,
@@ -72,12 +87,31 @@ pub struct Placed<R, O> {
 struct Template<R> {
     shape: Shape,
     spec: Option<R>,
+    /// The assemblies it places, however deep.
+    of: Vec<String>,
+}
+
+/// The sets of pieces a part's file makes one product of: its assemblies, less any that shows its `root` beside another
+/// of them, as a part's open and closed drawings side by side. Those are two. One made of others, as a drive is of its
+/// moving pieces, is a set still, unless one of them is the `root` itself.
+fn sets<C: Records>(doc: &Doc, file: u32) -> Vec<Template<C::Record>> {
+    let all: Vec<(&str, Template<C::Record>)> = doc.assemblies.iter().filter(|a| a.scope().file == file).map(|a| (a.name.as_str(), template::<C>(doc, a))).collect();
+    let held = |a: &Template<C::Record>, t: &Template<C::Record>| !a.shape.is_empty() && a.shape.keys().all(|d| t.shape.contains_key(d));
+    let scene = |name: &str, t: &Template<C::Record>| {
+        let Some((root, r)) = all.iter().find(|(n, _)| n.rsplit('.').next() == Some("root")) else { return false };
+        let places = |n: &str| t.of.iter().any(|x| x == n);
+        let beside = |n: &str, o: &Template<C::Record>| n != name && held(o, t) && o.shape.keys().all(|d| !r.shape.contains_key(d)) && (places(root) || !places(n));
+        *root != name && held(r, t) && all.iter().any(|(n, o)| beside(n, o))
+    };
+    let scenes: Vec<bool> = all.iter().map(|(n, t)| scene(n, t)).collect();
+    all.into_iter().zip(scenes).filter(|(_, scene)| !scene).map(|((_, t), _)| t).collect()
 }
 
 fn template<C: Records>(doc: &Doc, assembly: &Assembly) -> Template<C::Record> {
     let mut shape = Shape::new();
     let mut common: Option<Option<C::Record>> = None;
     let mut stack = vec![assembly];
+    let mut of = Vec::new();
     while let Some(a) = stack.pop() {
         for i in &a.instances {
             if let Some(body) = doc.body(&i.child) {
@@ -88,6 +122,7 @@ fn template<C: Records>(doc: &Doc, assembly: &Assembly) -> Template<C::Record> {
                     Some(first) => first.filter(|r| own.as_ref().is_some_and(|s| C::same(r, s))),
                 });
             } else if let Some(child) = doc.assembly(&i.child) {
+                of.push(child.name.clone());
                 stack.push(child);
             }
         }
@@ -95,7 +130,7 @@ fn template<C: Records>(doc: &Doc, assembly: &Assembly) -> Template<C::Record> {
     // A shared spec can identify one set of distinct members. Repeated
     // members belong to separate occurrences, resolved at their own paths.
     let spec = common.flatten().filter(|_| shape.len() > 1 && shape.values().all(|&n| n == 1));
-    Template { shape, spec }
+    Template { shape, spec, of }
 }
 
 struct Member<R> {
@@ -115,6 +150,11 @@ pub fn place<C: Records>(doc: &Doc, items: &[Item], target: Option<&str>, catalo
     let mut whole = BTreeMap::new();
     let mut loose = BTreeMap::new();
     for (k, it) in items.iter().enumerate() {
+        let body = it.instance.as_ref().and_then(|(n, _)| doc.body(n));
+        if is_reference(doc, &it.attrs) || body.is_some_and(|b| is_reference(doc, &b.attrs)) {
+            out.unresolved.push((k, C::reference()));
+            continue;
+        }
         if let Some(other) = catalog.exclude(it) {
             out.unresolved.push((k, other));
             continue;
@@ -157,7 +197,7 @@ pub fn place<C: Records>(doc: &Doc, items: &[Item], target: Option<&str>, catalo
     for ((parent, family), members) in loose {
         let templates = files.entry(family.clone()).or_insert_with(|| {
             let Some(file) = family.strip_prefix("scope:").and_then(|f| f.parse::<u32>().ok()) else { return Vec::new() };
-            doc.assemblies.iter().filter(|a| a.scope().file == file).map(|a| template::<C>(doc, a)).collect::<Vec<_>>()
+            sets::<C>(doc, file)
         });
         for m in &members {
             out.standalone[m.item] = templates.is_empty() || templates.iter().any(|t| t.shape.len() == 1 && t.shape.get(&m.piece.def) == Some(&1));
@@ -176,10 +216,11 @@ pub fn place<C: Records>(doc: &Doc, items: &[Item], target: Option<&str>, catalo
         // Keep unrelated spares local when each parent has its own
         // complete drive. A parent with only half a drive opens a pool
         // for the matching loose pieces from other parents.
-        let chosen = best(&members, templates);
-        let (split, candidate) = match chosen {
+        let counts = counts_of(members.iter().map(|m| m.piece.def.as_str()));
+        let chosen = best(&counts, templates);
+        let (split, candidate) = match chosen.map(|k| &templates[k]) {
             Some(t) if t.shape.len() > 1 => {
-                let count = |d: &str| members.iter().filter(|m| m.piece.def == d).count();
+                let count = |d: &str| counts.get(d).copied().unwrap_or(0);
                 let units = t.shape.iter().map(|(d, n)| count(d).div_ceil(*n)).max().unwrap();
                 (t.shape.keys().any(|d| count(d) == 0), t.shape.iter().any(|(d, n)| count(d) < units * n))
             }
@@ -191,22 +232,22 @@ pub fn place<C: Records>(doc: &Doc, items: &[Item], target: Option<&str>, catalo
         if split {
             splits.entry(family).or_insert_with(Vec::new).extend(members);
         } else {
-            local.push((parent, family, members, candidate));
+            local.push((parent, family, members, candidate, chosen));
         }
     }
-    for (parent, family, members, candidate) in local {
+    for (parent, family, members, candidate, chosen) in local {
         if candidate && let Some(pool) = splits.get_mut(&family) {
             pool.extend(members);
         } else {
-            let chosen = best(&members, &files[&family]);
-            out.partition(items, parent, members, chosen);
+            out.partition(items, parent, members, chosen.map(|k| &files[&family][k]));
         }
     }
     for (family, mut members) in splits {
         members.sort_by_key(|m| parent_of(&items[m.item].label));
         let templates = &files[&family];
-        let chosen = best(&members, templates);
-        out.partition(items, "", members, chosen);
+        let counts = counts_of(members.iter().map(|m| m.piece.def.as_str()));
+        let chosen = best(&counts, templates);
+        out.partition(items, "", members, chosen.map(|k| &templates[k]));
     }
     out.boards = board_anchors::<C>(doc, items, &out.unresolved);
     out
@@ -232,6 +273,36 @@ fn board_anchors<C: Records>(doc: &Doc, items: &[Item], other: &[(usize, C::Othe
     boards.into_values().filter_map(|defs| defs.into_iter().min_by_key(|((unmarked, _), placed)| (*unmarked, placed.len())).map(|(_, indices)| indices)).flatten().collect()
 }
 
+pub fn attr_bool(doc: &Doc, attrs: &[(String, Value)], key: &str) -> Option<bool> {
+    attrs.iter().find(|(k, _)| k == key).and_then(|(_, v)| match v {
+        Value::Field(f, _) => doc.g.as_const(*f).filter(|x| x.is_finite()).map(|x| x != 0.0),
+        Value::Str(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "yes" | "1" => Some(true),
+            "false" | "no" | "0" => Some(false),
+            _ => None,
+        },
+        Value::Data(d) => d.value().as_bool(),
+        _ => None,
+    })
+}
+
+/// Whether a body is no part to buy or make: a context body of `(attr role "reference")`, or one of `(attr bom "false")`,
+/// as a nut that comes with its lamp.
+pub fn is_reference(doc: &Doc, attrs: &[(String, Value)]) -> bool {
+    let text = |key: &str| {
+        attrs.iter().find(|(k, _)| k == key).and_then(|(_, v)| match v {
+            Value::Str(s) => Some(s.trim()),
+            Value::Data(d) => d.value().as_str().map(str::trim),
+            _ => None,
+        })
+    };
+    text("role").is_some_and(|r| matches!(r.to_ascii_lowercase().as_str(), "reference" | "context" | "reference-only"))
+        || attr_bool(doc, attrs, "bom") == Some(false)
+        || attr_bool(doc, attrs, "context") == Some(true)
+        || attr_bool(doc, attrs, "reference") == Some(true)
+        || text("reference-kind").is_some_and(|t| !t.is_empty())
+}
+
 pub fn parent_of(label: &str) -> &str {
     label.rsplit_once('/').map_or("", |(p, _)| p)
 }
@@ -240,18 +311,29 @@ pub fn relative<'a>(parent: &str, label: &'a str) -> &'a str {
     label.strip_prefix(parent).and_then(|s| s.strip_prefix('/')).unwrap_or(label)
 }
 
+// A template can name every definition in a large assembly. Count once per pool,
+// so scoring it and checking for missing pieces do not scan the pool per name.
+fn counts_of<'a>(defs: impl Iterator<Item = &'a str>) -> HashMap<&'a str, usize> {
+    let mut counts = HashMap::new();
+    for def in defs {
+        *counts.entry(def).or_default() += 1;
+    }
+    counts
+}
+
 /// Most definitions in common, then the smallest matching product.
-fn best<'a, R>(members: &[Member<R>], templates: &'a [Template<R>]) -> Option<&'a Template<R>> {
+fn best<R>(counts: &HashMap<&str, usize>, templates: &[Template<R>]) -> Option<usize> {
     let mut found = std::collections::HashSet::new();
     templates
         .iter()
-        .filter(|t| found.insert(&t.shape))
-        .filter_map(|t| {
-            let count = t.shape.keys().filter(|&d| members.iter().any(|m| &m.piece.def == d)).count();
-            (count > 0).then_some((count, std::cmp::Reverse(t.shape.values().sum::<usize>()), t))
+        .enumerate()
+        .filter(|(_, t)| found.insert(&t.shape))
+        .filter_map(|(k, t)| {
+            let count = t.shape.keys().filter(|&d| counts.contains_key(d.as_str())).count();
+            (count > 0).then_some((count, std::cmp::Reverse(t.shape.values().sum::<usize>()), k))
         })
         .max_by_key(|(n, size, _)| (*n, *size))
-        .map(|(_, _, t)| t)
+        .map(|(_, _, k)| k)
 }
 
 impl<R: Clone, O: Default> Placed<R, O> {
@@ -293,7 +375,8 @@ impl<R: Clone, O: Default> Placed<R, O> {
         if groups.len() > 1 && parts.iter().any(|p| !p.on.is_empty()) {
             // A mount can span two products. If keeping every mount would
             // inflate the count, pack the same members without those ties.
-            let needed = template.shape.iter().map(|(d, n)| parts.iter().filter(|p| &p.def == d).count().div_ceil(*n)).max().unwrap_or(0);
+            let counts = counts_of(parts.iter().map(|p| p.def.as_str()));
+            let needed = template.shape.iter().map(|(d, n)| counts.get(d.as_str()).copied().unwrap_or(0).div_ceil(*n)).max().unwrap_or(0);
             if groups.len() > needed {
                 for p in &mut parts {
                     p.on.clear();
@@ -377,7 +460,12 @@ fn shared_parent(a: &str, b: &str) -> usize {
 /// First join mounted pieces while they still fit a template. Fill complete
 /// products from the rarest remaining definition, then retain partial sets.
 fn group_pieces(pieces: &[Part<'_>], shape: &Shape) -> Vec<Vec<usize>> {
-    if shape.values().sum::<usize>() == 1 {
+    // If the only definition present fits once per product, even mounted
+    // pieces must stay separate. Other slots in the template remain missing.
+    if let Some(first) = pieces.first()
+        && shape.get(&first.def) == Some(&1)
+        && pieces.iter().all(|p| p.def == first.def)
+    {
         return (0..pieces.len()).map(|i| vec![i]).collect();
     }
     let fits = |have: &Shape, room: &Shape| have.iter().all(|(d, n)| room.get(d).is_some_and(|r| r >= n));

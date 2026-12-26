@@ -364,15 +364,54 @@ pub(crate) fn sample_chords_with_grads(
             }
         }
     }
+    let chord = |line: &[f64], phase: usize| -> Option<f64> {
+        let of = |k: usize| (line[k] > 0.0) == (phase == 1);
+        let at = (0..=8).flat_map(|d| [mid - d, mid + d]).find(|&k| of(k))?;
+        let hi = (at..n).take_while(|&k| of(k)).last().expect("at");
+        let lo = (0..=at).rev().take_while(|&k| of(k)).last().expect("at");
+        Some(if lo == 0 || hi + 1 == n { f64::INFINITY } else { (offsets[hi + 1] - offsets[lo - 1]) * s })
+    };
+    // A sample as far from one face as from another (its own part's end, say, where the next part goes on) reads their
+    // normals' mean, a way square to neither: a chord short on it is cast again, square to each.
+    let short: Vec<usize> = (0..lines.len()).filter(|&j| (0..2).any(|phase| chord(&f[j * n..(j + 1) * n], phase).is_some_and(|c| c < reach))).collect();
+    if !short.is_empty() {
+        const ASIDE: V3 = [0.618e-6, -0.414e-6, 0.732e-6];
+        let aside: Vec<V3> = short.iter().flat_map(|&j| [s, -s].map(|by| v3::add(pts[lines[j]], v3::scale(ASIDE, by)))).collect();
+        let normals: Vec<Option<V3>> = eval_grads(t, ctx, &aside).iter().map(unit_normal).collect();
+        let mut again: Vec<(usize, [V3; 2])> = Vec::new();
+        for (&j, two) in short.iter().zip(normals.chunks(2)) {
+            let cast = v3::direction(v3::sub(along[j * n + mid + 1], along[j * n + mid]));
+            // (one cast square to the face it meets already is left)
+            if let ([Some(p), Some(q)], Some(d), Some(own)) = (two, cast, unit_normal(&g[lines[j]]))
+                && v3::dot(*p, *q) < TURNED
+                && v3::dot(d, own) > TURNED
+            {
+                again.push((j, [*p, *q]));
+            }
+        }
+        if !again.is_empty() {
+            let mut cast: Vec<V3> = Vec::with_capacity(2 * n * again.len());
+            for &(j, ds) in &again {
+                for d in ds {
+                    cast.extend(offsets.iter().map(|&k| v3::add(pts[lines[j]], v3::scale(d, k * s))));
+                }
+            }
+            let around: [interval::I; 3] = std::array::from_fn(|a| cast.iter().fold(interval::I::point(cast[0][a]), |b, p| interval::I::new(b.lo.min(p[a]), b.hi.max(p[a]))));
+            let field = narrow_over(shape, local, ctx, around);
+            let mut each = Vec::new();
+            eval_points(&field, ctx, &cast, &mut each);
+            clear_flush_zeros(shape, ctx, &cast, &mut each, s);
+            for (q, &(j, _)) in again.iter().enumerate() {
+                f[j * n..(j + 1) * n].copy_from_slice(&each[2 * q * n..(2 * q + 1) * n]);
+                lines.push(lines[j]);
+                f.extend_from_slice(&each[(2 * q + 1) * n..(2 * q + 2) * n]);
+            }
+        }
+    }
     for (j, &i) in lines.iter().enumerate() {
-        let line = &f[j * n..(j + 1) * n];
-        for (phase, chord) in out[i].iter_mut().enumerate() {
-            let of = |k: usize| (line[k] > 0.0) == (phase == 1);
-            let Some(at) = (0..=8).flat_map(|d| [mid - d, mid + d]).find(|&k| of(k)) else { continue };
-            let hi = (at..n).take_while(|&k| of(k)).last().expect("at");
-            let lo = (0..=at).rev().take_while(|&k| of(k)).last().expect("at");
-            let c = if lo == 0 || hi + 1 == n { f64::INFINITY } else { (offsets[hi + 1] - offsets[lo - 1]) * s };
-            *chord = Some(chord.map_or(c, |v: f64| v.min(c)));
+        for (phase, least) in out[i].iter_mut().enumerate() {
+            let Some(c) = chord(&f[j * n..(j + 1) * n], phase) else { continue };
+            *least = Some(least.map_or(c, |v: f64| v.min(c)));
         }
     }
     out
@@ -402,7 +441,7 @@ fn clear_flush_zeros(tape: &Tape, ctx: &Ctx, pts: &[V3], vals: &mut [f64], s: f6
     }
 }
 
-fn narrow_over(shape: &Arc<Tape>, local: Option<&crate::octree::Local>, ctx: &Ctx, b: [interval::I; 3]) -> Arc<Tape> {
+pub(crate) fn narrow_over(shape: &Arc<Tape>, local: Option<&crate::octree::Local>, ctx: &Ctx, b: [interval::I; 3]) -> Arc<Tape> {
     let base = local.map(|l| l.tape_over(&b));
     let src = base.as_ref().unwrap_or(shape);
     if src.len() <= 32 {

@@ -3,6 +3,7 @@
 //! divergence-free on the cells' faces.
 
 use super::*;
+use ink_core::interval::I;
 
 /// The conjugate heat's tolerance: the 2-norm of the whole equation's
 /// residual (its second-order corrections included) at the temperatures
@@ -177,6 +178,27 @@ pub(crate) fn faces(g: &Cells, velocity: &[V3], edge: &[f64]) -> (Vec<Vec<f64>>,
     (u, source)
 }
 
+/// How much of the `h` mm from `from` along axis `a` lies outside `solid`: none where bounds show it solid
+/// throughout, else halved to a millionth of the way where they show neither.
+fn air_along(solid: &Tape, ctx: &Ctx, from: V3, a: usize, h: f64) -> f64 {
+    let (mut air, mut todo) = (0.0, vec![(0.0, h)]);
+    while let Some((lo, hi)) = todo.pop() {
+        let mut b = from.map(I::point);
+        b[a] = I::new(from[a] + lo, from[a] + hi);
+        let r = ink_core::eval::eval_interval(solid, ctx, b, None);
+        if r.hi <= 0.0 {
+            continue;
+        }
+        if r.lo > 0.0 {
+            air += hi - lo;
+        } else if hi - lo > 1e-6 * h {
+            let m = 0.5 * (lo + hi);
+            todo.extend([(m, hi), (lo, m)]);
+        }
+    }
+    air
+}
+
 /// Steady conjugate heat on the flow's cells (see `Heat`): conduction across
 /// faces with the harmonic mean conductivity, advection by the face
 /// velocities (conservative, so energy balances exactly; upwind in the
@@ -219,6 +241,17 @@ pub(crate) fn heat(g: &Cells, ht: &Heat, ctx: &Ctx, u: &[Vec<f64>], source: &[f6
         power_in += power;
     }
     let lin = |q: [usize; 3]| index(q, n);
+    // How much of the way (mm) between two solid cells' middles is a gap, by the lower cell: a gap thinner
+    // than a cell holds no cell of its own, and is no metal.
+    let gaps: [Vec<f64>; 3] = std::array::from_fn(|a| {
+        (0..total)
+            .into_par_iter()
+            .map(|l| match g.nb(l, a, true) {
+                Some(u) if solid[l] && solid[u] => air_along(&ht.solid, ctx, cpts[l], a, h),
+                _ => 0.0,
+            })
+            .collect()
+    });
     // Face `side` (0 below, 1 above) of cell i along axis a: the neighbour,
     // the conduction coefficient (harmonic mean, W/K), and the outward
     // advective capacity flux (W/K). Advection is counted on every face: the
@@ -231,7 +264,15 @@ pub(crate) fn heat(g: &Cells, ht: &Heat, ctx: &Ctx, u: &[Vec<f64>], source: &[f6
         // it found between them, however thin, conducts nothing here)
         let lower = if side == 1 { i } else { j };
         let joined = !(cfluid[i] && cfluid[j]) || g.open[a][lower];
-        let c = if ki > 0.0 && kj > 0.0 && joined { 2.0 * ki * kj / (ki + kj) * h } else { 0.0 };
+        let gap = gaps[a][lower];
+        let c = if !(ki > 0.0 && kj > 0.0 && joined) {
+            0.0
+        } else if gap > 0.0 {
+            // Solid, gap and solid in series, the gap's fluid still.
+            h * h / ((h - gap) / ki + gap / (ht.k_fluid * 1e-3))
+        } else {
+            2.0 * ki * kj / (ki + kj) * h
+        };
         let uf = if side == 1 { u[a][i] } else { -u[a][j] };
         Some((j, c, rcp * uf * h * h))
     };

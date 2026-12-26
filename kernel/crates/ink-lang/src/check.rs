@@ -5,6 +5,7 @@ use ink_kernel::ranged::Cmp;
 
 pub const LOOP_GAP: f64 = 1e-9;
 
+ink_core::saved! {
 #[derive(Clone, Debug)]
 pub struct Check {
     pub test: Test,
@@ -12,7 +13,9 @@ pub struct Check {
     pub site: String,
     pub calls: Vec<String>,
 }
+}
 
+ink_core::saved! {
 #[derive(Clone, Debug)]
 pub enum Test {
     Value {
@@ -29,6 +32,7 @@ pub enum Test {
         f: NodeId,
         d: NodeId,
     },
+}
 }
 
 impl Test {

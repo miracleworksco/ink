@@ -3,6 +3,7 @@
 //! need independent parameters, claims, and default assemblies for every namespace.
 use super::*;
 
+ink_core::saved! {
 #[derive(Default, Clone)]
 pub(super) struct Drawing {
     pub(super) imported: HashMap<Key, Evaluated>,
@@ -14,10 +15,11 @@ pub(super) struct Drawing {
     pub(super) deferred_mass: bool,
     pub(super) deferred_limits: bool,
     pub(super) relations_asked: bool,
-    /// The stretches of loose wire laid as if nothing were in their way (`As::Guess`).
+    /// Stretches drawn provisionally, including moving wires at the load pose.
     pub(super) guessed: usize,
     /// By node: whether one of those is in it (`Doc::is_guess`).
     pub(super) guesses: Vec<bool>,
+}
 }
 
 impl Drawing {
@@ -26,6 +28,7 @@ impl Drawing {
     }
 }
 
+ink_core::saved! {
 #[derive(Clone, Eq, PartialEq, Hash)]
 pub(super) struct Key {
     path: PathBuf,
@@ -37,12 +40,24 @@ pub(super) struct Key {
     imports: Vec<u32>,
     std: bool,
 }
+}
 
+ink_core::saved! {
 #[derive(Clone)]
 pub(super) struct Evaluated {
     file: u32,
     bodies: std::ops::Range<usize>,
     assemblies: std::ops::Range<usize>,
+}
+}
+
+fn rename_mates(ports: &mut Arc<Ports>, rename: &impl Fn(&str) -> String) {
+    if ports.ports.iter().any(|p| p.mates.is_some() || p.crimp.is_some()) {
+        for p in &mut Arc::make_mut(ports).ports {
+            let mates = p.mates.iter_mut().flat_map(|m| std::iter::once(&mut m.part).chain(m.crimp.iter_mut().flat_map(|c| &mut c.parts)));
+            mates.chain(p.crimp.iter_mut().flat_map(|c| &mut c.parts)).for_each(|part| *part = rename(part));
+        }
+    }
 }
 
 impl Doc {
@@ -144,8 +159,15 @@ impl Doc {
         let (b, a, reads, ranged) = (self.bodies.len(), self.assemblies.len(), self.files_read.len(), self.ranged.len());
         self.run_forms(rest, base)?;
         // read-json already memoizes a second read of the same path. Other file
-        // operations (e.g. import-stl) can contribute another source hash per use.
-        if !rest.is_empty() && claims == self.requires.len() && ranged == self.ranged.len() && self.files_read[reads..].iter().all(|(p, _)| self.json.contains_key(&canonical(p))) {
+        // operations (e.g. import-stl, or a direct family's `members` index read)
+        // contribute another source hash per use.
+        let direct_family_read = self.files[id as usize].member.is_none() && self.files[id as usize].members_read;
+        if !rest.is_empty()
+            && !direct_family_read
+            && claims == self.requires.len()
+            && ranged == self.ranged.len()
+            && self.files_read[reads..].iter().all(|(p, _)| crate::old_names::is_of_table(p) || self.json.contains_key(&canonical(p)))
+        {
             let made = Evaluated { file: id, bodies: b..self.bodies.len(), assemblies: a..self.assemblies.len() };
             self.drawing.as_mut().unwrap().imported.insert(key, made);
         }
@@ -210,6 +232,7 @@ impl Doc {
             if b.scope.file == prev.file {
                 b.scope = self.scope;
             }
+            rename_mates(&mut b.ports, &rename);
             self.body_index.insert(b.name.clone(), self.bodies.len());
             self.bodies.push(b);
         }
@@ -223,6 +246,7 @@ impl Doc {
             for instance in &mut a.instances {
                 instance.child = rename(&instance.child);
             }
+            rename_mates(&mut a.ports, &rename);
             self.assembly_index.insert(a.name.clone(), self.assemblies.len());
             self.assemblies.push(a);
         }

@@ -4,6 +4,7 @@ use super::{Graph, Node, NodeId, Var};
 use rustc_hash::FxHashMap as HashMap;
 use std::sync::Arc;
 
+crate::saved! {
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct DriveRead {
     pub field: NodeId,
@@ -13,7 +14,9 @@ pub struct DriveRead {
     pub near_space: [bool; 3],
     pub near_params: bool,
 }
+}
 
+crate::saved! {
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum MotionRead {
     Param(u32),
@@ -22,7 +25,9 @@ pub enum MotionRead {
     Drive(DriveRead),
     Offset(OffsetRead),
 }
+}
 
+crate::saved! {
 /// An offset of a field not shown to be a distance, wherever it has been moved since: moving a shape changes neither
 /// how far it was grown nor how true that is.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -34,15 +39,16 @@ pub struct OffsetRead {
     /// The caller's own number for where it was written.
     pub written: u32,
 }
+}
 
 #[derive(Clone, Default)]
 pub(super) struct Domains {
     pub(super) of: Vec<u32>,
-    has_drives: bool,
-    sets: Vec<Arc<[MotionRead]>>,
-    ids: HashMap<Arc<[MotionRead]>, u32>,
+    pub(super) has_drives: bool,
+    pub(super) sets: Vec<Arc<[MotionRead]>>,
+    pub(super) ids: HashMap<Arc<[MotionRead]>, u32>,
     pub(super) original: HashMap<NodeId, NodeId>,
-    aliases: HashMap<(NodeId, u32), NodeId>,
+    pub(super) aliases: HashMap<(NodeId, u32), NodeId>,
 }
 
 impl Domains {
@@ -113,7 +119,7 @@ impl Graph {
         let i = value as usize;
         let id = self.nodes.len() as NodeId;
         self.nodes.push(self.nodes[i]);
-        self.flags.push(super::ALIAS | (self.flags[i] & (super::FIXED | super::PARTIAL | super::MARKED)));
+        self.flags.push(super::ALIAS | (self.flags[i] & (super::FIXED | super::PARTIAL | super::MARKED | super::NUMBER)));
         self.shapes.push(self.shapes[i]);
         self.var_mask.push(self.var_mask[i]);
         self.domains.of.push(domain);
@@ -208,6 +214,7 @@ impl Graph {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exact::{Exact, Fraction, Ratio};
     use crate::graph::{BinOp, UnOp};
     use std::collections::BTreeSet;
 
@@ -253,6 +260,7 @@ mod tests {
         assert_eq!(g.constant_value(product), Some(0.0));
         assert!(g.motion_reads(product).contains(&MotionRead::Param(0)));
         check!(real(marked));
+        check!(again(marked));
         check!(add(marked, zero));
         check!(sub(marked, marked));
         check!(mul(zero, marked));
@@ -280,6 +288,7 @@ mod tests {
         }
         check!(replace(x, &[(x, marked)].into()));
         check!(replace(marked, &Default::default()));
+        check!(refolded(marked));
         check!(replace_equal(x, &[(x, marked)].into()));
         check!(replace_equal(marked, &[(marked, zero)].into()));
         let peak = g.max(x, t);
@@ -318,8 +327,20 @@ mod tests {
         }
 
         let tenth = g.constant(0.1);
-        let inexact = g.real_constant(tenth, crate::exact::Exact::of(crate::exact::Ratio::new(1, 10).unwrap()));
-        for (method, leaf) in [("constant", g.constant(1.5)), ("own", g.own(2.5)), ("within", g.within(1.0, 2.0, 1.5, 0)), ("var", g.var(Var::X)), ("real_constant", inexact)] {
+        let inexact = g.real_constant(tenth, Exact::of(Ratio::new(1, 10).unwrap()));
+        let digits = Fraction::decimal("0.1000000000000000000000000000000000000001", Ratio { n: 1, d: 1 }).unwrap();
+        let band = crate::interval::I::new(0.1_f64.next_down(), 0.1_f64.next_up());
+        let decimal = g.decimal_constant(tenth, Exact { ratio: None, band }, Arc::new(digits));
+        let still = Graph::new().graft(&g, &[t], Some(1.0), &[])[0];
+        for (method, leaf) in [
+            ("graft", still),
+            ("constant", g.constant(1.5)),
+            ("own", g.own(2.5)),
+            ("within", g.within(1.0, 2.0, 1.5, 0)),
+            ("var", g.var(Var::X)),
+            ("real_constant", inexact),
+            ("decimal_constant", decimal),
+        ] {
             assert!(g.motion_reads(leaf).is_empty(), "{method} has no field input");
             covered.insert(method.to_owned());
         }

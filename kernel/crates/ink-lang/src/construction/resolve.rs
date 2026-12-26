@@ -1,7 +1,7 @@
 //! Resolve recorded parametric construction recipes into exact numeric IR at `(ctx, t)`.
 
 use super::ir::{
-    AnalyticField, AssemblyChildConstruction, AssemblyConstruction, Axis, BodyConstruction, CONSTRUCTION_SCHEMA_VERSION, CablePiece, CableSection, DocConstruction,
+    AnalyticField, AssemblyChildConstruction, AssemblyConstruction, Axis, BodyArgument, BodyConstruction, CONSTRUCTION_SCHEMA_VERSION, CablePiece, CableSection, DocConstruction,
     ExtrudeEndTreatment, FrameConstruction, InstanceConstruction, Mat4, MaterialInfo, MetricThreadInfo, PlacedFrameConstruction, PolygonDraft, PolygonVertex, Profile2D, ShapeNode,
     SweepKind, ThreadAnnotation,
 };
@@ -106,10 +106,11 @@ fn mat4_mul(a: &Mat4, b: &Mat4) -> Mat4 {
     out
 }
 
-/// Conservatively check whether `recipe` depends on world/profile `z`.
+/// Conservatively check whether `recipe`'s value depends on world/profile `z`. An arc's slope
+/// promise is stated over all of x, y and z, and a flat profile with arcs is flat all the same.
 fn recipe_depends_on_z(doc: &Doc, rec: &Recorder, id: RecipeId) -> bool {
     match rec.graph_node(id) {
-        Some(nid) => doc.g.depends_on(nid, |v| v == Var::Z),
+        Some(nid) => doc.g.value_depends_on(nid, |v| v == Var::Z),
         None => true,
     }
 }
@@ -855,6 +856,33 @@ fn resolve_shape_node(doc: &Doc, rec: &Recorder, id: RecipeId, ctx: &mut Scalars
     }
 }
 
+// A function can cross the construction boundary without serializing the
+// environment only when every operand is a literal or one of its parameters.
+fn arithmetic(expr: &crate::Sexp, params: &[String]) -> bool {
+    use crate::SK;
+    match &expr.k {
+        SK::Num(n, None, _) => n.is_finite(),
+        SK::Sym(name) => params.contains(name),
+        SK::List(items) => items.split_first().is_some_and(|(op, operands)| matches!(op.sym(), Some("+" | "-" | "*" | "/")) && operands.iter().all(|e| arithmetic(e, params))),
+        _ => false,
+    }
+}
+
+fn body_argument(doc: &Doc, v: &Value, ctx: &Ctx) -> Option<BodyArgument> {
+    Some(match v {
+        Value::Field(id, unit) if !doc.g.depends_on_spatial(*id) => {
+            let number = doc.scalar(*id, ctx);
+            if !number.is_finite() {
+                return None;
+            }
+            BodyArgument::Number(number, matches!(unit, Some(s) if s.unit.quantity == crate::units::Quantity::Angle))
+        }
+        Value::Fn(crate::Callable::Closure(f)) if !f.rest && arithmetic(&f.body, &f.params) => BodyArgument::Lambda(f.params.clone(), f.body.to_string()),
+        Value::Vec(vs) => BodyArgument::Vector(vs.iter().map(|x| body_argument(doc, x, ctx)).collect::<Option<_>>()?),
+        _ => BodyArgument::Data(attr_to_json(doc, v, ctx)?),
+    })
+}
+
 fn attr_to_json(doc: &Doc, v: &Value, ctx: &Ctx) -> Option<serde_json::Value> {
     match v {
         Value::Field(id, _) if !doc.g.depends_on_spatial(*id) => {
@@ -929,6 +957,12 @@ fn resolve_body(doc: &Doc, body: &Body, ctx: &mut Scalars) -> BodyConstruction {
     }
     let is_routed_cable = shape.has_routed_cable();
     BodyConstruction {
+        arguments: doc
+            .construction
+            .as_ref()
+            .and_then(|r| r.arguments.get(&body.name))
+            .map(|args| args.iter().map(|v| body_argument(doc, v, ctx.pose).unwrap_or(BodyArgument::Unsupported)).collect()),
+        belt: doc.construction.as_ref().and_then(|r| r.belts.get(&body.name)).and_then(|args| attr_to_json(doc, args, ctx.pose)),
         name: body.name.clone(),
         of: body.of.clone(),
         file: body.file.to_string(),
@@ -977,6 +1011,15 @@ impl Doc {
         Some(resolve_body(self, body, &mut Scalars::new(ctx)))
     }
 
+    fn import_assignments(&self, ctx: &Ctx) -> BTreeMap<String, serde_json::Value> {
+        let numbers = self.set_at.keys().map(|&i| {
+            let p = &self.params[i];
+            (p.name.clone(), serde_json::Value::from(ctx.params.get(i).copied().unwrap_or(p.default)))
+        });
+        let texts = self.texts.iter().filter(|p| p.set_at.is_some()).map(|p| (p.name.clone(), serde_json::Value::String(p.value.clone())));
+        numbers.chain(texts).collect()
+    }
+
     /// Resolve construction for the entire document (all bodies, default placed instances, and assemblies) at `(ctx, t)`.
     /// Propagates any error from resolving the document's default target rather than returning empty instances.
     pub fn construction(&mut self, ctx: &Ctx) -> Result<DocConstruction, String> {
@@ -987,7 +1030,18 @@ impl Doc {
         let assemblies = self.resolve_assemblies(&mut scalars, None);
         let thread_sources = self.thread_sources(&scalars);
         let warnings = scalars.finish(&bodies);
-        Ok(DocConstruction { schema_version: CONSTRUCTION_SCHEMA_VERSION, units: "mm".into(), pose_s: clean_f64(ctx.t), thread_sources, bodies, instances, assemblies, warnings })
+        Ok(DocConstruction {
+            assignments: self.import_assignments(ctx),
+            imports: self.construction.as_ref().map(|r| r.imports.clone()).unwrap_or_default(),
+            schema_version: CONSTRUCTION_SCHEMA_VERSION,
+            units: "mm".into(),
+            pose_s: clean_f64(ctx.t),
+            thread_sources,
+            bodies,
+            instances,
+            assemblies,
+            warnings,
+        })
     }
 
     /// Resolve construction for a specific target (body, assembly, or instance path) at `(ctx, t)`.
@@ -1009,7 +1063,18 @@ impl Doc {
         let assemblies = self.resolve_assemblies(&mut scalars, Some(&needed_assemblies));
         let thread_sources = self.thread_sources(&scalars);
         let warnings = scalars.finish(&bodies);
-        Ok(DocConstruction { schema_version: CONSTRUCTION_SCHEMA_VERSION, units: "mm".into(), pose_s: clean_f64(ctx.t), thread_sources, bodies, instances, assemblies, warnings })
+        Ok(DocConstruction {
+            assignments: self.import_assignments(ctx),
+            imports: self.construction.as_ref().map(|r| r.imports.clone()).unwrap_or_default(),
+            schema_version: CONSTRUCTION_SCHEMA_VERSION,
+            units: "mm".into(),
+            pose_s: clean_f64(ctx.t),
+            thread_sources,
+            bodies,
+            instances,
+            assemblies,
+            warnings,
+        })
     }
 
     fn thread_sources(&self, scalars: &Scalars) -> Vec<String> {
@@ -1087,6 +1152,7 @@ impl Doc {
             .map(|a| {
                 let start = ctx.warnings.len();
                 let assembly = AssemblyConstruction {
+                    harness: self.construction.as_ref().is_some_and(|r| r.harnesses.contains(&a.name)),
                     name: a.name.clone(),
                     of: a.of.clone(),
                     file: a.file.to_string(),

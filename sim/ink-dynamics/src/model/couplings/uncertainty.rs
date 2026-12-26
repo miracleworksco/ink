@@ -1,5 +1,5 @@
-use super::bounds::{add_into, along_move, compound_sites, enters, kinked_slip, leaves, passes_bound, settle_kinks, shared_move, shares_move, times, times_up};
-use super::losses::{FrictionUnits, LossDiscovery, SettledLosses, ahead};
+use super::bounds::{add_into, along_move, enters, kinked_slip, leaves, loss_moves, passes_bound, settle_kinks, shared_move, shares_move, times, times_up};
+use super::losses::{FrictionUnits, LossDiscovery, SettledLosses, ahead, reaching};
 use super::validate::CouplingGeom;
 use super::{Friction, HELD_ROUNDING, Reach};
 use crate::couple::{Balance, Blocks, Line as CoupleLine, MovePlan, Moved};
@@ -31,6 +31,11 @@ fn push_scaled(changes: &mut Vec<Vec<Push>>, by: f64, w: &[(V3, V3)]) {
     }
 }
 
+/// What `held` moves in all, each by its column of `by`; what moves by nothing carries nothing on, however much it is.
+fn moved_by(by: &[Vec<f64>], held: &[f64]) -> Vec<f64> {
+    by.iter().map(|row| row.iter().zip(held).fold(0.0, |m, (y, h)| add_up(m, times_up(*y, *h)))).collect()
+}
+
 impl Model {
     /// Stage F of `Model::couple`: Lipschitz bounds on friction/effort/reaction reach, mass & rounding uncertainty
     /// propagation through lift-kink settling, one-way push detection, and idle-coupling verification.
@@ -57,7 +62,6 @@ impl Model {
         discovery: &LossDiscovery,
         units_info: &FrictionUnits,
         settled: &SettledLosses,
-        pulls: &[Vec<f64>],
         line_wrenches: &[(V3, V3)],
         changes: &mut Vec<Vec<Push>>,
         rounded: &mut [f64],
@@ -71,29 +75,34 @@ impl Model {
         pushed: &mut Vec<usize>,
         lossless: &mut Vec<usize>,
     ) {
-        let (sites, reads, acts) = (&discovery.sites, &discovery.reads, &discovery.acts);
+        let (sites, reads) = (&discovery.sites, &discovery.reads);
         let (n, nl, nr) = (sites.len(), geom.lines.len(), reactions.len());
         *fixed = modes.iter().zip(read).map(|(m, l)| m.is_none() && !l.link).collect();
         tension_modes.extend_from_slice(modes);
         let site_moves = |moved: &Moved| {
             let held: Vec<_> = reads.iter().map(|(coef, ..)| along_move(coef, moved)).collect();
-            let pull: Vec<_> = (0..n).map(|j| if units_info.split[j] { acts[j].parts.iter().map(|(_, coef, _)| along_move(coef, moved)).fold(0.0, add_up) } else { 0.0 }).collect();
+            let pull: Vec<_> = (0..n).map(|j| units_info.pulls[j].iter().map(|coef| along_move(coef, moved)).fold(0.0, add_up)).collect();
             (held, pull)
         };
         let sets = settled.slopes.lifts.len();
         let slip_of = |kinks: &[bool]| -> Vec<Vec<(usize, f64)>> { settled.slip.iter().enumerate().map(|(j, each)| kinked_slip(each, &kinks[j * sets..(j + 1) * sets])).collect() };
         let own = |j: usize| sites[j].gain.iter().find(|g| g.0 == j).map_or(0.0, |g| g.1);
-        let bounds_of = |slip: &[Vec<(usize, f64)>]| -> (Vec<f64>, Vec<Vec<(usize, f64)>>) {
+        let bounds_of = |kinks: &[bool]| -> (Vec<f64>, Vec<Vec<(usize, f64)>>) {
+            let slip = slip_of(kinks);
             let slope = (0..n)
                 .map(|j| {
                     if sites[j].rate == 0.0 {
                         return 0.0;
                     }
-                    let (e, g, s) = (sites[j].eff, own(j), slip[j].iter().find(|s| s.0 == j).map_or(0.0, |s| s.1));
+                    let (e, g) = (sites[j].eff, own(j));
                     let lost = sub_o(I::point(1.0), I::point(e));
-                    let gi = if s == 0.0 { I::point(g) } else { I::new(sub_o(I::point(g), I::point(s)).lo, add_o(I::point(g), I::point(s)).hi) };
+                    let switched = settled.own_moves[j].iter().zip(&kinks[j * sets..(j + 1) * sets]).filter(|x| *x.1);
+                    // Padded by 1e-9 for the plain sums above.
+                    let (lo, hi) = switched.fold((0.0, 0.0), |(lo, hi), (m, _)| (lo + m.0 * (1.0 + 1e-9), hi + m.1 * (1.0 + 1e-9)));
+                    let settled_here = lo == 0.0 && hi == 0.0;
+                    let gi = if settled_here { I::point(g) } else { I::new(add_o(I::point(g), I::point(lo)).lo, add_o(I::point(g), I::point(hi)).hi) };
                     let den = sub_o(I::point(e), mul_o(lost, gi));
-                    if s == 0.0 && e - (1.0 - e) * g <= 0.0 || den.hi <= 0.0 {
+                    if settled_here && e - (1.0 - e) * g <= 0.0 || den.hi <= 0.0 {
                         mag(lost)
                     } else if den.lo > 0.0 {
                         mag(div_o(lost, den))
@@ -111,7 +120,7 @@ impl Model {
                 .collect();
             (slope, gains)
         };
-        let (slope, gains) = bounds_of(&slip_of(&vec![true; n * sets]));
+        let (slope, gains) = bounds_of(&vec![true; n * sets]);
         let friction = |held: &[f64]| passes_bound(&slope, held, &gains);
         let origin = |r: usize| -> V3 { std::array::from_fn(|k| reactions[r].frame[9 + k]) };
         let borne_on = |r, fr: &[Friction], start| fr.iter().filter(|x| self.bears(x, r)).fold(start, |(f, m), x| (add(f, x.force), add(m, x.moment)));
@@ -137,7 +146,7 @@ impl Model {
         let mut through = Vec::new();
         let mut borne = Vec::new();
         for (j, fr) in units_info.unit.iter().enumerate() {
-            if !units_info.split[j] {
+            if units_info.pulls[j].is_empty() {
                 through.push((lines_moved(&units_info.unit_needs[j]), vec![0.0; nl]));
                 borne.push((borne_by(fr), vec![(0.0, 0.0); nr]));
                 continue;
@@ -146,7 +155,6 @@ impl Model {
             let (mut whole_t, mut off_t) = (vec![0.0f64; nl], vec![0.0f64; nl]);
             let (mut whole_r, mut off_r) = (vec![(0.0f64, 0.0f64); nr], vec![(0.0f64, 0.0f64); nr]);
             for (part, needs) in units_info.parts_unit[j].iter().zip(&units_info.parts_needs[j]) {
-                let part = part.as_slice();
                 let off: Vec<_> = needs.iter().zip(&units_info.unit_needs[j]).map(|(a, b)| a - b).collect();
                 for (big, by) in whole_t.iter_mut().zip(lines_moved(needs)) {
                     *big = big.max(by);
@@ -164,16 +172,13 @@ impl Model {
             through.push((whole_t, off_t));
             borne.push((whole_r, off_r));
         }
-        let reads_other_stage = |b: usize, g: usize| eqs[b].row.iter().zip(&units_info.stage_of).any(|(&coef, &stage)| stage != g && coef != 0.0);
         let unbounded: Vec<bool> = (0..n)
             .map(|j| {
                 let moves: Vec<usize> = (0..eqs.len()).filter(|&b| units_info.parts_needs[j].iter().any(|p| p[b] != 0.0)).collect();
-                units_info.split[j] && reads[j].1.is_none() && !moves.is_empty() && !(units_info.feeds[j] == Some(false) && moves.iter().all(|&b| reads_other_stage(b, reads[j].2)))
+                !units_info.pulls[j].is_empty() && units_info.wheels[j].is_none() && reads[j].1.is_none() && !moves.is_empty()
             })
             .collect();
-        let compounded = compound_sites(sites, |_| true);
-        let charged: Vec<f64> = sites.iter().map(|s| if s.shared { compounded } else { 1.0 }).collect();
-        let total: Vec<f64> = pulls.iter().map(|p| p.iter().sum()).collect();
+        let total = &units_info.pulled;
         let unit_moved: Vec<_> = settled
             .unit_moves
             .iter()
@@ -182,7 +187,7 @@ impl Model {
                 (line_moves(moved), held, pull)
             })
             .collect();
-        let reach_through = |mut t: Vec<f64>, held: &[f64], pull: &[f64]| -> Reach {
+        let reach_through = |mut t: Vec<f64>, held: &[f64], pull: &[f64], friction: &dyn Fn(&[f64]) -> Vec<f64>| -> Reach {
             let dx = friction(held);
             if (0..n).any(|j| unbounded[j] && (dx[j] != 0.0 || pull[j] != 0.0)) {
                 return Reach { t: vec![f64::INFINITY; nl], f: vec![f64::INFINITY; self.coords.len()], r: vec![(f64::INFINITY, f64::INFINITY); nr] };
@@ -190,7 +195,7 @@ impl Model {
             for (j, (most, off)) in through.iter().enumerate() {
                 t.iter_mut().zip(most).zip(off).for_each(|((t, y), z)| *t += shared_move(dx[j], *y, settled.x[j], pull[j], total[j], *z));
             }
-            let f = (0..self.coords.len()).map(|k| (0..n).map(|j| times(dx[j], charged[j] * sites[j].weights[k].abs())).sum()).collect();
+            let f = (0..self.coords.len()).map(|k| (0..n).map(|j| times(dx[j], sites[j].weights[k].abs())).sum()).collect();
             let r = (0..nr)
                 .map(|r| {
                     let o = origin(r);
@@ -211,7 +216,7 @@ impl Model {
                 .collect();
             Reach { t, f, r }
         };
-        *reach = unit_moved.iter().cloned().map(|(t, held, pull)| reach_through(t, &held, &pull)).collect();
+        *reach = unit_moved.iter().cloned().map(|(t, held, pull)| reach_through(t, &held, &pull, &friction)).collect();
 
         let (mut held, mut pull) = (vec![0.0; n], vec![0.0; n]);
         for moved in mass_moves {
@@ -220,8 +225,8 @@ impl Model {
                 if h != 0.0 {
                     held[j] = add_up(held[j], h);
                 }
-                if units_info.split[j] {
-                    let p = acts[j].parts.iter().map(|(_, coef, _)| along_move(coef, moved)).fold(0.0, add_up);
+                if !units_info.pulls[j].is_empty() {
+                    let p = units_info.pulls[j].iter().map(|coef| along_move(coef, moved)).fold(0.0, add_up);
                     if p != 0.0 {
                         pull[j] = add_up(pull[j], p);
                     }
@@ -242,7 +247,7 @@ impl Model {
         }
         let read_to = |coef: &[(usize, f64)]| [needs, loaded].iter().map(|need| basis.sum_rounding(need, coef)).fold(0.0, f64::max);
         let held_read: Vec<f64> = reads.iter().map(|(coef, ..)| read_to(coef)).collect();
-        let pull_read: Vec<f64> = (0..n).map(|j| if units_info.split[j] { acts[j].parts.iter().fold(0.0, |m, (_, coef, _)| add_up(m, read_to(coef))) } else { 0.0 }).collect();
+        let pull_read: Vec<f64> = (0..n).map(|j| units_info.pulls[j].iter().fold(0.0, |m, coef| add_up(m, read_to(coef)))).collect();
         for j in 0..n {
             held_all[j] = add_up(held_all[j], held_read[j]);
             pull_all[j] = add_up(pull_all[j], pull_read[j]);
@@ -250,8 +255,9 @@ impl Model {
         let unknown: Vec<usize> = (0..self.balances.len()).filter(|&b| inf_balances[b]).collect();
         let off = |v: f64, by: f64| v.abs() > add_up(by, times_up(ROUNDING, add_up(1.0, v.abs())));
         let on = |j: usize| enters(sites[j].total, sites[j].rate);
-        let band = |slip: &[Vec<(usize, f64)>], held: &[f64]| -> Vec<f64> {
-            let (slope, gains) = bounds_of(slip);
+        let band = |kinks: &[bool], held: &[f64]| -> Vec<f64> {
+            let (slope, gains) = bounds_of(kinks);
+            let slip = slip_of(kinks);
             let keeps = |dx: &[f64], j: usize| off(sites[j].total, gains[j].iter().filter(|g| g.0 != j).fold(held[j], |m, &(k, g)| add_up(m, times_up(g, dx[k]))));
             let mut dx = passes_bound(&slope, held, &gains);
             if unknown.is_empty() {
@@ -266,13 +272,12 @@ impl Model {
             }
             dx
         };
-        let fed_here = |j: usize| settled.fed.iter().copied().filter(move |&k| !(reads[k].2 == reads[j].2 && k != j));
         let kinks_at = |dx: &[f64]| -> Vec<bool> {
             (0..n)
                 .flat_map(|j| {
                     let reach_b: Vec<f64> = (0..eqs.len())
                         .map(|b| {
-                            fed_here(j).fold(add_up(mass_needs[b], eqs[b].noise), |m, k| {
+                            reaching(reads, j).fold(add_up(mass_needs[b], eqs[b].noise), |m, k| {
                                 let moved = if dx[k].is_nan() { f64::INFINITY } else { dx[k] };
                                 add_up(m, times_up(moved, units_info.dirs[k][b].abs()))
                             })
@@ -289,12 +294,31 @@ impl Model {
                 })
                 .collect()
         };
+        // As the losses' own equations have it, where no site changes sides and no pretension its span within all that `held_all`
+        // moves them.
+        let signed = || -> Option<Vec<Vec<f64>>> {
+            let slip = slip_of(&vec![true; n * sets]);
+            if !unknown.is_empty() {
+                return None;
+            }
+            let slopes: Vec<f64> = (0..n).map(|j| if on(j) { slope[j] } else { 0.0 }).collect();
+            let gains: Vec<Vec<(usize, f64)>> = sites.iter().map(|s| s.gain.clone()).collect();
+            let by = loss_moves(&slopes, &gains, &slip)?;
+            let dx = moved_by(&by, &held_all);
+            let keeps = |j: usize| off(sites[j].total, gains[j].iter().filter(|g| g.0 != j).chain(&slip[j]).fold(held_all[j], |m, &(k, g)| add_up(m, times_up(g.abs(), dx[k]))));
+            (0..n).all(|j| sites[j].rate == 0.0 || keeps(j)).then_some(by)
+        };
+        let signed = if friction(&vec![1.0; n]).iter().all(|v| v.is_finite()) { None } else { signed() };
         let moves = |held: &[f64]| -> Vec<f64> {
-            settle_kinks(n * sets, |kinks| band(&slip_of(kinks), held), kinks_at).into_iter().map(|v| if v.is_nan() { f64::INFINITY } else { v }).collect()
+            let dx: Vec<f64> = settle_kinks(n * sets, |kinks| band(kinks, held), kinks_at).into_iter().map(|v| if v.is_nan() { f64::INFINITY } else { v }).collect();
+            match &signed {
+                Some(by) if dx.iter().any(|v| v.is_infinite()) => moved_by(by, held),
+                _ => dx,
+            }
         };
         let (dx, dx_all) = (moves(&held), moves(&held_all));
         let rounded_unbounded = (0..n).any(|j| unbounded[j] && (dx_all[j] != 0.0 || pull_all[j] != 0.0));
-        let effort_move = |k: usize, dx: &[f64]| sum_up((0..n).map(|j| times_up(dx[j], times_up(charged[j], sites[j].weights[k].abs()))));
+        let effort_move = |k: usize, dx: &[f64]| sum_up((0..n).map(|j| times_up(dx[j], sites[j].weights[k].abs())));
         for (k, s) in rounded.iter_mut().enumerate() {
             let (all, own) = (effort_move(k, &dx_all), effort_move(k, &dx));
             let more = if rounded_unbounded && (0..n).any(|j| sites[j].weights[k] != 0.0) {
@@ -318,7 +342,7 @@ impl Model {
         let moved_t: Vec<f64> =
             (0..nl).map(|l| through.iter().enumerate().fold(0.0, |m, (j, (most, off))| add_up(m, shared_move(dx[j], most[l], settled.x[j], pull[j], total[j], off[l])))).collect();
         for j in 0..n {
-            if !units_info.split[j] {
+            if units_info.pulls[j].is_empty() {
                 if dx[j] != 0.0 {
                     push_scaled(changes, dx[j], &on_reactions(&units_info.unit[j]));
                 }
@@ -330,7 +354,7 @@ impl Model {
             }
             let now = on_reactions(&units_info.unit[j]);
             for part in &units_info.parts_unit[j] {
-                let whole = on_reactions(part.as_slice());
+                let whole = on_reactions(part);
                 if dx[j] != 0.0 {
                     push_scaled(changes, dx[j], &whole);
                 }
@@ -376,13 +400,19 @@ impl Model {
         for (t, f) in mass_t.iter_mut().zip(&moved_t) {
             *t = add_up(*t, *f);
         }
-        let sum = |of: &dyn Fn(&Reach) -> f64| rounding.iter().zip(reach.iter()).fold(0.0, |m, (r, re)| add_up(m, times_up(*r, of(re))));
+        let passed = |held: &[f64]| match &signed {
+            Some(by) => moved_by(by, held),
+            None => friction(held),
+        };
+        let within: Option<Vec<Reach>> = signed.is_some().then(|| unit_moved.iter().map(|(t, held, pull)| reach_through(t.clone(), held, pull, &passed)).collect());
+        let each = within.as_ref().unwrap_or(reach);
+        let sum = |of: &dyn Fn(&Reach) -> f64| rounding.iter().zip(each.iter()).fold(0.0, |m, (r, re)| add_up(m, times_up(*r, of(re))));
         *rounding_reach = Reach {
             t: (0..nl).map(|l| sum(&|re| re.t[l])).collect(),
             f: (0..self.coords.len()).map(|k| sum(&|re| re.f[k])).collect(),
             r: (0..nr).map(|r| (sum(&|re| re.r[r].0), sum(&|re| re.r[r].1))).collect(),
         };
-        let solved = reach_through(vec![0.0; nl], &held_read, &pull_read);
+        let solved = reach_through(vec![0.0; nl], &held_read, &pull_read, &passed);
         for (x, y) in rounding_reach.t.iter_mut().zip(&solved.t).chain(rounding_reach.f.iter_mut().zip(&solved.f)) {
             *x = add_up(*x, *y);
         }

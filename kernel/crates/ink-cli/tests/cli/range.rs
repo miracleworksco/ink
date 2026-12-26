@@ -321,3 +321,169 @@ fn interfere_judges_the_span_asked_and_its_contact_zones() {
     let d = s.ink(["interfere", &in_range]).ok();
     assert!(d["overlapping_pairs"] == 0 && d["pairs"][0]["status"] == "holds" && d["pairs"][0]["accuracy"] == 0.001, "{}", pretty(&d));
 }
+
+#[test]
+fn a_tie_that_is_no_sum_of_its_ranges_is_not_settled_by_floats() {
+    let s = Scratch::new("tie-no-sum");
+    let f = s.model(
+        "tie.ink",
+        "(param w 4.9 (tol -1.2 0))\n(param e 0.3)\n(t-span 0 (+ 0.1s 0.2s))\n(require a (value (square (* 0.5 w)) > 3.4225))\n\
+         (require b (value e >= 0.3000000000000000000000000000000000000000000001))\n(require c (value (square (/ t 1s)) <= 0.09))",
+    );
+    let d = s.ink(["require", &f]).any();
+    let said: Vec<_> = d["requirements"].as_array().unwrap().iter().map(|r| verdict(r).to_string()).collect();
+    assert_eq!(said, ["fails", "fails", "holds"], "{}", pretty(&d));
+
+    assert_eq!(d["requirements"][0]["value"], 3.4225);
+    assert!(d["requirements"][1]["claim"].as_str().unwrap().ends_with("0001)"));
+
+    // Different decimals on opposite sides of a limit can round to the same float.
+    let below = "0.2999999999999999999999999999999999999999999999";
+    let above = "0.3000000000000000000000000000000000000000000001";
+    let claims = format!(
+        "(param e 0.3)
+        (require a (value e > {below})) (require b (value e <= {below}))
+        (require c (value e < {above})) (require d (value e >= {above}))
+        (require e (value {below} < {above})) (require f (value {above} <= {below}))"
+    );
+    let file = s.model("long.ink", &claims);
+    let d = s.ink(["require", &file]).any();
+    assert_eq!(d["requirements"].as_array().unwrap().iter().map(verdict).collect::<Vec<_>>(), ["holds", "fails", "holds", "fails", "holds", "fails"], "{}", pretty(&d));
+
+    let file = s.model(
+        "bound.ink",
+        &format!(
+            "(param limit {above}mm)
+        (require a (value 0.3mm >= limit)) (require b (value limit > 0.0003m))"
+        ),
+    );
+    let d = s.ink(["require", &file]).any();
+    assert_eq!(d["requirements"].as_array().unwrap().iter().map(verdict).collect::<Vec<_>>(), ["fails", "holds"], "{}", pretty(&d));
+    let d = s.ink(["require", &file, "--param", &format!("limit={below}mm")]).any();
+    assert_eq!(d["requirements"].as_array().unwrap().iter().map(verdict).collect::<Vec<_>>(), ["holds", "fails"], "{}", pretty(&d));
+
+    let file = s.model("override.ink", "(param p 1) (require c (value p >= 1))");
+    let d = s.ink(["require", &file, "--param", "p=0.99999999999999999"]).any();
+    assert_eq!(verdict(&d["requirements"][0]), "fails");
+    for tol in ["", "(tol 0 1)"] {
+        let file = s.model(
+            "square.ink",
+            &format!(
+                "(param p 0.99999999999999999999999999999999999999999999 {tol})
+            (require a (value (square p) >= 1)) (require b (value (square p) > 0.99999999999999999999999999999999999999999997))
+            (require c (value 0.3 >= (+ {above} 0)))"
+            ),
+        );
+        let d = s.ink(["require", &file]).any();
+        assert_eq!(d["requirements"].as_array().unwrap().iter().map(verdict).collect::<Vec<_>>(), ["fails", "holds", "fails"], "{}", pretty(&d));
+    }
+
+    let file = s.model(
+        "sine.ink",
+        "(param a 30deg (tol 0 1deg))
+        (require a (value (sin a) > 0.5)) (require b (value (sin a) >= 0.5))
+        (require c (value (sin a) > 0.49)) (require d (value (sin a) > 0.51))",
+    );
+    let d = s.ink(["require", &file]).any();
+    assert_eq!(d["requirements"].as_array().unwrap().iter().map(verdict).collect::<Vec<_>>(), ["unknown", "unknown", "holds", "fails"], "{}", pretty(&d));
+
+    for (w, tol, t) in [("4.9mm", "-1.2mm", "(+ 100ms 0.2s)"), ("0.0049m", "-0.0012m", "300ms")] {
+        let file = s.model(
+            "ends.ink",
+            &format!(
+                "(param w {w} (tol {tol} 0)) (param h 1 (tol 0 0.1)) (t-span 0 {t})
+            (def half (/ w 2mm)) (def area (square half)) (def elapsed (square (/ t 1s)))
+            (require a (value area > 3.42249999999999999)) (require b (value area > 3.4225))
+            (require c (value area >= 3.4225)) (require d (value area >= 3.42250000000000001))
+            (require e (value elapsed <= 0.089999999999999999)) (require f (value elapsed < 0.09))
+            (require g (value elapsed <= 0.09)) (require h (value elapsed < 0.090000000000000001))
+            (require i (value (* half h) > 1.85)) (require j (value (* half h) >= 1.85))
+            (require k (value (square (neg half)) >= 3.4225))
+            (require l (value (* half (- 4 half)) > 3))"
+            ),
+        );
+        let d = s.ink(["require", &file]).any();
+        let said: Vec<_> = d["requirements"].as_array().unwrap().iter().map(verdict).collect();
+        assert_eq!(said, ["holds", "fails", "holds", "fails", "fails", "fails", "holds", "holds", "fails", "holds", "holds", "holds"], "{}", pretty(&d));
+    }
+}
+
+#[test]
+fn a_given_number_is_the_decimal_written_wherever_it_is_given() {
+    let s = Scratch::new("equal");
+    let ask = |name: &str, model: &str, given: &[&str]| {
+        let f = s.model(&format!("{name}.ink"), model);
+        let mut args = vec!["require", &f];
+        given.iter().for_each(|g| args.extend(["--param", g]));
+        let d = s.ink(args).any();
+        d["requirements"].as_array().unwrap().iter().map(|r| verdict(r).to_string()).collect::<Vec<_>>()
+    };
+    // The worst of each is exactly the limit: no more than it, and no less.
+    let tie = "(require c (value (- room 2) > 0.1))\n(require d (value (- room 2) >= 0.1))";
+    for (name, room, given) in [
+        ("default", "2.1", &[][..]),
+        ("tolerance", "2.2 (tol -0.1 0.1)", &[]),
+        ("one", "2", &["room=2.1"]),
+        ("unit", "2", &["room=2.1mm"]),
+        ("metre", "2", &["room=0.0021m"]),
+        ("range", "2", &["room=2.1:2.3"]),
+    ] {
+        assert_eq!(ask(name, &format!("(param room {room})\n{tie}"), given), ["fails", "holds"], "{name}");
+    }
+    assert_eq!(ask("ranged", "(def room (ranged 2.1 2.3))\n(require c (value (- room 2) > 0.1))\n(require d (value (- room 2) >= 0.1))", &[]), ["fails", "holds"]);
+    // An end worked out of what no fraction carries is no decimal anyone wrote.
+    for end in ["(def b (ranged (cos 60deg) 2 1))\n(require c (value (+ b 0.1) > 0.6))", "(param b 1 (tol (neg (sqrt 0.49)) 1))\n(require c (value (+ b 0.1) > 0.4))"] {
+        assert_ne!(ask("worked-end", end, &[]), ["holds"], "{end}");
+    }
+    // A limit met exactly on paper is met: 100 mm bought where 100 mm is asked, on either side of the claim.
+    let shop = "(param bought 100mm)\n(param asked 100mm)\n(param cut 100 (tol 0 0.5))\n(require a (value bought >= asked))\n(require b (value cut >= 100))\n(require c (value (- 100.3 0.3) >= asked))\n(require d (value bought > asked))";
+    for given in [&[][..], &["bought=100"], &["bought=100mm"], &["bought=100:101"]] {
+        assert_eq!(ask("shop", shop, given), ["holds", "holds", "holds", "fails"], "{given:?}");
+    }
+    let wall = "(def least 1.2)\n(param wall 1.2)\n(require a (value least > wall))\n(require b (value least >= wall))\n(require c (value 0.527 < 0.527))";
+    assert_eq!(ask("wall", wall, &[]), ["fails", "holds", "fails"]);
+    // A stack that closes to nothing at its worst.
+    let stack = "(param pin 2 (tol 0 0.05)) (param slot 8.55 (tol 0 0.05))\n(def gap (- slot 3.5 pin 1 2))\n(require c (value gap > 0))\n(require d (value gap >= 0))\n(require e (value (min gap (- 9 pin)) > 0))";
+    let stack = ask("stack", stack, &[]);
+    assert!(stack[0] == "fails" && stack[1] != "fails" && stack[2] == "fails", "{stack:?}");
+    // What is no sum of them is bounded wide enough to hold the ends as written.
+    let area = ask("area", "(param w 2.2 (tol -0.1 0.1)) (param h 1 (tol 0 0.1))\n(require c (value (* w h) > 2.1))\n(require d (value (* w h) > 2.09))", &[]);
+    assert_ne!(area[0], "holds");
+    assert_eq!(area[1], "holds");
+    let moving = "(t-span 0 1s) (param room 2.2 (tol -0.1 0.1))\n(require c (value (- (+ room (/ t 1s)) 2) > 0.1))\n(require d (value (- (+ room (/ t 1s)) 2) > 0.09))";
+    let moving = ask("moving", moving, &[]);
+    assert_ne!(moving[0], "holds");
+    assert_eq!(moving[1], "holds");
+    // Beside t a number written is no float either, nor is the end of the motion.
+    let timed = "(t-span 0 0.3s)\n(require a (value (- 0.4 (/ t 1s)) > 0.1))\n(require b (value (- 0.4 (/ t 1s)) >= 0.1))\n(require c (value (- 0.4 (square (/ t 1s))) > 0.31))\n(require d (value (- 0.4 (square (/ t 1s))) > 0.3))";
+    let timed = ask("timed", timed, &[]);
+    assert!(timed[0] == "fails" && timed[1] == "holds" && timed[2] != "holds" && timed[3] == "holds", "{timed:?}");
+    let clean = "(t-span 0 1s)\n(def u (/ t 1s))\n(require a (value (- 0.38 (* 0.83 u)) > -0.45))\n(require b (value (- 8.7 (* 0.8 u)) >= 7.9))";
+    let clean = ask("clean", clean, &[]);
+    assert_eq!(clean, ["fails", "holds"]);
+    // Beside t a number is the one written, whatever else has its float: a sum of three that floats round, a limit with
+    // more digits than a float holds, a value that reads t and never changes.
+    let beside = "(t-span 0.1s 9.4s)\n(def u (/ t 1s))\n(def low (+ (* 0.3 4.88) (* -2 0.8)))\n(require a (value (+ low u) >= -0.036))\n\
+                  (require b (value (+ low u) > -0.036))\n(require c (value (+ 7.9 u) >= 8))\n(require d (value (+ 7.9 u) >= 8.00000000000000008))\n\
+                  (require e (value (min (- 20 u) 4.28) >= 4.2800000000000000428))";
+    let beside = ask("beside", beside, &[]);
+    assert!(beside[..4] == ["holds", "fails", "holds", "fails"] && beside[4] != "holds", "{beside:?}");
+    // An end of the motion that is worked out, a derivative's factor, and what stays when t cancels.
+    let worked = |end: &str, claims: &str| ask("worked", &format!("(param p 1.1)\n(param d (/ 1s 3))\n(t-span 0 {end})\n(def u (/ t 1s))\n{claims}"), &[]);
+    let third = "(require a (value (* 3 u) < 1))\n(require b (value (* 3 u) <= 1))";
+    assert_eq!(worked("(/ 1s 3)", third), ["fails", "holds"]);
+    assert_eq!(worked("d", third), ["fails", "holds"]);
+    assert_eq!(worked("(+ 0.1s 0.2s)", "(require a (value u < 0.3))\n(require b (value u <= 0.3))"), ["fails", "holds"]);
+    let factor = "(require a (value (diff (* p 3 u) t) > 3.3))\n(require b (value (diff (* p 3 u) t) >= 3.3))\n(require c (value (+ (* 0.6 6) (* 0 u)) < 3.6))\n(require d (value (select (- u 2) (* 0.6 6) 1) >= 3.6))\n(require e (value (diff (* 1.1 (* 3 u)) t) > 3.3))\n(require f (value (diff (* 1.1 (* 3 u)) t) <= 3.3))";
+    assert_eq!(worked("1s", factor), ["fails", "holds", "fails", "holds", "fails", "holds"]);
+    // What no fraction carries, at one point: neither proven where it is a tie.
+    let point = "(param a 30deg)\n(param b 2)\n(param c 2.7)\n(require a (value (sin a) > 0.5))\n(require b (value (sin a) >= 0.5))\n(require c (value (square (sqrt b)) > 2))\n(require d (value (* 8 (pow c 3)) > 157.464))\n(require e (value (sin a) > 0.49))";
+    assert_eq!(ask("point", point, &[]), ["unknown", "unknown", "unknown", "fails", "holds"]);
+    // A moment asked is the decimal asked.
+    let at = s.model("at.ink", "(t-span 0 1s)\n(require a (value (* 3 (/ t 1s)) > 0.3))\n(require b (value (* 3 (/ t 1s)) >= 0.3))\n(require c (value (square (/ t 1s)) > 0.01))");
+    let said = s.ink(["require", &at, "--t", "0.1"]).any();
+    assert_eq!(said["requirements"].as_array().unwrap().iter().map(verdict).collect::<Vec<_>>(), ["fails", "holds", "fails"]);
+    // A joint that stands exactly at its limit is in its limits.
+    let joint = "(import \"std\")\n(param opening 19.3)\n(body b (shape (box 1 1 1)))\n(assembly root (instance p b (at) (slide z (/ opening 2)) (limits 9.65 16.65)))\n(require a (value opening > 19))";
+    assert_eq!(ask("joint", joint, &[]), ["holds", "holds"]);
+}

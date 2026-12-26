@@ -333,6 +333,21 @@ fn a_published_mass_moves_its_body_as_published() {
 }
 
 #[test]
+fn a_moving_body_uses_its_own_assemblys_mass() {
+    let src = r#"(import "std") (gravity 0 0 0) (t-span 0 1s)
+        (body block (shape (box 50 50 50)))
+        (assembly light (attr mass 38g) (instance b block))
+        (assembly heavy (attr mass 50g) (instance b block))
+        (def q (simulate 0))
+        (assembly (axis (s 0)) (instance p heavy (at) (slide x s)))
+        (assembly root (instance a (axis q)))
+        (load push root/a/p (force 1N 0 0))"#;
+    let sim = crate::simulation(&doc(src)).unwrap().unwrap();
+    // 1 N acting on 0.05 kg for 1 s from rest gives 10 m.
+    near(sim.at(0, 1.0).unwrap()[0], 10000.0, 1e-6, "the heavy block's travel");
+}
+
+#[test]
 fn an_assemblys_published_mass_split_by_measured_volumes_is_banded() {
     let src = |limit: f64| {
         format!(
@@ -506,4 +521,19 @@ fn a_file_loaded_again_after_an_import_says_springs_simulates_its_own_text() {
     });
     assert!(got.iter().all(|g| *g == want));
     _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_simulation_starts_and_an_actuator_is_limited_where_an_estimate_says() {
+    let past = every_claim_at(&sliding_block_src("(estimate-when 5 1 \"\")", "", "a", "(require past (value q > 4))"), &[]);
+    assert_eq!(past.iter().find(|c| c.0 == "past").unwrap().1, Status::Holds, "{past:?}");
+    let limited = |applies: u8| {
+        let limit = format!("(estimate-when 1e4N*mm {applies} \"no rating\")");
+        let m = model(&pendulum_src("2s", "(box 20 300 10)", "60", &format!(" (effort-limits (- 0N*mm {limit}) {limit})"), ""));
+        let r = m.read(0.0);
+        (m.effort_within(0, &r, 0.0), m.refused(0, &r).map(|e| e.why))
+    };
+    assert_eq!(limited(1).1, None);
+    let why = limited(0).1;
+    assert!(why.as_ref().is_some_and(|why| why.contains("not available: no rating")), "{why:?}");
 }

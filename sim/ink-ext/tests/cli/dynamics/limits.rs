@@ -1,6 +1,47 @@
 use super::*;
 
 #[test]
+fn a_slide_names_the_friction_its_effort_omits() {
+    let w = Scratch::new("slide-friction");
+    let file = w.model(
+        "slide.ink",
+        r#"(import "std")
+        (gravity 0 0 -10m/s2) (t-span 0 1s)
+        (body cart (shape (box 110 110 110)) (attr mass 10000g))
+        (assembly (stage (d 0)) (instance cart cart (at) (slide x d) (effort-limits -7N 7N)))
+        (assembly root (instance j (stage (* t 10mm/s))))
+        (require continuous (value (effort-rms root/j/cart) < 7N))"#,
+    );
+    let effort = w.ink(["effort", &file]).ok();
+    let friction = s(&effort["friction_left_out"]);
+    assert!(friction.ends_with("root/j/cart"), "{effort}");
+    let d = w.ink(["require", &file]).ok();
+    for name in ["effort-limits:root/j/cart", "continuous"] {
+        let r = claim(&d, name);
+        assert!(r["verdict"] == "yes" && strs(&r["left_out"]) == [friction] && s(&r["headline"]).contains(friction), "{r}");
+    }
+}
+
+#[test]
+fn one_slide_moves_after_its_peak_and_one_stays_put() {
+    let w = Scratch::new("slides");
+    let file = w.model(
+        "slides.ink",
+        r#"(import "std")
+        (gravity 0 0 -10m/s2) (t-span 0 1s)
+        (body cart (shape (box 110 110 110)) (attr mass 10000g))
+        (assembly (stage (d 0)) (instance cart cart (at) (slide x d) (effort-limits -7N 7N)))
+        (assembly root (instance j (stage (* t t 5mm/s2))) (instance k (stage 0) (at (move 200 0 0))))
+        (load drag root/k/cart (force -0.1N 0 0))"#,
+    );
+    let d = w.ink(["effort", &file]).ok();
+    let (a, b) = (&d["actuators"][0], &d["actuators"][1]);
+    assert!(a["peak"]["rate"] == 0.0 && b["peak"]["rate"] == 0.0 && a["nonzero_rate"] == true && b["nonzero_rate"] == false, "{d}");
+    let note = s(&d["friction_left_out"]);
+    assert!(note.contains("root/j/cart. It counts no holding friction at rest") && note.ends_with("root/k/cart"), "{note}");
+}
+
+#[test]
 fn an_actuator_stating_no_limit_is_worked_out_and_claims_nothing() {
     let w = Scratch::new("dyn-actuator");
     let limited = w.ink(["effort", &w.model("limited.ink", EFFORT)]).ok();

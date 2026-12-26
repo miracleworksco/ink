@@ -28,6 +28,10 @@ pub struct Assembly {
     pub sources: Option<u128>,
     pub what: String,
     pub undrawn: Vec<Undrawn>,
+    /// What of the picture is not as the model has it, in words.
+    pub picture_notes: Vec<String>,
+    /// Params a sweep draws moved, where `ink check` may say that they are read at load.
+    pub live_params: Vec<String>,
     /// O(1) lookup by `Part::id` when `parts.len() == part_index.len()`.
     pub(crate) part_index: HashMap<String, usize>,
     /// O(1) lookup by `Product::id` when `parts.len() == product_indexed_len`.
@@ -46,6 +50,7 @@ impl PartialEq for Assembly {
             && self.sources == other.sources
             && self.what == other.what
             && self.undrawn == other.undrawn
+            && (&self.picture_notes, &self.live_params) == (&other.picture_notes, &other.live_params)
     }
 }
 
@@ -78,6 +83,8 @@ pub struct Part {
     pub catalog: Option<CatalogPart>,
     pub frames: Vec<String>,
     pub placed_on: Vec<String>,
+    /// Why it is only a guess at where a wire would lie.
+    pub guess: Option<String>,
     pub product: Option<Product>,
 }
 
@@ -93,6 +100,8 @@ impl Assembly {
             sources: None,
             what: String::new(),
             undrawn: Vec::new(),
+            picture_notes: Vec::new(),
+            live_params: Vec::new(),
             part_index: HashMap::new(),
             product_index: HashMap::new(),
             product_indexed_len: 0,
@@ -158,6 +167,7 @@ pub struct PlacedPart {
     pub catalog: Option<CatalogPart>,
     pub frames: Vec<String>,
     pub placed_on: Vec<String>,
+    pub guess: Option<String>,
     pub product: Option<Product>,
 }
 

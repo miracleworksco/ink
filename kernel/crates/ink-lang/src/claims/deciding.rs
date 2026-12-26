@@ -1,5 +1,17 @@
 use super::*;
 
+/// The limit of the claim that `f` compares with `x`, as it was given.
+pub(super) fn limit_of(v: &ModelView, f: u32, x: f64) -> Result<u32, f64> {
+    v.doc.value_bounds.get(&(f, x.to_bits())).copied().ok_or(x)
+}
+
+/// What the floats of `f` come to at `at`.
+pub(super) fn float_at(v: &ModelView, f: u32, at: &ink_kernel::scope::At) -> f64 {
+    let mut there = v.ctx.params.clone();
+    at.params.iter().for_each(|&(k, x)| there[k as usize] = x);
+    v.doc.scalar(f, &Ctx::new(at.t, there))
+}
+
 /// Whether the claim holds at the witness `at` in the numbers as written (`Doc::exact_value_at`), though their floats
 /// fail it there. Unknown where they are not all exact fractions: the floats' answer stands.
 fn met_as_written(v: &ModelView, f: ink_core::graph::NodeId, c: Comparison, at: &ink_kernel::scope::At) -> bool {
@@ -7,8 +19,8 @@ fn met_as_written(v: &ModelView, f: ink_core::graph::NodeId, c: Comparison, at: 
     let mut params = v.ctx.params.clone();
     at.params.iter().for_each(|&(k, x)| params[k as usize] = x);
     let ranged: Vec<u32> = at.params.iter().map(|p| p.0).collect();
-    let exact = |n| v.doc.exact_value_at(n, &params, &ranged);
-    let limit = v.doc.value_bounds.get(&(f, c.bound.to_bits())).map_or_else(|| Ratio::of_f64(c.bound), |&n| exact(n));
+    let exact = |n| v.doc.exact_value_at(n, &params, &ranged, v.ctx.t_span.is_none().then_some(v.ctx.t));
+    let limit = limit_of(v, f, c.bound).map_or_else(Ratio::of_f64, exact);
     let apart = exact(f).zip(limit).and_then(|(a, b)| a.minus(b));
     !at.params.is_empty() && apart.is_some_and(|d| point_status(Comparison { bound: 0.0, ..c }, d.n as f64 / d.d as f64) == Status::Holds)
 }
@@ -36,6 +48,9 @@ fn jumping(v: &ModelView, f: ink_core::graph::NodeId) -> Option<String> {
 }
 
 pub(crate) fn decide(v: &mut ModelView, claim: Claim, opts: ClaimOptions) -> Result<Check, InkError> {
+    if claim.clone().limit_mut().is_some_and(|x| x.is_nan()) {
+        return Ok(checked(Status::Unknown, Evidence::Unsolved(InkError::msg("its limit has no value here"))));
+    }
     let limit = ink_kernel::stop::Limit::current();
     let res = opts.res;
     let roots = v.doc.claim_roots(&claim);
@@ -95,19 +110,22 @@ pub(crate) fn decide(v: &mut ModelView, claim: Claim, opts: ClaimOptions) -> Res
                 metric_claim(v, &metric, Comparison { cmp, bound, tol }, if metric.shape.is_some() { res } else { None }, accuracy, &excluding)?
             }
         }
-        Claim::Value(f, cmp, bound) if v.doc.g.real_value(f).is_some_and(|e| e.band.lo.is_finite() && e.band.hi.is_finite()) && v.ranged_reads(&[f]).is_empty() => {
+        Claim::Value(f, cmp, bound) if v.doc.g.stands_for(f).is_some_and(|e| e.band.lo.is_finite() && e.band.hi.is_finite()) && v.ranged_reads(&[f]).is_empty() => {
             let (g, x) = (&v.doc.g, v.doc.g.constant_value(f).expect("a constant"));
-            let (a, b) = (
-                g.real_value(f).expect("a constant"),
-                v.doc
-                    .value_bounds
-                    .get(&(f, bound.to_bits()))
-                    .and_then(|&n| g.real_value(n))
-                    .filter(|e| e.band.lo.is_finite() && e.band.hi.is_finite())
-                    .unwrap_or(ink_core::exact::Exact { ratio: ink_core::exact::Ratio::of_f64(bound), band: I::point(bound) }),
-            );
+            // The limit as it was written too: a param's decimal, not its float beside it.
+            let source = limit_of(v, f, bound);
+            let a = g.stands_for(f).expect("a constant");
+            let b = source
+                .ok()
+                .and_then(|n| v.doc.as_real(n, &v.ctx.params))
+                .unwrap_or(ink_core::exact::Exact { ratio: source.err().and_then(ink_core::exact::Ratio::of_f64), band: I::point(bound) });
             let c = Comparison { cmp, bound: 0.0, tol };
             let status = match a.ratio.zip(b.ratio).and_then(|(p, q)| p.minus(q)) {
+                _ if tol == 0.0
+                    && let Some(status) = exactly::point(v, f, a.ratio, cmp, source, b.ratio) =>
+                {
+                    status
+                }
                 Some(d) => point_status(c, d.n.signum() as f64),
                 None => {
                     let d = ink_core::interval::bin(ink_core::graph::BinOp::Sub, a.band, b.band).0;
@@ -120,14 +138,21 @@ pub(crate) fn decide(v: &mut ModelView, claim: Claim, opts: ClaimOptions) -> Res
                     }
                 }
             };
-            Check { note: (status == Status::Unknown).then_some(BOUNDS_ACROSS), ..checked(status, Evidence::Value(x)) }
+            // (A number written as from here to there is open for that, not for how its bounds round.)
+            let rounded = [a.band, b.band].iter().all(|i| i.hi - i.lo <= 1e-6 * (1.0 + i.hi.abs()));
+            Check { note: (status == Status::Unknown && rounded).then_some(BOUNDS_ACROSS), ..checked(status, Evidence::Value(x)) }
         }
         Claim::Value(f, cmp, bound) if v.ranged_reads(&[f]).is_empty() => {
             let x = v.doc.scalar(f, &v.ctx);
             let c = Comparison { cmp, bound, tol };
-            let exact = |n: ink_core::graph::NodeId| v.doc.exact_value(n, &v.ctx.params);
-            let limit = v.doc.value_bounds.get(&(f, bound.to_bits())).map_or_else(|| ink_core::exact::Ratio::of_f64(bound), |&n| exact(n));
-            if let Some(d) = exact(f).zip(limit).and_then(|(a, b)| a.minus(b)) {
+            let exact = |n: ink_core::graph::NodeId| v.doc.exact_value_at(n, &v.ctx.params, &[], Some(v.ctx.t));
+            let limit = limit_of(v, f, bound).map_or_else(ink_core::exact::Ratio::of_f64, exact);
+            let value = exact(f);
+            if tol == 0.0
+                && let Some(status) = exactly::point(v, f, value, cmp, limit_of(v, f, bound), limit)
+            {
+                checked(status, Evidence::Value(x))
+            } else if let Some(d) = value.zip(limit).and_then(|(a, b)| a.minus(b)) {
                 checked(point_status(Comparison { cmp, bound: 0.0, tol }, d.n as f64 / d.d as f64), Evidence::Value(x))
             } else {
                 let ctx = v.doc.params_read(&[f]).into_iter().fold(v.ctx.clone(), |c, k| c.with_band(k as u32, (v.ctx.params[k], v.ctx.params[k])));
@@ -153,6 +178,12 @@ pub(crate) fn decide(v: &mut ModelView, claim: Claim, opts: ClaimOptions) -> Res
         Claim::Value(f, cmp, bound) => {
             let value = v.doc.ranged_value(f, &v.ctx);
             let (tape, c, options) = (Tape::new(&v.doc.g, value), Comparison { cmp, bound, tol }, v.proof_options(res, 0.0));
+            // Folding the fixed fractions can put a zero in one arm of a varying divisor.
+            if value != f
+                && let Some(why) = crate::validity::switched_division(&tape, &v.ctx, None)
+            {
+                return Ok(Check { accuracy: None, ..checked(Status::Unknown, Evidence::Outside(why)) });
+            }
             // What cancels across the whole scope is shown at once: only what is left is searched in pieces.
             let mut result = match crate::motion::value_range(v, value).filter(|&whole| c.holds_on(whole)) {
                 Some(whole) => ValueSpan::proven((whole.lo, whole.hi), 1, 0),
@@ -179,6 +210,22 @@ pub(crate) fn decide(v: &mut ModelView, claim: Claim, opts: ClaimOptions) -> Res
                 if c.fails_on(I::point(x)) && met_as_written(v, f, c, &at) {
                     result.on_limit = Some((at, x));
                 }
+            }
+            // Its floats are not the last word at an end of a range: 2.2 less a tolerance of 0.1 is 2.1, not the float
+            // beside it.
+            let given = tol == 0.0 && v.doc.solves_read(&[f]).is_empty();
+            let written = if given { exactly(v, f, cmp, limit_of(v, f, bound), None) } else { None };
+            match (result.status, written) {
+                // A witness no more than a float past an end as written is none.
+                (ranged::Status::Disproven, Some(exactly::Decision::Holds)) => result = ValueSpan::proven(result.range, result.pieces, result.halvings),
+                (ranged::Status::Disproven, Some(exactly::Decision::Fails(..))) => {}
+                (_, Some(exactly::Decision::OnLimit)) => return Ok(Check { note: Some(BOUNDS_ACROSS), ..checked(Status::Unknown, Evidence::Unexamined) }),
+                (_, Some(exactly::Decision::Fails(at, x))) => {
+                    result.range = (result.range.0.min(x), result.range.1.max(x));
+                    result = ValueSpan { status: ranged::Status::Disproven, witness: Some((at, x)), ..ValueSpan::proven(result.range, result.pieces, result.halvings) };
+                }
+                (ranged::Status::Unknown, Some(exactly::Decision::Holds)) if result.on_limit.is_none() => result = ValueSpan::proven(result.range, result.pieces, result.halvings),
+                _ => {}
             }
             checked(Status::of(result.status), Evidence::ValueSpan(result))
         }
@@ -355,7 +402,7 @@ pub(super) fn at_ends(v: &mut ModelView, claim: &Claim, band: &[(usize, f64)], e
     })
 }
 
-pub(crate) fn pair_claim(g: &mut ink_core::graph::Graph, (a, b): (u32, u32), zone: Option<u32>) -> Claim {
+pub fn pair_claim(g: &mut ink_core::graph::Graph, (a, b): (u32, u32), zone: Option<u32>) -> Claim {
     match zone {
         None => Claim::Disjoint(a, b),
         Some(z) => {
@@ -487,11 +534,13 @@ fn estimated(v: &mut ModelView, claim: &Claim, roots: &[u32], tol: f64, opts: Cl
             }
         }
         if let Claim::Clearance(a, b, d) = *claim {
-            let (ta, tb) = (Tape::new(&v.doc.g, a), Tape::new(&v.doc.g, b));
+            let ks: Vec<u32> = band.iter().map(|&(k, _)| k as u32).collect();
+            let [ways_a, ways_b] = [a, b].map(|f| Tape::new(&v.doc.g, f).param_ways(&ks));
             let smallest: Option<Vec<f64>> = band
                 .iter()
-                .map(|&(k, w)| {
-                    let up = match (ta.param_way(k as u32), tb.param_way(k as u32)) {
+                .zip(ways_a.into_iter().zip(ways_b))
+                .map(|(&(k, w), ways)| {
+                    let up = match ways {
                         (Some(0), _) | (_, Some(0)) => return None,
                         (Some(x), Some(y)) if x != y => return None,
                         (Some(x), _) | (_, Some(x)) => x > 0,
@@ -549,7 +598,7 @@ fn estimated(v: &mut ModelView, claim: &Claim, roots: &[u32], tol: f64, opts: Cl
             let worst = if matches!(cmp, Cmp::Lt | Cmp::Le) { iv.hi } else { iv.lo };
             return Some(Check { accuracy: accuracy(Some(tol)), ..checked(Status::Holds, Evidence::Value(worst)) });
         }
-        if c.fails_on(iv) || x.is_nan() {
+        if c.fails_on(iv) {
             return Some(Check { accuracy: accuracy(Some(tol)), ..checked(Status::Fails, Evidence::Value(x)) });
         }
         at = Some(x);

@@ -122,9 +122,9 @@ pub fn selected(a: &Assembly, masses: &HashMap<String, PartMass>, id: &str) -> S
     }
 }
 
-/// Notes on colour overrides and what the shown parts declare.
+/// Notes on what the picture lacks, colour overrides and what the shown parts declare.
 pub fn model_notes(a: &Assembly, colored_parts: usize) -> Vec<String> {
-    let mut notes = Vec::new();
+    let mut notes = a.picture_notes.clone();
     if colored_parts > 0 {
         notes.push(format!("Per-part colour overrides are active on {colored_parts} parts (pass clear_colors: true in viewer_inspect to restore original materials)."));
     }

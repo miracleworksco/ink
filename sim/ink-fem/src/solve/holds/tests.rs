@@ -87,6 +87,7 @@ fn a_holds_stiffness_is_never_read_in_air() {
         sub: [0; 3],
         thinnest: None,
         lam: None,
+        gap: None,
     };
     let at = st.material_pts(&shape, 1.0, &pts, &st.xis, &occ, Some(c.mask));
     assert!(at[0].is_some(), "{:?}", at[0]);

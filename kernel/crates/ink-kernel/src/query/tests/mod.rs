@@ -1,6 +1,6 @@
 use super::bounds::{Found, bounds_cells, extent_now, material_parts};
 use super::clearance::{best, clearance_now, min_distance_now};
-use super::empty::{Empty, Kept, empty_now, lattice, reach, seams, shares_of};
+use super::empty::{Empty, Kept, Room, empty_now, lattice, reach, seams, shares_of};
 use super::proof::WORK;
 use super::ray::segment_box;
 use super::*;
@@ -10,7 +10,7 @@ use ink_core::V3;
 use ink_core::eval::{Ctx, eval_interval, eval_point, span_mid};
 use ink_core::graph::{BinOp, Graph, NodeId, UnOp, Var};
 use ink_core::interval::I;
-use ink_core::tape::{BOTH, Tape};
+use ink_core::tape::Tape;
 use std::sync::Arc;
 
 /// g, cut to z0 <= z <= z1 when `solid`.

@@ -13,7 +13,7 @@ pub(crate) use bounds::times_up;
 pub(super) use bounds::{along_move, leaves, stage_worst, without_refused};
 #[cfg(test)]
 pub(crate) use bounds::{compound, passes_bound, shared_move, shares_move};
-pub use bounds::{enters, losses, times, unfed_need};
+pub use bounds::{enters, losses, times};
 pub(super) use validate::belt_pieces;
 
 use super::inverse::size_of;
@@ -39,8 +39,6 @@ pub struct Site {
     pub weights: Vec<f64>,
     pub gain: Vec<(usize, f64)>,
     pub total: f64,
-    pub shared: bool,
-    pub unfed: f64,
     pub stage: usize,
     pub(super) lin: Option<std::sync::Arc<Linear>>,
 }
@@ -75,10 +73,18 @@ pub struct Reach {
 }
 
 pub(super) struct Acts {
+    /// The joint its loss is charged along.
+    pub(super) by: String,
     pub(super) joint: (bool, V3, V3),
     pub(super) parts: Vec<PartActs>,
     pub(super) all: Vec<(usize, usize)>,
     pub(super) partner: Option<((usize, usize), Option<(bool, V3, V3)>)>,
+    /// It turns only as its partner's turning carrier sees it (a post, a held hub), in no bearing of its own.
+    pub(super) still: bool,
+    /// An end of its belt on the turning part it turns past, which feels its loss's opposite (`Framed`).
+    pub(super) arm: Option<(usize, usize)>,
+    /// Its belt is charged as a turning part that carries some of its wheels sees it.
+    pub(super) framed: bool,
 }
 
 pub(super) type PartActs = (Vec<(usize, usize)>, Vec<(usize, f64)>, Option<V3>);
@@ -90,6 +96,21 @@ pub struct Friction {
     pub force: V3,
     pub moment: V3,
     pub paired: bool,
+    pub(super) felt: Felt,
+}
+
+/// Which joints that carry a friction's part bear it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Felt {
+    All,
+    /// A wheel's in its own bearing: its joint alone, and none that carries that joint.
+    Bearing,
+    /// All but the part's own slide: a cord clamped to it pulls, and what its drum loses is no moment on it.
+    PastSlide,
+    /// The turning part that carries it alone, not its own joint: what a wheel the part turns past gives it back.
+    Arm,
+    /// All but the turning parts that carry it: what is lost on one of them is between it and them.
+    PastArm,
 }
 
 impl Moment {
@@ -132,9 +153,11 @@ pub(super) fn joint_of(inp: &Input, ctx: &Ctx) -> (bool, V3, V3) {
     (inp.turn, a, o)
 }
 
+/// How fast `inp` moves, its coordinates by `creep` past their own rates (none where that is empty).
 #[inline]
-pub(super) fn rate_of(inp: &Input, ctx: &Ctx) -> f64 {
-    inp.rate.at(ctx) * unit_of(inp.turn)
+pub(super) fn rate_of(inp: &Input, ctx: &Ctx, creep: &[f64]) -> f64 {
+    let creeping = if creep.is_empty() { 0.0 } else { inp.along.iter().map(|(k, d)| d.at(ctx) * creep[*k]).sum() };
+    (inp.rate.at(ctx) + creeping) * unit_of(inp.turn)
 }
 
 #[inline]

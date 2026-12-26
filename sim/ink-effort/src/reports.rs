@@ -156,7 +156,7 @@ impl<'a> Effort<'a> {
     }
 
     /// What the answers assume because the design does not say: couplings with no stated efficiency (or
-    /// none findable) taken as lossless, so efforts through them are the least the motion can need.
+    /// none findable) taken as lossless. The load can drive the motor.
     pub fn assumed(&self) -> Vec<String> {
         let Some(Ok(run)) = self.run.get() else { return vec![] };
         let mut names: Vec<&str> = vec![];
@@ -174,7 +174,7 @@ impl<'a> Effort<'a> {
         let on_carrier = (!carried.is_empty()).then(|| {
             format!(
                 "no loss in {}: its parts move apart in no one carrier's frame (a part on each of two carriers, or on two its partner does not ride, or a fixed pulley belted to one on a carriage), and its loss, on their motion in such a frame, is \
-                 not found, so the efforts through it are the least the motion can need",
+                 not found",
                 carried.join(", ")
             )
         });
@@ -185,11 +185,10 @@ impl<'a> Effort<'a> {
         kinds.dedup();
         let forms: Vec<String> = kinds.iter().map(|kind| format!("({kind} ... 0.95)")).collect();
         let unstated = format!(
-            "no loss in {}: {} no efficiency, so the efforts through {} are the least the motion can need. To count its loss, write the share of power it passes last \
+            "no loss in {}: {} no efficiency. To count its loss, write the share of power it passes last \
              in its kind, after what is there: {}, with the maker's number in place of 0.95",
             names.join(", "),
             if names.len() == 1 { "it states" } else { "they state" },
-            if names.len() == 1 { "it" } else { "them" },
             forms.join(", ")
         );
         std::iter::once(unstated).chain(on_carrier).collect()

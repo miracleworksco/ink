@@ -1,3 +1,5 @@
+use ink_core::save::{Loader, Save, Saver};
+
 /// A quantity's powers of the base quantities: mass, length, time, temperature, angle, current.
 pub type Dimension = [i32; 6];
 
@@ -41,9 +43,7 @@ macro_rules! quantities {
             }
         }
 
-        pub fn quantity_of(dim: Dimension) -> Option<Quantity> {
-            [$($q),*].into_iter().find(|q| dimension(*q).0 == dim)
-        }
+        const QUANTITIES: &[Quantity] = &[$($q),*];
     };
 }
 
@@ -82,6 +82,19 @@ quantities! {
 }
 
 use Quantity::*;
+
+pub fn quantity_of(dim: Dimension) -> Option<Quantity> {
+    QUANTITIES.iter().copied().find(|q| dimension(*q).0 == dim)
+}
+
+impl Save for Quantity {
+    fn save(&self, w: &mut Saver) {
+        QUANTITIES.iter().position(|q| q == self).save(w);
+    }
+    fn load(r: &mut Loader) -> Option<Quantity> {
+        Option::<usize>::load(r)?.map_or(Some(Other), |i| QUANTITIES.get(i).copied())
+    }
+}
 
 impl Quantity {
     pub fn say(self, e: &str) -> String {
@@ -280,6 +293,26 @@ pub fn unit(name: &str) -> Option<&'static Unit> {
     UNITS.iter().find(|u| u.name == name)
 }
 
+/// The two no name gives are told by where they stand (`Said::is_point`).
+impl Save for &'static Unit {
+    fn save(&self, w: &mut Saver) {
+        match [&OTHER, &DIFFERENCE].iter().position(|u| std::ptr::eq(*u, *self)) {
+            Some(i) => i.save(w),
+            None => match UNITS.iter().position(|u| u.name == self.name) {
+                Some(i) => (i + 2).save(w),
+                None => w.refuse("a unit of no name"),
+            },
+        }
+    }
+    fn load(r: &mut Loader) -> Option<&'static Unit> {
+        match usize::load(r)? {
+            0 => Some(&OTHER),
+            1 => Some(&DIFFERENCE),
+            i => UNITS.get(i - 2),
+        }
+    }
+}
+
 /// SI's prefixes, each with its power of ten.
 const PREFIXES: &[(char, i32)] =
     &[('a', -18), ('f', -15), ('p', -12), ('n', -9), ('u', -6), ('µ', -6), ('μ', -6), ('m', -3), ('c', -2), ('d', -1), ('k', 3), ('M', 6), ('G', 9), ('T', 12), ('P', 15)];
@@ -376,11 +409,13 @@ pub(crate) fn bare(q: Quantity) -> bool {
     matches!(q, Length | Area | Volume | Angle)
 }
 
+ink_core::saved! {
 #[derive(Clone)]
 pub(crate) struct UnitRequirement {
     written: String,
     zero_ok: bool,
     pub(crate) bound_unit: Option<&'static Unit>,
+}
 }
 
 impl UnitRequirement {
@@ -420,12 +455,14 @@ impl UnitRequirement {
     }
 }
 
+ink_core::saved! {
 #[derive(Clone, Debug)]
 pub struct Given {
     pub value: f64,
     pub unit: Option<&'static Unit>,
     pub text: Option<std::sync::Arc<str>>,
     pub case: Option<usize>,
+}
 }
 
 impl PartialEq for Given {
@@ -450,6 +487,16 @@ impl Given {
         Given { value: f64::NAN, unit: None, text: Some(s.into()), case: None }
     }
 
+    /// Whether its text writes a number no fraction carries.
+    pub(crate) fn rough(&self) -> bool {
+        self.text.iter().flat_map(|t| t.split(':')).any(|n| crate::sexp::number(n.trim()).is_ok() && crate::sexp::number_written(n.trim()).is_none())
+    }
+
+    /// Each number its text gives, one or a range's ends: its float, and what was written.
+    pub(crate) fn written(&self) -> impl Iterator<Item = (u64, ink_core::exact::Ratio)> + '_ {
+        self.text.iter().flat_map(|t| t.split(':')).filter_map(|n| crate::sexp::number_written(n.trim())).map(|(v, r)| (v.to_bits(), r))
+    }
+
     pub fn case(k: usize) -> Given {
         Given { value: f64::NAN, unit: None, text: None, case: Some(k) }
     }
@@ -463,6 +510,7 @@ pub fn to(x: f64, u: &Unit) -> f64 {
     }
 }
 
+ink_core::saved! {
 #[derive(Clone, Debug)]
 pub struct Said {
     pub(crate) explicit_when: Option<ink_core::graph::NodeId>,
@@ -471,6 +519,7 @@ pub struct Said {
     pub file: std::sync::Arc<str>,
     pub line: u32,
     pub powers: Option<(Dimension, i32)>,
+}
 }
 
 impl Said {

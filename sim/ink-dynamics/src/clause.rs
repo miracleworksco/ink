@@ -11,12 +11,16 @@ const USAGE: &str = "(load NAME PATH (force fx fy fz) [(torque tx ty tz)] [(at F
                      arguments, params and t, and may read its instances' frames (a spring: along the line between two of them). Placed with \
                      each instance of the assembly, it is a load of every mechanism placing it (docs/DYNAMICS.md)";
 
+ink_core::saved! {
 pub struct AssemblyLoad {
     pub name: String,
     pub path: String,
     pub force: [NodeId; 3],
     pub torque: [NodeId; 3],
     pub at: Option<Xf>,
+    /// Its point stays where it is as the part leans (`stays`).
+    pub stays: bool,
+}
 }
 
 pub struct PlacedLoad {
@@ -25,8 +29,24 @@ pub struct PlacedLoad {
     pub force: [NodeId; 3],
     pub torque: [NodeId; 3],
     pub at: Option<Xf>,
+    pub stays: bool,
+    /// The assembly stating it, in whose axes it is.
+    pub within: String,
     pub file: String,
     pub line: u32,
+}
+
+/// A load's part, its force and torque, its point, whether that stays, and the assembly stating it.
+pub(crate) type Pushes = (String, [[NodeId; 3]; 2], Option<Xf>, bool, String);
+
+/// Whether a load's FRAME is written by its place alone, `(move ...)` and turns: a point the load stays at while the part moves
+/// under it. Any other, `(frame-of ...)` and a frame a name holds, moves with the part.
+pub(crate) fn stays(frame: &Sexp) -> bool {
+    match frame.head_args() {
+        Some(("move" | "rot" | "rot-x" | "rot-y" | "rot-z" | "axes", _)) => true,
+        Some(("at", steps)) => steps.iter().all(stays),
+        _ => false,
+    }
 }
 
 pub fn read(r: &mut Reader, c: &Sexp, args: &[Sexp]) -> Result<Arc<dyn Any + Send + Sync>, InkError> {
@@ -37,7 +57,7 @@ pub fn read(r: &mut Reader, c: &Sexp, args: &[Sexp]) -> Result<Arc<dyn Any + Sen
         return Err(r.err(c, format!("this assembly has two loads named '{name}'")));
     }
     let zero = r.graph().constant(0.0);
-    let (mut force, mut torque, mut at) = (None, None, None);
+    let (mut force, mut torque, mut at, mut still) = (None, None, None, false);
     for cl in rest {
         let l = cl.list().unwrap_or(&[]);
         match (l.first().and_then(|h| h.sym()), l.get(1..).unwrap_or(&[])) {
@@ -48,14 +68,16 @@ pub fn read(r: &mut Reader, c: &Sexp, args: &[Sexp]) -> Result<Arc<dyn Any + Sen
                     return Err(r.err(cl, format!("one ({k} ...) per load")));
                 }
             }
-            (Some("at"), [f]) if at.is_none() => at = Some(r.frame(f, "a load's (at FRAME)")?),
+            (Some("at"), [f]) if at.is_none() => {
+                (at, still) = (Some(r.frame(f, "a load's (at FRAME)")?), stays(f));
+            }
             _ => return Err(r.err_hint(cl, "bad load clause", Some(USAGE.into()))),
         }
     }
     if force.is_none() && torque.is_none() {
         return Err(r.err_hint(c, "a load needs (force fx fy fz) or (torque tx ty tz)", Some(USAGE.into())));
     }
-    Ok(Arc::new(AssemblyLoad { name, path: p, force: force.unwrap_or([zero; 3]), torque: torque.unwrap_or([zero; 3]), at }))
+    Ok(Arc::new(AssemblyLoad { name, path: p, force: force.unwrap_or([zero; 3]), torque: torque.unwrap_or([zero; 3]), at, stays: still }))
 }
 
 pub(crate) fn vector(r: &mut Reader, k: &str, es: [&Sexp; 3], zero: NodeId, usage: &str) -> Result<[NodeId; 3], InkError> {
@@ -68,6 +90,12 @@ pub(crate) fn vector(r: &mut Reader, k: &str, es: [&Sexp; 3], zero: NodeId, usag
         }
     }
     Ok(v)
+}
+
+pub(crate) fn pushes(doc: &mut Doc, target: &str) -> Vec<Pushes> {
+    let mut loads: Vec<Pushes> = doc.forms::<crate::Load>().filter(|l| l.run).map(|l| (l.path.clone(), [l.force, l.torque], l.at, l.stays, String::new())).collect();
+    loads.extend(loads_under(doc, target).into_iter().map(|l| (l.path, [l.force, l.torque], l.at, l.stays, l.within)));
+    loads
 }
 
 pub fn loads_under(doc: &mut Doc, target: &str) -> Vec<PlacedLoad> {
@@ -104,6 +132,8 @@ fn place(placed: Vec<PlacedClause>, at: &mut dyn FnMut(&Xf, &AssemblyLoad) -> Pl
             force,
             torque,
             at: frame,
+            stays: l.stays,
+            within: prefix.clone(),
             file: p.clause.file.to_string(),
             line: p.clause.line,
         });

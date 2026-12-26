@@ -159,6 +159,19 @@ fn a_colour_scale_reads_its_range_under_the_image() {
 }
 
 #[test]
+fn what_is_not_shown_is_said_whole_at_every_width() {
+    let dark = |img: &[u8]| img.chunks(3).filter(|p| p[0] > 200).count();
+    let said = "Not shown: b4-2, a_name_longer_than_a_small_picture_is_wide (no answer at t = 2 s)".to_string();
+    for w in [64, 100, 256, 512, 1024, 4096] {
+        let k = (w / 384).max(1);
+        let (img, h) = said_below(w, std::slice::from_ref(&said));
+        let ink: usize = said.chars().map(|c| glyph(c.to_ascii_uppercase()).iter().map(|r| r.matches('#').count()).sum::<usize>()).sum();
+        assert_eq!((img.len(), dark(&img)), (w * h * 3, ink * k * k), "{w} px: a letter is cut");
+    }
+    assert_eq!(said_below(512, &[]), (vec![], 0));
+}
+
+#[test]
 fn a_caption_fits_its_panel_whole() {
     for panel in [32, 64, 100, 128, 255, 256, 300, 511, 512, 1024, 4096] {
         let k = (panel / 256).max(1);

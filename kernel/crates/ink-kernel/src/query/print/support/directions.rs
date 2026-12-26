@@ -50,7 +50,7 @@ pub(in crate::query::print) fn overhang_directions(local_shape: &Tape, f: &Arc<T
     };
     let mut push = |ux: f64, uy: f64| {
         if let Some(d) = legal(ux, uy)
-            && !dirs.contains(&d)
+            && !dirs.iter().any(|e: &V3| (e[0] - d[0]).hypot(e[1] - d[1]) <= 1e-9 * t_max)
         {
             dirs.push(d);
         }

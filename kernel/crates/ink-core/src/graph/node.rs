@@ -1,5 +1,6 @@
 pub type NodeId = u32;
 
+crate::saved! {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Var {
     X,
@@ -7,6 +8,7 @@ pub enum Var {
     Z,
     T,
     Param(u32),
+}
 }
 
 impl Var {
@@ -95,7 +97,7 @@ impl BinOp {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Node {
     Const(f64),
     Var(Var),

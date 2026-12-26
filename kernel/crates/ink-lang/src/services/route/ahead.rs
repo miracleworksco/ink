@@ -1,14 +1,15 @@
 //! Loose wires settled ahead of the load that will ask for them. A load lays its wires one job after another, each among
-//! those before it, but most jobs lie near none of the ones still to settle. So from the first job nobody has settled,
-//! passes that guess (`As::Guess`) run beside the load, as many times as there is more to find: each names the jobs
-//! whose wires, and all that is near them, are where they will be, and those settle at once, on threads of their own.
+//! those before it, but most jobs lie near none of the ones still to settle. So from the first job of a loom that nobody
+//! has settled, passes that guess (`As::Guess`) go over that loom beside the load, on a copy of the model as far as it is
+//! read, as many times as there is more to find: each names the jobs whose wires, and all that is near them, are where
+//! they will be, and those settle at once, on threads of their own.
 //!
 //! No answer turns on this. A job is what it is asked, whole (`Asked`), and is known by the key of that; the load works
 //! out each key itself, in order, from what is settled, and takes what was settled for that key or settles it. What a
 //! pass got wrong has a key that is never asked for.
 use super::*;
 use ink_route::Bunch;
-use loose::Trouble;
+use loose::{Refusal, Trouble};
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -16,7 +17,11 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-type Settled = Result<loose::Settled, Trouble>;
+type Settled = Result<loose::Settled, Refusal>;
+
+fn stopped(settled: &Settled) -> bool {
+    matches!(settled, Err(no) if matches!(no.trouble, Trouble::Stopped))
+}
 
 static HELD: AtomicUsize = AtomicUsize::new(0);
 
@@ -46,8 +51,6 @@ pub(super) struct Asked {
     pub(super) bunch: Bunch,
     pub(super) fields: Vec<Arc<Tape>>,
     pub(super) ctx: Ctx,
-    /// Whether it is a loom all at once, which has another way to settle.
-    pub(super) at_once: bool,
 }
 
 /// The jobs of one load, by their keys, and the threads that see to them.
@@ -63,6 +66,8 @@ pub(crate) struct Ahead {
 #[derive(Default)]
 struct Jobs {
     of: HashMap<u128, Job>,
+    /// While the load lays a loom: whether that is over, for the pass over it.
+    loom: Option<Arc<AtomicBool>>,
     waiting: VecDeque<u128>,
     /// Threads that settle jobs, and how many jobs are done.
     hands: usize,
@@ -79,12 +84,19 @@ enum Job {
 
 impl Asked {
     pub(super) fn settle(self, stop: &(dyn Fn() -> bool + Sync)) -> Settled {
-        match self.bunch.settle(self.fields, &self.ctx, stop) {
-            // Kept too, as a rest of no wires.
-            Err(t) if self.at_once && !matches!(t, Trouble::Beyond(..) | Trouble::Stopped) => Ok(loose::Settled { paths: Vec::new(), ties: Vec::new() }),
-            settled => settled,
-        }
+        self.bunch.settle(self.fields, &self.ctx, stop)
     }
+}
+
+/// A job's rest or its refusal, kept for this key, or found now: a wire that finds no rest is told so at once the next
+/// time. One that was stopped is neither.
+pub(super) fn kept_rest<E>(key: Option<u128>, find: impl FnOnce() -> Result<Settled, E>) -> Result<Settled, E> {
+    let found = kept_route(ink_route::code(), key, || match find() {
+        Ok(settled) if stopped(&settled) => Err(Ok(settled)),
+        Ok(settled) => Ok(settled),
+        Err(no) => Err(Err(no)),
+    });
+    found.or_else(|no| no)
 }
 
 /// A job somebody has begun. Where they come to no end (a stop, a panic), it is anybody's again.
@@ -92,7 +104,7 @@ struct Begun<'a>(&'a Ahead, u128);
 
 impl Begun<'_> {
     fn settled(&self, as_it_is: Settled) -> Settled {
-        if !matches!(as_it_is, Err(Trouble::Stopped)) {
+        if !stopped(&as_it_is) {
             let mut jobs = self.0.jobs();
             jobs.of.insert(self.1, Job::Done(as_it_is.clone()));
             jobs.done += 1;
@@ -128,7 +140,7 @@ impl Ahead {
                 return settled.clone();
             }
             if stop() {
-                return Err(Trouble::Stopped);
+                return Err(Trouble::Stopped.into());
             }
             drop(jobs);
             wait_a_bit();
@@ -194,32 +206,69 @@ impl Ahead {
             let Some(Job::Waiting(asked)) = jobs.of.insert(key, Job::Settling) else { unreachable!("it waits") };
             drop(jobs);
             // (What panics here does so again where the load comes to it, and is told there.)
-            _ = catch_unwind(AssertUnwindSafe(|| Begun(self, key).settled(kept_route(ink_route::code(), Some(key), || asked.settle(&|| self.over())))));
+            _ = catch_unwind(AssertUnwindSafe(|| {
+                Begun(self, key).settled(kept_rest(Some(key), || Ok::<_, std::convert::Infallible>(asked.settle(&|| self.over()))).unwrap_or_else(|no| match no {}))
+            }));
         }
     }
 
-    /// Passes over what `doc` loads, once it has settled its own for a while, until its load is over or they have
-    /// nothing more to find.
-    pub(super) fn pass(self: &Arc<Self>, doc: &Doc) {
+    /// Passes over the loom that `doc` lays, from a copy of it as it stands, once it has settled its own for a while, until
+    /// that is laid or they have nothing more to find.
+    pub(super) fn pass(self: &Arc<Self>, doc: &Doc, e: &Sexp, loom: &Arc<holds::Loom>, ties: &[loose::Tie]) {
         let mut jobs = self.jobs();
+        let Some(laid) = jobs.loom.clone() else { return };
         if rayon::current_num_threads() == 1 || std::mem::replace(&mut jobs.passing, true) {
             return;
         }
-        let Some(mut origin) = doc.source.clone() else { return };
-        (origin.read_as, origin.cancel, origin.record_construction) = (As::Guess, Some(self.over.clone()), false);
-        let (began, registry, overrides) = (Instant::now(), doc.registry, doc.overrides.clone());
+        drop(jobs);
+        let mut doc = doc.clone();
+        let Some(origin) = &mut doc.source else { return };
+        (origin.read_as, origin.cancel) = (As::Guess, Some(laid.clone()));
+        doc.drawing = Some(Default::default());
+        doc.route_rooms = Some(Box::new(Rooms { loom: loom.clone(), answers: FxMap::default(), bytes: 0 }));
+        let (began, e, loom, ties) = (Instant::now(), e.clone(), loom.clone(), ties.to_vec());
         let passes = move |ahead: &Arc<Self>| {
             let mut seen = usize::MAX;
-            while let Some(jobs) = ahead.free(|jobs| jobs.done != seen && began.elapsed() > LATE) {
+            let laid = || laid.load(Ordering::Relaxed);
+            while let Some(jobs) = ahead.free(|jobs| laid() || jobs.done != seen && began.elapsed() > LATE).filter(|_| !laid()) {
                 seen = jobs.done;
                 drop(jobs);
-                if Doc::load_origin(registry, origin.clone(), &overrides, None, false).is_ok_and(|d| d.guessed() == 0) {
+                let guessed = doc.guessed();
+                let made = doc.route_settled(&e, &loom, &ties);
+                if made.is_ok() && doc.guessed() == guessed {
                     return;
                 }
             }
         };
+        let mut jobs = self.jobs();
         // (As deep a stack as the viewer loads on: a model's words nest.)
         self.spawn(&mut jobs, std::thread::Builder::new().name("settle ahead".into()).stack_size(256 << 20), passes);
+    }
+}
+
+/// While the load lays a loom: passes go over that, and end with it.
+pub(super) struct Beside(Arc<Ahead>, Arc<AtomicBool>);
+
+impl Beside {
+    pub(super) fn new(ahead: &Arc<Ahead>) -> Beside {
+        let laid = Arc::<AtomicBool>::default();
+        let mut jobs = ahead.jobs();
+        (jobs.loom, jobs.passing) = (Some(laid.clone()), false);
+        Beside(ahead.clone(), laid)
+    }
+}
+
+impl Drop for Beside {
+    fn drop(&mut self) {
+        self.1.store(true, Ordering::Relaxed);
+        let mut jobs = self.0.jobs();
+        jobs.loom = None;
+        for key in std::mem::take(&mut jobs.waiting) {
+            if let Some(Job::Waiting(_)) = jobs.of.get(&key) {
+                jobs.of.remove(&key);
+            }
+        }
+        self.0.done.notify_all();
     }
 }
 
@@ -232,13 +281,6 @@ fn wait_a_bit() {
 
 /// A load that has its wires settled ahead of it, while it lasts.
 pub(crate) struct Led(Arc<Ahead>);
-
-impl Origin {
-    /// Whether this load is a pass: it guesses, for another's sake.
-    pub(crate) fn passes(&self) -> bool {
-        self.read_as == As::Guess && self.ahead.is_some()
-    }
-}
 
 impl Led {
     pub(crate) fn new(origin: &mut Origin) -> Led {
@@ -266,6 +308,34 @@ mod tests {
     use super::*;
     use crate::tests::{CORE, Scratch};
 
+    #[test]
+    fn a_pass_rechecks_the_room_when_a_part_becomes_a_wire() {
+        let mut doc = Doc::empty(&CORE);
+        let n = doc.g.var(Var::X);
+        let loom = Arc::new(holds::Loom {
+            wires: vec![],
+            holds: vec![],
+            solids: vec![],
+            places: Default::default(),
+            nodes: vec![n],
+            asked: Default::default(),
+            ctx: Ctx::new(0., vec![]),
+            down: [0., 0., -1.],
+            each: true,
+            out: vec![],
+        });
+        doc.route_rooms = Some(Box::new(Rooms { loom: loom.clone(), answers: FxMap::default(), bytes: 0 }));
+        let room = [[I::new(2., 3.); 3]];
+        let near = |doc: &mut Doc| doc.route_near(&loom.nodes, &room, &loom.ctx);
+        assert_eq!(near(&mut doc), [false]);
+        assert_eq!(doc.route_rooms.as_ref().unwrap().answers.len(), 1);
+        assert_eq!(doc.route_near(&loom.nodes, &[[I::new(-3., -2.); 3]], &loom.ctx), [true]);
+        assert_eq!(near(&mut doc), [false]);
+        let path = Piece { a: [2.; 3], b: [3.; 3], arc: None };
+        doc.route_wires.insert(n, (Arc::from([path]), 1.));
+        assert_eq!(near(&mut doc), [true]);
+    }
+
     /// A pass begins what no guess is near, and nothing else: not what lies on wires that are guesses, moved and drawn
     /// again from their numbers though they are. What it begins is what the load asks for.
     #[test]
@@ -280,7 +350,7 @@ mod tests {
         let wires = wires.replacen('\n', &format!("\n{again}"), 1).replace("SPARE", &(3. + crate::tests::loose::new_mm()).to_string());
         let file = dir.join("wires.ink");
         std::fs::write(&file, wires).unwrap();
-        let guess = Doc::load_guess(&CORE, &file, &[], &[], None, None, None).unwrap();
+        let guess = Doc::load_guess(&CORE, &file, &[], &[], None, None, None, false).unwrap();
         assert_eq!(guess.guessed(), 3);
         let ahead = Arc::<Ahead>::default();
         let origin = Origin { ahead: Some(ahead.clone()), ..guess.source.clone().unwrap() };
@@ -310,8 +380,8 @@ mod tests {
         let port = |x: f64, way: f64| Port { point: [x, 0., 0.], exit: [way, 0., 0.], lead: 4., row: [0., 1., 0.] };
         let kind = loose::Kind { radius: 0.63, bend: 3.8, ei: 238., weight: 3.97 };
         let wire = loose::Loose { a: port(-4., 1.), b: port(900., -1.), kind, length: loose::Cut::To(1100.), stops: vec![], enters: vec![] };
-        let bunch = Bunch { wires: vec![wire], ends: vec![[true; 2]], unsaid: vec![], ties: vec![], parts: 0, down: [0., 0., -1.], gap: 0. };
-        let asked = || Asked { bunch: bunch.clone(), fields: vec![], ctx: Ctx::new(0., vec![]), at_once: true };
+        let bunch = Bunch { wires: vec![wire], ends: vec![[true; 2]], unsaid: vec![], eased: vec![], ties: vec![], down: [0., 0., -1.], gap: 0. };
+        let asked = || Asked { bunch: bunch.clone(), fields: vec![], ctx: Ctx::new(0., vec![]) };
         let ahead = Arc::<Ahead>::default();
         let led = Led(ahead.clone());
         ahead.offer(1, asked);
@@ -322,6 +392,6 @@ mod tests {
         ahead.offer(2, asked);
         let jobs = ahead.jobs();
         assert_eq!((Arc::strong_count(&ahead), jobs.of.len(), jobs.done), (1, 0, 0));
-        assert!(matches!(asked().settle(&|| true), Err(Trouble::Stopped)));
+        assert!(stopped(&asked().settle(&|| true)));
     }
 }

@@ -386,10 +386,10 @@ fn a_belt_count_read_from_a_param_must_still_be_whole_even_when_the_fit_allows_i
 #[test]
 fn a_member_no_function_makes_a_part_tooth_and_a_wheel_off_the_plane_are_each_said() {
     let s = sc("drive-said");
-    // A member no function makes: said to be none of a drive's three, not an unknown function with a nearby name.
+    // A member no function makes: said to be none of a drive's four, not an unknown function with a nearby name.
     let chain = loop_of(STATIONS, "(teeth 92) (advance s)", "").replace("(timing-belt gt2-2mm 6)", "(roller-chain 35)");
     let e = refused(&s, &["check", &s.model("chain.ink", &chain)]);
-    assert!(message_of(&e).contains("(chain STANDARD) or (cable DIAMETER ROPE): 'roller-chain' is none of them"), "{}", pretty(&e));
+    assert!(message_of(&e).contains("(chain STANDARD), (cable DIAMETER ROPE) or (cable-chain LINK COUNT): 'roller-chain' is none of them"), "{}", pretty(&e));
     // A profile std does not have: the hint names those it has.
     let named = loop_of(STATIONS, "(teeth 92) (advance s)", "").replace("gt2-2mm", "gt2");
     let e = refused(&s, &["check", &s.model("named.ink", &named)]);
@@ -971,6 +971,93 @@ fn moving_wheels_must_still_share_a_tangent() {
 }
 
 #[test]
+fn a_mirrored_tooth_held_half_a_pitch_out_of_mesh_fails() {
+    let s = sc("drive-mirror-mesh");
+    // Equal pulleys 15 pitches apart must have their lands at the same angles.
+    // A mirror puts the +5 degree land at -5. Leaving b at +5 misses by 1 mm.
+    let model = |turn: i32| {
+        format!(
+            r#"(import "std")
+            (body w (shape (extrude-z (gt-pulley-teeth-2d 18 2 5) -5 5)))
+            (assembly root
+              (instance a w (at (mirror-y)) (turn z 0))
+              (instance b w (at (move 30 0 0)) (turn z {turn}))
+              (drive loop (timing-belt gt2-2mm 6) (pulley a 18) (pulley b 18) (teeth 48)))"#
+        )
+    };
+    let wrong = short(&s, &[&s.model("wrong.ink", &model(0))]);
+    assert_eq!(wrong["mesh-b"], "fails", "{wrong:?}");
+    let aligned = short(&s, &[&s.model("aligned.ink", &model(-10))]);
+    for claim in ["mesh-a", "mesh-b", "seats-a", "seats-b"] {
+        assert_eq!(aligned[claim], "holds", "{aligned:?}");
+    }
+}
+
+#[test]
+fn a_free_wheel_turns_in_its_mount_and_seats_at_its_own_height() {
+    let s = sc("drive-mirror-free");
+    // Both rims must end up identical. The free rim is centred 2.5 mm below its origin.
+    // cw and ccw are seen from +z, even when a mirror reverses the local tooth angles.
+    for (name, at, z, station) in [
+        ("mirror", "(mirror-y)", 2.5, "ccw"),
+        ("over", "(rot-x 180)", -2.5, "cw"),
+        ("z", "(mirror-z)", -2.5, "cw"),
+        // The groove changes the tooth coordinates but the mount still turns normally.
+        ("groove", "", 2.5, "(at (mirror-y)) ccw"),
+    ] {
+        let model = format!(
+            r#"(import "std")
+            (body driver (shape (extrude-z (gt-pulley-teeth-2d 18 2 3) -3.5 3.5)))
+            (body offset (shape (extrude-z (gt-pulley-teeth-2d 18 2 5) -6 1)))
+            (assembly root
+              (instance a driver (at) (turn z 0))
+              (instance b offset (at {at} (move 30 0 {z})))
+              (drive loop (timing-belt gt2-2mm 6) (pulley a 18 ccw) (pulley b 18 {station}) (teeth 48)))
+            (require same (subset (shape-of root/b) (- (move (shape-of root/a) 30 0 0) 0.01)))"#
+        );
+        let st = short(&s, &[&s.model(&format!("{name}.ink"), &model)]);
+        for claim in ["same", "mesh-a", "seats-b", "support-b"] {
+            assert_eq!(st[claim], "holds", "{name} {st:?}");
+        }
+    }
+}
+
+#[test]
+fn a_held_belt_counts_teeth_from_the_shafts_turn_even_in_a_mirrored_motor() {
+    let s = sc("drive-mirror-shaft");
+    // One pitch of carriage travel. A mirror before the joint reverses the motor's turn,
+    // one after it doesn't. Compare the free wheel's frame to catch whole teeth of error.
+    let frame = |placement: &str, driven: &str| {
+        let model = format!(
+            r#"(import "std")
+            (body wheel (shape (extrude-z (gt-pulley-teeth-2d 20 2 0) -3.5 3.5)))
+            (body shaft (shape (cylinder-z 1 20)))
+            (assembly motor (instance spindle shaft (at) (turn z 18)))
+            (assembly hub (instance pulley wheel (at) (turn z 18)))
+            (assembly root
+              {placement}
+              (instance b wheel (at (move 180 0 0)))
+              (instance carriage shaft (at (move 62 (sync-pitch-r 2 20) 0)))
+              (drive loop (timing-belt gt2-2mm 6) (pulley {driven} 20) (pulley b 20) (clamp carriage (vec 0 0 0)) (teeth 200)))"#
+        );
+        let f = s.model("held.ink", &model);
+        let d = run(&s, &["inspect", &f, "--targets", "root/b", "--construction"]);
+        let matrix = &d["targets"][0]["construction"]["instances"][0]["transform"];
+        [f64_of(&matrix[0][0]), f64_of(&matrix[1][0])]
+    };
+    let plain = frame("(instance spindle shaft (at) (turn z -18)) (instance a wheel (frame-of spindle))", "a");
+    for other in [
+        frame("(instance spindle shaft (at) (turn z -18)) (instance a wheel (frame-of spindle) (turn z 0))", "a"),
+        frame("(instance m motor (at (mirror-y))) (instance a wheel (frame-of m/spindle))", "a"),
+        frame("(instance spindle shaft (at) (turn z -18)) (instance a wheel (frame-of spindle (mirror-y)))", "a"),
+        frame("(instance a wheel (at (mirror-y)) (turn z 18))", "a"),
+        frame("(instance h hub (at (mirror-y)))", "h/pulley"),
+    ] {
+        assert!((plain[0] - other[0]).hypot(plain[1] - other[1]) < 1e-9, "{plain:?} {other:?}");
+    }
+}
+
+#[test]
 fn a_stationary_belt_pulley_still_has_to_mesh() {
     let s = sc("drive-belt-still");
     let model = format!(
@@ -1094,4 +1181,74 @@ fn a_chain_drive_declares_mesh_contact_bands_and_catches_hub_clashes() {
     let custom = s.model("custom.ink", &model("1000", "a", "(contact motor chain (extrude-z (ring-2d 16 25) -4 4))"));
     let d = run(&s, &["interfere", &custom]);
     assert_eq!(d["all_pairs_proven_clear"], true, "{}", pretty(&d));
+}
+
+/// A point on a polygon's very edge may be on either side of it. What a drive works out as the model loads, at one of the
+/// two, is not proven of the other.
+#[test]
+fn a_drive_placed_by_a_point_on_an_edge_is_not_proven_from_one_side() {
+    let s = sc("drive-edge");
+    let edge = |one: &str| format!("(import \"std\") (t-span 0 1s) (def face (polygon (vec (vec 0 0) (vec 3 4) (vec 0 4)))) (def side (select (warp face 0 2 0) {one} 0))");
+    let asked = |name: &str, one: &str, model: &str, ask: &[&str], says: [(&str, i32); 2]| {
+        for (side, (verdict, code)) in [(None, ("incomplete", 3)), (Some("0"), says[0]), (Some(one), says[1])] {
+            let head = side.map_or(edge(one), |v| format!("(import \"std\") (t-span 0 1s) (def side {v})"));
+            let file = s.model(&format!("{name}-{}.ink", side.unwrap_or("edge")), &format!("{head}{model}"));
+            let told = s.ink([&[ask[0], &file], &ask[1..], &["--require-proven"]].concat()).run();
+            let j = told.json();
+            assert_eq!((j["verdict"].as_str(), told.code), (Some(verdict), Some(code)), "{name} {side:?}: {j}");
+        }
+    };
+    // A wheel with a gap in its rim: turned half round, it is under the rope.
+    let sheave = "(fn wedge (a b) (let ((p (deg->rad a)) (q (deg->rad b))) (max (- (* x (sin p)) (* y (cos p))) (- (* y (cos q)) (* x (sin q))))))
+        (fn land (a b) (max (extrude-z (ring-2d 10.9 12) -3 3) (wedge a b)))
+        (body drum (shape (subtract (cylinder-z 12 6) (cylinder-z 2.5 10))) (attr density 2.7g/cm3))
+        (body wheel (shape (subtract (min (cylinder-z 11 6) LANDS) (cylinder-z 1 10))) (attr density 2.7g/cm3))
+        (assembly (stage (a 0)) (instance motor drum (at) (turn z a)) (instance far wheel (at (rot-z side) (move 100 0 0)))
+          (drive rope (cable 1 wire-rope-7x49) (capstan motor 12) (sheave far 12) (advance (* 12.5 (/ pi 180) a)) (attr density 7.85g/cm3)))
+        (assembly root (instance stage (stage (* 5 (/ t 1s)))))";
+    let gap = sheave.replace("LANDS", "(land -105 75) (land 75 100)");
+    asked("gap", "180", &gap, &["check", "--stage", "proof"], [("passed", 0), ("failed", 3)]);
+    let short = sheave.replace("LANDS", "(land -80 80)");
+    asked("short", "180", &short, &["require", "--name", "drive:root/stage/rope/seats-far"], [("passed", 0), ("failed", 3)]);
+    // The plane a belt lies in, the way it runs round, and the angle a wheel is turned from.
+    let belt = |place: &str, idler: &str, stop: &str| {
+        let wheels = "(fn wheel (n) (subtract (extrude-z (gt-pulley-teeth-2d n 2 0) -3.5 3.5) (cylinder-z 2.5 10))) (body pulley (shape (wheel 20)))
+            (body drum (shape (subtract (cylinder-z 8 7) (cylinder-z 2.5 10)))) (body wall (shape (box 1.6 1.6 1.6)))";
+        let i = if idler.is_empty() { "" } else { "(idler i 8)" };
+        format!(
+            "{wheels} (assembly root (instance a pulley (at {place})) (instance b pulley (at (move 100 0 0) {place})) {idler}
+              (instance stop wall (at (move {stop}))) (drive belt (timing-belt gt2-2mm 6) (pulley a 20) (pulley b 20) {i} (teeth 122) (fit 8)))"
+        )
+    };
+    let pair: &[&str] = &["interfere", "--target", "root/belt,root/stop"];
+    asked("plane", "90", &belt("(rot-x side)", "", "0 0 -7"), pair, [("passed", 0), ("failed", 3)]);
+    asked("way", "12", &belt("", "(instance i drum (at (move 50 (- 6 side) 0)))", "6 7 0"), pair, [("passed", 0), ("failed", 3)]);
+    // A wheel only set at an angle by it is the drive's to turn all the same, by its teeth, into the stop.
+    let set = "(fn wheel (n) (subtract (extrude-z (gt-pulley-teeth-2d n 2 0) -3.5 3.5) (cylinder-z 2.5 10))) (body pulley (shape (wheel 20)))
+        (body lug (shape (min (wheel 20) (move (box 2 2 3) 4.5 0 5)))) (body wall (shape (box 1.6 1.6 1.6)))
+        (assembly (stage (a 0)) (instance a pulley (at) (turn z a)) (instance b lug (at (rot-z side) (move 100 0 0)))
+          (drive belt (timing-belt gt2-2mm 6) (pulley a 20) (pulley b 20) (teeth 120) (advance (* (/ pi 180) (sync-pitch-r 2 20) a))))
+        (assembly root (instance stage (stage (* 60 (/ t 1s)))) (instance stop wall (at (move STOP))))";
+    let swept: &[&str] = &["interfere", "--target", "root/stage/b,root/stop"];
+    asked("set", "180", &set.replace("STOP", "103.2 -3.2 6"), swept, [("failed", 3); 2]);
+    let lug = "(body drum (shape (subtract (cylinder-z 12 6) (cylinder-z 2.5 10)))) (body wall (shape (box 1.6 1.6 1.6)))
+        (body wheel (shape (min (subtract (cylinder-z 12 6) (cylinder-z 2.5 10)) (move (box 3 3 4) 8 0 5))))
+        (assembly (stage (a 0)) (instance motor drum (at) (turn z a)) (instance far wheel (at (move (+ 90 side) side 0)))
+          (drive rope (cable 1 wire-rope-7x49) (capstan motor 12) (sheave far 12) (advance (* 12.5 (/ pi 180) a)) (length 280) (fit 30)))
+        (assembly root (instance stage (stage (* 5 (/ t 1s)))) (instance stop wall (at (move 108 12 6))))";
+    asked("lug", "10", lug, &["interfere", "--target", "root/stage/far,root/stop"], [("passed", 0), ("failed", 3)]);
+    // Another way a clamp faces, and another run that climbs.
+    let link = "(body link (shape (box-bounds -7 27 -10 10 -7 7)) (attr bend-radius 28) (attr cable-chain (data width 18 inside 5 outside 5))
+          (frame hinge-a (at (rot-x -90))) (frame hinge-b (at (rot-x -90) (move 20 0 0))))
+        (body end (shape (box-bounds -20 -8 -10 10 -7 7)) (frame pin (at (rot-x 90)))) (body wall (shape (box 2 2 2)))";
+    let climb = format!(
+        "{link} (assembly root (instance low end (at)) (instance high end (at (move 0 0 64))) (instance stop wall (at (move 145 0 -7.5)))
+          (drive chain (cable-chain link 24) (clamp low pin) (clamp high pin) (climb low (vec 160 0 (+ -4 (* 0.8 side))) 60)))"
+    );
+    asked("climb", "90", &climb, &["interfere", "--target", "root/chain/link-7,root/stop"], [("passed", 0), ("failed", 3)]);
+    let turn = format!(
+        "{link} (assembly root (instance low end (at (rot-z side))) (instance high end (at (rot-z side) (move 0 0 64))) (instance stop wall (at (move 0 15 0)))
+          (drive chain (cable-chain link 24) (clamp low pin) (clamp high pin)))"
+    );
+    asked("turn", "90", &turn, &["interfere", "--target", "root/chain/link-0,root/stop"], [("passed", 0), ("failed", 3)]);
 }

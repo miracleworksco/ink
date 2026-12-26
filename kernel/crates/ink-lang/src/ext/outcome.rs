@@ -88,6 +88,7 @@ pub struct Measured {
     pub at: Option<V3>,
     pub res: Option<f64>,
     pub finest: Option<f64>,
+    pub setup: Option<String>,
     pub warnings: Vec<String>,
     pub excluded: Vec<Excluded>,
     pub unseen: Option<String>,
@@ -95,6 +96,11 @@ pub struct Measured {
     pub resolves: f64,
     pub unbounded: Option<String>,
     pub extent: Option<f64>,
+    /// Of a peak over a part, what a tenth of the part's volume reaches: the peak is no less wherever it lies, and
+    /// however it grows as the cells shrink (of a safety factor, no more).
+    pub widely: Option<f64>,
+    /// Of a peak on a round its cells are large to: what it leaves out where the coarser grids do not peak there too.
+    pub round: Option<Box<PeakRound>>,
     pub read_error: Option<ReadError>,
     pub proven: bool,
     pub held: Option<crate::claims::Held>,
@@ -110,6 +116,7 @@ impl Measured {
             at: None,
             res: None,
             finest: None,
+            setup: None,
             warnings: Vec::new(),
             excluded: Vec::new(),
             unseen: None,
@@ -117,6 +124,8 @@ impl Measured {
             resolves: 0.0,
             unbounded: Some(NOT_CLASSIFIED.to_string()),
             extent: None,
+            widely: None,
+            round: None,
             read_error: None,
             proven: false,
             held: None,
@@ -170,12 +179,27 @@ pub struct Excluded {
     pub singular: bool,
 }
 
+/// The round a grid's peak is on: three grids judge it only where all three peak on it.
+#[derive(Clone, Debug)]
+pub struct PeakRound {
+    /// Points all over it, and how far about each is it.
+    pub on: Vec<(V3, f64)>,
+    pub counted: Excluded,
+}
+
+impl PeakRound {
+    pub fn holds(&self, at: V3) -> bool {
+        self.on.iter().any(|(p, reach)| (0..3).all(|a| (at[a] - p[a]).abs() <= *reach))
+    }
+}
+
 pub struct Adjoint<'a> {
     pub shape: NodeId,
     pub weight: Box<dyn Fn(V3) -> f64 + Sync + 'a>,
     pub uncovered: Vec<NodeId>,
 }
 
+ink_core::saved! {
 #[derive(Clone, Debug)]
 pub struct FormMetric {
     pub package: &'static str,
@@ -183,6 +207,7 @@ pub struct FormMetric {
     pub metric: &'static str,
     pub shape: Option<NodeId>,
     pub of: Option<String>,
+}
 }
 
 impl FormMetric {

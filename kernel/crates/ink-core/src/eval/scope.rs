@@ -22,6 +22,12 @@ pub fn eval_interval_scope(tape: &Tape, ctx: &Ctx, b: [I; 3], choices: Option<&m
     scope_run_out(tape, ctx, &inputs, b, choices, true).0
 }
 
+/// The same by one run, which costs the tape's length: over a jump its rates say nothing and the plain bound holds. For a
+/// search that halves the scope, where the runs of nested forks double apiece.
+pub fn eval_interval_scope_once(tape: &Tape, ctx: &Ctx, b: [I; 3]) -> I {
+    scope_run_out(tape, ctx, &Inputs::of([tape], ctx), b, None, false).0
+}
+
 /// Halving an input at least halves its share, so a search halves the largest.
 pub fn eval_interval_scope_blur(tape: &Tape, ctx: &Ctx, b: [I; 3], choices: Option<&mut [u8]>) -> (I, Vec<(Var, f64)>) {
     let (v, blur, _) = eval_interval_scope_blur_jump(tape, ctx, b, choices);
@@ -56,7 +62,14 @@ pub fn eval_interval_rates(tape: &Tape, ctx: &Ctx, b: [I; 3], inputs: &Inputs) -
 
 /// False includes unproved cases.
 pub fn continuous_in_time(tape: &Tape, ctx: &Ctx, _b: [I; 3], span: (f64, f64)) -> bool {
-    join::continuous(tape, ctx, span).is_some()
+    join::time_continuity(tape, ctx, span).is_ok()
+}
+
+/// Whether the value, of no x, y or z, is continuous in t over `ctx.t_span` at every value of the ranged params. `moves`:
+/// the params that move with t, each continuously. `joined`: the tag of a condition its select's branches were shown to
+/// meet at. False includes unproved cases.
+pub fn unbroken_in_time(tape: &Tape, ctx: &Ctx, moves: &[u32], joined: Option<u32>) -> bool {
+    join::unbroken(tape, ctx, moves, joined)
 }
 
 pub fn eval_interval_rates_jump(tape: &Tape, ctx: &Ctx, b: [I; 3], inputs: &Inputs) -> (I, Vec<I>, f64) {

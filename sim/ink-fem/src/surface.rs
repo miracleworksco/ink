@@ -24,50 +24,6 @@ pub(crate) fn surface_facets(shape: &Arc<Tape>, ctx: &Ctx, lo: V3, hi: V3, h: f6
     m.tris.iter().filter_map(|t| Facet::new(t.map(|i| m.verts[i as usize]), None, 0.5 * h)).collect()
 }
 
-#[derive(Default)]
-pub(crate) struct KeptPiece {
-    pub(crate) cells: Vec<[i64; 3]>,
-}
-
-pub(crate) fn enclosed_apart(shape: &Tape, ctx: &Ctx, grid: &Grid, a: &KeptPiece, b: &KeptPiece) -> bool {
-    use std::collections::HashSet;
-    let lo: [i64; 3] = std::array::from_fn(|d| a.cells.iter().chain(&b.cells).map(|i| i[d]).min().unwrap() - 1);
-    let hi: [i64; 3] = std::array::from_fn(|d| a.cells.iter().chain(&b.cells).map(|i| i[d]).max().unwrap() + 1);
-    let enclosed = |inside: &KeptPiece, outside: &KeptPiece| {
-        let target: HashSet<_> = outside.cells.iter().copied().collect();
-        let mut seen: HashSet<_> = inside.cells.iter().copied().collect();
-        if !seen.is_disjoint(&target) {
-            return false;
-        }
-        let mut todo = inside.cells.clone();
-        while let Some(i) = todo.pop() {
-            let bounds = grid.cell_box(Cell { i, size: 1 });
-            for axis in 0..3 {
-                for sign in [-1, 1] {
-                    let mut j = i;
-                    j[axis] += sign;
-                    if seen.contains(&j) {
-                        continue;
-                    }
-                    let mut face = bounds;
-                    face[axis] = interval::I::point(if sign < 0 { bounds[axis].lo } else { bounds[axis].hi });
-                    if eval_interval(shape, ctx, face, None).lo > 0.0 {
-                        continue;
-                    }
-                    if target.contains(&j) || j[axis] < lo[axis] || j[axis] > hi[axis] {
-                        return false;
-                    }
-                    seen.insert(j);
-                    todo.push(j);
-                }
-            }
-        }
-        true
-    };
-    let (small, large) = if a.cells.len() <= b.cells.len() { (a, b) } else { (b, a) };
-    enclosed(small, large) || enclosed(large, small)
-}
-
 pub(crate) fn lattice_surface(s: &Setup, ctx: &Ctx) -> Option<Vec<Facet>> {
     let step = s.pressure_grid;
     if (0..3).map(|a| ((s.hi[a] - s.lo[a]) / step).ceil() + 2.0).product::<f64>() > 400_000_000.0 {

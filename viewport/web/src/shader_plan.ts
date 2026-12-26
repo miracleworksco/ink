@@ -1,26 +1,36 @@
 // Which passes a scene compiles, from its manifest alone (`shaderPlan`), and the passes made of them
 // (`Passes`): what the player draws a frame with.
 
-import type { SceneManifest } from './bundle';
-import { stackCapOf } from './nav';
+import type { InterpConfig, SceneManifest } from './bundle';
+import { BANDED_BOXES } from './frame';
+import { stackCapOf, withPieces } from './nav';
 import {
+  bendingIds,
   EYE_WITH_SEEDS,
   LAMP_WITH_SEEDS,
   PLAN_SHEETS_WGSL,
   RAW_PASSES,
   buildInterpWgsl,
   buildShadePaintInterpWgsl,
+  COMMON_FORMULAS,
+  COMMON_PAINTS,
   buildLitChanging,
   buildLitFormulaMarch,
+  marchWgsl,
   buildLitFormulaBin,
+  buildLitFormulaLive,
   formulaGroupWgsl,
   formulaGroupLut,
   formulaMineIds,
+  formulasOf,
+  rangesApart,
   buildLitGround,
   buildLitParked,
   buildLitSheets,
   buildLitShade,
   bindingsOf,
+  VEIL_FILL_WGSL,
+  type ShaderSpec,
 } from './shaders';
 
 /** A compiled pass and its bind group (null till bound: `Renderer.bindPass`). */
@@ -54,7 +64,8 @@ export function sameFlags(a: PlanFlags, b: PlanFlags): boolean {
 
 export interface FormulaPasses {
   eyeAgain: Pass;
-  lampAgain: Pass;
+  /** Null till made (`lateJobs`), as `Passes.lamp` is. */
+  lampAgain: Pass | null;
   planMarch: Pass;
   planWalk: Pass;
   leaveEye: Pass;
@@ -73,9 +84,28 @@ export interface FormulaPasses {
   directBin: boolean;
   settle: Pass;
   normals: Pass[];
+  /** Each moment, before its first eye: which cells of the parts in windows hold any of them (lit/formula_live.wgsl), each pass asking of its own shapes, and the one between their layers; null till made. */
+  live?: { ask: Pass[]; next: Pass } | null;
+  /** Where the compiled groups took the interpreter's place: its march and normals of every formula, for a round that finds next to nothing (`formulaRounds`). */
+  every?: [Pass, Pass];
   /** Same group indices and bins, with a sampled march for the interpreter's group. */
   moving?: { marches: Pass[]; normals: Pass[] };
 }
+
+/** lit/veil_fill.wgsl's passes: the traced blocks' groups, every tile's, the traced pixels put by, and the rest filled in. */
+export interface VeilFill<P = Pass> {
+  planCoarse: P;
+  planFill: P;
+  gather: P;
+  fill: P;
+}
+
+export const veilFillJobs: VeilFill<PassJob> = {
+  planCoarse: { label: 'veil-plan-coarse', entry: 'plan_coarse', code: VEIL_FILL_WGSL, bindings: [40, 42, 54] },
+  planFill: { label: 'veil-plan-fill', entry: 'plan_fill', code: VEIL_FILL_WGSL, bindings: [42, 54] },
+  gather: { label: 'veil-gather', entry: 'gather', code: VEIL_FILL_WGSL, bindings: [0, 21, 25, 40, 42] },
+  fill: { label: 'veil-fill', entry: 'fill', code: VEIL_FILL_WGSL, bindings: [0, 21, 25, 40, 42] },
+};
 
 /** A scene's passes (`WebGpuPlayer.loadBundle`): each null till made (a moving picture's after the first picture, AO's when it is on). */
 export interface Passes {
@@ -96,8 +126,16 @@ export interface Passes {
   sheetsPaint: Pass | null;
   sheetsFast: Pass | null;
   sheetsFastPaint: Pass | null;
-  /** The clear walls where an override changes a part's look (`sheetsOverrideJob`, made when first asked for). */
+  /** The clear walls where an override changes a part's look (`sheetsOverrideJobs`, made when first asked for), at rest and moving. */
   sheetsOverride: Pass | null;
+  sheetsOverrideFast: Pass | null;
+  /** The pixels those left where a box of a part drawn from its formula was met (`sheets_left`): a model with formulas alone. */
+  sheetsOverrideLeft: Pass | null;
+  sheetsOverrideLeftFast: Pass | null;
+  /** Their groups' plan: their own, as `planPaint` is the scene's, which its load sets when it is done. */
+  planOverrideLeft: Pass | null;
+  /** A moving picture's ghosts traced a pixel a block, and the rest filled in from those (`veilFillJobs`): made after `sheetsOverrideFast`. */
+  veilFill: VeilFill | null;
   /** Between the eye's pass and the clear walls': the tiles to draw (`plan_sheets`). */
   planSheets: Pass | null;
   lamp: Pass | null;
@@ -120,7 +158,7 @@ export interface Passes {
 export function noPasses(): Passes {
   return {
     eye: null, eyeFast: null, eyeAgainFast: null, lampAgainFast: null, clears: null,
-    sheets: null, sheetsPaint: null, sheetsFast: null, sheetsFastPaint: null, sheetsOverride: null, planSheets: null,
+    sheets: null, sheetsPaint: null, sheetsFast: null, sheetsFastPaint: null, sheetsOverride: null, sheetsOverrideFast: null, sheetsOverrideLeft: null, sheetsOverrideLeftFast: null, planOverrideLeft: null, veilFill: null, planSheets: null,
     lamp: null, lampFast: null, ao: null, aoFast: null, ground: null, shade: null, shadePaint: null, planPaint: null, formula: null,
   };
 }
@@ -133,13 +171,16 @@ export function allPasses(p: Passes): Pass[] {
   };
   add(p.eye, p.eyeFast, p.eyeAgainFast, p.lampAgainFast);
   if (p.clears) add(p.clears.frame, p.clears.left, p.clears.fatom, p.clears.painted);
-  add(p.sheets, p.sheetsPaint, p.sheetsFast, p.sheetsFastPaint, p.sheetsOverride, p.planSheets, p.lamp, p.lampFast, p.ao, p.aoFast, p.ground);
+  add(p.sheets, p.sheetsPaint, p.sheetsFast, p.sheetsFastPaint, p.sheetsOverride, p.sheetsOverrideFast, p.sheetsOverrideLeft, p.sheetsOverrideLeftFast, p.planOverrideLeft, p.planSheets, p.lamp, p.lampFast, p.ao, p.aoFast, p.ground);
+  if (p.veilFill) add(p.veilFill.planCoarse, p.veilFill.planFill, p.veilFill.gather, p.veilFill.fill);
   add(...(p.shade ?? []), ...(p.shadePaint ?? []), p.planPaint);
   const f = p.formula;
   if (f) {
     add(f.eyeAgain, f.lampAgain, f.planMarch, f.planWalk, f.leaveEye, f.leaveLamp, f.settle, f.planBin, f.planGroups, f.planDirect);
     add(...f.marches, ...(f.bin ?? []), ...f.normals);
   }
+  if (f?.live) add(...f.live.ask, f.live.next);
+  if (f?.every) add(...f.every);
   if (f?.moving) add(f.moving.marches.at(-1), f.moving.normals.at(-1));
   return out;
 }
@@ -157,6 +198,9 @@ function exceedsTintSwitchLimit(code: string | null | undefined): boolean {
   }
   return false;
 }
+
+/** Where in `shaderPlan`'s jobs the lamp's is. */
+const LAMP_AT = 2;
 
 function job(label: string, entry: string, code: string, bindings = bindingsOf(code)): PassJob {
   return { label, entry, code, bindings };
@@ -258,10 +302,10 @@ export function baseShaders(fused: boolean) {
  * The passes a scene's manifest takes, compiled (`loadBundle`) or begun before its payload is
  * read (`prewarm`): with its geometry past Bank 0 (`useGeoHi`), its ops in 64 registers
  * (`buildOpsReg64`) and clear instances (`hasClear`). `lodSet`: `setLod` asked for a size, so the
- * eye's passes take LOD proxies whatever the scene.
+ * eye's passes take LOD proxies whatever the scene. `made`: whether a pass is made already.
  */
-export function shaderPlan(m: SceneManifest, { useGeoHi, opsReg64, hasClear }: PlanFlags, fused: boolean, lodSet: boolean, sharedPaint = false) {
-  const hasFormulas = m.has_moving && m.marched > 0;
+export function shaderPlan(m: SceneManifest, { useGeoHi, opsReg64, hasClear }: PlanFlags, fused: boolean, lodSet: boolean, sharedPaint = false, made: (j: PassJob) => boolean = () => false) {
+  const hasFormulas = hasFormulasOf(m);
   // Guard against Chrome Tint's 16,383 switch-case limit on pre-exported giant bundles.
   const interpCode = m.has_moving && m.interp ? buildInterpWgsl(m.interp) : null;
   // `shade_paint` & `sheets_paint`: groups of 32, one register file per lane.
@@ -293,12 +337,20 @@ export function shaderPlan(m: SceneManifest, { useGeoHi, opsReg64, hasClear }: P
     !exceedsTintSwitchLimit(m.compiled_paint)
       ? m.compiled_paint
       : null;
-  const compiledChars = compiledGroups ? compiledGroups.reduce((s, g) => s + g.length, 0) : 0;
-  const deferCompiled = Boolean(fastTexts && interpCode && (fastTexts.length > 1 || compiledChars > 250_000));
+  // Only passes that embed a formula or paint program depend on the scene. Keep their
+  // original one-bank specialization and the interpreter/compiled group upgrade path.
+  const baseSpec = { geoHi: useGeoHi, bounded: false, opsReg64 };
+  const withGeoHi = (bindings: number[]) => useGeoHi ? bindings : bindings.filter((b) => b !== 5);
+  // One small group: its passes are made about as soon as the interpreter's, but where those are made ahead (`firstShaders`).
+  const lone = compiledGroups?.length === 1 && !hybridCode ? compiledGroups[0] : null;
+  const quick = lone !== null && lone.length <= 250_000;
+  const ahead = quick && interpCode && m.marched <= BANDED_BOXES ? interpreterJobs(fused, interpCode, baseSpec, withGeoHi) : null;
+  const deferCompiled = Boolean(fastTexts && interpCode && (!quick || ahead?.every(made)));
   const initialFormulaTexts = deferCompiled
     ? [interpCode!]
     : (fastTexts ?? (interpCode ? [interpCode] : []));
   const settleText = (!deferCompiled && compiledGroups && fastSettle) ? fastSettle : interpCode;
+  const first = deferCompiled && lone !== null ? bendingFirst(lone, m.interp!) : null;
   const hasAnyPaint = m.looks.some((l) => l[7] !== 0);
   const paintText = m.has_moving && hasAnyPaint ? (safePaint ?? shadePaintInterpCode) : null;
   // Include formula code in sheets whenever the model has formulas so dynamic ghost/clear
@@ -311,10 +363,12 @@ export function shaderPlan(m: SceneManifest, { useGeoHi, opsReg64, hasClear }: P
     ? null
     : clearPainted && (interpCode || (!hasFormulas && safePaint))
       ? (interpCode ?? safePaint)
-      : (!deferCompiled && compiledGroups && compiledGroups.length === 1 && !hybridCode ? compiledGroups[0] : interpCode);
-  // Where only the paint needs formulas, leave it to the dense 32-lane sheets_paint pass.
+      : (quick || !interpCode ? lone : interpCode);
+  // The clear walls are drawn as fitted, and what needs formulas is left to a pass that has them: a clear body's own
+  // boxes to the march (`sheets_left`, its paint with them); its paint alone to the dense 32-lane `sheets_paint`.
   const clearHasFormulas = clearHasFormulasOf(m);
-  const splitSheets = !clearHasFormulas && clearPainted && paintText !== null;
+  const leavesBoxes = clearHasFormulas && inlineFormulaText !== null;
+  const leavesPaint = !clearHasFormulas && clearPainted && paintText !== null;
   const sheetsSupportsFormulas = !hasFormulas || Boolean(inlineFormulaText);
   const parked = hasFormulas && initialFormulaTexts.length > 0;
   const usingInterp = parked && (deferCompiled || !compiledGroups);
@@ -323,46 +377,50 @@ export function shaderPlan(m: SceneManifest, { useGeoHi, opsReg64, hasClear }: P
   const rays = base.scene(parked);
   const { lean, small, seed, leanGlass, dull } = walkFlags(m, sheetsSupportsFormulas);
   const eyeLod = !small || lodSet;
-  const glass = (leanGlass ? base.thin(dull) : base.sheets)(splitSheets);
+  const glass = (leanGlass ? base.thin(dull) : base.sheets)(leavesBoxes || leavesPaint);
   const shade = base.shade(paintText !== null);
 
-  // Only passes that embed a formula or paint program depend on the scene. Keep their
-  // original one-bank specialization and the interpreter/compiled group upgrade path.
-  const baseSpec = { geoHi: useGeoHi, bounded: false, opsReg64 };
-  const withGeoHi = (bindings: number[]) => useGeoHi ? bindings : bindings.filter((b) => b !== 5);
-  const formulaSheets = (fast: boolean, override = false) =>
-    job(override ? 'sheets-override' : fast ? 'sheets-fast' : 'sheets', 'sheets_tiled',
-      buildLitSheets(fused, inlineFormulaText, fast, hasFormulas, { ...baseSpec, useLod: false }, false, 'sheets_tiled'), withGeoHi(sheetsBindings));
-  const sheetsOverrideJob = clearHasFormulas ? null : inlineFormulaText ? formulaSheets(false, true) : base.sheets(false)(false);
-  const sheets = (fast: boolean) => clearHasFormulas && inlineFormulaText ? formulaSheets(fast) : glass(fast);
+  const sheetsLeft = (fast: boolean) => job(fast ? 'sheets-left-fast' : 'sheets-left', 'sheets_left',
+    buildLitSheets(fused, inlineFormulaText, fast, true, { ...baseSpec, useLod: false }, false, 'sheets_left'));
+  // (Any part may be made a ghost.)
+  const sheetsOverride = (fast: boolean) => ({
+    tiles: base.sheets(inlineFormulaText !== null)(fast),
+    left: inlineFormulaText === null ? null : sheetsLeft(fast),
+  });
+  const sheetsOverrideJobs = { rest: sheetsOverride(false), fast: sheetsOverride(true), planLeft: base.planPaint };
   const sheetsPaint = (fast: boolean) => job(fast ? 'sheets-fast-paint' : 'sheets-paint', 'sheets_paint',
     buildLitSheets(fused, paintText, fast, false, { ...baseSpec, useLod: false }, false, 'sheets_paint'), withGeoHi(sheetsBindings));
-  const grained = m.looks.some((l) => (l[6] & 3) !== 0);
-  const shadePaintJob = (ao: boolean) => paintText === null ? null : job(ao ? 'shade-paint-ao' : 'shade-paint-no-ao', 'shade_paint',
-    buildLitShade(fused, paintText, ao, baseSpec, grained), [0, 1, 7, 20, 21, 25, 26, 28, 29, 30, 33, 40, 42, ...withGeoHi([2, 4, 5])]);
-  const jobs = [rays.eye, sheets(false), rays.lamp(seed), shade(false), base.planSheets];
+  const shadePaintJob = (ao: boolean) => paintText === null ? null : shadePaintOf(fused, paintText, ao, baseSpec, withGeoHi);
+  const jobs = [rays.eye, glass(false), rays.lamp(seed), shade(false), base.planSheets];
   const paintAt = paintText === null ? null : jobs.length;
   if (paintText !== null) jobs.push(shadePaintJob(false)!, base.planPaint);
-  const sheetsPaintAt = splitSheets ? jobs.length : null;
-  if (splitSheets) jobs.push(sheetsPaint(false));
+  const sheetsRest = leavesBoxes ? sheetsLeft : leavesPaint ? sheetsPaint : null;
+  const sheetsPaintAt = sheetsRest === null ? null : jobs.length;
+  if (sheetsRest !== null) jobs.push(sheetsRest(false));
+  if (sheetsRest !== null && paintText === null) jobs.push(base.planPaint);
+  // (The plan of what is left, the clear walls' and the shade's: beside whichever of them is there.)
+  const planPaintAt = paintAt !== null ? paintAt + 1 : sheetsPaintAt !== null ? sheetsPaintAt + 1 : null;
   const moving = {
     ...(!eyeLod ? rays.small : lean ? rays.compact : rays.full),
-    sheetsFast: hasClear ? sheets(true) : null,
-    sheetsFastPaint: hasClear && splitSheets ? sheetsPaint(true) : null,
+    sheetsFast: hasClear ? glass(true) : null,
+    sheetsFastPaint: hasClear && sheetsRest !== null ? sheetsRest(true) : null,
   };
   const aoJobs = { ao: base.ao, aoFast: base.aoFast(lean), shade: shade(true), shadePaint: shadePaintJob(true) };
   const groundJob = base.ground;
 
+  const ranges = parked && m.compiled_ranges && !exceedsTintSwitchLimit(m.compiled_ranges) ? m.compiled_ranges : null;
+  const liveJob = (entry: 'flive' | 'flive_next', text: string) => job(entry, entry, buildLitFormulaLive(fused, text, entry, baseSpec));
+  // (The one between the layers last.)
+  const liveJobs = ranges === null ? null : [...rangesApart(ranges).map((text) => liveJob('flive', text)), liveJob('flive_next', ranges)];
   const nGroups = parked ? initialFormulaTexts.length : 0;
   const initialBins = parked && settleText ? formulaGroupWgsl(initialFormulaTexts.map(formulaMineIds)) : null;
   // (The compiled groups from the first: binned as the walk parks them where they are few enough.)
   const initialDirect = Boolean(initialBins && directLut && !deferCompiled);
   const formulaBase = jobs.length;
   if (parked && settleText) {
-    const settleCode = buildLitFormulaMarch(fused, settleText, 0, baseSpec);
     jobs.push(
       rays.eyeAgain!, rays.lampAgain!, base.march, base.walk, base.leaveEye, base.leaveLamp,
-      job('fsettle', 'fsettle', settleCode, withGeoHi(SETTLE_BINDINGS)),
+      settleOf(fused, settleText, baseSpec, withGeoHi),
       base.bin, base.groups, base.direct,
     );
     // (The settling's size is written by `fplan_march`, `fplan_groups` and `fplan_direct`: no `fplan_settle`.)
@@ -370,16 +428,52 @@ export function shaderPlan(m: SceneManifest, { useGeoHi, opsReg64, hasClear }: P
   }
 
   return {
-    jobs, moving, aoJobs, groundJob, nGroups, formulaBase, paintAt, sheetsPaintAt, sheetsOverrideJob, eyeLod,
-    parked, settleText, deferCompiled, fastTexts, fastSettle, fastBins, directLut, initialBins, initialDirect, hybridCode, movingHybrid, baseSpec, withGeoHi,
+    jobs, moving, aoJobs, groundJob, liveJobs, nGroups, formulaBase, paintAt, sheetsPaintAt, planPaintAt, sheetsOverrideJobs, eyeLod,
+    parked, settleText, deferCompiled, first, fastTexts, fastSettle, fastBins, directLut, initialBins, initialDirect, hybridCode, movingHybrid, baseSpec, withGeoHi,
     sheetsSupportsFormulas, usingInterp,
   };
 }
 
+/**
+ * What a first picture is drawn with on nearly every machine, whatever its model, the most waited for first: made ahead,
+ * a model waits for none of them. (Its formulas' own shaders take the interpreter's place as they are made. Not the
+ * lamp's, `lateJobs`: a large scene turns at half the pictures a second with them till its moving ones are made.)
+ */
+export function firstShaders(fused: boolean, sharedPaint: boolean): PassJob[] {
+  const { scene, sheets, shade, planSheets, planPaint, march, walk, leaveEye, leaveLamp, bin, groups, direct } = baseShaders(fused).single;
+  const { eye, eyeAgain } = scene(true);
+  const spec = { geoHi: false, bounded: false, opsReg64: true };
+  const one = (bindings: number[]) => bindings.filter((b) => b !== 5);
+  return [
+    eye, eyeAgain!, shade(true)(false), sheets(true)(false), sheets(false)(false),
+    ...COMMON_PAINTS.map((c) => shadePaintOf(fused, buildShadePaintInterpWgsl(c, sharedPaint), false, spec, one)),
+    ...COMMON_FORMULAS.flatMap((c) => interpreterJobs(fused, buildInterpWgsl(c), spec, one)),
+    planSheets, planPaint, march, walk, leaveEye, leaveLamp, bin, groups, direct,
+    // (One without a formula to march.)
+    scene(false).eye,
+  ];
+}
+
+function interpreterJobs(fused: boolean, text: string, spec: MarchSpec, withGeoHi: (bindings: number[]) => number[]): PassJob[] {
+  return [...marchJobs(fused, [text], null, false, spec, withGeoHi, ''), settleOf(fused, text, spec, withGeoHi)];
+}
+
+function shadePaintOf(fused: boolean, paint: string, ao: boolean, spec: ShaderSpec, withGeoHi: (bindings: number[]) => number[]): PassJob {
+  return job(ao ? 'shade-paint-ao' : 'shade-paint-no-ao', 'shade_paint', buildLitShade(fused, paint, ao, spec, true),
+    [0, 1, 7, 20, 21, 25, 26, 28, 29, 30, 33, 40, 42, ...withGeoHi([2, 4, 5])]);
+}
+
+function settleOf(fused: boolean, text: string, spec: ShaderSpec, withGeoHi: (bindings: number[]) => number[]): PassJob {
+  return job('fsettle', 'fsettle', buildLitFormulaMarch(fused, text, 0, spec), withGeoHi(SETTLE_BINDINGS));
+}
+
+interface MarchSpec { geoHi: boolean; bounded: boolean; opsReg64: boolean }
+
+const MARCH_BINDINGS = { fmarch: [0, 2, 4, 5, 7, 20, 40, 41, 42, 49, 50, 52], fnormal: [0, 2, 4, 5, 7, 20, 21, 40, 41, 49, 50, 52] };
 const SETTLE_BINDINGS = [0, 1, 4, 5, 7, 20, 21, 40, 41, 42, 49, 50, 52];
 
 /**
- * Each formula group's march and normals (`fmarch`, `fnormal`) from its text, then where several
+ * Each formula group's march and normals (`fmarch`, `fnormal`: `entries`) from its text, then where several
  * groups' shaders march (`bins`) and the walk does not bin their boxes itself (`binPasses`), the
  * passes binning them (`fbin_count`, `fbin_scatter`). `suffix`: the moving passes' labels' ('-fast').
  */
@@ -388,19 +482,17 @@ function marchJobs(
   texts: readonly string[],
   bins: string | null,
   binPasses: boolean,
-  spec: { geoHi: boolean; bounded: boolean; opsReg64: boolean },
+  spec: MarchSpec,
   withGeoHi: (bindings: number[]) => number[],
   suffix: string,
   firstGroup = 0,
+  entries: readonly ('fmarch' | 'fnormal')[] = ['fmarch', 'fnormal'],
 ): PassJob[] {
   const jobs: PassJob[] = [];
   texts.forEach((text, i) => {
     const g = firstGroup + i;
     const code = buildLitFormulaMarch(fused, text, 0, spec, bins ? g : null);
-    jobs.push(
-      { label: `fmarch${suffix}-${g}`, entry: 'fmarch', code, bindings: withGeoHi([0, 2, 4, 5, 7, 20, 40, 41, 42, 49, 50, 52]) },
-      { label: `fnormal${suffix}-${g}`, entry: 'fnormal', code, bindings: withGeoHi([0, 2, 4, 5, 7, 20, 21, 40, 41, 49, 50, 52]) },
-    );
+    for (const entry of entries) jobs.push({ label: `${entry}${suffix}-${g}`, entry, code: marchWgsl(code, entry), bindings: withGeoHi(MARCH_BINDINGS[entry]) });
   });
   if (bins && binPasses) {
     const bindings = withGeoHi([4, 5, 7, 49, 50, 52]);
@@ -411,63 +503,117 @@ function marchJobs(
   return jobs;
 }
 
-/** The formulas' passes made of a plan's first jobs (`compiled`, in `plan.jobs`' order), or none. */
-export function formulaPassesOf(plan: ShaderPlan, compiled: Pass[]): FormulaPasses | null {
+/**
+ * Which of `plan.jobs` a first picture is right without, by their place among them: what finishes the clear walls that
+ * hold paint or formulas (till then in one plain face: `ROUND_ALL_HERE`), and the lamp's where the quality casts no
+ * shadows. Beside the others they held it back: a printer's own took an RTX 3080 9 s.
+ */
+export function lateJobs({ sheetsPaintAt, parked, settleText, formulaBase }: ShaderPlan, shadows: boolean): number[] {
+  return [
+    ...(sheetsPaintAt === null ? [] : [sheetsPaintAt]),
+    ...(shadows ? [] : [LAMP_AT, ...(parked && settleText ? [formulaBase + 1] : [])]),
+  ];
+}
+
+/** The formulas' passes made of a plan's first jobs (`compiled`, in `plan.jobs`' order; null: late), or none. */
+export function formulaPassesOf(plan: ShaderPlan, compiled: (Pass | null)[]): FormulaPasses | null {
   const { parked, settleText, nGroups, formulaBase: at } = plan;
   if (!parked || !settleText) return null;
   const marches: Pass[] = [];
   const normals: Pass[] = [];
   for (let g = 0; g < nGroups; g++) {
-    marches.push(compiled[at + 10 + g * 2]);
-    normals.push(compiled[at + 11 + g * 2]);
+    marches.push(compiled[at + 10 + g * 2]!);
+    normals.push(compiled[at + 11 + g * 2]!);
   }
   const binAt = at + 10 + nGroups * 2;
   return {
-    eyeAgain: compiled[at],
+    eyeAgain: compiled[at]!,
     lampAgain: compiled[at + 1],
-    planMarch: compiled[at + 2],
-    planWalk: compiled[at + 3],
-    leaveEye: compiled[at + 4],
-    leaveLamp: compiled[at + 5],
-    settle: compiled[at + 6],
-    planBin: compiled[at + 7],
-    planGroups: compiled[at + 8],
-    planDirect: compiled[at + 9],
+    planMarch: compiled[at + 2]!,
+    planWalk: compiled[at + 3]!,
+    leaveEye: compiled[at + 4]!,
+    leaveLamp: compiled[at + 5]!,
+    settle: compiled[at + 6]!,
+    planBin: compiled[at + 7]!,
+    planGroups: compiled[at + 8]!,
+    planDirect: compiled[at + 9]!,
     marches,
-    bin: plan.initialBins && !plan.initialDirect ? [compiled[binAt], compiled[binAt + 1]] : null,
+    bin: plan.initialBins && !plan.initialDirect ? [compiled[binAt]!, compiled[binAt + 1]!] : null,
     directBin: plan.initialDirect,
     normals,
+    ...(plan.deferCompiled ? { every: [marches[0], normals[0]] as [Pass, Pass] } : {}),
   };
+}
+
+/** The most of a group's text its bending parts' formulas may be to have their own shader first (`bendingFirst`): past it, that is hardly made sooner than the group's. */
+const BENDING_FIRST_SHARE = 0.5;
+
+/**
+ * A group's formulas in two shaders, till its own is made: those of the parts that bend as the model plays, and the
+ * interpreter for the others. (Kestrel's eleven cables: interpreted, 70 ms a moving picture; their own shader is made in
+ * 0.4 s, the whole group's in 1.8.) Null where most of the group bends, or none.
+ */
+function bendingFirst(group: string, interp: InterpConfig): [string, string] | null {
+  const all = formulaMineIds(group);
+  const bends = bendingIds(group);
+  if (!all || bends.length === 0) return null;
+  const text = formulasOf(group, bends);
+  if (text.length > group.length * BENDING_FIRST_SHARE) return null;
+  const own = new Set(bends);
+  return [text, buildInterpWgsl(interp, all.filter((id) => !own.has(id)))];
+}
+
+/** The marches of `bendingFirst`, each reading every box: the interpreter's scene has its boxes in no groups. */
+export function firstJobs({ first, baseSpec, withGeoHi }: ShaderPlan, fused: boolean): PassJob[] {
+  return first ? marchJobs(fused, first, null, false, baseSpec, withGeoHi, '-first', 0, ['fmarch']) : [];
 }
 
 /**
  * Where a scene first draws its formulas with the interpreter (`deferCompiled`): the compiled groups'
- * passes, made in the background (`WebGpuPlayer.loadBundle`) to take its place (`upgradeFormula`).
+ * passes, made in the background (`WebGpuPlayer.loadBundle`) to take its place (`upgradeFormula`). Not their
+ * normals, two thirds of the text: the interpreter's do, to 3e-5 the same, till there is time for them (`normalJobs`).
  */
 export function upgradeJobs(plan: ShaderPlan, fused: boolean): PassJob[] | null {
   const { deferCompiled, fastTexts, fastSettle, settleText, fastBins, directLut, baseSpec, withGeoHi } = plan;
   if (!deferCompiled || !fastTexts) return null;
   return [
     { label: 'fsettle-fast', entry: 'fsettle', code: buildLitFormulaMarch(fused, fastSettle ?? settleText!, 0, baseSpec), bindings: withGeoHi(SETTLE_BINDINGS) },
-    ...marchJobs(fused, fastTexts, fastBins, !directLut, baseSpec, withGeoHi, '-fast'),
-    ...(plan.movingHybrid ? marchJobs(fused, [plan.movingHybrid], fastBins, false, baseSpec, withGeoHi, '-moving', fastTexts.length - 1) : []),
+    ...marchJobs(fused, fastTexts, fastBins, !directLut, baseSpec, withGeoHi, '-fast', 0, ['fmarch']),
+    ...(plan.movingHybrid ? marchJobs(fused, [plan.movingHybrid], fastBins, false, baseSpec, withGeoHi, '-moving', fastTexts.length - 1, ['fmarch']) : []),
   ];
+}
+
+/** A moving picture's own passes, null where the scene has none of one. */
+export function movingJobs({ moving: m }: ShaderPlan): (PassJob | null)[] {
+  return [m.eyeFast, m.lampFast, m.sheetsFast, m.sheetsFastPaint, m.eyeAgainFast, m.lampAgainFast];
 }
 
 /** `f` drawing with the compiled groups' passes (`made`, in `upgradeJobs`' order). */
 export function upgradeFormula(f: FormulaPasses, plan: ShaderPlan, made: Pass[]): void {
   const n = plan.fastTexts!.length;
   f.settle = made[0];
-  f.marches = Array.from({ length: n }, (_, g) => made[1 + g * 2]);
-  f.normals = Array.from({ length: n }, (_, g) => made[2 + g * 2]);
-  f.bin = plan.fastBins && !plan.directLut ? [made[1 + 2 * n], made[2 + 2 * n]] : null;
+  f.marches = made.slice(1, 1 + n);
+  f.bin = plan.fastBins && !plan.directLut ? [made[1 + n], made[2 + n]] : null;
   f.directBin = Boolean(plan.directLut);
-  if (plan.movingHybrid && made.at(-2) && made.at(-1)) {
-    f.moving = {
-      marches: [...f.marches.slice(0, -1), made.at(-2)!],
-      normals: [...f.normals.slice(0, -1), made.at(-1)!],
-    };
-  }
+  if (plan.movingHybrid && made.at(-1)) f.moving = { marches: [...f.marches.slice(0, -1), made.at(-1)!], normals: f.normals };
+}
+
+/**
+ * The compiled groups' own normals, for `upgradeNormals`: 3 ms a frame of a machine's cables quicker than the
+ * interpreter's. (Each made when asked for: a machine's are 7 million characters together.)
+ */
+export function* normalJobs(plan: ShaderPlan, fused: boolean): Generator<PassJob, void, void> {
+  const { fastTexts, fastBins, movingHybrid, baseSpec, withGeoHi } = plan;
+  const normals = (text: string, suffix: string, g: number) => marchJobs(fused, [text], fastBins, false, baseSpec, withGeoHi, suffix, g, ['fnormal']);
+  for (const [g, text] of fastTexts!.entries()) yield* normals(text, '-fast', g);
+  if (movingHybrid) yield* normals(movingHybrid, '-moving', fastTexts!.length - 1);
+}
+
+/** `f`'s normals from the compiled groups' passes (`made`, in `normalJobs`' order). */
+export function upgradeNormals(f: FormulaPasses, plan: ShaderPlan, made: Pass[]): void {
+  const n = plan.fastTexts!.length;
+  f.normals = made.slice(0, n);
+  if (f.moving) f.moving.normals = [...f.normals.slice(0, -1), made[n]];
 }
 
 /** Whether a clear body is drawn from formulas, not its paint alone (bundle.rs; older bundles: `clear_needs_formulas`). */
@@ -478,8 +624,10 @@ function clearHasFormulasOf(m: SceneManifest): boolean {
 /** The fixed passes this scene can use. Keep delta validation and selection in step.
  * The small sheets pass only draws the original clear tree. Overrides have their own full walk. */
 function walkFlags(m: SceneManifest, overrides: boolean) {
-  const n = m.instances.length;
-  const clear = m.instances.reduce((count, inst) => count + Number(inst.clear), 0);
+  // (As many as the trees are built for: `packTables`.)
+  const instances = withPieces(m);
+  const n = instances.length;
+  const clear = instances.reduce((count, inst) => count + Number(inst.clear), 0);
   const lean = stackCapOf(n) <= compact.treeStack && brickDepthOf(m, false, overrides) <= compact.brickDepth;
   const leanGlass = clear <= thinGlass.treeStack && brickDepthOf(m, true, overrides) <= thinGlass.brickDepth;
   const dull = leanGlass && m.instances.some((inst) => {
@@ -498,7 +646,9 @@ function brickDepthOf(m: SceneManifest, clear: boolean, overrides: boolean): num
   const slots = new Map<number, number[]>();
   for (const mp of m.moving_parts) slots.set(mp.body, mp.bodies);
   let most = 1;
-  for (const inst of m.instances) {
+  const standIns = new Set(m.belts?.belts.map((b) => b.stands_for));
+  for (const [i, inst] of withPieces(m).entries()) {
+    if (standIns.has(i)) continue;
     if (!overrides && inst.clear !== clear) continue;
     for (const b of [m.shown[inst.body], ...(slots.get(inst.body) ?? [])]) most = Math.max(most, m.bodies[b]?.depth ?? 8);
   }
@@ -509,15 +659,19 @@ function clearPaintedOf(m: SceneManifest): boolean {
   return m.instances.some((inst) => inst.clear && (m.looks[inst.look]?.[7] ?? 0) !== 0);
 }
 
+/** Something drawn is marched by a formula: not a belt drawn as its pieces, whose own is in the bundle for older players. */
+export function hasFormulasOf(m: SceneManifest): boolean {
+  return m.has_moving && m.marched > 0 && (m.belts?.formulas ?? true);
+}
+
 /**
  * What a scene's passes are made for that its manifest's changing fields can change
  * (`WebGpuPlayer.applyDelta`): `overrides`, whether its clear walls take overrides of formula parts.
  */
 export function passFlagsOf(m: SceneManifest, hasClear: boolean, overrides: boolean): string {
-  const grained = m.looks.some((l) => (l[6] & 3) !== 0);
   const painted = m.looks.some((l) => l[7] !== 0);
   return [
-    grained, painted, hasClear, Boolean(m.clear_needs_formulas), clearHasFormulasOf(m), clearPaintedOf(m),
+    painted, hasClear, hasFormulasOf(m), Boolean(m.clear_needs_formulas), clearHasFormulasOf(m), clearPaintedOf(m),
     ...Object.values(walkFlags(m, overrides)),
   ].join();
 }

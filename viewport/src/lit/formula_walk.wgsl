@@ -36,6 +36,7 @@ const F_MARCHED: u32 = 1u;  // boxes up to the key d are done
 const F_LAMP: u32 = 2u;     // a lamp's ray (any crossing stops it)
 const F_MARCHED_CAP: u32 = 4u; // the resume key's earliest hit is at the cut
 const F_EYE_DONE: u32 = 8u; // (carried) the eye's answer is in gbuf, the lamp's is waited on
+const F_WAITS: u32 = 0x80000000u;
 
 struct FLay {
   cap: u32,
@@ -46,6 +47,9 @@ struct FLay {
   carry_at: u32,
   box_at: u32,
   bin_at: u32, // fbin: a stage-0 march's boxes by group (fbin_scatter), box_cap words after fbox
+//LIVE:   live_at: u32, // lit/formula_live.wgsl: 0 where it is not asked
+//LIVE:   live_cells: u32, // (noted to ask)
+//LIVE:   live_blocks: u32,
 }
 @group(0) @binding(49) var<uniform> flay: FLay;
 // Packed formula scratch: [fjob | flist | fcarry | fbox | fbin] at offsets in `flay`.
@@ -247,6 +251,64 @@ fn fbox_at(rec: u32) -> u32 {
 fn fbox_key(b: u32, at_cut: f32) -> FKey {
   return fkey(bitcast<f32>(fmem[b + 4u]), fmem[b + 5u], fmem[b + 6u], at_cut);
 }
+
+//LIVE: // Which cells of a part in windows hold any of it at this moment (lit/formula_live.wgsl), two words each
+//LIVE: // of `fmem`: first every cell's 4 x 4 x 4 parts, then as the grid's own tree, each block's of 4 x 4 x 4
+//LIVE: // cells, of 16 and of 64. `unit.w`: 2 and the place of the window's first. (Else, or deeper: all held.)
+//LIVE: // Layer `k`'s place after the first, for a grid of `n` cells.
+//LIVE: fn live_layer(n: vec3u, k: u32) -> u32 {
+//LIVE:   var at = 0u;
+//LIVE:   for (var j = 0u; j < k; j++) {
+//LIVE:     let b = live_grid(n, j);
+//LIVE:     at += b.x * b.y * b.z;
+//LIVE:   }
+//LIVE:   return at;
+//LIVE: }
+//LIVE: fn live_grid(n: vec3u, k: u32) -> vec3u {
+//LIVE:   return (n + (1u << (2u * k)) - 1u) >> vec3u(2u * k);
+//LIVE: }
+//LIVE: fn live_word(at: u32, n: vec3u, k: u32, q: vec3u) -> u32 {
+//LIVE:   let b = live_grid(n, k);
+//LIVE:   return flay.live_at + 2u * (at + live_layer(n, k) + q.x + b.x * (q.y + b.y * q.z));
+//LIVE: }
+//LIVE: const LIVE_LAYERS: u32 = 4u;
+//LIVE: // The slots of the tree's block at `c`, level `lvl` (walk_body), that hold any of instance `ii`'s part.
+//LIVE: fn f_live(ii: u32, lvl: u32, c: vec3i) -> vec2u {
+//LIVE:   let w = insts[ii].unit.w;
+//LIVE:   if flay.live_at == 0u || w < 2.0 || lvl + 1u >= LIVE_LAYERS {
+//LIVE:     return vec2u(0xffffffffu);
+//LIVE:   }
+//LIVE:   let at = live_word(u32(w) - 2u, vec3u(insts[ii].n.xyz), lvl + 1u, vec3u(c) >> vec3u(2u * lvl + 2u));
+//LIVE:   return vec2u(fmem[at], fmem[at + 1u]);
+//LIVE: }
+//LIVE: // The parts 0..4 of a cell along each axis from `lo` to `hi`, a bit each: x, then y, then z.
+//LIVE: fn f_cells(lo: vec3f, hi: vec3f) -> vec2u {
+//LIVE:   let a = vec3u(clamp(vec3i(floor(lo)), vec3i(0), vec3i(3)));
+//LIVE:   let b = vec3u(clamp(vec3i(floor(hi)), vec3i(0), vec3i(3)));
+//LIVE:   let m = ((vec3u(2u) << b) - 1u) & ~((vec3u(1u) << a) - 1u);
+//LIVE:   let y = (m.y & 1u) | ((m.y & 2u) << 3u) | ((m.y & 4u) << 6u) | ((m.y & 8u) << 9u);
+//LIVE:   let layer = m.x * y;
+//LIVE:   return vec2u(layer * ((m.z & 1u) | ((m.z & 2u) << 15u)), layer * (((m.z >> 2u) & 1u) | ((m.z & 8u) << 13u)));
+//LIVE: }
+//LIVE: // Whether the ray meets none of instance `ii`'s part in its box of one cell at `bmin`: from `x` into
+//LIVE: // the box and `D` on, in cells.
+//LIVE: fn f_empty(ii: u32, bmin: vec3i, size: i32, x: vec3f, D: vec3f) -> bool {
+//LIVE:   let w = insts[ii].unit.w;
+//LIVE:   if flay.live_at == 0u || w < 2.0 || size != 1 {
+//LIVE:     return false;
+//LIVE:   }
+//LIVE:   let at = live_word(u32(w) - 2u, vec3u(insts[ii].n.xyz), 0u, vec3u(bmin));
+//LIVE:   let held = vec2u(fmem[at], fmem[at + 1u]);
+//LIVE:   // (In eight stretches, each within two parts along each axis, and a little about it.)
+//LIVE:   for (var s = 0u; s < 8u; s++) {
+//LIVE:     let a = 4.0 * (x + D * (f32(s) * 0.125));
+//LIVE:     let b = 4.0 * (x + D * (f32(s + 1u) * 0.125));
+//LIVE:     if any((held & f_cells(min(a, b) - 0.01, max(a, b) + 0.01)) != vec2u(0u)) {
+//LIVE:       return false;
+//LIVE:     }
+//LIVE:   }
+//LIVE:   return true;
+//LIVE: }
 
 // try_box (`//Q:`): a box of a part drawn from its formula, which the ray
 // comes into `tin` from where it starts. Kept if among the f_k first by
@@ -505,9 +567,8 @@ fn f_room() -> u32 {
   return (avail - used) >> 1u;
 }
 
-// Keep the original walk's sampling grid, including its spare slots.
-// Binning changes which threads run. Using the busiest group's size here
-// would also move sample boundaries when compiled shaders replace bytecode.
+// The samples' grid is the walk's, spare slots and all, binned or not: else
+// it would move as compiled shaders replace bytecode.
 // `fargs[F_WALK_ARGS + 3u]` caps pieces per box when non-zero (e.g. 1 in
 // native passes so adaptive banding and retry batches never shift ray samples).
 fn f_slots(parked: u32) -> u32 {
@@ -657,6 +718,12 @@ fn fplan_walk() {
   atomicStore(&fatom[F_K], clamp(fboxes() / max(n, 1u), 1u, min(F_KMOST, twice)));
   f_args(F_WALK_ARGS, n, 0u);
 }
+// The part a pixel left for good was in (web/src/layout.ts `waitsOn`).
+fn waits_on(i: u32, slot: u32) {
+  if !BOUNDED && (fjob_flags(slot) & F_MARCHED) != 0u {
+    gbuf[i].look = F_WAITS | fmem[fjob_base(slot) + 6u];
+  }
+}
 // After a submission's last round of the eye's (or the lamp's) walk: the
 // pixels still waiting are left for a later round of the picture, with
 // what they carry to it.
@@ -669,6 +736,7 @@ fn fleave_eye(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups
   fslot = slot;
   let i = pixel_at(slot);
   gbuf[i].flags |= UNFINISHED;
+  waits_on(i, slot);
   leave_for_later(i);
 }
 @compute @workgroup_size(64)
@@ -689,6 +757,7 @@ fn fleave_lamp(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroup
     return;
   }
   gbuf[i].flags |= UNFINISHED;
+  waits_on(i, slot);
   fjob_set_flags(slot, fjob_flags(slot) | F_EYE_DONE);
   leave_for_later(i);
 }

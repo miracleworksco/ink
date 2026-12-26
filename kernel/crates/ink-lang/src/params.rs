@@ -1,5 +1,5 @@
 use super::*;
-use ink_core::exact::Ratio;
+use ink_core::exact::{Exact, Ratio};
 
 /// What a body or assembly draws reads (`Doc::drawing_reads`): the params its shapes, paints and
 /// placements read, and those its joint drives read.
@@ -7,21 +7,52 @@ pub type Drawing = (HashSet<usize>, HashSet<usize>);
 
 impl Doc {
     pub fn exact_value(&self, f: NodeId, params: &[f64]) -> Option<Ratio> {
-        self.exact_value_at(f, params, &[])
+        self.exact_value_at(f, params, &[], None)
     }
 
     /// `exact_value` at a point of a range: each of the params `floats` is the float it holds there, a point of
-    /// its range in its own right, where the others are the decimals they were written as.
-    pub fn exact_value_at(&self, f: NodeId, params: &[f64], floats: &[u32]) -> Option<Ratio> {
-        self.exact_nodes(&self.g.reachable(&[f]), params, floats, |_| false).get(&f).copied()
+    /// its range in its own right, where the others are the decimals they were written as, and so is the moment `t`.
+    pub(crate) fn exact_value_at(&self, f: NodeId, params: &[f64], floats: &[u32], t: Option<f64>) -> Option<Ratio> {
+        self.exact_nodes(&self.g.reachable(&[f]), params, floats, t.and_then(|t| self.written_t(t)), |n| self.g.stands_for(n), |_| false).get(&f).copied()
+    }
+
+    /// The moment `t` as it was written: an end of the file's motion is what its formula comes to, 1/3 s, and any other the
+    /// decimal its float shows.
+    pub(crate) fn written_t(&self, t: f64) -> Option<Ratio> {
+        self.t_ends.iter().find(|e| e.0 == t.to_bits()).map_or_else(|| Ratio::shown(t), |e| e.1)
+    }
+
+    /// The number param `k` was given where it holds `x`: the decimal written, wherever it was, in the file, a
+    /// `--param`, a unit's or a tolerance's; else the one `x` shows, which is what an app's box or slider said.
+    pub(crate) fn written(&self, k: usize, x: f64) -> Option<Ratio> {
+        let noted = self.param_exact.get(&k).and_then(|w| w.iter().find(|(b, _)| *b == x.to_bits())).map(|w| w.1);
+        // The file's own value no fraction carries, (* 1e16 (sqrt 2)), is no decimal anyone wrote.
+        noted.or_else(|| Ratio::shown(x).filter(|_| self.params[k].default.to_bits() != x.to_bits() && !self.param_rough.contains(&k)))
+    }
+
+    /// The constant `n` as written, params and all.
+    pub(crate) fn as_real(&self, n: NodeId, params: &[f64]) -> Option<Exact> {
+        self.g.stands_for(n).or_else(|| self.exact_value(n, params).map(Exact::of)).filter(|e| e.band.lo.is_finite() && e.band.hi.is_finite())
+    }
+
+    /// The ends of the range `span` of param `k` as written: its tolerance's about the value `at`, else each end's.
+    pub(crate) fn written_ends(&self, k: usize, at: f64, span: (f64, f64)) -> Option<(Ratio, Ratio)> {
+        if self.params[k].band(at) == Some(span)
+            && let Some(&(lo, hi)) = self.tol_exact.get(&k)
+        {
+            let at = self.written(k, at)?;
+            return Some((at.plus(lo)?, at.plus(hi)?));
+        }
+        Some((self.written(k, span.0)?, self.written(k, span.1)?))
     }
 
     /// Fold fixed arithmetic before either ranged proof reads it. Keep each
-    /// fraction intact until it meets a varying or non-rational operation.
+    /// fraction intact until it meets a varying or non-rational operation. (A constant beside t is its float here:
+    /// bounded about its decimal it no longer cancels, and a proof far from its limit is lost.)
     pub(crate) fn ranged_value(&mut self, f: NodeId, ctx: &Ctx) -> NodeId {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let nodes = self.g.reachable(&[f]);
-        let fixed = self.exact_nodes(&nodes, &ctx.params, &[], |k| ctx.p_spans.get(k).is_some());
+        let fixed = self.exact_nodes(&nodes, &ctx.params, &[], None, |n| self.g.real_value(n), |k| ctx.p_spans.get(k).is_some());
         let mut replacements = HashMap::new();
         for n in nodes {
             let Some(&r) = fixed.get(&n) else { continue };
@@ -36,42 +67,29 @@ impl Doc {
         if replacements.is_empty() { f } else { self.g.replace_equal(f, &replacements) }
     }
 
-    fn exact_nodes(&self, nodes: &[NodeId], params: &[f64], floats: &[u32], ranged: impl Fn(u32) -> bool) -> HashMap<NodeId, Ratio> {
-        use crate::graph::{BinOp, Node, UnOp};
+    /// The value as written of each of `nodes` that a fraction carries, those that read what is `ranged` left out.
+    pub(crate) fn exact_nodes(
+        &self,
+        nodes: &[NodeId],
+        params: &[f64],
+        floats: &[u32],
+        t: Option<Ratio>,
+        constant: impl Fn(NodeId) -> Option<Exact>,
+        ranged: impl Fn(u32) -> bool,
+    ) -> HashMap<NodeId, Ratio> {
+        use crate::graph::Node;
         let mut at: HashMap<NodeId, Ratio> = HashMap::new();
         for &n in nodes {
             let get = |m: NodeId| at.get(&m).copied();
             let r = match self.g.nodes[n as usize] {
-                Node::Const(_) => self.g.real_value(n).and_then(|e| e.ratio),
+                Node::Const(_) => constant(n).and_then(|e| e.ratio),
                 Node::Var(Var::Param(k)) if ranged(k) => None,
                 Node::Var(Var::Param(k)) if floats.contains(&k) => params.get(k as usize).copied().and_then(Ratio::of_f64),
-                Node::Var(Var::Param(k)) if !self.solved_params.contains(&(k as usize)) => {
-                    let Some(x) = params.get(k as usize).map(|x| x.to_bits()) else { continue };
-                    self.param_exact.get(&(k as usize)).and_then(|w| w.iter().find(|(b, _)| *b == x)).map(|w| w.1)
-                }
-                Node::Tag(_, a) => get(a),
-                Node::Un(op, a) => get(a).and_then(|a| match op {
-                    UnOp::Neg => a.negate(),
-                    UnOp::Abs => {
-                        if a.n < 0 {
-                            a.negate()
-                        } else {
-                            Some(a)
-                        }
-                    }
-                    UnOp::Square => a.times(a),
-                    UnOp::Floor => Ratio::new(a.n.div_euclid(a.d), 1),
-                    _ => None,
-                }),
-                Node::Bin(op, a, b) => get(a).zip(get(b)).and_then(|(a, b)| match op {
-                    BinOp::Add => a.plus(b),
-                    BinOp::Sub => a.minus(b),
-                    BinOp::Mul => a.times(b),
-                    BinOp::Div if b.n != 0 => a.over(b),
-                    BinOp::Min => Some(if a.cmp_to(b)? <= 0 { a } else { b }),
-                    BinOp::Max => Some(if a.cmp_to(b)? >= 0 { a } else { b }),
-                    _ => None,
-                }),
+                Node::Var(Var::Param(k)) if !self.solved_params.contains(&(k as usize)) => params.get(k as usize).and_then(|&x| self.written(k as usize, x)),
+                Node::Var(Var::T) => t,
+                Node::Tag(_, a) | Node::Real(a) | Node::Deriv(a, ..) => get(a),
+                Node::Un(op, a) => get(a).and_then(|a| a.un(op)),
+                Node::Bin(op, a, b) => get(a).zip(get(b)).and_then(|(a, b)| a.bin(op, b)),
                 Node::Select(c, a, b) => get(c).and_then(|c| if c.n < 0 { get(a) } else { get(b) }),
                 _ => None,
             };
@@ -147,6 +165,19 @@ impl Doc {
 
     /// `live`, given the file's `drawing_reads`.
     pub fn live_drawn(&self, drawings: &HashMap<String, Drawing>) -> Vec<(Live, Option<String>)> {
+        self.live_over(&self.all_drawings(drawings), &[])
+    }
+
+    /// For a viewer replacing the bodies of [Doc::live_wires] with the
+    /// numerical arcs at each pose. Only those bodies' load guards stop
+    /// being reasons to rebuild. Other uses of each param still count.
+    pub fn live_with_wires(&self, target: Option<&str>) -> Vec<(Live, Option<String>)> {
+        let drawing = target.and_then(|name| self.drawing_of(name, &mut HashMap::new())).unwrap_or_else(|| self.all_drawings(&self.drawing_reads()));
+        let guards: Vec<_> = self.placed_wires.iter().map(|group| group.guard).collect();
+        self.live_over(&drawing, &self.solves_read(&guards))
+    }
+
+    fn all_drawings(&self, drawings: &HashMap<String, Drawing>) -> Drawing {
         let mut all = Drawing::default();
         for (drawn, drives) in drawings.values() {
             all.0.extend(drawn);
@@ -156,13 +187,13 @@ impl Doc {
             all.0.extend(self.cabled.borrow().iter());
             all.0.extend(self.param_reads(&self.defs.iter().filter_map(|(_, v)| if let Value::Field(f, _) = v { Some(*f) } else { None }).collect::<Vec<_>>()));
         }
-        self.live_over(&all)
+        all
     }
 
     /// `live` for a viewer showing the body or assembly `target` alone: a param that moves only
     /// another's shapes, paints or placements changes nothing it shows. `None` when `target` is neither.
     pub fn live_in(&self, target: &str) -> Option<Vec<(Live, Option<String>)>> {
-        self.drawing_of(target, &mut HashMap::new()).map(|d| self.live_over(&d))
+        self.drawing_of(target, &mut HashMap::new()).map(|d| self.live_over(&d, &[]))
     }
 
     /// Each body's and assembly's drawing, by name: the params its shapes, paints and placements
@@ -236,7 +267,7 @@ impl Doc {
             .collect()
     }
 
-    fn live_over(&self, (drawn, drives): &Drawing) -> Vec<(Live, Option<String>)> {
+    fn live_over(&self, (drawn, drives): &Drawing, replaced: &[usize]) -> Vec<(Live, Option<String>)> {
         let (providers, cabled) = (self.providers(), self.cabled.borrow());
         (0..self.params.len())
             .map(|k| {
@@ -246,7 +277,7 @@ impl Doc {
                     return (Live::Solved, Some(why));
                 }
                 let solve = || {
-                    let s = self.solves.iter().find(|s| s.reads.contains(&k))?;
+                    let (_, s) = self.solves.iter().enumerate().find(|(i, s)| s.reads.contains(&k) && !replaced.contains(i))?;
                     Some(self.ext.get(s.ext).map_or_else(|| "a solve reads it".to_string(), |e| format!("{}:{} ({} '{}')", e.file, e.line, e.head, e.name)))
                 };
                 let why = (self.materialized(k).filter(|_| !cabled.contains(&k)))

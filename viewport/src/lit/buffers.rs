@@ -1,7 +1,7 @@
 use super::compile::{
-    Formula, GROUND_CAST_B, LazyPass, Marches, PROOF_OVER_BUDGET, Parallel, Pass, SCENE_B, Sheets, Slot, Texts, Walk, formula_marches, formula_normal, formula_pass, formula_pool,
-    formula_rounds, formula_settle, formula_stages, geo_bindings, interpreted, lamp_text, make_pass, moving_eye_lazy, pipeline_pass, pipeline_pass_as, ranged, sheet_formulas,
-    sheets_fast_lazy, sheets_pass, walk_pass, walk_passes, with_spill_binding,
+    Formula, GROUND_CAST_B, LazyPass, Marches, PROOF_OVER_BUDGET, Parallel, Pass, SCENE_B, Sheets, Slot, SplitSheets, Texts, Walk, fill_lazy, formula_marches, formula_normal,
+    formula_pass, formula_pool, formula_rounds, formula_settle, formula_stages, geo_bindings, interpreted, lamp_text, make_pass, moving_eye_lazy, pipeline_pass, pipeline_pass_as,
+    ranged, sheet_formulas, sheets_fast_lazy, sheets_pass, walk_pass, walk_passes, with_spill_binding,
 };
 use super::looks::Tables;
 use super::prep::Workers;
@@ -11,6 +11,9 @@ use crate::frame;
 use crate::scene::Scene;
 use crate::shapes::{self, Cross};
 use wgpu::BufferUsages as U;
+
+// formula_walk.wgsl F_KMOST. A round leases one block per slot, then resets F_BLOCKS.
+pub(super) const BOXES_PER_SLOT: u64 = 31;
 
 pub fn fits(device: &wgpu::Device, what: &str, bytes: u64, bound: bool) -> Result<(), String> {
     let l = device.limits();
@@ -238,6 +241,7 @@ impl Passes {
         let tables_buf = made("the scene's tables", bytemuck::cast_slice(&table_words), U::STORAGE | U::COPY_DST);
         let geo = made("the scene's geometry", bytemuck::cast_slice(bank0), U::STORAGE | U::COPY_DST);
         let lay = made("the layout", bytemuck::bytes_of(&layout), U::UNIFORM | U::COPY_DST);
+        fits(device, "the scene's instances", size_of_val(&s.inst[..]) as u64, true)?;
         let inst = made("instances", bytemuck::cast_slice(&s.inst), U::STORAGE | U::COPY_DST);
         let round = empty("the round", 64, U::UNIFORM | U::COPY_DST);
         let flay = empty("the formula pass's layout", size_of::<frame::FLay>() as u64, U::UNIFORM | U::COPY_DST);
@@ -275,8 +279,14 @@ impl Passes {
         let has_sheet_formulas = sheet_formulas(&from_formulas, &tables.irec);
         // Defer compiling the heavy formula-marching clear-walls pass when no clear/ghosted body
         // needs it yet: avoids allocating 50-300+ MiB of permanent driver scratch VRAM on models
-        // whose clear parts are fitted (or that have no clear formula parts).
-        let defer_sheets = parked && formula_sheets && !has_sheet_formulas;
+        // whose clear parts are fitted (or that have no clear formula parts). Nor is any wanted
+        // before something clear or a ghost is drawn, where it is the one made ahead of every model (`make_ahead`): of a
+        // new driver's shaders it takes longest, and any other would be made as that ghost is drawn.
+        let ahead = tables.clear_instances == 0 && sheet_texts.is_none() && walked.is_none() && !build.geo_hi && build.ops_reg64 && !frame::compiles_in_turn(device);
+        // In two where they are sampled: the pass that marches them all is then a proof's, or never made.
+        let split = sheet_texts.as_ref().filter(|t| parked && t.boxes && t.interpreted()).map(|t| SplitSheets::new(build, t.marching(Cross::Sampling)));
+        let split_now = split.as_ref().filter(|_| has_sheet_formulas && march_now == shapes::March::Sampling);
+        let defer_sheets = ahead || split_now.is_some() || (parked && formula_sheets && !has_sheet_formulas);
         let first_cross = march_now.first();
         let later_cross = march_now.later();
         let has_walk_later = walked.is_some() && later_cross != first_cross;
@@ -291,7 +301,9 @@ impl Passes {
             (None, None) => Some(None),
         };
         let has_lean_sheets = lean.is_some() && formula_sheets;
-        let sheets_fast = lean.map(|text| sheets_fast_lazy(build, text));
+        // (Nor is a resting one's made for ghosts alone; a moving one's is, as there are some: `moving_passes`.)
+        let ghosts_alone = tables.clear_instances == 0 && sheet_texts.is_none() && walked.is_none();
+        let sheets_fast = lean.or(ghosts_alone.then_some(None)).map(|text| sheets_fast_lazy(build, text));
         let solid_instances = s.inst.len().saturating_sub(tables.clear_instances);
         let lamp_fast = {
             let (own, extra): (String, &[u32]) =
@@ -374,6 +386,9 @@ impl Passes {
                 let st = sheets_of(first_cross).or(walked.filter(|_| !parked).map(|c| (c, first_cross, true)));
                 let slot = &walk_sheets_slot;
                 par.push(move || slot.set(sheets_pass(device, checked, build, st)));
+            }
+            for pass in split_now.iter().flat_map(|s| s.first().chain([&s.left[0]])) {
+                par.push(pass.later(device, checked));
             }
             if studio.is_some() {
                 let slot = &ground_cast_slot;
@@ -574,6 +589,7 @@ impl Passes {
             queue.write_buffer(&fargs, frame::F_SETTLE_ARGS + 12, bytemuck::bytes_of(&spill_wg));
             let sheets_cap = if has_sheet_formulas { spill_wg } else { 0 };
             queue.write_buffer(&fargs, frame::F_SHEETS_ARGS + 12, bytemuck::bytes_of(&sheets_cap));
+            queue.write_buffer(&fargs, frame::F_PAINT_ARGS + 12, bytemuck::bytes_of(&spill_wg));
         }
         let mut p = Passes {
             device: device.clone(),
@@ -589,6 +605,7 @@ impl Passes {
             lay,
             layout,
             inst,
+            eye_update: None,
             gbuf: tiny("what each pixel sees"),
             veil: tiny("clear walls and ghosts in front"),
             image: tiny("picture and resting sum"),
@@ -599,6 +616,13 @@ impl Passes {
             sheets,
             sheet_texts,
             lean_sheets,
+            split,
+            fill: fill_lazy(),
+            coarse: std::cell::Cell::new(0),
+            rounds: Default::default(),
+            clear: tables.clear_instances > 0,
+            ghosts: std::cell::Cell::new(false),
+            film: std::cell::Cell::new(false),
             sheet_formulas: std::cell::Cell::new(has_sheet_formulas),
             from_formulas,
             sheets_fast,
@@ -611,7 +635,7 @@ impl Passes {
             fmem: tiny("the formula pass's memory"),
             fspill,
             spill_wg,
-            fatom: empty("the formula pass's atomics", frame::FORMULA_CTL_BYTES, U::STORAGE | U::COPY_DST),
+            fatom: empty("the formula pass's atomics", frame::FORMULA_CTL_BYTES, U::STORAGE | U::COPY_SRC | U::COPY_DST),
             fargs,
             parity: std::cell::Cell::new(0),
             round_flags: std::cell::Cell::new(0),
@@ -644,8 +668,8 @@ impl Passes {
         Ok(p)
     }
 
-    pub fn frame_bytes(pixels: u64) -> u64 {
-        pixels * (GBUF_BYTES + VEIL_BYTES + IMAGE_BYTES + SUM_BYTES + 4 + pre::SEED_BYTES) + left_words(pixels) * 4
+    pub fn frame_bytes(&self, pixels: u64) -> u64 {
+        pixels * (GBUF_BYTES + VEIL_BYTES + IMAGE_BYTES + SUM_BYTES + 4 + pre::SEED_BYTES) + left_words(pixels, self.split.is_some()) * 4
     }
 
     fn buffers(&self) -> impl Iterator<Item = &wgpu::Buffer> {
@@ -669,14 +693,15 @@ impl Passes {
             &self.fargs,
         ]
         .into_iter()
+        .chain(self.eye_update.iter().map(|e| &e.origins))
     }
 
-    fn count_bytes(&mut self) {
+    pub(super) fn count_bytes(&mut self) {
         let studio_bytes = self.studio.as_ref().map_or(0, |s| s.bytes) + self.ground.as_ref().map_or(0, |g| g.0.bytes);
         // (The guesses texture is made as large as the pictures drawn: counted as the room's.)
         let seeds = self.pre.borrow().bytes() + self.room * pre::SEED_BYTES;
         let all: u64 = self.buffers().map(wgpu::Buffer::size).sum::<u64>() + self.geo_hi_bytes + studio_bytes + seeds;
-        self.robot_bytes = all.saturating_sub(Passes::frame_bytes(self.room));
+        self.robot_bytes = all.saturating_sub(self.frame_bytes(self.room));
     }
 
     pub fn set_studio(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, preset: studio::StudioPreset) {
@@ -702,11 +727,16 @@ impl Passes {
         fits(device, "what each pixel of a picture sees", pixels * GBUF_BYTES, true)?;
         fits(device, "the clear walls and ghosts in front of each pixel of a picture", pixels * VEIL_BYTES, true)?;
         fits(device, "picture and resting sum", pixels * (IMAGE_BYTES + SUM_BYTES), true)?;
-        let (slots, boxes) = (pixels.min(FORMULA_SLOTS), formula_pool());
+        let (slots, pool) = (pixels.min(FORMULA_SLOTS), formula_pool());
+        // Keep the pool's thresholds for park_offer and park_begin unchanged. Even when
+        // they let every pixel take its largest block, only this many boxes are reachable.
+        let boxes = pool.min(slots * BOXES_PER_SLOT);
         let job_words = slots * (size_of::<frame::FormulaJob>() as u64 / 4);
-        let list_words = 3 * slots + 2 * (boxes / 4).max(1 << 18);
+        // One piece per box (F_WALK_ARGS above), hence at most one proof request each.
+        let list_words = 3 * slots + 2 * (pool / 4).max(1 << 18).min(boxes);
         let carry_cap = pixels.min(FORMULA_CARRIED);
-        let carry_words = 2 * carry_cap * 8;
+        // carry_in and carry_out each use one half of carry_cap.
+        let carry_words = carry_cap * 8;
         let box_words = boxes * frame::FORMULA_BOX_WORDS;
         // (And fbin: a word a box, lit/formula_walk.wgsl `fbin_scatter`.)
         let fmem_bytes = (job_words + list_words + carry_words + box_words + boxes) * 4;
@@ -722,7 +752,7 @@ impl Passes {
         self.veil = empty("clear walls and ghosts in front", pixels * VEIL_BYTES);
         self.image = empty("picture and resting sum", pixels * (IMAGE_BYTES + SUM_BYTES));
         self.todo = empty("the pixels to draw again", pixels * 4);
-        self.left = empty("the pixels left unfinished", LEFT_BYTES + left_words(pixels) * 4);
+        self.left = empty("the pixels left unfinished", LEFT_BYTES + left_words(pixels, self.split.is_some()) * 4);
         if self.formula.is_some() {
             if self.fmem.size() != fmem_bytes {
                 self.fmem = empty("the formula pass's memory", fmem_bytes);
@@ -733,7 +763,7 @@ impl Passes {
             let flay = frame::FLay {
                 cap: slots as u32,
                 carry_cap: carry_cap as u32,
-                box_cap: boxes as u32,
+                box_cap: pool as u32,
                 job_at: 0,
                 list_at: job_words as u32,
                 carry_at: (job_words + list_words) as u32,
@@ -758,6 +788,8 @@ impl Passes {
             .lean_sheets
             .iter()
             .chain(self.sheets_fast.as_ref().and_then(LazyPass::get))
+            .chain(self.split.iter().flat_map(|s| s.all(true)).filter_map(LazyPass::get))
+            .chain(self.fill.iter().filter_map(LazyPass::get))
             .chain(self.lamp_fast.get())
             .chain(std::iter::once(&self.plan_sheets))
             .chain(self.ground.as_ref().map(|g| &g.1));
@@ -858,6 +890,7 @@ impl Passes {
 
     pub(crate) fn set_irec(&self, queue: &wgpu::Queue, irec: &[[u32; 4]]) {
         queue.write_buffer(&self.tables, self.layout.irec as u64 * 4, bytemuck::cast_slice(irec));
+        self.ghosts.set(irec.iter().any(|r| r[0] & crate::viewer::draw::GHOSTED != 0));
         let now = sheet_formulas(&self.from_formulas, irec);
         if self.sheet_formulas.replace(now) != now && self.spill_wg > 0 {
             let cap = if now { self.spill_wg } else { 0 };

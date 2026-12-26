@@ -1,14 +1,31 @@
 use super::*;
+use load_reads::ReadSet;
 
 mod bolt_pattern;
 mod drive;
 mod harness;
+mod port;
+mod rail;
 mod relate;
+pub(crate) mod wiring;
 
+ink_core::saved! {
 #[derive(Clone, Default)]
 pub(super) struct NativeSheet {
     pub(super) value: Option<Arc<Vec<Value>>>,
     pub(super) folded: bool,
+}
+}
+
+impl Building {
+    pub(super) fn instance(&self, name: &str) -> Option<&Instance> {
+        self.instance_names.get(name)?.map(|i| &self.asm.instances[i])
+    }
+
+    fn push_instance(&mut self, instance: Instance) {
+        self.instance_names.insert(instance.name.clone(), Some(self.asm.instances.len()));
+        self.asm.instances.push(instance);
+    }
 }
 
 impl Doc {
@@ -19,6 +36,7 @@ impl Doc {
         of: Option<String>,
         def: &ArgDef,
         env: Env,
+        reads: Vec<ReadSet>,
         params: Vec<(String, String)>,
         passed: Option<(Arc<str>, u32, Scope)>,
         body: bool,
@@ -26,11 +44,18 @@ impl Doc {
         swaps: Vec<Swap>,
     ) -> R<()> {
         let file = passed.as_ref().map_or(def.file.clone(), |p| p.0.clone());
-        let (name, defined) = (n.clone(), of.is_none());
+        let swapped = !swaps.is_empty();
+        let name = n.clone();
+        if body
+            && of.is_some()
+            && let Some(rec) = &mut self.construction
+        {
+            rec.arguments.insert(n.clone(), env.iter().map(|(_, v)| v.clone()).collect());
+        }
         let building = if body {
             None
         } else {
-            if defined {
+            if of.is_none() {
                 self.defined.push(n.clone());
             }
             let asm = Assembly {
@@ -40,39 +65,50 @@ impl Doc {
                 instances: Vec::new(),
                 coordinate_inputs: Vec::new(),
                 frames: Vec::new(),
+                ports: Default::default(),
+                wirings: Vec::new(),
+                free_wires: Vec::new(),
+                unlaid: false,
                 frame_on: Vec::new(),
                 mixed_frames: Vec::new(),
                 mixed_placements: HashSet::new(),
+                variable_bodies: HashSet::new(),
                 relations: Vec::new(),
                 clauses: Vec::new(),
                 file: file.clone(),
                 mass: None,
                 scope: def.scope,
+                chain: None,
             };
-            Some(Building { asm, later: Vec::new(), passed, mass: Vec::new(), read: Vec::new(), swaps })
+            Some(Building { asm, instance_names: HashMap::new(), passed, mass: Vec::new(), read: Vec::new(), swaps, short: Vec::new(), unsettled: None })
         };
         let local = std::mem::replace(&mut self.local_assembly, building.as_ref().map(|b| Arc::from(b.asm.name.as_str())));
         let parent = std::mem::replace(&mut self.building, building);
         let args = std::mem::replace(&mut self.args, env);
+        let arg_reads = std::mem::replace(&mut self.load_reads.args, reads);
         if !body {
             self.asm_depth += 1;
         }
-        let r = self.in_def(def, |me| {
-            let clauses = me.expand_for(&def.clauses)?;
-            if body {
-                return me.body_clauses(n, of, params, &clauses, at).map(Some);
-            }
-            let later = clauses.iter().filter_map(|c| match c.list() {
-                Some([h, i, ..]) if h.sym() == Some("instance") => i.sym().map(str::to_string),
-                _ => None,
-            });
-            me.building.as_mut().unwrap().later = later.collect();
-            me.assembly_clauses(&clauses).map(|_| None)
+        let (r, read) = self.reading(|me| {
+            me.in_def(def, |me| {
+                let clauses = me.expand_for(&def.clauses)?;
+                if body {
+                    return me.body_clauses(n, of, params, &clauses, at).map(Some);
+                }
+                let names = clauses.iter().filter_map(|c| match c.list() {
+                    Some([h, i, ..]) if h.sym() == Some("instance") => i.sym().map(|n| (n.to_string(), None)),
+                    _ => None,
+                });
+                me.building.as_mut().unwrap().instance_names = names.collect();
+                me.assembly_clauses(&clauses).map(|_| None)
+            })
         });
+        self.load_reads.made.extend(read.map(|r| (name.clone(), r)));
         if !body {
             self.asm_depth -= 1;
         }
-        self.args = args;
+        let supplied = std::mem::replace(&mut self.args, args);
+        self.load_reads.args = arg_reads;
         self.local_assembly = local;
         let b = std::mem::replace(&mut self.building, parent);
         match r? {
@@ -86,7 +122,7 @@ impl Doc {
                 let b = b.unwrap();
                 if let Some(s) = b.swaps.first() {
                     let of = b.asm.of.as_deref().unwrap_or(&name);
-                    if b.asm.instances.iter().any(|i| i.name == s.which) {
+                    if b.instance(&s.which).is_some() {
                         return Err(self.err(&s.at, format!("'{of}' makes its instance '{}' by a drive or bolt pattern, which a swap cannot replace", s.which)));
                     }
                     let names = b.asm.instances.iter().map(|i| i.name.as_str());
@@ -96,8 +132,9 @@ impl Doc {
                 self.assembly_index.insert(b.asm.name.clone(), idx);
                 self.assemblies.push(b.asm);
                 let get = |k: &str| b.mass.iter().find(|m| m.0 == k);
-                if let (Some((_, mass, at)), true) = (get("mass"), defined) {
-                    self.in_def(def, |me| me.assembly_mass(at, &name, mass, get("mass-params").map(|m| &m.1)))?;
+                if let Some((_, mass, at)) = get("mass") {
+                    let params = get("mass-params").map(|m| &m.1);
+                    self.in_def(def, |me| me.assembly_mass(at, &name, mass, params, (!swapped).then_some(&supplied)))?;
                 }
             }
         }
@@ -111,10 +148,48 @@ impl Doc {
         r
     }
 
-    fn strictly<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
-        self.g.strict = true;
+    /// `e`, which a def names or a claim reads. A number keeps every operation in it, so that one with no result is
+    /// found where it decides something, even times 0. A shape is as it is written in a body, where 0 times such a
+    /// number is 0: a row of one copy is spaced by 0 / 0 times a step of 0.
+    pub(super) fn eval_named(&mut self, e: &Sexp, env: &mut Env) -> R<Value> {
+        fn any_number(g: &Graph, v: &Value) -> bool {
+            match v {
+                Value::Field(f, _) => !g.depends_on_spatial(*f),
+                Value::Vec(items) => items.iter().any(|v| any_number(g, v)),
+                _ => false,
+            }
+        }
+        /// The shapes of `as_written`, and `kept` for the rest.
+        fn shapes_of(g: &Graph, as_written: Value, kept: Value) -> Value {
+            match (as_written, kept) {
+                (v @ Value::Field(f, _), _) if g.depends_on_spatial(f) => v,
+                (Value::Vec(a), Value::Vec(b)) if a.len() == b.len() => Value::list(a.iter().zip(b.iter()).map(|(a, b)| shapes_of(g, a.clone(), b.clone())).collect()),
+                (_, kept) => kept,
+            }
+        }
+        let before = self.g.dropped();
+        let v = self.eval(e, env)?;
+        if self.g.dropped() == before || !any_number(&self.g, &v) {
+            return Ok(v);
+        }
+        let kept = self.strictly(|me| me.eval(e, env))?;
+        Ok(shapes_of(&self.g, v, kept))
+    }
+
+    /// `eval`, or for what a claim itself reads, `eval_named`.
+    pub(super) fn eval_read(&mut self, e: &Sexp, env: &mut Env) -> R<Value> {
+        if !std::mem::take(&mut self.claiming) {
+            return self.eval(e, env);
+        }
+        let v = self.eval_named(e, env);
+        self.claiming = true;
+        v
+    }
+
+    pub(super) fn strictly<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let prior = std::mem::replace(&mut self.g.strict, true);
         let r = f(self);
-        self.g.strict = false;
+        self.g.strict = prior;
         r
     }
 
@@ -152,7 +227,7 @@ impl Doc {
         let deferred_call = self.drawing.is_some() && expr.list().is_some() && self.arg_defs.get(&child).is_some_and(|d| !d.params.is_empty());
         if self.body(&child).is_none() && self.assembly(&child).is_none() && !deferred_call {
             let names = self.bodies.iter().filter(|b| b.of.is_none()).map(|b| b.name.as_str()).chain(self.assemblies.iter().filter(|a| a.of.is_none()).map(|a| a.name.as_str()));
-            return Err(self.err_hint(head, format!("no body or assembly named '{child}' (define it before the assembly)"), closest(&child, names)));
+            return Err(self.err_hint(head, format!("no body or assembly named '{child}' (define it before the assembly)"), Some(crate::choices(&child, "Those above it", names))));
         }
         let held = self.building_target() && self.arg_defs.get(&child).is_some_and(|d| !d.params.is_empty());
         if expr.list().is_some() || held || !swaps.is_empty() {
@@ -180,15 +255,20 @@ impl Doc {
     }
 
     fn body_clauses(&mut self, n: String, of: Option<String>, params: Vec<(String, String)>, clauses: &[Sexp], at: &Sexp) -> R<Body> {
-        let what = "body clauses are (shape expr), (attr key value), (frame name F) or (mark name (vec g r) ...)";
+        let what =
+            "body clauses are (shape expr), (attr key value), (frame name F), (port name F (pins ...)) and its facts, (hold name F (grip MM) ...) or (mark name (vec g r) ...)";
         let mut shape = None;
         let mut native = None;
         let mut attrs: Vec<(String, Value)> = Vec::new();
         let mut density = None;
         let mut frames = Vec::new();
+        let (mut ports, mut holds, mut pending) = (Vec::new(), Vec::new(), Vec::new());
+        // Ports taken from a part this body is drawn over, by their number here.
+        let mut drawn_over = Vec::new();
         let mut marks = Vec::new();
         let mut threads_line = None;
         for c in clauses {
+            self.note_words(c);
             let parts = c.list().ok_or_else(|| self.err(c, what))?;
             match parts.first().and_then(|h| h.sym()) {
                 Some("shape") => {
@@ -196,8 +276,33 @@ impl Doc {
                     if shape.is_some() {
                         return Err(self.err(c, "body has more than one (shape ...)"));
                     }
-                    shape = Some(self.field(e, &mut self.arg_env())?);
-                    native = self.native_sheet(e);
+                    // Only the shape clause chooses the solid. Ratings, paint and other attributes can
+                    // read settings without changing the volume at which the mass was published.
+                    let track = !self.args.is_empty() && clauses.iter().any(|c| matches!(c.head_args(), Some(("attr", [k, _])) if k.sym() == Some("mass-params")));
+                    let tracking = std::mem::replace(&mut self.load_reads.tracking_pose, track);
+                    let (drawn, read) = self.reading(|me| -> R<_> {
+                        me.note_words(c);
+                        // Keep the evaluated sheet when it is written directly
+                        // inside the fold. Evaluating the argument again could
+                        // give the planner a different sheet from the solid.
+                        if let Some(("sheet-folded", [arg])) = e.head_args()
+                            && arg.head_args().is_some_and(|(name, _)| name == "sheet")
+                            && let Some(f) = me.function("sheet-folded").filter(|f| f.scope == Scope::STD).cloned()
+                            && me.function("sheet").is_some_and(|f| f.scope == Scope::STD)
+                            && !me.args.iter().any(|(k, _)| k == "sheet-folded" || k == "sheet")
+                        {
+                            let sheet = me.eval_read(arg, &mut me.arg_env())?;
+                            let value = if let Value::Vec(v) = &sheet { Some(v.clone()) } else { None };
+                            let result = me.call(&Callable::User("sheet-folded".into(), f), vec![sheet], e)?;
+                            Ok((me.as_field(result, e)?, Some(NativeSheet { value, folded: true })))
+                        } else {
+                            Ok((me.field(e, &mut me.arg_env())?, me.native_sheet(e)))
+                        }
+                    });
+                    self.load_reads.tracking_pose = tracking;
+                    let (field, sheet) = drawn?;
+                    shape = Some((field, read));
+                    native = sheet;
                 }
                 Some("attr") => {
                     let [_, k, e] = parts else { return Err(self.err(c, "usage: (attr key value)")) };
@@ -208,7 +313,7 @@ impl Doc {
                     if let Some(meant) = crate::words::attr_typo(&k) {
                         self.warn_once(format!("{}:{}: body '{}': ink reads no attr '{k}': did you mean '{meant}'?", self.file, c.line, of.as_deref().unwrap_or(&n)));
                     }
-                    let mut v = self.eval(e, &mut self.arg_env())?;
+                    let mut v = self.attr_read(&n, &k, c, e)?;
                     let q = match k.as_str() {
                         "density" => Some(Quantity::Density),
                         "mass" => Some(Quantity::Mass),
@@ -250,10 +355,6 @@ impl Doc {
                     if let (true, Value::Str(m)) = (k == "material", &v)
                         && materials::lookup(m).is_none()
                     {
-                        if materials::instead(m).is_some() {
-                            let (what, hint) = materials::refused(m);
-                            return Err(self.err_hint(c, format!("body '{}': {what}", of.as_deref().unwrap_or(&n)), Some(hint)));
-                        }
                         let w = format!(
                             "{}:{}: body '{}': material '{m}' is not in std/materials.ink: {}. Name one, or give (data ...) with its keys. Free text goes in (attr material-note \"...\")",
                             self.file,
@@ -266,17 +367,34 @@ impl Doc {
                     attrs.push((k, v));
                 }
                 Some("frame") => frames.push(self.frame_clause(c, &frames)?.0),
+                Some("port") => {
+                    let (name, at) = self.frame_clause(&self.port_frame(c)?, &frames)?.0;
+                    let passed = self.port_passed_on(c, &at)?;
+                    if let Some(from) = passed.as_ref().and_then(|_| self.drawn_from(c)) {
+                        drawn_over.push((ports.len(), from));
+                    }
+                    ports.push(passed.map_or_else(|| self.port_clause(c, at, ports.len(), &mut pending), Ok)?);
+                    frames.push((name, at));
+                }
+                Some(h) if port::is_fact(h) => pending.push((None, c.clone())),
+                Some("hold") => {
+                    let (name, at) = self.frame_clause(&self.port_frame(c)?, &frames)?.0;
+                    holds.push(self.hold_clause(c, at)?);
+                    frames.push((name, at));
+                }
                 Some("mark") => marks.extend(self.mark_clause(c, parts)?),
                 head => {
                     let shape = head.filter(|h| self.function(h).is_some()).map(|h| format!("write (shape ({h} ...))"));
-                    let near = head.and_then(|h| crate::closest(h, ["shape", "attr", "frame", "mark"].into_iter()));
+                    let near = head.and_then(|h| crate::closest(h, ["shape", "attr", "frame", "port", "hold", "mark"].into_iter()));
                     let attr = head.filter(|_| parts.len() == 2).map(|h| format!("an attribute is (attr {h} {})", parts[1]));
                     let msg = head.map_or(what.to_string(), |h| format!("'{h}' is not a body clause: {what}"));
                     return Err(self.err_hint(c, msg, self.top_form_hint(c, "a body").or(shape).or(near).or(attr)));
                 }
             }
         }
-        let shape = shape.ok_or_else(|| self.err(at, format!("body '{n}' needs a (shape expr) clause")))?;
+        let (shape, shape_reads) = shape.ok_or_else(|| self.err(at, format!("body '{n}' needs a (shape expr) clause")))?;
+        let said = self.ports_said(at, &frames, ports, pending)?;
+        let ports = Arc::new(Ports { holds, ..self.facts_passed_on(said, &drawn_over) });
         // What the threads say of the body's own frames: each tool reading them refuses this.
         if let (Some(line), Some((_, v))) = (threads_line, attrs.iter().find(|(k, _)| k == "threads")) {
             let names: Vec<&str> = frames.iter().map(|(f, _)| f.as_str()).collect();
@@ -290,9 +408,10 @@ impl Doc {
         let tagged = self.g.tag(&n, shape);
         self.record_transparent(shape, tagged);
         let shape = tagged;
+        self.load_reads.shapes.extend(shape_reads.map(|r| (n.clone(), r)));
         self.published_mass(at, &n, of.as_deref(), shape, &mut attrs)?;
         let NativeSheet { value: sheet, folded } = native.unwrap_or_default();
-        let flat_bends = sheet.as_ref().filter(|s| !folded && self.marks_sheet(clauses, s)).and_then(|s| Self::flat_bends(s)).unwrap_or_default();
+        let flat_bends = sheet.as_ref().filter(|s| !folded && self.marks_sheet(clauses, s)).and_then(|s| flat_bends(s)).unwrap_or_default();
         // A def names its shape with a tag: an outline given by name is the polygon under the name.
         let sheet_outline = sheet.as_ref().and_then(|s| match s.first()? {
             Value::Field(id, _) => std::iter::successors(Some(*id), |f| match self.g.nodes[*f as usize] {
@@ -302,7 +421,22 @@ impl Doc {
             .find_map(|f| self.sheet_polygons.get(&f).cloned()),
             _ => None,
         });
-        Ok(Body { name: n, params, of, shape, attrs: Attrs::new(attrs), frames, marks, flat_bends, folded, sheet, sheet_outline, file: self.file.clone(), scope: self.scope })
+        Ok(Body {
+            name: n,
+            params,
+            of,
+            shape,
+            attrs: Attrs::new(attrs),
+            frames,
+            ports,
+            marks,
+            flat_bends,
+            folded,
+            sheet,
+            sheet_outline,
+            file: self.file.clone(),
+            scope: self.scope,
+        })
     }
 
     fn sheet_value(&self, arg: &Sexp) -> Option<Arc<Vec<Value>>> {
@@ -339,18 +473,6 @@ impl Doc {
         let (Some([e]), None) = (marks.next(), marks.next()) else { return false };
         let Some(("sheet-bend-lines", [s])) = e.head_args() else { return false };
         self.function("sheet-bend-lines").is_some_and(|f| f.scope == Scope::STD) && self.sheet_value(s).is_some_and(|v| Arc::ptr_eq(sheet, &v))
-    }
-
-    fn flat_bends(s: &[Value]) -> Option<Vec<FlatBend>> {
-        // std's sheet stores its sheet-geom rows in the same order as sheet-bend-lines.
-        let Value::Vec(rows) = s.get(4)? else { return None };
-        rows.iter()
-            .map(|row| {
-                let Value::Vec(g) = row else { return None };
-                let [_, _, Value::Field(angle, _), Value::Field(radius, _), ..] = g.as_slice() else { return None };
-                Some(FlatBend { angle_deg: *angle, inside_radius: *radius })
-            })
-            .collect()
     }
 
     fn mark_clause(&mut self, c: &Sexp, parts: &[Sexp]) -> R<Vec<(String, NodeId, NodeId)>> {
@@ -392,23 +514,29 @@ impl Doc {
         let mut vals = Vec::new();
         for a in args {
             let mut env = self.arg_env();
-            let v = self.eval(a, &mut env)?;
+            let (v, read) = self.reading(|me| {
+                if !swaps.is_empty() {
+                    me.load_reads.note([load_reads::Read::SwapInput]);
+                }
+                me.eval(a, &mut env)
+            });
+            let v = v?;
             if let Value::Field(f, _) = v
                 && self.g.depends_on_spatial(f)
             {
                 return Err(self.err(a, "a body's or an assembly's arguments are values of params and t, not fields of x y z"));
             }
-            vals.push((v, self.form_text(a)?));
+            vals.push((v, self.form_text(a)?, read));
         }
         let inputs = &mut self.building.as_mut().unwrap().asm.coordinate_inputs;
-        inputs.extend(vals.iter().filter_map(|(v, _)| if let Value::Field(f, _) = v { Some(*f) } else { None }));
+        inputs.extend(vals.iter().filter_map(|(v, ..)| if let Value::Field(f, _) = v { Some(*f) } else { None }));
         let coordinates = self.building_target();
         if coordinates && vals.len() < def.params.len() {
-            let (env, texts) = self.def_args(&def, child, vals, c)?;
-            vals = env.into_iter().zip(texts).map(|((_, v), (_, text))| (v, text)).collect();
+            let (env, texts, reads) = self.def_args(&def, child, vals, c)?;
+            vals = env.into_iter().zip(texts).zip(reads).map(|(((_, v), (_, text)), read)| (v, text, read)).collect();
         }
         if coordinates {
-            for ((v, _), (p, _)) in vals.iter_mut().zip(&def.params) {
+            for ((v, ..), (p, _)) in vals.iter_mut().zip(&def.params) {
                 let Value::Field(f, ref said) = *v else { continue };
                 let said = said.clone();
                 let name = format!("{iname}.{p}");
@@ -451,20 +579,49 @@ impl Doc {
                 }
             }
         }
-        let (env, texts) = self.def_args(&def, child, vals, c)?;
+        let (env, texts, reads) = self.def_args(&def, child, vals, c)?;
+        // Keep this at the call site. A literal and a coordinate at zero
+        // can share the same built body, including its default instance.
+        if body {
+            let mut varying = Vec::new();
+            for (i, (name, default)) in def.params.iter().enumerate() {
+                let from_arg =
+                    args.get(i).map_or_else(|| varying.iter().any(|p: &&str| load_reads::mentions(default, p)), |arg| self.args.iter().any(|(p, _)| load_reads::mentions(arg, p)));
+                if from_arg
+                    || reads[i].iter().flat_map(|r| r.iter()).any(|r| matches!(r, load_reads::Read::Other | load_reads::Read::Placement(_) | load_reads::Read::AssemblyInput))
+                {
+                    varying.push(name.as_str());
+                }
+            }
+            if !varying.is_empty() && def.clauses.iter().any(|c| !matches!(c.head_args(), Some(("attr", _))) && varying.iter().any(|p| load_reads::mentions(c, p))) {
+                self.building.as_mut().unwrap().asm.variable_bodies.insert(iname.to_owned());
+            }
+        }
         let passed = self.claim_site(c);
         let depth = env.iter().any(|(_, v)| crate::value_carries_depth(v)).then_some(self.asm_depth);
         let site = (!body).then_some((passed.2, depth));
         // A swapped build is its own; an unswapped one is keyed as its definition's (top.rs), which a call with its
         // defaults shares.
-        let replacements = swaps.iter().map(|s| (s.which.clone(), s.child.clone())).collect();
-        let key = (child.to_string(), self.env_key(&env, c)?, site, replacements);
-        if let Some(n) = self.built.get(&key) {
-            return Ok(n.clone());
+        let mut replacements: Vec<(String, String)> = swaps.iter().map(|s| (s.which.clone(), s.child.clone())).collect();
+        // Alike here, two whose arguments read a param may differ in the file as published, so there each has its own
+        // name to be found by. Where that is the file as it is loaded, they are one. (Something they place may be
+        // published for its own `mass-params`, however deep: once any part says some, they are kept apart.)
+        let read = load_reads::set(reads.iter().flatten().flat_map(|r| r.iter().copied()));
+        if let Some(read) = &read
+            && (self.load_reads.mass_params || self.reads_behind(read.iter().copied()).into_iter().any(|r| self.overridden(r)))
+        {
+            replacements.push((iname.to_string(), self.building.as_ref().unwrap().asm.name.clone()));
+        }
+        let key = (child.to_string(), self.env_key(&env, &reads, c)?, site, replacements);
+        if let Some(n) = self.built.get(&key).cloned() {
+            if let Some(all) = load_reads::both(&self.load_reads.made.get(&n).cloned(), &read) {
+                self.load_reads.made.insert(n.clone(), all);
+            }
+            return Ok(n);
         }
         let name = format!("{}/{iname}", self.building.as_ref().unwrap().asm.name);
         self.calls.push((child.to_string(), self.file.clone(), c.line));
-        let r = self.build(name.clone(), Some(child.to_string()), &def, env, texts, Some(passed), body, c, swaps);
+        let r = self.build(name.clone(), Some(child.to_string()), &def, env, reads, texts, Some(passed), body, c, swaps);
         self.calls.pop();
         r.map_err(|mut e| {
             e.called_from.push((child.to_string(), self.file.to_string(), c.line, c.col));
@@ -480,6 +637,42 @@ impl Doc {
         self.building.as_ref().is_some_and(|b| self.coordinates_of.as_deref() == Some(b.asm.name.as_str()) && b.asm.of.is_none())
     }
 
+    /// The attribute `k` of the body or assembly `of`, `e` in the clause `c`, and what it read kept.
+    fn attr_read(&mut self, of: &str, k: &str, c: &Sexp, e: &Sexp) -> R<Value> {
+        self.load_reads.mass_params |= k == "mass-params";
+        let (v, read) = self.reading(|me| {
+            me.load_reads.note_set(c.reads.as_ref());
+            me.eval_with_properties(e, &mut me.arg_env(), (k == "material").then_some(of))
+        });
+        // Once a part is made, its density is a physical input, even if derived from another part's stated weight.
+        let read = if k == "density" {
+            read.and_then(|r| load_reads::set(r.iter().copied().filter(|r| !matches!(r, load_reads::Read::Mass(_) | load_reads::Read::ByBody(_)))))
+        } else {
+            read
+        };
+        self.load_reads.attrs.extend(read.map(|r| ((of.to_string(), k.to_string()), r)));
+        if k != "material" {
+            return v;
+        }
+        // A material may stand bare, a grade too. Its properties are looked up separately from the stock name.
+        match (v, &e.k) {
+            (Ok(Value::Field(..)), SK::Num(..)) => Ok(Value::Str(e.to_string())),
+            (Err(mut unknown), SK::Sym(m)) if self.def(m).is_none() => match materials::spelled(m) {
+                Some(_) => Ok(Value::Str(m.clone())),
+                None => {
+                    let or = unknown.hint.map(|h| format!(". Or {h}")).unwrap_or_default();
+                    unknown.hint = Some(materials::which(m) + &or);
+                    Err(unknown)
+                }
+            },
+            (v, _) => v,
+        }
+        .map(|v| match v {
+            Value::Str(m) => Value::Str(materials::own_name(&m).map_or(m, String::from)),
+            v => v,
+        })
+    }
+
     pub(super) fn arg_env(&self) -> Env {
         self.args.clone()
     }
@@ -487,11 +680,32 @@ impl Doc {
     fn assembly_clauses(&mut self, clauses: &[Sexp]) -> R<()> {
         let owned: Vec<String> = self.registry.packages.iter().flat_map(|p| p.clauses().iter().map(|h| format!(", ({h} ...)"))).collect();
         let what = format!(
-            "assembly clauses are (instance ...), (frame name F), (contact A B ZONE), (relate A B KIND), (bolt-pattern ...), (drive ...), (harness ...){} or (attr mass M)",
+            "assembly clauses are (instance ...), (frame name F), (port name F (pins ...)) and its facts, (hold name F (grip MM) ...), (contact A B ZONE), (relate A B KIND), (bolt-pattern ...), (drive ...), (wiring ...), (harness ...){} or (attr mass M)",
             owned.concat()
         );
         let what = what.as_str();
-        for c in clauses {
+        let (mut ports, mut holds, mut pending) = (Vec::new(), Vec::new(), Vec::new());
+        // Of each hold, the part inside that it is one of, where it passes that on.
+        let mut passed: Vec<Option<(String, String, String)>> = Vec::new();
+        // What is placed below a wiring is in its wires' way too: they are laid once all is placed.
+        let places = |c: &Sexp| matches!(c.head_args(), Some(("instance" | "drive" | "bolt-pattern" | "harness" | "frame" | "port" | "hold", _)));
+        let is_wiring = |c: &Sexp| matches!(c.head_args(), Some(("wiring", _)));
+        let (before, after) = clauses.split_at(clauses.iter().rposition(places).map_or(0, |k| k + 1));
+        let wirings: Vec<&Sexp> = clauses.iter().filter(|c| is_wiring(c)).collect();
+        for c in before.iter().filter(|c| !is_wiring(c)).map(Some).chain([None]).chain(after.iter().filter(|c| !is_wiring(c)).map(Some)) {
+            let Some(c) = c else {
+                if !wirings.is_empty() {
+                    self.load_reads.note([load_reads::Read::Other]);
+                }
+                if !wirings.is_empty() && self.leaves_unlaid() {
+                    self.building.as_mut().unwrap().asm.unlaid = true;
+                } else {
+                    clauses.iter().try_for_each(|c| self.none_placed_inside(c))?;
+                    self.wirings(&wirings, &holds, &passed)?;
+                }
+                continue;
+            };
+            self.note_words(c);
             let parts = c.list().ok_or_else(|| self.err(c, what))?;
             match parts.first().and_then(|h| h.sym()) {
                 Some("instance") => {
@@ -499,8 +713,7 @@ impl Doc {
                         return Err(self.err_hint(c, "usage: (instance name child [WHERE [CFRAME] [MOTION] [(limits LO HI)] [(speed-limits LO HI)]])", Some(INSTANCE.into())));
                     }
                     let iname = self.name_of(&parts[1])?;
-                    let asm = &self.building.as_ref().unwrap().asm;
-                    if iname.contains('/') || asm.instances.iter().any(|i| i.name == iname) {
+                    if iname.contains('/') || self.building.as_ref().unwrap().instance(&iname).is_some() {
                         return Err(self.err(&parts[1], format!("instance name '{iname}' is invalid or duplicated")));
                     }
                     let is_swap = |d: &Doc, x: &Sexp| x.head_args().is_some_and(|(h, _)| h == "swap") && d.scoped("swap").is_none();
@@ -514,16 +727,21 @@ impl Doc {
                             self.resolve_child(&parts[2], &iname, swaps)?
                         }
                     };
+                    if let Some(chose) = self.form_reads(c, &parts[1]) {
+                        let asm = self.building.as_ref().unwrap().asm.name.clone();
+                        self.load_reads.placed.insert((asm, iname.clone()), chose);
+                    }
                     let mut facts = Vec::new();
                     let (at, joint, (on, reads), met) = self.instance_placement(c, &iname, &child, &rest, &mut facts)?;
+                    let seat = rest.first().and_then(|w| self.passed_from(w)).map(|(part, _, there)| (part, there));
                     let b = self.building.as_mut().unwrap();
-                    b.later.retain(|l| *l != iname);
-                    b.asm.instances.push(Instance { name: iname, child, at, joint, on, reads, met, facts });
+                    b.push_instance(Instance { name: iname, child, at, joint, on, reads, met, seat, facts });
                 }
-                Some("frame") => {
+                Some(head @ ("frame" | "port" | "hold")) => {
+                    let framed = if head != "frame" { &self.port_frame(c)? } else { c };
                     let frames = self.building.as_ref().unwrap().asm.frames.clone();
                     self.building.as_mut().unwrap().read.clear();
-                    let (f, on) = self.frame_clause(c, &frames)?;
+                    let (f, on) = self.frame_clause(framed, &frames)?;
                     let read = std::mem::take(&mut self.building.as_mut().unwrap().read);
                     let its = match parts[2].head_args() {
                         Some(("frame-of", [_, its])) if self.scoped("frame-of").is_none() && read.len() == 1 => {
@@ -546,8 +764,18 @@ impl Doc {
                         b.asm.mixed_frames.push(f.0.clone());
                     }
                     b.asm.frame_on.push((f.0.clone(), read, its, rests));
+                    let at = f.1;
                     b.asm.frames.push(f);
+                    if head == "hold" {
+                        holds.push(self.hold_clause(c, at)?);
+                        passed.push(self.passed_from(&parts[2]));
+                    }
+                    if head == "port" {
+                        let passed = self.port_passed_on(c, &at)?;
+                        ports.push(passed.map_or_else(|| self.port_clause(c, at, ports.len(), &mut pending), Ok)?);
+                    }
                 }
+                Some(h) if port::is_fact(h) => pending.push((None, c.clone())),
                 Some("contact") => {
                     let usage = "(contact A B ZONE): instances A and B may overlap inside ZONE, a field in A's own coordinates (a thread in a nut: (shape-of screw-body thread))";
                     let [_, a, b, zone] = parts else { return Err(self.err_hint(c, "bad contact", Some(usage.into()))) };
@@ -565,8 +793,20 @@ impl Doc {
                     }
                 }
                 Some("bolt-pattern") => self.bolt_pattern(c, parts)?,
-                Some("drive") if self.scoped("drive").is_none() => self.drive(c, parts)?,
-                Some("harness") if self.scoped("harness").is_none() => self.harness(c, parts)?,
+                // What the kernel makes is not evaluated from clauses: what it read may be anything.
+                Some("drive") if self.scoped("drive").is_none() => {
+                    let made = |me: &mut Self| {
+                        me.load_reads.note([load_reads::Read::Other]);
+                        let made = me.drive(c, parts);
+                        me.building.as_mut().unwrap().unsettled = None;
+                        made
+                    };
+                    self.reading(made).0?
+                }
+                Some("harness") if self.scoped("harness").is_none() => {
+                    self.load_reads.note([load_reads::Read::Other]);
+                    self.harness(c, parts)?
+                }
                 Some(h) if let Some((package, head)) = self.registry.clause(h) => {
                     if self.drawing.is_some() && self.claim_has_no_reads(c) {
                         if let Some(draw) = &mut self.drawing {
@@ -590,7 +830,8 @@ impl Doc {
                     if self.building.as_ref().unwrap().mass.iter().any(|m| m.0 == k) {
                         return Err(self.err(c, format!("duplicate attr '{k}'")));
                     }
-                    let mut v = self.eval(e, &mut self.arg_env())?;
+                    let name = self.building.as_ref().unwrap().asm.name.clone();
+                    let mut v = self.attr_read(&name, &k, c, e)?;
                     if k == "mass" {
                         self.fits(&mut v, e, Quantity::Mass, "attr mass")?;
                     }
@@ -599,6 +840,17 @@ impl Doc {
                 _ => return Err(self.err_hint(c, what, self.top_form_hint(c, "an assembly"))),
             }
         }
+        let frames = self.building.as_ref().unwrap().asm.frames.clone();
+        let ports = match clauses {
+            [first, ..] => Ports { holds, ..self.ports_said(first, &frames, ports, pending)? },
+            [] => Ports::default(),
+        };
+        let b = self.building.as_mut().unwrap();
+        if let Some(p) = ports.ports.iter().find(|p| b.instance(&p.name).is_some()) {
+            let c = clauses.iter().find(|c| matches!(c.head_args(), Some(("port", [n, ..])) if n.sym() == Some(&p.name))).unwrap_or(&clauses[0]);
+            return Err(self.err(c, format!("a port and an instance are both named '{}', so a wire's end could not say which", p.name)));
+        }
+        b.asm.ports = Arc::new(ports);
         Ok(())
     }
 
@@ -629,7 +881,9 @@ impl Doc {
                 return Err(self.err(place.unwrap(), format!("'{part}' has no frame or instance '{segment}'. {}", choices(segment, "Its frames and instances", names))));
             }
         }
+        let outer = std::mem::replace(&mut self.stating, true);
         let v = self.strictly(|me| me.eval(value, &mut me.arg_env()));
+        self.stating = outer;
         let (field, unit) = self.fact_value(v?, value)?;
         Ok(Stated { what, under, frame, value: field, unit, file: self.file.clone(), line: c.line })
     }
@@ -691,6 +945,7 @@ impl Doc {
             args.push(Value::Field(self.g.var(Var::Param(k as u32)), said));
         }
         let said = |e: InkError| format!("{place}: '{what}' ({}:{}): {}", file, at.line, e.message);
+        self.load_reads.take_undefined();
         let v = self.strictly(|me| me.call(f, args, &at));
         let (v, only) = match v.map_err(said)? {
             Value::Vec(parts) => match &parts[..] {
@@ -703,15 +958,29 @@ impl Doc {
         if let Some((param, _, _)) = reads.iter().find(|r| self.materialized(r.1).is_some()) {
             return Err(format!("{place}: '{what}' ({file}:{}) decides on '{param}' at load, before any fact is stated: use select, or (vec VALUE OK WHY)", at.line));
         }
-        Ok(Formula { what: what.to_string(), reads, value, unit, only, file, line: at.line })
+        Ok(Formula { what: what.to_string(), reads, value, unit, only, unfounded: self.load_reads.take_undefined(), file, line: at.line })
     }
 }
 
+fn flat_bends(s: &[Value]) -> Option<Vec<FlatBend>> {
+    // std's sheet stores its sheet-geom rows in the same order as sheet-bend-lines.
+    let Value::Vec(rows) = s.get(4)? else { return None };
+    rows.iter()
+        .map(|row| {
+            let Value::Vec(g) = row else { return None };
+            let [_, _, Value::Field(angle, _), Value::Field(radius, _), ..] = g.as_slice() else { return None };
+            Some(FlatBend { angle_deg: *angle, inside_radius: *radius })
+        })
+        .collect()
+}
+
 /// Stock and flat pattern of the same evaluated sheet used by the brake planner.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct FoldedSheet {
     pub thickness_mm: f64,
     pub bend_count: usize,
+    /// Of each bend, how far it turns in degrees and its inside radius in mm. Empty when one of them is not a fixed number.
+    pub bends: Vec<[f64; 2]>,
     pub flat_outline: NodeId,
 }
 
@@ -730,6 +999,7 @@ impl Body {
         (rows.len() == chains.len() && rows.len() == depths.len() && thickness_mm.is_finite() && thickness_mm > 0. && (0.0..=1.0).contains(&scalar(*k)?)).then_some(FoldedSheet {
             thickness_mm,
             bend_count: rows.len(),
+            bends: flat_bends(self.sheet.as_ref()?).and_then(|all| all.iter().map(|b| Some([scalar(b.angle_deg)?.abs(), scalar(b.inside_radius)?])).collect()).unwrap_or_default(),
             flat_outline: *flat,
         })
     }

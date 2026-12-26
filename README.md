@@ -5,9 +5,9 @@
 
 **Ink is an open-source implicit CAD kernel and engineering design toolkit for agents.**
 
-## Machines in motion
+## CoreXY gantry
 
-<img src="kernel/docs/media/limestone-robot.webp" alt="Citrus Circuits Team 1678 competition robot deploying its intake and climber" width="49%"> <img src="kernel/docs/media/corexy-gantry.webp" alt="Two belts moving a CoreXY toolhead" width="49%">
+<img src="kernel/docs/media/corexy-gantry.webp" alt="Two belts moving a CoreXY toolhead" width="100%">
 
 ## Drives, gears and linkages
 

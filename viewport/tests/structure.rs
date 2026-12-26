@@ -198,7 +198,6 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ("settle", "min(unsure, hit)", "min or max chooses one of its operands: exact"),
     ("settle", "min(unsure, tin + u)", "min or max chooses one of its operands: exact"),
     ("settle", "min(tin, at_cut)", "min or max chooses one of its operands: exact"),
-    ("settle", "min(refused_from, earliest)", "min or max chooses one of its operands: exact"),
     ("settle", "min(hit, j.best)", "min or max chooses one of its operands: exact"),
     ("settle", "-d.x", "a negation: exact"),
     ("settle", "-d.y", "a negation: exact"),

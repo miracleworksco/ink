@@ -15,10 +15,11 @@ struct Linear {
 }
 
 /// A sector is the points c + r (s q), q on the faces of [-1, 1]^3; it reaches
-/// infinity when s does.
+/// infinity when s does. A turned box is the points c + e, e up to half along each of its axes.
 #[derive(Clone, Copy, Debug)]
 pub enum Region {
     Box([I; 3]),
+    Turned { c: V3, axes: [V3; 3], half: V3 },
     Sector { c: V3, r: V3, q: [I; 3], s: I },
 }
 
@@ -26,6 +27,7 @@ impl Region {
     pub fn bounds(&self) -> [I; 3] {
         match *self {
             Region::Box(b) => b,
+            Region::Turned { c, axes, half } => std::array::from_fn(|i| (0..3).fold(I::point(c[i]), |acc, k| add_o(acc, mul_o(I::point(axes[k][i]), I::new(-half[k], half[k]))))),
             Region::Sector { c, r, q, s } => std::array::from_fn(|k| add_o(I::point(c[k]), mul_o(I::point(r[k]), mul_o(s, q[k])))),
         }
     }
@@ -80,6 +82,10 @@ impl Linear {
     fn range(&self, region: &Region) -> I {
         match *region {
             Region::Box(b) => (0..3).fold(self.d, |acc, k| add_o(acc, mul_o(self.a[k], b[k]))),
+            Region::Turned { c, axes, half } => {
+                let along = |v: V3| (0..3).fold(I::point(0.0), |acc, i| add_o(acc, mul_o(self.a[i], I::point(v[i]))));
+                (0..3).fold(add_o(self.d, along(c)), |acc, k| add_o(acc, mul_o(along(axes[k]), I::new(-half[k], half[k]))))
+            }
             Region::Sector { c, r, q, s } => {
                 let (near, dir) = self.sector_parts(c, r, q);
                 add_o(near, mul_o(s, dir))

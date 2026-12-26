@@ -1126,7 +1126,9 @@ a solid and carry it away with the computed flow:
   it comes in through a port (an outlet's backflow too, and a port between
   two passages into the one downstream), and leaves at its own.
 - Heat crosses between two fluid cells only where the flow can (a wall the
-  lattice finds between them, however thin, stops it too).
+  lattice finds between them, however thin, stops it too). A gap between
+  two solid cells too thin to hold a cell of its own is not metal: the
+  heat crosses it through still fluid, in series with the solid.
 - A heated body that nothing cools (no flow leaves it through a port, and
   it conducts to nothing that does) has no steady temperature: the solve
   refuses it before solving, naming the source. Flow through a body counts

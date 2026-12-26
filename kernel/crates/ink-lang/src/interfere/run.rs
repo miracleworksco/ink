@@ -33,6 +33,26 @@ type Shown<'a> = dyn FnMut(&mut ModelView, &mut [Option<Pair>], &[Option<f64>]) 
 
 const BEAT: Duration = Duration::from_millis(500);
 
+/// Steps of its formula one pair's first search may read: a second or so on one thread, however long the formula. Most
+/// pairs end well within it. The few that do not are shown as [`Answer::Open`] once each of the others has its answer, and
+/// those nothing excuses searched to their end: a screw a hair from its own thread can take a thousand times as long as the
+/// rest, and never be told clear of it.
+const BRIEF: usize = 1 << 27;
+
+/// The boxes [`BRIEF`] comes to.
+fn brief_boxes(tape: &Tape) -> usize {
+    (BRIEF / tape.len().max(1)).clamp(1 << 10, query::BOXES / 16)
+}
+
+/// What a search for one pair told.
+enum Told {
+    Pair(Pair),
+    /// Nothing in the frame it was asked in: it is asked in the world, or by itself.
+    Elsewhere,
+    /// Nothing yet: a brief search was over first.
+    Open,
+}
+
 /// Questions of pairs that stand still, proven before the next look at the time.
 const BATCH: usize = 1 << 11;
 
@@ -99,7 +119,7 @@ impl Plan {
         };
         let (node, except) = clipped(v, &claim, region);
         let thinnest = ready.as_ref().and_then(|r| r.thinnest()).map(|c| clipped(v, c, region));
-        Question { node, except, region, tol: self.tols[k], framed: false, turn: None, ready, thinnest }
+        Question { outer: false, node, except, region, tol: self.tols[k], framed: false, turn: None, ready, thinnest }
     }
 
     pub fn run(self, v: &mut ModelView, res: Option<f64>, row: &Row) -> Result<Vec<Pair>, InkError> {
@@ -110,22 +130,18 @@ impl Plan {
     /// clashes seen first, long before the last proof.
     pub fn run_watched(self, v: &mut ModelView, res: Option<f64>, row: &Row, found: &mut Watch) -> Result<Vec<Pair>, InkError> {
         v.known = self.known(v);
-        let out = self.run_as_planned(v, res, row, false, found);
+        let out = self.run_as_planned(v, res, row, found);
         v.known.clear();
         out
     }
 
-    pub fn run_ranged(self, v: &mut ModelView, res: Option<f64>, row: &Row) -> Result<Vec<Pair>, InkError> {
-        self.run_as_planned(v, res, row, true, &mut |_, _, _| {})
-    }
-
     /// Which parts are apart, what a contact excuses and every question are of the numbers planned under: refused under
     /// others, and as soon as `found` changes them.
-    fn run_as_planned(mut self, v: &mut ModelView, res: Option<f64>, row: &Row, ranged_only: bool, found: &mut Watch) -> Result<Vec<Pair>, InkError> {
+    fn run_as_planned(mut self, v: &mut ModelView, res: Option<f64>, row: &Row, found: &mut Watch) -> Result<Vec<Pair>, InkError> {
         // None were planned where the time limit came first.
         let Some(planned) = self.planned.take() else { return Ok(Vec::new()) };
         planned.still(v)?;
-        self.run_inner(v, res, row, ranged_only, &mut |v, rows, near| {
+        self.run_inner(v, res, row, &mut |v, rows, near| {
             // Its boxes are of those numbers too, and `found` may ask of others.
             let known = std::mem::take(&mut v.known);
             found(v, rows, near);
@@ -148,39 +164,100 @@ impl Plan {
         known.into_iter().filter(|(f, _)| boxed_for_good(&v.doc, std::slice::from_ref(f), &v.ctx)).collect()
     }
 
-    fn run_inner(mut self, v: &mut ModelView, res: Option<f64>, row: &Row, ranged_only: bool, found: &mut Shown) -> Result<Vec<Pair>, InkError> {
-        if !ranged_only {
-            claims::progress(serde_json::json!({"total": self.candidates.len(), "of": "pairs", "kept": true}));
-            if ink_kernel::progress::reporting() {
-                claims::progress(serde_json::json!({"estimates": self.estimates(v)}));
+    /// Each answer in its pair's row, and the rest told apart.
+    fn settle(&mut self, told: Vec<(usize, Told)>, rows: &mut [Option<Pair>], again: &mut Vec<usize>, open: &mut Vec<usize>) {
+        for (k, told) in told {
+            match told {
+                Told::Pair(p) => rows[k] = Some(p),
+                Told::Open => open.push(k),
+                Told::Elsewhere if self.ready.contains_key(&k) => self.alone.extend((!self.riding[k]).then_some(k)),
+                Told::Elsewhere => again.push(k),
             }
+        }
+    }
+
+    /// Asks each pair of `again` as it stands in the world, in place of the frame that did not answer, but for those that ride a carrier: they are asked
+    /// over their motion.
+    fn ask_in_world(&self, v: &mut ModelView, again: &mut Vec<usize>, questions: &mut Vec<Question>, asks: &mut Vec<(usize, usize, Option<Framed>)>) {
+        let mut ks = std::mem::take(again);
+        ks.retain(|&k| !self.riding[k]);
+        ks.sort_unstable();
+        asks.retain(|a| ks.binary_search(&a.0).is_err());
+        for k in ks.into_iter().take_while(|_| !reached()) {
+            asks.push((k, questions.len(), None));
+            questions.push(self.world_question(v, k));
+        }
+    }
+
+    fn run_inner(mut self, v: &mut ModelView, res: Option<f64>, row: &Row, found: &mut Shown) -> Result<Vec<Pair>, InkError> {
+        claims::progress(serde_json::json!({"total": self.candidates.len(), "of": "pairs", "kept": true}));
+        if ink_kernel::progress::reporting() {
+            claims::progress(serde_json::json!({"estimates": self.estimates(v)}));
         }
         let n = self.candidates.len();
         let mut rows: Vec<Option<Pair>> = (0..n).map(|_| None).collect();
+        // What the load proved costs nothing more: first, so that no limit on the time leaves it out.
+        let still: std::collections::HashSet<usize> = self.asks.iter().map(|a| a.0).chain(self.alone.iter().copied()).collect();
+        for k in (0..n).filter(|k| self.followed[*k] && !still.contains(k)).take_while(|_| !reached()) {
+            let span = v.motion.expect("it is of a motion");
+            let fields = placed_fields(v, &self.items, self.candidates[k]);
+            let claim = claims::pair_claim(&mut v.doc.g, fields, self.zones[k]);
+            let opts = ClaimOptions { accuracy: Some(self.tols[k]), res, beside: true, ..Default::default() };
+            let check = claims::finish_later(v, &claim, None, motion::proven_as_followed(span), opts);
+            rows[k] = Some(report(self.facts[k].pair(Answer::Moving { check }, Some(0.0), Some(false)), row));
+        }
         let mut again = Vec::new();
         // A batch at a time, so a stop on a machine of thousands of parts keeps those before it.
         let mut shown = Instant::now();
         let (plain, all) = (self.questions.partition_point(|q| q.ready.is_none()), self.questions.len());
         let batches = [0..plain, plain..all].into_iter().flat_map(|r| r.clone().step_by(BATCH).map(move |first| first..r.end.min(first + BATCH)));
+        let (mut questions, mut asks) = (std::mem::take(&mut self.questions), std::mem::take(&mut self.asks));
+        let mut open = Vec::new();
         for batch in batches {
-            for (k, pair) in prove_pairs(v, &self.questions, &self.asks, batch, &self.facts, res, row) {
-                match pair {
-                    Some(p) => rows[k] = Some(p),
-                    None if self.ready.contains_key(&k) => self.alone.extend((!self.riding[k]).then_some(k)),
-                    None => again.push(k),
-                }
-            }
-            if shown.elapsed() > BEAT && !ranged_only {
+            let told = prove_pairs(v, &questions, &asks, batch, &self.facts, true, res, row);
+            self.settle(told, &mut rows, &mut again, &mut open);
+            if shown.elapsed() > BEAT {
                 found(v, &mut rows, &[])?;
                 shown = Instant::now();
             }
         }
-        again.retain(|&k| !self.riding[k]);
-        again.sort_unstable();
-        let questions: Vec<Question> = again.iter().take_while(|_| !reached()).map(|&k| self.world_question(v, k)).collect();
-        let asks: Vec<(usize, usize, Option<Framed>)> = again.iter().take(questions.len()).enumerate().map(|(q, &k)| (k, q, None)).collect();
-        for (k, pair) in prove_pairs(v, &questions, &asks, 0..questions.len(), &self.facts, res, row) {
-            rows[k] = pair;
+        // Those a shared frame could not answer, in the world, before any long search: most are as quick there.
+        let first = questions.len();
+        self.ask_in_world(v, &mut again, &mut questions, &mut asks);
+        let told = prove_pairs(v, &questions, &asks, first..questions.len(), &self.facts, true, res, row);
+        self.settle(told, &mut rows, &mut again, &mut open);
+        if !open.is_empty() && !reached() {
+            for &k in &open {
+                rows[k] = Some(self.facts[k].pair(Answer::Open { tol: self.tols[k] }, None, None));
+            }
+            found(v, &mut rows, &[])?;
+            // What excused none of them leaves them to be searched to their end.
+            open.retain(|&k| {
+                let still = matches!(rows[k], Some(Pair { answer: Answer::Open { .. }, .. }));
+                rows[k] = rows[k].take().filter(|_| !still).map(|p| report(p, row));
+                still
+            });
+            // Each of their questions again, the others left out.
+            let mut left: Vec<Option<Question>> = questions.into_iter().map(Some).collect();
+            let mut at = HashMap::new();
+            questions = Vec::new();
+            open.sort_unstable();
+            asks.retain_mut(|(k, q, _)| {
+                let keep = open.binary_search(k).is_ok();
+                if keep {
+                    *q = *at.entry(*q).or_insert_with(|| {
+                        questions.extend(left[*q].take());
+                        questions.len() - 1
+                    });
+                }
+                keep
+            });
+            let first = questions.len();
+            let told = prove_pairs(v, &questions, &asks, 0..first, &self.facts, false, res, row);
+            self.settle(told, &mut rows, &mut again, &mut Vec::new());
+            self.ask_in_world(v, &mut again, &mut questions, &mut asks);
+            let told = prove_pairs(v, &questions, &asks, first..questions.len(), &self.facts, false, res, row);
+            self.settle(told, &mut rows, &mut again, &mut Vec::new());
         }
         for &k in self.alone.iter().take_while(|_| !reached()) {
             let start = Instant::now();
@@ -189,7 +266,7 @@ impl Plan {
             let check = claims::check(v, claim, None, ClaimOptions { accuracy: Some(self.tols[k]), res, ..Default::default() })?;
             rows[k] = Some(report(self.facts[k].pair(Answer::Still { check, volume: None }, Some(start.elapsed().as_secs_f64() * 1e3), None), row));
         }
-        let opts = ClaimOptions { res, beside: !ranged_only, ranged_only, ..Default::default() };
+        let opts = ClaimOptions { res, beside: true, ..Default::default() };
         let cap = 2 * rayon::current_num_threads();
         struct Waiting {
             then: Box<dyn FnOnce(&mut ModelView, Found) -> Result<Asked<Answer>, InkError>>,
@@ -202,41 +279,39 @@ impl Plan {
         let mut flying: HashMap<u128, Vec<(usize, Search)>> = HashMap::new();
         let mut moving: Vec<usize> = (0..n).filter(|&k| self.unsolved[k].is_none() && rows[k].is_none()).collect();
         let (mut near, mut level): (Vec<Option<f64>>, Vec<Option<f64>>) = (vec![None; n], vec![None; n]);
-        if !ranged_only {
-            // What stands still is settled: a stop during the looks names its clashes, and every pair still to ask.
-            found(v, &mut rows, &near)?;
-            let asked = self.askable(v, &moving, res);
-            let looks = self.looks(v, &asked);
-            let mut clash: Vec<(usize, f64)> = Vec::new();
-            for (&k, look) in moving.iter().zip(&looks) {
-                (near[k], level[k]) = (look.map(|l| l.gap), look.and_then(|l| l.level));
-                clash.extend(look.and_then(|l| l.clash).map(|t| (k, t)));
-            }
-            clash.sort_by(|a, b| near[a.0].partial_cmp(&near[b.0]).expect("looked at"));
-            for (k, t) in clash.into_iter().take_while(|_| !reached()) {
-                let start = Instant::now();
-                claims::progress(serde_json::json!({"running": self.facts[k].items}));
-                let (a, b) = placed_fields(v, &self.items, self.candidates[k]);
-                let claim = claims::pair_claim(&mut v.doc.g, (a, b), self.zones[k]);
-                if let Some(check) = motion::at_one(v, &claim, t, ClaimOptions { accuracy: Some(self.tols[k]), res, ..Default::default() })?
-                    && check.status == claims::Status::Fails
-                {
-                    rows[k] = Some(report(self.facts[k].pair(Answer::Moving { check }, Some(start.elapsed().as_secs_f64() * 1e3), None), row));
-                }
-            }
-            found(v, &mut rows, &near)?;
-            let start = Instant::now();
-            for ((&k, clear), asked) in moving.iter().zip(self.clear(&asked, &looks)).zip(&asked) {
-                if let (true, Some(asked), Some(span), true) = (clear, asked, v.motion, self.proven_box(v, k, res).is_some()) {
-                    claims::progress(serde_json::json!({"running": self.facts[k].items}));
-                    let check = asked.ready.finish(v, motion::proven_in_pieces(span));
-                    rows[k] = Some(report(self.facts[k].pair(Answer::Moving { check }, Some(start.elapsed().as_secs_f64() * 1e3), Some(false)), row));
-                }
-            }
-            moving.retain(|&k| rows[k].is_none());
-            // Far pairs first: they take the least proving, so a stop leaves the near ones, which are the ones to name.
-            moving.sort_by(|&a, &b| near[b].unwrap_or(f64::NEG_INFINITY).total_cmp(&near[a].unwrap_or(f64::NEG_INFINITY)));
+        // What stands still is settled: a stop during the looks names its clashes, and every pair still to ask.
+        found(v, &mut rows, &near)?;
+        let asked = self.askable(v, &moving, res);
+        let looks = self.looks(v, &asked);
+        let mut clash: Vec<(usize, f64)> = Vec::new();
+        for (&k, look) in moving.iter().zip(&looks) {
+            (near[k], level[k]) = (look.map(|l| l.gap), look.and_then(|l| l.level));
+            clash.extend(look.and_then(|l| l.clash).map(|t| (k, t)));
         }
+        clash.sort_by(|a, b| near[a.0].partial_cmp(&near[b.0]).expect("looked at"));
+        for (k, t) in clash.into_iter().take_while(|_| !reached()) {
+            let start = Instant::now();
+            claims::progress(serde_json::json!({"running": self.facts[k].items}));
+            let (a, b) = placed_fields(v, &self.items, self.candidates[k]);
+            let claim = claims::pair_claim(&mut v.doc.g, (a, b), self.zones[k]);
+            if let Some(check) = motion::at_one(v, &claim, t, ClaimOptions { accuracy: Some(self.tols[k]), res, ..Default::default() })?
+                && check.status == claims::Status::Fails
+            {
+                rows[k] = Some(report(self.facts[k].pair(Answer::Moving { check }, Some(start.elapsed().as_secs_f64() * 1e3), None), row));
+            }
+        }
+        found(v, &mut rows, &near)?;
+        let start = Instant::now();
+        for ((&k, clear), asked) in moving.iter().zip(self.clear(&asked, &looks)).zip(&asked) {
+            if let (true, Some(asked), Some(span), true) = (clear, asked, v.motion, self.proven_box(v, k, res).is_some()) {
+                claims::progress(serde_json::json!({"running": self.facts[k].items}));
+                let check = asked.ready.finish(v, motion::proven_in_pieces(span));
+                rows[k] = Some(report(self.facts[k].pair(Answer::Moving { check }, Some(start.elapsed().as_secs_f64() * 1e3), Some(false)), row));
+            }
+        }
+        moving.retain(|&k| rows[k].is_none());
+        // Far pairs first: they take the least proving, so a stop leaves the near ones, which are the ones to name.
+        moving.sort_by(|&a, &b| near[b].unwrap_or(f64::NEG_INFINITY).total_cmp(&near[a].unwrap_or(f64::NEG_INFINITY)));
         found(v, &mut rows, &near)?;
         let mut shown = Instant::now();
         let mut queue = moving.iter().copied().enumerate();
@@ -251,7 +326,10 @@ impl Plan {
                 found(v, &mut rows, &near)?;
                 shown = Instant::now();
             }
-            let next = if waiting.len() < cap && !reached() { queue.next() } else { None };
+            // What has come back first: pairs told as they are begun can keep the queue going to the end of the time, and those
+            // searched meanwhile would be lost with it.
+            let back = rx.try_recv().ok();
+            let next = if back.is_none() && waiting.len() < cap && !reached() { queue.next() } else { None };
             let (k, asked, spent, computed) = match next {
                 Some((p, k)) => {
                     let start = Instant::now();
@@ -260,9 +338,7 @@ impl Plan {
                         continue;
                     }
                     let before = misses();
-                    if !ranged_only {
-                        claims::progress(serde_json::json!({"running": self.facts[k].items}));
-                    }
+                    claims::progress(serde_json::json!({"running": self.facts[k].items}));
                     let (a, b) = placed_fields(v, &self.items, self.candidates[k]);
                     let proven = self.proven_box(v, k, res);
                     let asked = over_motion(v, (a, b), self.zones[k], proven, ClaimOptions { accuracy: Some(self.tols[k]), level: level[k], ..opts })?;
@@ -270,7 +346,7 @@ impl Plan {
                 }
                 None if waiting.is_empty() => break,
                 None => {
-                    let Some((k, sent, took, computed)) = receive_before_stop(&rx) else { break };
+                    let Some((k, sent, took, computed)) = back.or_else(|| receive_before_stop(&rx)) else { break };
                     let sent = sent.unwrap_or_else(|p| std::panic::resume_unwind(p));
                     let w = waiting.remove(&k).expect("a pair waits on its search");
                     for (h, search) in w.key.and_then(|key| flying.remove(&key)).unwrap_or_default() {
@@ -319,6 +395,7 @@ impl Plan {
                 rows[k] = Some(report(self.facts[k].pair(Answer::Moving { check }, Some((spent + start.elapsed()).as_secs_f64() * 1e3), Some(false)), row));
             }
         }
+        self.look_at_estimates(v, &rows, &mut near);
         Ok(rows
             .into_iter()
             .enumerate()
@@ -336,15 +413,48 @@ impl Plan {
     }
 }
 
+impl Plan {
+    /// How far apart parts are seen that stand still, clear of each other by an estimate alone: no proof will say.
+    fn look_at_estimates(&self, v: &mut ModelView, rows: &[Option<Pair>], near: &mut [Option<f64>]) {
+        use rayon::prelude::*;
+        if v.motion.is_some() {
+            return;
+        }
+        let clear = |p: &Pair| p.status() == claims::Status::Holds && p.inexact.any() && p.zones.is_empty();
+        let mut asked = Vec::new();
+        let unseen: Vec<usize> = (0..rows.len()).filter(|&k| near[k].is_none() && rows[k].as_ref().is_some_and(clear)).collect();
+        for k in unseen {
+            if reached() {
+                return;
+            }
+            let (i, j) = self.candidates[k];
+            let (Ok((Some(a), true)), Ok((Some(b), true))) = (v.item_bounds_checked(&self.items[i]), v.item_bounds_checked(&self.items[j])) else { continue };
+            let shared: (V3, V3) = (std::array::from_fn(|c| a.0[c].max(b.0[c])), std::array::from_fn(|c| a.1[c].min(b.1[c])));
+            // Boxes that do not meet say it themselves.
+            let gap: V3 = std::array::from_fn(|c| (shared.0[c] - shared.1[c]).max(0.0));
+            if gap != [0.0; 3] {
+                near[k] = Some(ink_core::v3::norm(gap));
+                continue;
+            }
+            let (fa, fb) = placed_fields(v, &self.items, (i, j));
+            asked.push((k, v.doc.g.max(fa, fb), shared));
+        }
+        let (g, ctx) = (&v.doc.g, &v.ctx);
+        let seen: Vec<(usize, f64)> = asked.into_par_iter().map(|(k, both, shared)| (k, looks::lowest(&Tape::new(g, both), ctx, shared))).collect();
+        seen.into_iter().filter(|(_, x)| x.is_finite()).for_each(|(k, x)| near[k] = Some(x));
+    }
+}
+
 fn prove_pairs(
     v: &mut ModelView,
     questions: &[Question],
     asks: &[(usize, usize, Option<Framed>)],
     batch: std::ops::Range<usize>,
     facts: &[Facts],
+    brief: bool,
     res: Option<f64>,
     row: &Row,
-) -> Vec<(usize, Option<Pair>)> {
+) -> Vec<(usize, Told)> {
     use rayon::prelude::*;
     if reached() {
         return Vec::new();
@@ -391,13 +501,26 @@ fn prove_pairs(
                     .zip(w)
                     .map(|(&a, w)| {
                         let k = asks[a].0;
-                        (k, Some(report(facts[k].pair(outside(k, w), None, None), row)))
+                        (k, Told::Pair(report(facts[k].pair(outside(k, w), None, None), row)))
                     })
                     .collect::<Vec<_>>();
             }
             let but = |except: Option<(u32, u32)>| except.map(|(a, z)| ink_kernel::query::Except { a: Arc::new(Tape::new(g, a)), b: Arc::new(Tape::new(g, z)) });
             let except = but(q.except);
-            let mut p = ranged::prove_except(tape, except.as_ref(), &ctx, lo, hi, if q.framed { &shared } else { world });
+            let opts = if q.framed { &shared } else { world };
+            // Read briefly, a search gives the answer it would give read on, or none.
+            let prove = |tape: &Arc<Tape>, except: Option<&query::Except>, opts: &ProofOptions| match brief {
+                true => ranged::prove_unlimited_within(tape, except, &ctx, lo, hi, opts, brief_boxes(tape)),
+                false => Some(ranged::prove_except(tape, except, &ctx, lo, hi, opts)),
+            };
+            let open = || of.iter().map(|&a| (asks[a].0, Told::Open)).collect();
+            let result = prove(tape, except.as_ref(), opts);
+            // Only exact separation transfers from the envelope. A near-overlap
+            // there may be in empty space, so ask the nominal pair instead.
+            if q.outer && !result.as_ref().is_some_and(|p| p.exact && matches!(p.verdict, Verdict::Proven)) {
+                return of.iter().map(|&a| (asks[a].0, Told::Elsewhere)).collect();
+            }
+            let Some(mut p) = result else { return open() };
             let kept = ink_kernel::cache::here().1;
             // A shared-frame witness still passes through framed() below.
             // If its enlarged cube fails, retry in the original world frame.
@@ -407,7 +530,7 @@ fn prove_pairs(
             // Found at one value of an allowance, it is an overlap where it is one at every value.
             let mut everywhere = q.ready.as_ref().is_none_or(|r| r.at_every_value(g, &p.verdict));
             if let (false, false, Some((node, except))) = (everywhere, matches!(p.verdict, Verdict::Proven), q.thinnest) {
-                let least = ranged::prove_except(&Arc::new(Tape::new(g, node)), but(except).as_ref(), &ctx, lo, hi, world);
+                let Some(least) = prove(&Arc::new(Tape::new(g, node)), but(except).as_ref(), world) else { return open() };
                 if matches!(least.verdict, Verdict::Disproven { .. }) {
                     (p, everywhere) = (least, true);
                 }
@@ -435,7 +558,8 @@ fn prove_pairs(
                         claims::Held::confirmed_at(p.exact, points, &world, &ctx)
                     }
                 });
-                Check { held, ..claims::answer(claims::emptied(c, facts[k].whole), tol, facts[k].inexact.clone(), quantity, read.clone()) }
+                let inexact = if q.outer { Inexact::default() } else { facts[k].inexact.clone() };
+                Check { held, ..claims::answer(claims::emptied(c, facts[k].whole), tol, inexact, quantity, read.clone()) }
             };
             let mut first = true;
             of.iter()
@@ -465,9 +589,13 @@ fn prove_pairs(
                     let pair = answer.filter(settled).map(|answer| {
                         let ms = if first { proof_ms } else { start.elapsed() };
                         let cached = (!std::mem::take(&mut first) || kept).then_some(true);
-                        report(facts[*k].pair(answer, Some(ms.as_secs_f64() * 1e3), cached), row)
+                        let mut pair = facts[*k].pair(answer, Some(ms.as_secs_f64() * 1e3), cached);
+                        if q.outer {
+                            pair.inexact = Inexact::default();
+                        }
+                        report(pair, row)
                     });
-                    (*k, pair)
+                    (*k, pair.map_or(Told::Elsewhere, Told::Pair))
                 })
                 .collect::<Vec<_>>()
         })

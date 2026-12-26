@@ -209,7 +209,7 @@ pub(super) fn near_pieces(g: &mut ink_core::graph::Graph, ctx: &Ctx, region: [I;
 /// solver whose value in `v.ctx.params` cannot be trusted as constant over
 /// `span`: time-varying, resting on a ranged or allowance parameter, unmeasured
 /// on-demand, or refused.
-fn reads_untrusted_solves(v: &ModelView, roots: &[u32]) -> bool {
+pub(super) fn reads_untrusted_solves(v: &ModelView, roots: &[u32]) -> bool {
     if v.doc.solves.is_empty() {
         return false;
     }

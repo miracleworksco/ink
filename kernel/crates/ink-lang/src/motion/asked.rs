@@ -8,6 +8,8 @@ pub struct Stepped {
     pub rigid: bool,
     pub step: Option<f64>,
     pub basis: Option<String>,
+    /// `Steps::strays` of the steps it was asked at.
+    pub strays: Vec<String>,
     pub left: Option<String>,
     pub left_answer: Option<Box<Check>>,
     pub between: Option<String>,
@@ -19,7 +21,7 @@ impl Stepped {
         if self.between.is_none() && self.basis.is_some() && m.status == ink_kernel::ranged::Status::Unknown {
             let mut gaps: Vec<(f64, f64)> = m.unchecked.iter().chain(&m.loose).copied().collect();
             gaps.sort_by(|a, b| a.0.total_cmp(&b.0));
-            return not_followed(MODEL_GAP, &gaps);
+            return not_followed(&model_gap(&self.strays), &gaps);
         }
         let between = self.between.as_ref()?;
         Some(match (self.left_answer.as_ref().is_some_and(|a| a.note == Some(claims::AT_ONE_VALUE)), &self.left) {
@@ -31,11 +33,16 @@ impl Stepped {
         })
     }
     pub(super) fn of(motion: Motion, bound: bool, step: Option<f64>) -> Stepped {
-        Stepped { motion, bound, ranged: false, rigid: false, step, basis: None, left: None, left_answer: None, between: None }
+        Stepped { motion, bound, ranged: false, rigid: false, step, basis: None, strays: Vec::new(), left: None, left_answer: None, between: None }
     }
     pub(crate) fn rigid(motion: Motion) -> Stepped {
         Stepped { rigid: true, ..Stepped::of(motion, true, None) }
     }
+}
+
+/// Whether it holds at every moment it was asked of, not at some looked at: an estimate where a shape it reads is one.
+pub(super) fn holds_throughout(c: &Check) -> bool {
+    c.status == Status::Holds && (c.accuracy.is_some() || c.inexact.any() && c.motion.as_ref().is_none_or(|m| m.ranged || m.rigid))
 }
 
 #[derive(Clone, Copy, Debug)]

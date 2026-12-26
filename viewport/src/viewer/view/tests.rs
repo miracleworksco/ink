@@ -198,8 +198,7 @@ fn an_async_snapshot_yields_between_bands_and_matches_the_synchronous_one() {
                 }
                 assert!(waits < 10_000, "the snapshot finishes");
                 // Poll as the window does. A busy loop can exhaust the poll
-                // budget before Metal delivers its completion callback.
-                #[cfg(target_os = "macos")]
+                // budget before a busy GPU's completion is delivered.
                 std::thread::sleep(vp.next_wake().unwrap().saturating_duration_since(Instant::now()));
             }
             Some(done) => break done.unwrap(),

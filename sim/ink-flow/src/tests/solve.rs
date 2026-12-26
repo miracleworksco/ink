@@ -288,6 +288,43 @@ fn square(power: f64) -> (Vec<f64>, HeatReport) {
     heat(&g, &ht, &Ctx::new(0.0, vec![]), &u, &source, 1000.0, HEAT_TOL).unwrap()
 }
 
+/// A rod of 1 mm cells from a heater to a cooled cell, cut by a gap 0.3 mm wide between two cells' middles:
+/// the gap's still fluid carries the heat in series with the rod, wherever between the middles it lies. It
+/// once conducted as the rod's metal, for no cell's middle lies in it.
+#[test]
+fn a_gap_no_cell_lies_in_does_not_conduct_as_metal() {
+    // Six cells: fluid flowing across (z, through one cell) at the rod's far end cools it.
+    let n = [7, 2, 1];
+    let rise = |gap: Option<f64>| {
+        let fluid: Vec<bool> = (0..14).map(|l| l % 7 == 6).collect();
+        let mut g = cells(n, fluid, vec![false; 14]);
+        g.open[1][6] = true;
+        let (mut u, mut source) = (vec![vec![0.0; 14]; 3], vec![0.0; 14]);
+        (u[1][6], source[6], source[13]) = (1000.0, 1000.0, -1000.0);
+        let solid = field(|g, [x, _, _]| match gap {
+            None => g.constant(-1.0),
+            Some(at) => {
+                let (lo, hi) = (g.constant(at), g.constant(at + 0.3));
+                let (a, b) = (g.sub(x, lo), g.sub(hi, x));
+                g.min(a, b)
+            }
+        });
+        let heater = field(|g, [x, _, _]| {
+            let one = g.constant(1.0);
+            g.sub(x, one)
+        });
+        let ht = Heat { solid, k_solid: 200.0, k_fluid: 0.6, cp_fluid: 4000.0, inlet_temperature: 25.0, sources: vec![("heater".into(), heater, 1.0)] };
+        heat(&g, &ht, &Ctx::new(0.0, vec![]), &u, &source, 1000.0, HEAT_TOL).unwrap().0[0]
+    };
+    // 1 W through 2 mm2 of 0.3 mm at 0.6 W/(m K), less the metal it replaces.
+    let want = 0.3 / 2.0 * (1.0 / 0.6e-3 - 1.0 / 200e-3);
+    let whole = rise(None);
+    for at in [2.55, 2.85, 3.1] {
+        let more = rise(Some(at)) - whole;
+        assert!((more - want).abs() < 1e-3 * want, "a gap at {at}: {more} C more, not {want}");
+    }
+}
+
 /// 1e155 W: its residuals' squares overflow. Summed plainly, every norm
 /// was infinite, inf <= inf passed and inf / inf (NaN) dropped out of
 /// the largest: solved, settled, residual 0, 25 C everywhere, 0 W

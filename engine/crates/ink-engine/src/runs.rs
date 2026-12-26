@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use tokio::sync::mpsc as tmpsc;
+use tokio::sync::{Notify, mpsc as tmpsc};
 
 const STOP_WAIT: Duration = Duration::from_secs(3);
 
@@ -17,13 +17,13 @@ pub struct Finished<Q, T> {
     pub result: Result<T, String>,
 }
 
-enum Order<Q> {
-    Run(u64, Q),
+enum Order<Q, T> {
+    Run(mpsc::Sender<Finished<Q, T>>, Q, Option<Running<T>>),
     Stop,
 }
 
-struct Worker<Q> {
-    orders: tmpsc::UnboundedSender<Order<Q>>,
+struct Worker<Q, T> {
+    orders: tmpsc::UnboundedSender<Order<Q, T>>,
     exited: mpsc::Receiver<()>,
     thread: std::thread::JoinHandle<()>,
 }
@@ -31,24 +31,25 @@ struct Worker<Q> {
 pub struct Runs<Q, T> {
     name: &'static str,
     job: Option<Job<Q, T>>,
-    run: u64,
-    worker: Option<Worker<Q>>,
-    tx: mpsc::Sender<(u64, Finished<Q, T>)>,
-    rx: mpsc::Receiver<(u64, Finished<Q, T>)>,
+    pub(crate) ready: Arc<Notify>,
+    worker: Option<Worker<Q, T>>,
+    reply: Option<mpsc::Receiver<Finished<Q, T>>>,
+    #[cfg(test)]
+    sent: Option<mpsc::Sender<Finished<Q, T>>>,
     #[cfg(test)]
     finished: u64,
 }
 
 impl<Q: Clone + Send + 'static, T: Send + 'static> Runs<Q, T> {
     pub fn with_job(name: &'static str, job: Option<Job<Q, T>>) -> Runs<Q, T> {
-        let (tx, rx) = mpsc::channel();
         Runs {
             name,
             job,
-            run: 0,
+            ready: Arc::default(),
             worker: None,
-            tx,
-            rx,
+            reply: None,
+            #[cfg(test)]
+            sent: None,
             #[cfg(test)]
             finished: 0,
         }
@@ -64,19 +65,32 @@ impl<Q: Clone + Send + 'static, T: Send + 'static> Runs<Q, T> {
     }
 
     pub fn start(&mut self, asked: Q) -> bool {
+        self.start_with(asked, None)
+    }
+
+    /// Continue an already running job under this worker's cancellation and revision checks.
+    pub fn start_with(&mut self, asked: Q, running: Option<Running<T>>) -> bool {
         let Some(job) = self.job.clone() else { return false };
-        self.run += 1;
+        // Dropping the old receiver also cancels a live continuation in a
+        // queued answer, even when the worker races with this replacement.
+        let (tx, rx) = mpsc::channel();
+        self.reply = Some(rx);
+        #[cfg(test)]
+        {
+            self.sent = Some(tx.clone());
+        }
         if self.worker.is_none() {
-            match spawn_worker(self.name, job, self.tx.clone()) {
+            match spawn_worker(self.name, job, self.ready.clone()) {
                 Ok(w) => self.worker = Some(w),
                 Err(e) => {
-                    let _ = self.tx.send((self.run, Finished { asked, result: Err(format!("its thread would not start: {e}")) }));
+                    let _ = tx.send(Finished { asked, result: Err(format!("its thread would not start: {e}")) });
+                    self.ready.notify_one();
                     return true;
                 }
             }
         }
         if let Some(w) = &self.worker {
-            let _ = w.orders.send(Order::Run(self.run, asked));
+            let _ = w.orders.send(Order::Run(tx, asked, running));
         }
         true
     }
@@ -85,16 +99,11 @@ impl<Q: Clone + Send + 'static, T: Send + 'static> Runs<Q, T> {
         if let Some(w) = &self.worker {
             let _ = w.orders.send(Order::Stop);
         }
-        self.run += 1;
+        self.reply = None;
     }
 
     pub fn poll(&mut self) -> Option<Finished<Q, T>> {
-        let mut newest = None;
-        while let Ok((run, done)) = self.rx.try_recv() {
-            if run == self.run {
-                newest = Some(done);
-            }
-        }
+        let newest = self.reply.as_ref()?.try_recv().ok();
         #[cfg(test)]
         {
             self.finished += u64::from(newest.is_some());
@@ -104,29 +113,31 @@ impl<Q: Clone + Send + 'static, T: Send + 'static> Runs<Q, T> {
 
     #[cfg(test)]
     pub(crate) fn wait_sent(&self, most: Duration) -> bool {
-        match self.rx.recv_timeout(most) {
-            Ok(sent) => self.tx.send(sent).is_ok(),
+        let Some(rx) = &self.reply else { return false };
+        match rx.recv_timeout(most) {
+            Ok(sent) => self.sent.as_ref().unwrap().send(sent).is_ok(),
             Err(_) => false,
         }
     }
 }
 
-fn spawn_worker<Q: Clone + Send + 'static, T: Send + 'static>(name: &str, job: Job<Q, T>, tx: mpsc::Sender<(u64, Finished<Q, T>)>) -> std::io::Result<Worker<Q>> {
-    let (orders, mut inbox) = tmpsc::unbounded_channel::<Order<Q>>();
+fn spawn_worker<Q: Clone + Send + 'static, T: Send + 'static>(name: &str, job: Job<Q, T>, ready: Arc<Notify>) -> std::io::Result<Worker<Q, T>> {
+    let (orders, mut inbox) = tmpsc::unbounded_channel::<Order<Q, T>>();
     let (said_exit, exited) = mpsc::channel();
     let thread = std::thread::Builder::new().name(name.into()).spawn(move || {
         match tokio::runtime::Builder::new_current_thread().enable_all().build() {
             Ok(rt) => rt.block_on(async {
                 let mut next = inbox.recv().await;
                 while let Some(order) = next.take() {
-                    let Order::Run(run, asked) = order else {
+                    let Order::Run(tx, asked, running) = order else {
                         next = inbox.recv().await;
                         continue;
                     };
-                    let running = job(asked.clone());
+                    let running = running.unwrap_or_else(|| job(asked.clone()));
                     tokio::select! {
                         r = running => {
-                            let _ = tx.send((run, Finished { asked, result: r.map_err(|e| format!("{e:#}")) }));
+                            let _ = tx.send(Finished { asked, result: r.map_err(|e| format!("{e:#}")) });
+                            ready.notify_one();
                             next = inbox.recv().await;
                         }
                         order = inbox.recv() => next = order,
@@ -135,8 +146,9 @@ fn spawn_worker<Q: Clone + Send + 'static, T: Send + 'static>(name: &str, job: J
             }),
             Err(e) => {
                 while let Some(order) = inbox.blocking_recv() {
-                    if let Order::Run(run, asked) = order {
-                        let _ = tx.send((run, Finished { asked, result: Err(format!("its runtime would not start: {e}")) }));
+                    if let Order::Run(tx, asked, _) = order {
+                        let _ = tx.send(Finished { asked, result: Err(format!("its runtime would not start: {e}")) });
+                        ready.notify_one();
                     }
                 }
             }
@@ -205,6 +217,24 @@ mod tests {
     }
 
     const WAIT: Duration = Duration::from_secs(10);
+
+    #[tokio::test]
+    async fn a_completion_wakes_the_reader_after_queueing_even_when_it_failed() {
+        let mut runs = Runs::with_job(
+            "test",
+            Some(Arc::new(|ok: bool| {
+                Box::pin(async move {
+                    anyhow::ensure!(ok, "check failed");
+                    Ok(())
+                })
+            })),
+        );
+        for ok in [true, false] {
+            runs.start(ok);
+            runs.ready.notified().await;
+            assert_eq!(runs.poll().unwrap().result.is_ok(), ok);
+        }
+    }
 
     #[test]
     fn a_new_run_stops_the_last_and_only_the_newest_is_shown() {

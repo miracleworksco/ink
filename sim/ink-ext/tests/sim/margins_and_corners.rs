@@ -275,6 +275,296 @@ fn a_part_too_thin_for_the_coarser_grids_is_checked_on_finer_ones() {
     assert!(estimate.as_ref().is_some_and(|e| ["2", "1", "4"].iter().all(|h| words(e).contains(h))), "{estimate:?}");
 }
 
+/// A pulled plate with a bore, and 3.5 N on a spot 0.15 mm across on its face: 151 MPa there on cells of 1/64 mm.
+#[test]
+fn a_small_loads_own_peak_is_not_passed_over() {
+    let src = "(study s (shape (max (box 12 8 0.5) (- 1.389 (len2 x y)))) (elastic (E 200000MPa) (nu 0.3) (yield 298MPa))
+  (fix wall (+ x 5.4)) (load t (force 100N 0 0) (region (- 5.4 x)))
+  (load p (force 0.2548N 2.3853N -2.5678N) (region (- (len3 (- x 1.8622) (+ y 2.0477) (- z 0.25)) 0.0773))) (res 0.125))
+(require c (max-stress s < 149MPa (excluding support-margin)))
+(require sf (min-safety-factor s > 2 (excluding support-margin)))";
+    for (_, c) in checks(src) {
+        assert_ne!(c.status, ink::claims::Status::Holds, "{c:?}");
+        assert!(undecided(&c).contains("load 'p'"), "{c:?}");
+    }
+    for (_, c) in checks(&src.replace("0.0773", "0.25").replace("100N", "50N")) {
+        assert_eq!(c.status, ink::claims::Status::Holds, "{c:?}");
+    }
+}
+
+/// With 50 N on the necked bar the finest grid reads 95.6 MPa, with or without a V-groove
+/// 0.0064 mm deep. Local cells of 1/256 mm read 125.75 MPa at the groove.
+#[test]
+fn a_shallow_groove_on_a_flat_can_hide_the_peak_from_all_three_grids() {
+    use ink::claims::Status::{Holds, Unknown};
+    let cut = "(* 0.98257 (- y 0.593644 (* 0.1892 (- (sqrt (+ (* (- x 1.1767) (- x 1.1767)) 0.00000625)) 0.0025))))";
+    for (groove, want) in [("", Holds), (cut, Unknown)] {
+        let src = format!(
+            "(study s (shape (move (max (box 6 1.2 0.5) (- 1 (len2 x (- y 1.58))) (- 1 (len2 x (+ y 1.58))) {groove}) 0.0464 0.1067 0.1099))
+  (elastic (E 200000MPa) (nu 0.3) (yield 220MPa)) (fix wall (+ x 2.6536)) (load t (force 50N 0 0) (region (- 2.7464 x))) (res 0.125))
+(require stress (max-stress s < 110MPa (excluding support-margin)))
+(require factor (min-safety-factor s > 2 (excluding support-margin)))"
+        );
+        for (name, c) in checks(&src) {
+            assert_eq!(c.status, want, "{name}: {c:?}");
+            if want == Unknown {
+                assert!(undecided(&c).contains("groove"), "{name}: {c:?}");
+            }
+        }
+    }
+}
+
+/// On the other side of a bore from the peak read, a round groove 0.0025 mm deep.
+/// Local cells of 0.003125 mm read 215.92 MPa there. Grid disagreement alone keeps
+/// 175 MPa open, so check that the groove itself is reported only on the scored bore.
+#[test]
+fn a_shallow_groove_on_a_bore_is_distinct_from_the_bore() {
+    for cut in ["", "(- 0.037446 (len2 (+ x 0.040313) (+ y 0.964216)))"] {
+        let src = format!(
+            "(study s (shape (move (max (box 6 5 0.5) (- 1 (len2 x y)) {cut}) 0.0433 0.0286 0.0015))
+  (elastic (E 200000MPa) (nu 0.3)) (fix wall (+ x 2.6567)) (load t (force 100N 0 0) (region (- 2.7433 x))) (res 0.125))
+(require stress (max-stress s < 175MPa (excluding support-margin)))"
+        );
+        let (_, c) = &checks(&src)[0];
+        let groove = metric_evidence(c).0.excluded.iter().find(|e| e.key == "unread-groove");
+        assert_eq!(groove.is_some(), !cut.is_empty(), "{c:?}");
+        if let Some(groove) = groove {
+            assert_eq!(c.status, ink::claims::Status::Unknown, "{c:?}");
+            assert!(groove.at.is_some_and(|p| p[0].abs() < 0.02 && (p[1] + 0.973).abs() < 0.005), "{c:?}");
+        }
+    }
+}
+
+/// Half a bar in bending, cut by a mirror plane down a sharp V: the V's root is an outside corner of the half, and it held
+/// under 150 MPa at 94.9 on 1 mm cells, 252 and rising on 0.125. So is a small round's foot. What meets the plane squarely,
+/// or folds outward, is no corner of the whole. A root just off the plane is one, half in each half: 0.05 mm off, a V held
+/// under 170 MPa at 81.4, 221 on a grid whose cells there are 1/16 mm and 234 on 1/32.
+#[test]
+fn a_notch_on_a_mirror_plane_is_a_corner_of_the_whole() {
+    let top = "(max (emax (slab-x 0 40) (slab-y -5 5) (slab-z 0 4)) CUT)";
+    let ridge = "(max (emax (slab-x 0 40) (slab-y -5 6) (slab-z 0 4)) (- y (- 6 (* 0.2 x))))";
+    for (name, shape, corner) in [
+        ("v", top.replace("CUT", "(- 3 (+ (- 5 y) (* 3 (abs x))))"), true),
+        ("shallow v", top.replace("CUT", "(- 0.4 (+ (- 5 y) (* 0.2 (abs x))))"), true),
+        ("small round", top.replace("CUT", "(- 0.3 (len2 x (- y 4.9)))"), true),
+        ("v 0.02 off", top.replace("CUT", "(- 1 (+ (- 5 y) (* 0.7 (abs (- x 0.02)))))"), true),
+        ("v 0.1 off", top.replace("CUT", "(- 1 (+ (- 5 y) (* 0.7 (abs (- x 0.1)))))"), true),
+        ("drill point", top.replace("CUT", "(- 2 (+ (* 0.6 (len2 x y)) (- 4 z)))"), true),
+        ("round", top.replace("CUT", "(- 2.5 (len2 x (- y 5.8)))"), false),
+        ("hole", top.replace("CUT", "(- 2.5 (len2 x y))"), false),
+        ("plain", top.replace("CUT", "-9"), false),
+        ("ridge", ridge.to_string(), false),
+        ("v narrower than the cells tell", top.replace("CUT", "(- 0.2 (+ (- 5 y) (* 2.7 (abs x))))"), true),
+    ] {
+        let src = format!(
+            "(study s (shape {shape}) (elastic (E 200000MPa) (nu 0.3) (yield 250MPa)) (mirror cut x 0) (fix grip (- 38 x))
+  (load push (force 0 -300N 0) (region (max (- 3 x) (- x 6) (- 4 (abs y))))) (res 1))
+(require stress (max-stress s < 150MPa (excluding support-margin)))
+(require safety (min-safety-factor s > 0.1 (excluding support-margin)))"
+        );
+        for (claim, c) in checks(&src) {
+            assert_eq!(metric_evidence(&c).0.excluded.iter().any(|e| e.key == "sharp-corners"), corner, "{name} {claim}: {c:?}");
+            assert!(!corner || c.status == ink::claims::Status::Unknown, "{name} {claim}: {c:?}");
+        }
+    }
+}
+
+/// A drill point 0.4 mm across on a mirror plane, narrower than its 1 mm cells: the half's own search finds the groove its cut
+/// face shows, which the whole has not. Held under 60 MPa at 51.8 where the whole alone was searched.
+#[test]
+fn a_pit_narrower_than_its_cells_on_a_mirror_plane_stays_open() {
+    let src = "(study s (shape (max (emax (slab-x 0 20) (slab-y -5 5) (slab-z 0 4)) (- 0.324 (+ (* 1.67 (len2 x (- y 1.637))) (- 4 z)))))
+  (elastic (E 200000MPa) (nu 0.3)) (mirror cut x 0) (fix end (- 18 x) (dofs y z)) (load pull (pressure -50MPa) (region (- 19.9 x))) (res 1))
+(require stress (max-stress s < 60MPa (excluding support-margin)))";
+    let (_, c) = &checks(src)[0];
+    assert_eq!(c.status, ink::claims::Status::Unknown, "{c:?}");
+}
+
+/// A plate pulled at 50 MPa with a 12 mm hole, its cells split about that hole's peak alone, and 90 mm away a slot 4 mm
+/// across the load and 1.2 wide: the slot's ends bear 233 MPa (1 + 2 sqrt(2 / 0.6), of 50), and are read low on the cells
+/// left there.
+#[test]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: ./cpu-test.sh --slow")]
+fn cells_split_about_one_peak_do_not_hide_a_higher_one() {
+    let src = "(def slot (min (box 1.2 2.8 9) (move (cylinder-z 0.6 9) 0 1.4 0) (move (cylinder-z 0.6 9) 0 -1.4 0)))
+(body plate (shape (subtract (box 200 60 2) (move (cylinder-z 6 9) -45 0 0) (move slot 45 0 0))))
+(study pull (shape (shape-of plate)) (elastic (E 200000MPa) (nu 0.3)) (fix root (+ x 99)) (load tip (force 6000N 0 0) (region (- 99 x)))
+  (res 1) (refine (- (len2 (+ x 45) y) 7) 0.25))
+(require low (max-stress pull < 198MPa (excluding support-margin)))";
+    let (_, c) = &checks(src)[0];
+    assert_ne!(c.status, ink::claims::Status::Holds, "{c:?}");
+}
+
+/// The same on a smaller plate, its cells split about the hole or even: the slot's ends read under the hole's 157 MPa on
+/// both, and are past 211. A limit past what they may bear holds.
+#[test]
+fn a_round_its_cells_read_in_part_leaves_a_lower_limit_open() {
+    let ask = |cells: &str, limit: &str| {
+        let src = format!(
+            "(def slot (min (box 1.2 2.8 9) (move (cylinder-z 0.6 9) 0 1.4 0) (move (cylinder-z 0.6 9) 0 -1.4 0)))
+(def plate (subtract (box 60 40 2) (move (cylinder-z 6 9) -15 0 0) (move slot 15 0 0)))
+(study pull (shape plate) (elastic (E 200000MPa) (nu 0.3) (yield 400MPa)) (fix root (+ x 29)) (load tip (force 4000N 0 0) (region (- 29 x))) {cells})
+(require c ({limit} (excluding support-margin)))"
+        );
+        checks(&src).remove(0).1
+    };
+    use ink::claims::Status::{Holds, Unknown};
+    let split = "(res 1) (refine (- (len2 (+ x 15) y) 7) 0.25)";
+    for (cells, limit, want) in [
+        (split, "max-stress pull < 198MPa", Unknown),
+        (split, "min-safety-factor pull > 2", Unknown),
+        (split, "max-stress pull < 900MPa", Holds),
+        ("(res 0.5)", "max-stress pull < 198MPa", Unknown),
+    ] {
+        let c = ask(cells, limit);
+        assert_eq!(c.status, want, "{cells} {limit}: {c:?}");
+        assert!(want == Holds || undecided(&c).contains("a loaded round of radius 0.59") && format!("{c:?}").contains("(refine (box-bounds 13."), "{cells} {limit}: {c:?}");
+    }
+}
+
+/// Rounds the cells hold better than in part, 1.5 to 2.4 of them in radius, still read up to 1.5 times low (2.0 where two
+/// share a ligament), and cells split of themselves bring small ones to that: each true peak (151 MPa by hand and 153.8 on
+/// fine cells, 143.5, 23.0 by hand) is over a limit the peak read, at two wide cuts, keeps.
+#[test]
+fn a_round_a_few_cells_wide_away_from_the_peak_leaves_a_limit_open() {
+    let cuts = |r: f64, y: f64| format!("(- 0 (move (cylinder-z {r} 40) 0 {y} 0)) (- 0 (move (cylinder-z {r} 40) 0 {} 0))", -y);
+    let study = |shape: String, at: &str, end: f64, load: &str, cells: &str| {
+        format!(
+            "(import \"std\")
+(study s (shape (move {shape} {at})) (elastic (E 200000MPa) (nu 0.3)) (fix root (+ x {end})) (load tip (force {load} 0 0) (region (- {end} x))) {cells})"
+        )
+    };
+    let edge = study(
+        format!(
+            "(max (box-bounds -60 60 -22 22 -1 1) (- 0 (min (move (cylinder-z 1.55 40) 25 15.97735 0) (box-bounds 23.45 26.55 15.97735 99 -20 20))) (move (max {}) -25 0 0))",
+            cuts(30.0, 34.481007)
+        ),
+        "0.764064 0.784525 0.59158",
+        58.0,
+        "2000N",
+        "(res 1) (refine (box-bounds -32 -17 -30 30 -20 20) 0.5)",
+    );
+    let cross = study(
+        format!("(max (box-bounds -30 30 -12 12 -2.5 2.5) (- 0 (move (cylinder-y 0.455399 80) 12.93732 0 -0.284261)) (move (max {}) -12 0 0))", cuts(14.0, 21.358994)),
+        "0.311821 0 0",
+        28.688179,
+        "1000N",
+        "(res 1) (refine (box-bounds -16.688179 -6.688179 -20 20 -20 20) 0.25)",
+    );
+    for (src, limit) in [(edge, "137"), (cross, "20.7")] {
+        let (_, c) = &checks(&format!("{src}\n(require c (max-stress s < {limit}MPa (excluding support-margin)))"))[0];
+        assert_eq!(c.status, ink::claims::Status::Unknown, "under {limit}: {c:?}");
+        assert!(undecided(c).contains("cells so large to a round"), "under {limit}: {c:?}");
+    }
+}
+
+/// An edge notch 1.5 to 2.5 of its cells in radius read within a few per cent of a wide neck 50 mm off: the finest cells peak
+/// on the notch and the coarser ones on the neck, or all on the neck, and either way three near values say nothing of the
+/// notch, whose peak (on 9 and 18 cells to its radius: 115, 74.5, 138, 94.5 MPa) is well over the limit.
+#[test]
+fn two_near_peaks_in_either_order_do_not_judge_each_other() {
+    // Half the plate's width, half its thickness, the notch's radius, middle and floor; the neck's cut; turned; at; cells; limit.
+    let near = [
+        (22.0, 1.0, 1.46, 25.0, 18.732204, 37.228, 14.469208, "0.428847 0.687309 0.425472", 1.0, 109.0),
+        (20.0, 1.5, 1.651467, 25.0, 17.797411, 39.1772, 0.0, "0.475949 0.068774 0", 0.8, 65.0),
+        (24.0, 1.5, 1.963157, 25.023814, 16.363157, 34.9322, 0.0, "0 0.306651 0", 0.8, 85.25),
+        (22.0, 1.0, 2.4, 25.0, 15.9, 35.7128, 17.067257, "0.555357 0.096985 0.193907", 1.0, 129.0),
+        // The neck a few per cent the stronger, and the weaker.
+        (22.0, 1.0, 2.4, 25.0, 15.9, 35.3, 17.067257, "0.555357 0.096985 0.193907", 1.0, 129.0),
+        (22.0, 1.0, 2.4, 25.0, 15.9, 36.1, 17.067257, "0.555357 0.096985 0.193907", 1.0, 129.0),
+    ];
+    for (w, t, r, x, y, cut, turn, at, res, limit) in near {
+        let placed = |f: &str| format!("(move (rotate-z {f} {turn}deg) {at})");
+        let shape = format!(
+            "(max (box-bounds -60 60 {} {w} {} {t}) (- 0 (min (move (cylinder-z {r} 40) {x} {y} 0) (box-bounds {} {} {y} 99 -20 20))) (- 0 (move (cylinder-z 30 40) -25 {cut} 0)) (- 0 (move (cylinder-z 30 40) -25 {} 0)))",
+            -w,
+            -t,
+            x - r,
+            x + r,
+            -cut
+        );
+        let (fx, fy) = (2000.0 * f64::to_radians(turn).cos(), 2000.0 * f64::to_radians(turn).sin());
+        let src = format!(
+            "(import \"std\")
+(study s (shape {}) (elastic (E 200000MPa) (nu 0.3)) (fix root {}) (load tip (force {fx}N {fy}N 0) (region {})) (res {res}) (refine {} {}))
+(require c (max-stress s < {limit}MPa (excluding support-margin)))",
+            placed(&shape),
+            placed("(+ x 59)"),
+            placed("(- 59 x)"),
+            placed("(box-bounds -32 -18 -30 30 -20 20)"),
+            0.5 * res
+        );
+        let (_, c) = &checks(&src)[0];
+        assert_ne!(c.status, ink::claims::Status::Holds, "a notch of {r} beside a neck cut at {cut}: {c:?}");
+    }
+}
+
+/// Two boxes met flush but for a sharp step a hundredth to half of a cell high, in bending: the stress has no bound at
+/// its inside corner, however low.
+#[test]
+fn a_sharp_step_far_under_a_cell_at_a_flush_seam_is_told() {
+    let study = |step: f64, at: f64| {
+        format!(
+            "(study s (shape (min (box-bounds {at} 10 0 4 0 4) (box-bounds -20 {at} 0 4 0 {}))) (elastic (E 70000MPa) (nu 0.3))
+  (fix root (+ x 19.5)) (load tip (force 0 0 -20N) (region (- 9 x))) (res 1))
+(require c (max-stress s < 1000MPa))",
+            4.0 + step
+        )
+    };
+    let mut silent = Vec::new();
+    for step in [0.01, 0.05, 0.1, 0.25, 0.5] {
+        for at in [0.0, 0.13, 0.5] {
+            let (_, c) = &checks(&study(step, at))[0];
+            if c.status == ink::claims::Status::Holds {
+                silent.push((step, at));
+            }
+        }
+    }
+    assert!(silent.is_empty(), "{silent:?}");
+    // Its foot in a cell whose own facets show no rise: found from the cells beside.
+    for (at, step, x, z) in [(0.32955979, 0.41585908, 0.44674866, 0.15278146), (0.25, 0.09816551, 0.22507333, 0.07718766)] {
+        let high = 4.0 + step;
+        let src = format!(
+            "(import \"std\")
+(def bar (move (rotate-x (extrude-z (polygon (vec (vec -8 0) (vec 8 0) (vec 8 4) (vec {at} 4) (vec {at} {high}) (vec -8 {high}))) 0 4) 90deg) {x} 4 {z}))
+(study s (shape bar) (elastic (E 70000MPa) (nu 0.3)) (fix root (- x (- {x} 7.5))) (load tip (force 3N 11N -20N) (region (- (+ {x} 7) x))) (res 1))
+(require c (max-stress s < 100000MPa))"
+        );
+        let (_, c) = &checks(&src)[0];
+        assert_ne!(c.status, ink::claims::Status::Holds, "a step {step} high at {at}: {c:?}");
+    }
+    let (_, c) = &checks(&study(0.0, 0.0))[0];
+    assert_eq!(c.status, ink::claims::Status::Holds, "flush: {c:?}");
+}
+
+/// Sharp low steps still told as no corner: along a bore, a keyway's edge along a shaft, between faces a few degrees apart,
+/// and a V-notch's root under two level lips.
+#[test]
+#[ignore]
+fn low_steps_along_curved_faces_and_shallow_notches_are_told() {
+    let mut silent = Vec::new();
+    for (name, shape, load) in [
+        ("bore", "(move (max (- (abs x) 8) (- (len2 y z) 5.5) (- 3 (len2 y z)) (- 0 (max (- (len2 y z) 3.0535) (- 0 z)))) 0.32 0 0)", "(torque 60N*mm 0 0)"),
+        ("keyway", "(max (- (abs x) 8) (- (len2 y z) 3) (- 0 (max (- (abs y) 1.2833) (- 2.6242 z))))", "(torque 60N*mm 0 0)"),
+        (
+            "taper",
+            "(min (max (- (abs x) 8) (- (abs y) 1.8) (- 0 z) (- z (+ 3.6366 (* 0.0678 x)))) (max (- (abs x) 8) (- (abs y) 1.8) (- 0 z) (- z (+ 3.65 (* 0.0531 (- x 0.25)))) (- x 0.25)))",
+            "(force 3N 11N -20N)",
+        ),
+        ("notch", "(max (box-bounds -8 8 0 4.82 0 4.82) (- 0 (max (- z 5.82) (- (abs (- x 0.5)) (- z 4.74)))))", "(force 3N 11N -20N)"),
+    ] {
+        let src = format!(
+            "(import \"std\")
+(study s (shape {shape}) (elastic (E 70000MPa) (nu 0.3)) (fix root (+ x 7.5)) (load tip {load} (region (- 7 x))) (res 1))
+(require c (max-stress s < 100000MPa))"
+        );
+        if checks(&src)[0].1.status == ink::claims::Status::Holds {
+            silent.push(name);
+        }
+    }
+    assert!(silent.is_empty(), "{silent:?}");
+}
+
 const SLIT: &str = "(body bar (shape (subtract (move (box 100 10 10) 50 0 0) (move (box 0.4 20 9) 20.2 0 0.5))) (attr material \"steel\"))
 (study def (shape (shape-of bar)) (elastic (material steel))
   (fix root (- x 1)) (load tip (force 0 0 -100N) (region (- 99 x))))
@@ -443,10 +733,12 @@ fn a_gap_the_cells_glue_shut_decides_no_claim() {
         let s = solve(SLIT, "def", h);
         assert!(s.report.glued.is_none() && s.report.cells_refined > 0 && s.report.thin_left.is_some(), "{h} mm: {:?}", s.report.warnings);
     }
+    // Parted or glued, a gap under two of the finest cells is told, with its width and the res that settles it.
     let s = solve(&SLIT.replace("(box 0.4 20 9)", "(box 0.05 20 9)"), "def", 2.0);
-    let g = s.report.glued.unwrap_or_else(|| panic!("no gap found glued: {:?}", s.report.warnings));
-    assert!(g.0 >= 2 && g.2 < 0.1 && (g.1[0] - 20.2).abs() < 0.5 && g.1[2] > -4.0, "{g:?}");
-    assert!(s.report.warnings.iter().any(|w| w.contains("glued shut") && w.contains("split to")), "{:?}", s.report.warnings);
+    let r = &s.report;
+    let width = r.glued.map(|g| g.2).or(r.thin_gap).unwrap_or_else(|| panic!("no gap told: {:?}", r.warnings));
+    assert!((width - 0.05).abs() < 0.005, "{width}: {:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w.contains("a gap about 0.05 mm wide") && w.contains("(res 0.198)")), "{:?}", r.warnings);
     let slot = "(body beam (shape (max (box 100 10 10) (neg (max (- (abs z) 0.3) (neg x))))))
       (study tip (shape (shape-of beam)) (elastic (E 1000MPa) (nu 0))
         (fix wall (+ x 49.5)) (load tip (force 0 0 -10N) (region (- 49 x))))";

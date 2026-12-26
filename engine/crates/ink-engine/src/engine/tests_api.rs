@@ -927,7 +927,7 @@ fn mock_report(engine: &Engine, mut report: serde_json::Value) {
     let output = report.to_string();
     let checks = crate::checks::parse_ink_check_output(&output, "", true);
     let mass = crate::mass::parse_ink_mass_output(&output, "", true).unwrap();
-    g.model_checks = ModelChecks::with_job("test-checks", Some(Arc::new(move |_| Box::pin(std::future::ready(Ok(checks.clone()))))));
+    g.model_checks = ModelChecks::with_job("test-checks", Some(Arc::new(move |_| Box::pin(std::future::ready(Ok((checks.clone(), None)))))));
     g.model_mass = ModelMass::with_job("test-mass", Some(Arc::new(move |_| Box::pin(std::future::ready(Ok(mass.clone()))))));
 }
 
@@ -945,6 +945,168 @@ fn settle_analysis(engine: &Engine, expected: EvidenceState) {
         drop(g);
         std::thread::yield_now();
     }
+}
+
+#[tokio::test]
+async fn reopening_keeps_only_complete_answers_of_the_current_scene() {
+    let parent = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(parent.path()).unwrap();
+    let file = dir.path().join("plate.ink");
+    let cli = dir.path().join("ink");
+    std::fs::write(&cli, "version one").unwrap();
+    let source = r#"(import "std") (param width 8) (body plate (shape (box width 8 8))) (assembly root (instance p plate))"#;
+    std::fs::write(&file, source).unwrap();
+    let engine = Engine::with_cache(dir.path().into(), None, Arc::new(BodyCache::new()));
+    let reopen = || engine.open_sync(file.clone(), None);
+    reopen();
+    let fingerprint = state_json(&engine).await["sourceFingerprint"].clone();
+    engine.inner.lock().unwrap().ink_cli_path = Some(cli.clone());
+    mock_report(&engine, json!({"ok":true, "sources":fingerprint, "warnings":["plate.ink:1:2: warning"]}));
+    reopen();
+    settle_analysis(&engine, EvidenceState::Ready);
+    let before = state_json(&engine).await;
+    // An installation beside the CLI cannot replace any automatic command.
+    std::fs::create_dir(dir.path().join("plugins")).unwrap();
+    let stale = json!({"values":{"width":10}, "expect":{"instanceId":"different-engine"}});
+    let refusal = post(crate::http::handle_params, &engine, stale.clone()).await;
+    assert_eq!(refusal.0, axum::http::StatusCode::CONFLICT);
+    reopen();
+    assert_eq!(post(crate::http::handle_params, &engine, stale).await, refusal);
+    let after = state_json(&engine).await;
+    for key in ["sourceFingerprint", "parts", "mass", "checks", "checksMeta", "checksState", "massState", "target", "caseRevision"] {
+        assert_eq!(before[key], after[key], "{key}");
+    }
+    assert!(after["bundleRevision"].as_u64() > before["bundleRevision"].as_u64());
+    let old = json!({"instanceId":before["instanceId"],"bundleRevision":before["bundleRevision"],"caseRevision":before["caseRevision"]});
+    assert_eq!(post(crate::http::handle_require, &engine, old).await.0, axum::http::StatusCode::CONFLICT);
+    let fresh = || {
+        reopen();
+        let g = engine.inner.lock().unwrap();
+        assert_eq!(g.checks_state, EvidenceState::Pending);
+        assert!(g.checks.is_empty() && g.part_masses.is_empty());
+    };
+    engine.inner.lock().unwrap().part_masses.clear();
+    reopen();
+    {
+        let g = engine.inner.lock().unwrap();
+        assert_eq!(g.checks_state, EvidenceState::Ready);
+        assert_eq!(EvidenceState::from(&g.mass_status), EvidenceState::Pending);
+    }
+    settle_analysis(&engine, EvidenceState::Ready);
+    engine.inner.lock().unwrap().checks_meta.as_mut().unwrap().stopped = true;
+    fresh();
+    // The first retry has not been polled. Superseding it must not restore the old answers.
+    fresh();
+    settle_analysis(&engine, EvidenceState::Ready);
+    engine.inner.lock().unwrap().t = 0.5;
+    fresh();
+    settle_analysis(&engine, EvidenceState::Ready);
+    engine.inner.lock().unwrap().checks_state = EvidenceState::Failed;
+    fresh();
+    settle_analysis(&engine, EvidenceState::Ready);
+    let case = dir.path().join("case.txt");
+    engine.inner.lock().unwrap().watch_cases(vec![ink_viewport::viewer::watch::as_read((case.clone(), None), false)]);
+    std::fs::write(case, "changed").unwrap();
+    fresh();
+    settle_analysis(&engine, EvidenceState::Ready);
+    std::fs::write(cli, "new executable").unwrap();
+    fresh();
+    settle_analysis(&engine, EvidenceState::Ready);
+    // Both project roots contain the model, so switching leaves its geometry installed.
+    for root in [parent.path(), dir.path()] {
+        let body = json!({"project":root, "autoOpen":false});
+        assert!(post(crate::http::handle_project, &engine, body).await.0.is_success());
+    }
+    fresh();
+    settle_analysis(&engine, EvidenceState::Ready);
+    engine.set_params([("width".into(), 9.)].into(), Default::default(), true, &Default::default()).unwrap();
+    engine.wait_for_build().await.unwrap();
+    assert_eq!(engine.inner.lock().unwrap().checks_state, EvidenceState::Unavailable);
+    engine.set_params(Default::default(), Default::default(), true, &Default::default()).unwrap();
+    assert_eq!(engine.inner.lock().unwrap().checks_state, EvidenceState::Pending);
+    settle_analysis(&engine, EvidenceState::Ready);
+    std::fs::write(&file, source.replace("width 8", "width 7")).unwrap();
+    reopen();
+    assert_ne!(state_json(&engine).await["sourceFingerprint"], fingerprint);
+    std::fs::write(&file, source).unwrap();
+    fresh();
+}
+
+#[tokio::test]
+async fn reopening_rechecks_an_import_changed_just_before_install() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("root.ink");
+    let part = dir.path().join("part.ink");
+    std::fs::write(&file, r#"(import "std") (import "part.ink" as p) (assembly root (instance p p.peg))"#).unwrap();
+    std::fs::write(&part, r#"(import "std") (body peg (shape (box 4 4 4)))"#).unwrap();
+    let engine = Engine::with_cache(dir.path().into(), None, Arc::new(BodyCache::new()));
+    engine.open_sync(file.clone(), None);
+    let fingerprint = state_json(&engine).await["sourceFingerprint"].clone();
+    mock_analysis(&engine, fingerprint.as_str());
+    engine.inner.lock().unwrap().ink_cli_path = Some(file.clone());
+    engine.open_sync(file.clone(), None);
+    settle_analysis(&engine, EvidenceState::Ready);
+    engine.inner.lock().unwrap().before_reopen_install = Some(Arc::new(move || {
+        std::fs::write(&part, r#"(import "std") (body peg (shape (box 4 4 14)))"#).unwrap();
+    }));
+    engine.open_sync(file, None);
+    let after = state_json(&engine).await;
+    assert_ne!(after["sourceFingerprint"], fingerprint);
+    assert_eq!(after["checksState"], "pending");
+    assert!(after["checks"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_wire_reload_weighs_the_latest_pose_even_if_the_check_fails() {
+    use crate::{model_checks::ModelChecks, model_mass::ModelMass};
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("moving.ink");
+    let model = r#"(import "std") (t-span 0 1s)
+        (body socket (shape (box-bounds -2 2 -2 2 -4 0)) (port p (at) (pins pin) (lead 4)))
+        (assembly root (instance a socket (at (rot-y 90)))
+          (instance b socket (at (rot-y -90) (move (+ 100 (* 10 (/ t 1s))) 0 0)))
+          (wiring loom (wire lead a/p b/p (fep-wire 24) (length 130))))"#;
+    std::fs::write(&file, model).unwrap();
+    let engine = Engine::with_cache(dir.path().into(), None, Arc::new(BodyCache::new()));
+    engine.open_sync(file.clone(), None);
+    let original = engine.inner.lock().unwrap().source_fingerprint().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    {
+        let mut g = engine.inner.lock().unwrap();
+        g.model_checks = ModelChecks::with_job("test-check", Some(Arc::new(|_| Box::pin(async { anyhow::bail!("check timed out") }))));
+        g.model_mass = ModelMass::with_job(
+            "test-mass",
+            Some(Arc::new(move |ask| {
+                tx.send(ask.time).unwrap();
+                Box::pin(async { anyhow::bail!("test mass") })
+            })),
+        );
+    }
+    std::fs::write(&file, model.replace("100", "101")).unwrap();
+    engine.open_sync(file.clone(), None);
+    engine.inspect(serde_json::from_value(json!({"t":0.25})).unwrap()).await.unwrap();
+    assert!(engine.inner.lock().unwrap().model_checks.wait_sent(Duration::from_secs(5)));
+    assert!(rx.try_recv().is_err(), "weighing must wait for the check result");
+    let pending = engine.inner.lock().unwrap().snapshot_dto();
+    assert_eq!((pending.checks_state, pending.mass_state), (EvidenceState::Pending, EvidenceState::Pending));
+    let mass = pending.mass.unwrap();
+    assert_eq!(mass.status, "weighing");
+    assert!(mass.total_g.is_none());
+    settle_analysis(&engine, EvidenceState::Failed);
+    assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Some(0.25)]);
+
+    // Undo after the timeout. Both jobs must start before we consume either answer.
+    mock_analysis(&engine, Some(&original));
+    std::fs::write(&file, model).unwrap();
+    engine.open_sync(file.clone(), None);
+    assert!(engine.inner.lock().unwrap().model_mass.wait_sent(Duration::from_secs(5)));
+    settle_analysis(&engine, EvidenceState::Ready);
+
+    // With a completed check, the next edit waits again.
+    std::fs::write(&file, model.replace("100", "102")).unwrap();
+    engine.open_sync(file, None);
+    assert!(engine.inner.lock().unwrap().mass_after_check);
 }
 
 #[tokio::test]
@@ -974,7 +1136,7 @@ async fn an_ink_error_shows_its_reason_instead_of_asking_for_an_update() {
     let rejected = crate::checks::parse_ink_check_output(report, "", false);
     {
         let mut g = engine.inner.lock().unwrap();
-        g.model_checks = ModelChecks::with_job("test-check", Some(Arc::new(move |_| Box::pin(std::future::ready(Ok(rejected.clone()))))));
+        g.model_checks = ModelChecks::with_job("test-check", Some(Arc::new(move |_| Box::pin(std::future::ready(Ok((rejected.clone(), None)))))));
         g.model_mass = ModelMass::with_job("test-mass", Some(Arc::new(|_| Box::pin(async { anyhow::bail!("ink mass failed") }))));
     }
     engine.open_sync(file, None);
@@ -1194,6 +1356,49 @@ async fn full_check_distinguishes_a_broken_cli_report_from_a_stale_scene() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn a_save_during_the_shared_search_cannot_publish_the_old_answer() {
+    use crate::model_checks::{ModelChecks, Requirements};
+    let (engine, dir, file) = moving_slider();
+    engine.open_sync(file.clone(), None);
+    let sources = state_json(&engine).await["sourceFingerprint"].clone();
+    let report = json!({"ok":true,"sources":sources,"warnings":["first"],"requirements":[{"name":"gap","kind":"value","claim":"(value 2 < 1)","own":true}]});
+    let answer = json!({"ok":true,"sources":sources,"requirements":[{"name":"gap","verdict":"no"}]});
+    let bin = crate::checks::fake_ink(
+        &dir,
+        &format!(
+            r#"
+echo '{report}' > "$INK_CHECK_SESSION/writing"
+mv "$INK_CHECK_SESSION/writing" "$INK_CHECK_SESSION/checked"
+while [ ! -f "$3.done" ]; do sleep .02; done
+echo '{answer}'"#
+        ),
+    );
+    {
+        let mut g = engine.inner.lock().unwrap();
+        g.model_checks = ModelChecks::new(Some(bin.clone()));
+        g.requirements = Requirements::new(Some(bin));
+        g.start_checks(file.clone());
+        assert!(g.model_checks.wait_sent(Duration::from_secs(5)));
+    }
+    engine.poll_evidence();
+    {
+        let g = engine.inner.lock().unwrap();
+        assert_eq!(g.checks_state, EvidenceState::Pending);
+        assert_eq!(g.checks[0].detail, "first");
+    }
+    std::fs::write(&file, "(body changed (shape (sphere 3)))").unwrap();
+    std::fs::write(file.with_extension("ink.done"), "").unwrap();
+    assert!(engine.inner.lock().unwrap().requirements.wait_sent(Duration::from_secs(5)));
+    // Poll evidence first, before the file watcher can cancel the old job.
+    engine.poll_evidence();
+    let g = engine.inner.lock().unwrap();
+    assert_eq!(g.checks_state, EvidenceState::Failed);
+    assert!(g.checks.iter().all(|c| c.id.as_deref() != Some("require:gap")));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn checks_publish_the_kernel_failure_between_poses_and_discard_a_late_revision() {
     use crate::model_checks::Requirements;
 
@@ -1220,7 +1425,7 @@ async fn checks_publish_the_kernel_failure_between_poses_and_discard_a_late_revi
     let answer = json!({"ok":true,"sources":sources,"case_sources":{(alternative.to_str().unwrap()):null},"requirements":[{"name":"gap","verdict":"no","detail":detail,"claim":claim,
         "t":0.453125,"witness_on_inputs":true,"at_witness":[["root/post"],["root/tip"]]}]});
     let ink = dir.join("ink");
-    let script = format!("#!/bin/sh\n[ \"$*\" = \"require --timeout=2 --name=gap -- {}\" ] || exit 1\necho '{answer}'\nexit 3\n", file.display());
+    let script = format!("#!/bin/sh\n[ \"$*\" = \"require --timeout=10 --name=gap -- {}\" ] || exit 1\necho '{answer}'\nexit 3\n", file.display());
     assert!(std::process::Command::new("sh").args(["-c", r#"printf '%s' "$1" > "$0" && chmod 700 "$0""#]).arg(&ink).arg(script).status().unwrap().success());
     engine.inner.lock().unwrap().requirements = Requirements::new(Some(ink));
     engine.open_sync(file.clone(), None);
@@ -1258,9 +1463,9 @@ async fn checks_publish_the_kernel_failure_between_poses_and_discard_a_late_revi
     settle_analysis(&engine, EvidenceState::Ready);
     let incomplete = state_json(&engine).await;
     assert_eq!(incomplete["checks"][0]["detail"], "example warning");
-    assert_eq!(incomplete["checks"][1]["status"], "warn");
-    assert_eq!(incomplete["checks"][1]["id"], "require:gap");
-    assert!(incomplete["checks"][1].get("witnessT").is_none());
+    assert_eq!(incomplete["checks"].as_array().unwrap().len(), 1);
+    assert_eq!(incomplete["checksMeta"]["unfinishedRequirements"], 1);
+    assert_eq!(incomplete["checksMeta"]["stopped"], false);
     std::fs::rename(dir.join("offline"), dir.join("ink")).unwrap();
     std::fs::remove_file(&alternative).unwrap();
 
@@ -1823,6 +2028,17 @@ fn deferred_mass_starts_at_the_latest_playhead() {
     engine.poll_background();
     assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Some(0.75));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A client reads a state's revision from its first bytes, to skip states a slow viewer missed.
+#[test]
+fn a_state_event_gives_its_revision_before_any_nested_value() {
+    let engine = Engine::with_cache(std::env::temp_dir(), None, Arc::new(BodyCache::new()));
+    let g = engine.inner.lock().unwrap();
+    let event = g.snapshot_dto().sse_event_json();
+    let state = event.strip_prefix(r#"{"type":"state","state":{"#).unwrap();
+    let before = state.split_once(&format!(r#""revision":{},"#, g.revision)).unwrap().0;
+    assert!(!before.contains(['{', '[']), "revision comes too late: {before}");
 }
 
 #[tokio::test]

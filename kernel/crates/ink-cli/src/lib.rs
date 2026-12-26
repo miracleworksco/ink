@@ -18,23 +18,25 @@ mod cli;
 mod help;
 mod mcp;
 mod plugin;
+pub mod spelling;
 pub mod winpath;
 pub use builtin::{BuiltinTool, BuiltinWrites, builtin_tool, builtins};
 pub use cli::doctor::{SelfTest, set_self_test};
 pub use cli::plugins::set_plugin_hints;
 pub use cli::shop::{run_bench, store as shop_store};
-pub use cli::stage::readiness::{Evidence, Making, Probe, set_readiness_probe};
+pub use cli::stage::readiness::{Evidence, Making, Probe, ScrewPullLimit, ScrewPullOpen, set_readiness_probe, set_screw_pull_hook};
 use cli::*;
 pub(crate) use help::option;
 pub use help::{COMMANDS, MODEL_OPTIONS, NO_FILE, OPTION_HELP, commands, no_file, words};
 use help::{check, help_asked, usage, usage_of};
-pub use mcp::registry::{ActionSpec, set_action_specs};
+pub use ink::lang::brake::is_finding as is_brake_finding;
+pub use mcp::registry::{ActionSpec, option_names, set_action_specs};
 pub use mcp::{REFUSED, STOPPED};
 pub use plugin::give_default_ink_path;
 
 pub mod meshes {
     pub use crate::cli::queries::{
-        Budget, MeshHow, Meshed, Plan, Playback, Quality, REPORTED, SEEN, drawn, glb_attrs, left_out_json, looks, make_meshes, motion, paint_tapes, plan_meshes, reported, tape_of,
+        Budget, MeshHow, Meshed, Plan, Playback, Quality, REPORTED, SEEN, drawn, glb_attrs, left_out_json, looks, make_meshes, paint_tapes, plan_meshes, reported, tape_of,
     };
     pub use crate::cli::session::{CliView, Session, union_bounds};
 }
@@ -120,7 +122,7 @@ fn run_inner(raw: Vec<String>, standalone: bool) -> i32 {
     if let Some((p, c)) = raw.first().and_then(|c| plugin::command(c)) {
         return plugin::run(p, c, &raw[1..]);
     }
-    let a = Args::parse(&raw);
+    let a = Args::parse(&help::spelled(registry(), raw));
     let a = help_asked(registry(), &a).unwrap_or(a);
     if a.cmd == mcp::WORKER {
         return mcp::worker::serve();
@@ -130,6 +132,12 @@ fn run_inner(raw: Vec<String>, standalone: bool) -> i32 {
             Ok(()) => mcp::serve(&a),
             Err(e) => fail(e, &a),
         };
+    }
+    if a.cmd == "interfere" || a.cmd == "check" && a.get("stage").is_some() {
+        watched::begin(&a.cmd);
+    }
+    if standalone && matches!(a.cmd.as_str(), "check" | "require" | "mass" | "inspect") {
+        ink::lang::single_command(matches!(a.cmd.as_str(), "check" | "require") && a.get("load").is_none());
     }
     let (text, code) = respond(&a, t0, standalone);
     out(&text);
@@ -170,11 +178,15 @@ fn respond_with(a: &Args, t0: Instant, standalone: bool, local: Option<&(dyn Fn(
     }
     let text = match a.cmd.as_str() {
         "help" | "--help" | "-h" => Some(a.file.as_deref().map_or_else(|| Ok(usage()), usage_of).map(|mut t| {
-            if a.file.as_deref() == Some("interfere") {
-                t.push_str("\nExit 0 for passed, 3 for failed or incomplete, 1 for errors.\n");
-            } else if matches!(a.file.as_deref(), Some("check" | "require" | "print-check" | "inspect" | "parts")) {
-                t.push_str("\n--require-proven  Exit 0 for passed, 3 for failed or incomplete, 1 for errors. See ink help proof.\n");
-            }
+            t.push_str(match a.file.as_deref() {
+                Some("interfere") => "\nExit 0 for passed, 3 for failed or incomplete, 1 for errors.\n",
+                Some("require" | "print-check") => "\nExit 0 for passed or passed_on_estimates, 3 for failed or incomplete, 1 for errors. --require-proven: an estimate is no yes.\n",
+                Some("check") => {
+                    "\nWith --stage proof, --cable-clearance, --brake-profile or --die-opening: exit 0 for passed or passed_on_estimates, 3 for failed or incomplete, 1 for errors. --require-proven: an estimate is no yes, and any check exits so.\n"
+                }
+                Some("inspect" | "parts") => "\n--require-proven  Exit 0 for passed, 3 for failed or incomplete, 1 for errors. See ink help proof.\n",
+                _ => "",
+            });
             (t, 0)
         })),
         "std" => Some(std_lib(a).map(|t| (t, 0))),
@@ -184,6 +196,8 @@ fn respond_with(a: &Args, t0: Instant, standalone: bool, local: Option<&(dyn Fn(
     };
     if let Some(res) = text {
         return match res {
+            // Words, given as JSON where it is asked for.
+            Ok((text, code)) if a.cmd != "doctor" && a.get("json").is_some() => (format!("{}\n", format_json(&json!({"ok": true, "text": text}), a)), code),
             Ok((text, code)) => (text, code),
             Err(e) => (failed(e, a), 1),
         };
@@ -192,8 +206,67 @@ fn respond_with(a: &Args, t0: Instant, standalone: bool, local: Option<&(dyn Fn(
         Ok(t) => t,
         Err(e) => return (failed(e, a), 1),
     };
+    ink::stop::alone();
     set_deadline(timeout);
+    if standalone
+        && a.cmd == "check"
+        && a.opts.is_empty()
+        && a.extra.is_empty()
+        && let Some(dir) = std::env::var_os("INK_CHECK_SESSION")
+    {
+        return automatic(a, t0, &request, Path::new(&dir));
+    }
     answer(a, t0, &ink::stop::reached, &request)
+}
+
+/// The engine only asks for the file's own scalar and geometric requirements.
+pub fn quick_requirement(own: bool, kind: Option<&str>) -> bool {
+    own && matches!(kind, Some("value" | "pair"))
+}
+
+/// Plain check with an optional second answer for the caller. Publishing the
+/// first report atomically leaves stdout for the requirements. With no
+/// applicable requirements (or an older CLI) stdout is the check as usual.
+fn automatic(a: &Args, start: Instant, request: &stage::Request, dir: &Path) -> (String, i32) {
+    let mut s = match session(registry(), a) {
+        Ok(s) => s,
+        Err(e) => return (failed(e, a), 1),
+    };
+    let claims = s.doc.asserts.iter().any(s.doc.asked_of_file()).then(|| s.claims_snapshot());
+    let checked = match ask(&mut s, a) {
+        Ok(v) => v,
+        Err(e) => return (failed(e, a), 1),
+    };
+    drop(s);
+    let code = status(&checked);
+    let report = publish(checked, a, start.elapsed().as_secs_f64() * 1e3, request);
+    let names: Vec<_> = report["requirements"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| quick_requirement(r["own"] == true, r["kind"].as_str()))
+        .filter_map(|r| r["name"].as_str().map(str::to_owned))
+        .collect();
+    let exit = request.exit(&report, code);
+    if exit != 0 || names.is_empty() || report["stopped"] == true {
+        return (to_compact(&report), exit);
+    }
+    let Some(claims) = claims else { return (to_compact(&report), exit) };
+    let save = || -> std::io::Result<()> {
+        let tmp = dir.join("writing");
+        use std::io::Write;
+        std::fs::File::create_new(&tmp)?.write_all(to_compact(&report).as_bytes())?;
+        std::fs::rename(tmp, dir.join("checked"))
+    };
+    if save().is_err() {
+        return (to_compact(&report), exit);
+    }
+    drop(report);
+    let args = Args { cmd: "require".into(), file: a.file.clone(), opts: HashMap::from([("name".into(), names)]), extra: vec![] };
+    let mut inputs = J::Null;
+    let now = Instant::now();
+    let result = claims().and_then(|v| scoped(v, &args)).and_then(|v| require::require_with_budget(v, &args, &mut inputs, Some(10.)));
+    finish_answer(&args, now, &stage::Request::new(&args), result, inputs)
 }
 
 /// Every search ends `timeout` seconds from now, or when the caller's own time does if that is sooner.
@@ -213,14 +286,14 @@ pub fn set_deadline(timeout: Option<f64>) {
     }
 }
 
-/// Writes `text` to stdout. A reader that has gone (`ink ... | head`) ends the process quietly with 0, as a shell
-/// tool does on SIGPIPE: what it read is what it asked for. Any other failure to write is said on stderr, code 1.
+/// Writes `text` to stdout. A reader that has gone (`ink ... | head`) stops writing quietly, keeping the
+/// caller's exit code. Any other write error is printed on stderr and exits 1.
 pub(crate) fn out(text: &str) {
     use std::io::Write;
     let mut stdout = std::io::stdout().lock();
     match stdout.write_all(text.as_bytes()).and_then(|()| stdout.flush()) {
         Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => std::process::exit(0),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
         Err(e) => {
             eprintln!("ink: cannot write the answer: {e}");
             std::process::exit(1);
@@ -228,12 +301,14 @@ pub(crate) fn out(text: &str) {
     }
 }
 
-fn status(a: &Args, v: &J) -> i32 {
-    if a.cmd == "require" && v["all_yes"] == json!(false) { NOT_ALL_YES } else { 0 }
+/// A command that is asked for no verdict answers for what it can, and says so where that is not all of it.
+fn status(v: &J) -> i32 {
+    if v["not_available"].is_array() { NOT_PASSED } else { 0 }
 }
 
-/// `ink require` exit code when a requirement is not yes; 1 stays an error, 0 all yes.
-pub const NOT_ALL_YES: i32 = 3;
+/// Exit code of a proof that failed or is incomplete (`stage::Request::exit`), and where some of the targets are not
+/// available; 1 is an error, 0 all answered.
+pub const NOT_PASSED: i32 = 3;
 
 fn answer(a: &Args, t0: Instant, stop: &(dyn Fn() -> bool + Sync), request: &stage::Request) -> (String, i32) {
     // Projection is presentation only. Evaluate claims using every evidence field.
@@ -253,6 +328,10 @@ fn answer(a: &Args, t0: Instant, stop: &(dyn Fn() -> bool + Sync), request: &sta
         _ if model.cmd == "require" => session(registry(), model).and_then(|s| cmd_require(s, model, &mut inputs)),
         _ => dispatch(registry(), model),
     };
+    finish_answer(a, t0, request, answer, inputs)
+}
+
+fn finish_answer(a: &Args, t0: Instant, request: &stage::Request, answer: Result<J, InkError>, inputs: J) -> (String, i32) {
     let finish = |v: J, interactive| {
         let mut v = publish(v, a, t0.elapsed().as_secs_f64() * 1e3, request);
         if a.cmd == "require"
@@ -270,7 +349,7 @@ fn answer(a: &Args, t0: Instant, stop: &(dyn Fn() -> bool + Sync), request: &sta
             && !(a.cmd == "require" && ink::progress::reporting())
         {
             // Keep redirected legacy --plain streams byte-compatible.
-            if request.supported() && (request.enforce || std::io::IsTerminal::is_terminal(&std::io::stderr())) {
+            if request.supported() && (a.get("require-proven").is_some() || std::io::IsTerminal::is_terminal(&std::io::stderr())) {
                 eprintln!("verdict {}  blockers {}", v["verdict"], v["blockers"]);
             }
             return (text.to_owned(), code);
@@ -279,23 +358,21 @@ fn answer(a: &Args, t0: Instant, stop: &(dyn Fn() -> bool + Sync), request: &sta
     };
     match answer {
         Ok(v) => {
-            let code = status(a, &v);
+            let code = status(&v);
             finish(v, code)
         }
         Err(e) if e.open == Some(ink::lang::Open::Stopped) => {
-            let (v, code) = if a.cmd == "require" {
-                (json!({"stopped": true, "reason": e.message, "requirements": [], "all_yes": false}), NOT_ALL_YES)
+            let mut v = json!({"stopped": true, "reason": e.message});
+            if a.cmd == "require" {
+                extend(&mut v, inputs);
+                extend(&mut v, json!({"requirements": [], "all_yes": false}));
             } else if a.cmd == "interfere" {
-                (json!({"stopped": true, "reason": e.message, "pairs": [], "planning_incomplete": true}), 0)
-            } else {
-                (json!({"stopped": true, "reason": e.message}), 0)
-            };
-            if a.cmd == "require" && a.get("plain").is_some() {
-                let mut v = v;
-                v["plain"] = json!(format!("{}\n", e.message));
-                return finish(v, code);
+                extend(&mut v, json!({"pairs": [], "planning_incomplete": true}));
             }
-            finish(v, code)
+            if a.cmd == "require" && a.get("plain").is_some() {
+                v["plain"] = json!(format!("{}\n", e.message));
+            }
+            finish(v, 0)
         }
         Err(e) if a.cmd == "require" && a.get("plain").is_some() && !ink::progress::reporting() => {
             let caller = e.called_from.iter().find(|(_, file, ..)| file != "std").filter(|_| e.file == "std");
@@ -350,6 +427,7 @@ fn publish(mut v: J, a: &Args, ms: f64, request: &stage::Request) -> J {
         out.append(m);
         if ink::stop::reached() {
             out.insert("stopped".into(), json!(true));
+            out.insert("stopped_why".into(), json!(ink::stop::why()));
         }
         // Includes a stop while loading, a late deadline, and MCP's partial progress log.
         if a.cmd == "interfere" && out.get("stopped") == Some(&J::Bool(true)) {
@@ -375,7 +453,7 @@ fn failed_with(e: InkError, a: &Args, inputs: J) -> String {
     let mut v = json!({"ok": false, "error": e.to_json()});
     extend(&mut v, inputs);
     if ink::stop::reached() {
-        v["stopped"] = json!(true);
+        (v["stopped"], v["stopped_why"]) = (json!(true), json!(ink::stop::why()));
     }
     stage::Request::new(a).reconcile(a, &mut v);
     format!("{}\n", format_json(&v, a))
@@ -399,33 +477,17 @@ pub fn interfere(reg: &'static Registry, words: &[String]) -> Result<J, InkError
 /// What `ink CMD FILE ...` answers of a model already loaded, before the fields every answer shares: how a tool built
 /// on this kernel asks one of its commands without loading the file again.
 pub fn ask(s: &mut Session, a: &Args) -> Result<J, InkError> {
-    if let Some(Command { run: Run::Model(run), .. }) = s.doc.registry.command(&a.cmd) {
-        return run(s, a);
-    }
-    if matches!(a.cmd.as_str(), "eval" | "mass") {
-        let r = Records::new(a);
-        let named = |attrs: &Attrs| -> Vec<u32> {
-            match a.cmd.as_str() {
-                "eval" => attrs_read(a, attrs)
-                    .into_iter()
-                    .filter(|_| r.names("attrs"))
-                    .filter(|&f| attrs.iter().any(|(k, v)| matches!(v, Value::Field(g, _) if *g == f) && (r.names(&format!("attrs.{k}")) || r.names_exactly("attrs"))))
-                    .collect(),
-                _ => attrs_read(a, attrs),
-            }
-        };
-        let mut fields: Vec<u32> = Vec::new();
-        for it in s.items(a)? {
-            fields.extend(named(&it.attrs).into_iter().map(|f| s.doc.place(f, &it)));
-        }
-        s.want(&fields)?;
-    }
-    let mut out = run_command(s, a)?;
-    let items: Vec<Item> = match a.cmd.as_str() {
-        "eval" | "bounds" | "slice" | "mesh" | "components" | "render" | "print-check" | "ray" | "mass" => s.items(a).unwrap_or_default(),
+    s.refused.clear();
+    let mut out = match s.doc.registry.command(&a.cmd) {
+        Some(Command { run: Run::Model(run), .. }) => return run(s, a).map(|out| say_refused(s, out)),
+        _ => run_command(s, a)?,
+    };
+    let mut items: Vec<Item> = match a.cmd.as_str() {
+        "eval" | "bounds" | "slice" | "mesh" | "components" | "render" | "print-check" | "ray" | "mass" => ink::lang::command::items(s, a).unwrap_or_default(),
         "distance" => distance_targets(a)?.iter().filter_map(|t| s.doc.items(t).ok()).flatten().collect(),
         _ => vec![],
     };
+    items.retain(|it| !s.refused.iter().any(|(who, _)| *who == it.label));
     let mut roots = s.doc.placed_reads(&items);
     for it in &items {
         roots.extend(attrs_read(a, &it.attrs).into_iter().map(|f| s.doc.place(f, it)));
@@ -433,7 +495,38 @@ pub fn ask(s: &mut Session, a: &Args) -> Result<J, InkError> {
     let mut seen = std::collections::HashSet::new();
     roots.retain(|&f| seen.insert(f) && s.doc.unmeasured(&[f]).is_empty());
     ink::lang::command::inexact_reads(s, &mut out, &roots);
-    Ok(out)
+    Ok(say_refused(s, out))
+}
+
+/// The answer, and each target it could not be asked of (`CliView::available`) with why.
+fn say_refused(s: &Session, mut out: J) -> J {
+    if !s.refused.is_empty() && out.is_object() {
+        let said = |(who, e): &(String, InkError)| {
+            let mut one = json!({"target": who, "reason": e.message});
+            if e.line > 0 {
+                one["at"] = json!(format!("{}:{}", e.file, e.line));
+            }
+            one
+        };
+        out["not_available"] = s.refused.iter().map(said).collect();
+    }
+    out
+}
+
+/// The attributes the answer of `a` works out of a target, beside its shape and place.
+pub(crate) fn attrs_asked(a: &Args, attrs: &Attrs) -> Vec<u32> {
+    let r = Records::new(a);
+    let look = |stl: bool| if stl { vec![] } else { ink::lang::look::Look::of(attrs).channels().into_iter().flatten().collect() };
+    match a.cmd.as_str() {
+        "eval" => attrs_read(a, attrs)
+            .into_iter()
+            .filter(|_| r.names("attrs"))
+            .filter(|&f| attrs.iter().any(|(k, v)| matches!(v, Value::Field(g, _) if *g == f) && (r.names(&format!("attrs.{k}")) || r.names_exactly("attrs"))))
+            .collect(),
+        "render" => look(false),
+        "mesh" => look(a.opts.get("out").is_some_and(|o| o.iter().all(|o| o.ends_with(".stl")))),
+        _ => attrs_read(a, attrs),
+    }
 }
 
 fn attrs_read(a: &Args, attrs: &Attrs) -> Vec<u32> {
@@ -492,6 +585,17 @@ mod tests {
         let partial = json!({"stopped": true, "all_pairs_proven_clear": true, "pairs": [{"status":"holds", "accuracy":0.05}]});
         let answer = publish(partial, &a, 1.0, &stage::Request::new(&a));
         assert!(answer["ok"] == true && answer["all_pairs_proven_clear"] == false);
+    }
+
+    #[test]
+    fn a_stopped_search_keeps_the_sources_it_read() {
+        let a = Args::parse(&["require".into(), "model.ink".into()]);
+        let inputs = json!({"sources": "0123456789abcdef0123456789abcdef"});
+        let (text, code) = finish_answer(&a, Instant::now(), &stage::Request::new(&a), Err(InkError::time_limit("case")), inputs.clone());
+        let answer: J = serde_json::from_str(&text).unwrap();
+        assert_eq!(code, 3);
+        assert_eq!(answer["sources"], inputs["sources"]);
+        assert_eq!(answer["stopped"], true);
     }
 
     struct Echo;

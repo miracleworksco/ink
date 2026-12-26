@@ -130,7 +130,7 @@ fn a_spent_helical_probe_cannot_cache_a_coarser_root_answer() {
     let tape = Arc::new(tape);
     let ctx = Ctx { t_span: Some((0., 1.)), ..doc.ctx(&[], 0.5).unwrap() };
     let (lo, hi) = ([-5.; 3], [5.; 3]);
-    let probe = |n| prove_empty_unlimited_within(&tape, &ctx, lo, hi, None, 10., 20., n);
+    let probe = |n| prove_empty_unlimited_within(&tape, None, &ctx, lo, hi, None, 10., 20., n);
     assert!(probe(1).is_none(), "{:?}", probe(1));
     let limited = prove_empty_within(&tape, None, &ctx, lo, hi, None, 10., 20., 1);
     assert!(matches!(limited.verdict, Verdict::Unknown { ended: Ended::Limit, .. }));

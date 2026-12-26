@@ -6,11 +6,12 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
-use ink_viewport::ink_open::BodyCache;
+use ink_viewport::ink_open::{BodyCache, OpenProgress, OpenStage};
 use ink_viewport::viewer::watch;
 
 use crate::dto::{BuildProgressDto, EngineEvent};
 use crate::engine::Engine;
+use crate::load::OnScreen;
 use crate::viewer_mcp::BuildStatus;
 
 #[test]
@@ -775,18 +776,29 @@ fn preview_refines_to_the_direct_fit_and_only_exact_geometry_is_kept() {
     let after = Box::new(move || {
         let g = check.inner.lock().unwrap();
         assert!(g.refining && g.loading && matches!(g.build, BuildStatus::Building));
-        assert_eq!((g.recent.len(), g.boxes), (0, 1));
+        assert_eq!((g.recent.len(), g.boxes), (0, 0), "nothing is drawn of what has no shape yet");
+        assert_eq!(g.resolved_target().as_deref(), Some("root"), "a picture is of the design it will be exact as");
         assert_eq!(&g.shown.as_ref().unwrap().whole().unwrap()[..4], b"INKB");
     });
     engine.spawn_open(file.clone(), None, None, None, 0., Some(after)).unwrap().join().unwrap();
     let mut revisions = Vec::new();
+    let mut plays = false;
     while let Ok(ev) = rx.try_recv() {
         if let EngineEvent::State { state } = ev {
+            plays |= state.refining && serde_json::to_value(&state).unwrap()["timeSpan"] == serde_json::json!([5., 6.]);
             revisions.push((state.bundle_revision, state.refining));
         }
     }
     revisions.dedup();
-    assert_eq!(revisions, [(0, false), (1, true), (2, false)]);
+    assert!(plays, "it can be played before its shapes are done");
+    // However many pictures it fills in by (a slow fit sends more), each is a preview but the last. (Where they came to have
+    // all its shapes and its motion, the last of them is the model's: said to be exact, and not sent again.)
+    let (exact, previews) = revisions.split_last().unwrap();
+    let last = previews.len() as u64 - 1;
+    assert!(last >= 1, "{revisions:?}");
+    assert_eq!(previews, (0..=last).map(|r| (r, 0 < r)).collect::<Vec<_>>());
+    let as_filled_in = last > 1 && *exact == (last, false);
+    assert!(as_filled_in || *exact == (last + 1, false), "{revisions:?}");
     let exact = crate::load::load_ink_exact(&file, None, &BodyCache::new()).unwrap();
     let g = engine.inner.lock().unwrap();
     assert!(matches!(g.build, BuildStatus::Ok { .. }) && !g.loading && !g.refining);
@@ -795,7 +807,10 @@ fn preview_refines_to_the_direct_fit_and_only_exact_geometry_is_kept() {
     assert_eq!(g.t, 5.);
     assert_eq!(g.t, exact.assembly.time_span.0);
     assert!(g.shown.as_ref().unwrap().motion().is_some());
-    assert!(g.recent.get(&file, None, &Default::default()).unwrap().shown.whole().unwrap() == exact.shown.whole().unwrap());
+    let kept = g.recent.get(&file, None, &Default::default()).unwrap().shown;
+    assert!(kept.draws_as(&exact.shown));
+    // (Made anew it is the same to the byte; one filled in still has the words of what it was filled in over.)
+    assert!(as_filled_in || kept.whole().unwrap() == exact.shown.whole().unwrap());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -819,13 +834,19 @@ fn a_small_refinement_is_an_append_delta_from_the_preview() {
     let engine = Engine::with_cache(dir.clone(), None, cache);
     engine.spawn_open(file, None, None, None, 0., None).unwrap().join().unwrap();
     let g = engine.inner.lock().unwrap();
-    assert_eq!(g.bundle_revision, 2);
-    let Some(crate::load::BundleResult::Ready(Ok(bytes))) = g.shown.as_ref().unwrap().delta_from(1, Default::default()) else { panic!("expected preview patch") };
+    // (The one before it: the preview, or what a slow fit filled in since.)
+    let last = g.bundle_revision;
+    assert!(!g.refining, "{last}");
+    let Some(crate::load::BundleResult::Ready(Ok(bytes))) = g.shown.as_ref().unwrap().delta_from(last - 1, Default::default()) else {
+        panic!("expected a patch of revision {}", last - 1)
+    };
     let (magic, _, manifest, _) = ink_viewport::bundle::decode(&bytes).unwrap();
     assert_eq!(&magic, b"INKD");
+    // (Never one with nothing new: what a slow fit had shown whole is the last.)
     assert_eq!(manifest["geo_mode"], "append");
-    assert_eq!(manifest["base_revision"], 1);
-    assert_eq!(manifest["revision"], 2);
+    assert_eq!((manifest["base_revision"].as_u64(), manifest["revision"].as_u64()), (Some(last - 1), Some(last)));
+    let bytes = |k: &str| manifest[k].as_u64().unwrap();
+    assert!(4 * bytes("patch_geo_bytes") < bytes("geo_bytes"), "{} bytes of {}", bytes("patch_geo_bytes"), bytes("geo_bytes"));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -878,37 +899,121 @@ fn several_batches_refine_one_preview_before_the_final_fit() {
     let mut model = String::from(r#"(import "std") (body wheel (shape (torus-z 12 3)))"#);
     std::fs::write(&file, format!("{model} (assembly root (instance w wheel))")).unwrap();
     crate::load::load_ink_exact(&file, None, &cache).unwrap();
-    let mut instances = String::from("(assembly root (instance w wheel)");
+    model.push_str("(t-span 0 1s)");
+    let mut instances = String::from("(assembly root (instance w wheel (at (move 0 0 (* 9 (/ t 1s)))))");
     for i in 1..=65 {
         model.push_str(&format!("(body pin{i} (shape (box 1 1 {})))", 1. + i as f64 / 100.));
         instances.push_str(&format!("(instance p{i} pin{i})"));
     }
     std::fs::write(&file, format!("{model}{instances})")).unwrap();
-    let mut rev = 0;
-    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let loaded = crate::load::load_progressive(&file, None, &Default::default(), &cache, &cancel, None, &[], &|_| {}, 0., |mut frame| {
-        assert!(!frame.exact());
-        frame.shown.revision = rev + 1;
-        if rev > 0 {
-            let Some(crate::load::BundleResult::Ready(Ok(bytes))) = frame.shown.delta_from(rev, Default::default()) else { panic!("missing batch delta") };
-            let (magic, _, manifest, _) = ink_viewport::bundle::decode(&bytes).unwrap();
+    // What a client has whole at each picture: its manifest, its geometry, and its motion.
+    let mut whole: Vec<(serde_json::Value, Vec<u8>, _)> = Vec::new();
+    let mut show = |mut shown: crate::load::Shown| {
+        shown.revision = whole.len() as u64 + 1;
+        let (_, _, manifest, mut bin) = ink_viewport::bundle::decode(&shown.whole().unwrap()).unwrap();
+        bin.truncate(manifest["geo_bytes"].as_u64().unwrap() as usize);
+        let ops = |m: &serde_json::Value| m["patch_ops_offsets"].as_array().cloned().unwrap_or_default();
+        // What each picture before it is sent: the one just before, the patch; one further behind, all it lacks in one.
+        let reads = crate::load::Reads { plain: true, keeps_motion: true };
+        let mut last: Option<(serde_json::Value, Vec<u8>)> = None;
+        for (k, (was, held, motion)) in whole.iter().enumerate().rev() {
+            let base = k as u64 + 1;
+            let Some(crate::load::BundleResult::Ready(Ok(bytes))) = shown.delta_from(base, reads) else { panic!("missing batch delta") };
+            let (magic, _, mut delta, patch) = ink_viewport::bundle::decode(&bytes).unwrap();
             assert_eq!(&magic, b"INKD");
-            assert_eq!(manifest["base_revision"], rev);
-            assert_eq!(manifest["revision"], rev + 1);
+            assert_eq!((&delta["base_revision"], &delta["revision"]), (&base.into(), &shown.revision.into()));
+            assert_eq!(delta["motion_kept"] == true, motion == &shown.motion().cloned());
+            let n = delta["patch_geo_bytes"].as_u64().unwrap() as usize;
+            assert_eq!(delta["base_geo_words"].as_u64().unwrap() as usize * 4, held.len());
+            assert!([held, &patch[..n]].concat() == bin, "{base} to {}", shown.revision);
+            assert_eq!([ops(was), ops(&delta)].concat(), ops(&manifest));
+            // And all else a picture has, whatever it is sent from (its motion too, to one that has another).
+            let tables = patch[n.next_multiple_of(16)..].to_vec();
+            delta.as_object_mut().unwrap().retain(|k, _| !["base_revision", "geo_mode", "base_geo_words", "patch_geo_bytes", "patch_ops_offsets"].contains(&&**k));
+            delta["motion"].as_object_mut().unwrap().retain(|k, _| !k.ends_with("_offset"));
+            for k in ["lo", "hi", "time_span", "instances"] {
+                assert_eq!(delta[k], manifest[k], "{k}");
+            }
+            let rest = (delta, tables);
+            assert!(last.as_ref().is_none_or(|l| *l == rest || l.0["motion_kept"] != rest.0["motion_kept"]), "{rest:?}");
+            last = Some(rest);
         }
-        rev += 1;
-        Ok(Arc::new(frame.shown))
+        whole.push((manifest, bin, shown.motion().cloned()));
+        Arc::new(shown)
+    };
+    let mut frames = 0;
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let loaded = crate::load::load_progressive(&file, None, &Default::default(), &cache, &cancel, None, OnScreen::Other, &[], &|_| {}, 0., |frame| {
+        assert!(!frame.exact());
+        frames += 1;
+        let up = show(frame.shown);
+        // (Its motion comes when it is made: here once more, longer, with pictures before it and after.)
+        Ok(match up.motion() {
+            Some(motion) if frames == 3 => {
+                let mut longer = motion.clone();
+                *longer.times.last_mut().unwrap() += 1.;
+                show(up.playing(longer, ([-20.; 3], [20.; 3])).unwrap().unwrap().1)
+            }
+            _ => up,
+        })
     })
     .unwrap();
-    assert!(rev >= 3, "expected a preview and at least two updates, got {rev} frames");
+    assert!(frames >= 3, "expected a preview and at least two updates, got {frames} frames");
     assert!(loaded.exact());
     let direct = crate::load::load_ink_exact(&file, Some("root"), &BodyCache::new()).unwrap();
     assert_eq!(loaded.boxes, direct.boxes);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A picture filled in from nothing is all its own: the first edit to it sends what changed, not the model again.
 #[test]
-fn deferred_evidence_waits_for_viewer_first_frame_and_clears_on_switch() {
+fn a_first_edit_patches_a_picture_that_was_filled_in_from_nothing() {
+    let dir = std::env::temp_dir().join(format!("ink-first-edit-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("pins.ink");
+    let model = |last: i32| {
+        let (mut text, mut root) = (String::from("(import \"std\")"), String::from("(assembly root"));
+        for (k, h) in (1..=20).chain([last]).enumerate() {
+            text.push_str(&format!("(body b{k} (shape (box 2 3 {h})))"));
+            root.push_str(&format!("(instance i{k} b{k} (at (move {} 0 0)))", 4 * k));
+        }
+        text + &root + ")"
+    };
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // What it shows first, and the last.
+    let open = |cache: &BodyCache, up: Option<&Arc<crate::load::Shown>>| {
+        let (mut last, mut first) = (up.map_or(0, |s| s.revision), None);
+        let on_screen = if up.is_some() { OnScreen::Whole } else { OnScreen::Other };
+        let mut shown = crate::load::load_progressive(&file, None, &Default::default(), cache, &cancel, up, on_screen, &[], &|_| {}, 0., |mut frame| {
+            last += 1;
+            frame.shown.revision = last;
+            let shown = Arc::new(frame.shown);
+            first.get_or_insert_with(|| shown.clone());
+            Ok(shown)
+        })
+        .unwrap()
+        .shown;
+        if shown.revision == 0 {
+            shown.revision = last + 1;
+        }
+        let shown = Arc::new(shown);
+        (first.unwrap_or_else(|| shown.clone()), shown)
+    };
+    std::fs::write(&file, model(21)).unwrap();
+    // (A machine slow enough shows a rough shape first, whose words are then of no more use.)
+    let (cache, up) = std::iter::repeat_with(BodyCache::new)
+        .take(20)
+        .map(|cache| (open(&cache, None).1, cache))
+        .find_map(|(up, cache)| up.is_all_its_own().then_some((cache, up)))
+        .expect("what filled it in is counted as left over");
+    std::fs::write(&file, model(22)).unwrap();
+    let (first, _) = open(&cache, Some(&up));
+    assert!(first.delta_from(up.revision, Default::default()).is_some(), "all of it is sent again");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn deferred_evidence_waits_for_the_bundle_and_clears_on_switch() {
     let dir = std::env::temp_dir().join(format!("ink-defer-evidence-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let file_a = dir.join("a.ink");
@@ -977,19 +1082,22 @@ async fn reloads_of_the_shown_scene_start_evidence_sooner_after_the_bundle_fetch
         assert_eq!(response.status(), axum::http::StatusCode::OK);
         let g = engine.inner.lock().unwrap();
         let (_, due, after_bundle) = g.deferred_evidence.as_ref().expect("evidence still deferred");
-        (due.saturating_duration_since(Instant::now()), *after_bundle)
+        (due.duration_since(g.bundle_fetched.unwrap()), *after_bundle)
     };
 
     open(&file_a).await.unwrap();
     let (cold_wait, cold) = fetch().await;
     assert_eq!(cold, EVIDENCE_AFTER_COLD_BUNDLE, "the first open is cold");
-    assert!(cold_wait > EVIDENCE_AFTER_RELOAD_BUNDLE && cold_wait <= EVIDENCE_AFTER_COLD_BUNDLE, "cold wait {cold_wait:?}");
+    assert_eq!(cold_wait, EVIDENCE_AFTER_COLD_BUNDLE);
+    let first = engine.inner.lock().unwrap().bundle_fetched.unwrap();
+    assert_eq!(fetch().await, (cold_wait, cold));
+    assert_eq!(engine.inner.lock().unwrap().bundle_fetched, Some(first));
 
     std::fs::write(&file_a, r#"(import "std") (body root (shape (box 10 10 12)))"#).unwrap();
     open(&file_a).await.unwrap();
     let (warm_wait, warm) = fetch().await;
     assert_eq!(warm, EVIDENCE_AFTER_RELOAD_BUNDLE, "an edit of the shown scene is warm");
-    assert!(warm_wait <= EVIDENCE_AFTER_RELOAD_BUNDLE, "warm wait {warm_wait:?}");
+    assert_eq!(warm_wait, EVIDENCE_AFTER_RELOAD_BUNDLE);
 
     // Another model is a whole new upload: cold again.
     open(&file_b).await.unwrap();
@@ -1039,7 +1147,6 @@ fn queued_warm_skips_superseded_preview_and_cancelled_load() {
     let file = dir.join("preview.ink");
     std::fs::write(&file, "(import \"std\")\n(body wheel (shape (torus-z 12 3)))\n(assembly root (instance w wheel))\n").unwrap();
     let engine = Engine::with_cache(dir.clone(), None, Arc::new(BodyCache::new()));
-    let _viewer = engine.events.subscribe();
 
     // Keep every warm queued until the preview has been replaced and a new load
     // has begun with the previous exact revision still on screen.
@@ -1052,13 +1159,18 @@ fn queued_warm_skips_superseded_preview_and_cancelled_load() {
     let worker = rt.block_on(async { engine.spawn_open(file, None, None, None, 0.0, Some(hook)).unwrap() });
     worker.join().unwrap();
     let preview = recv.recv().unwrap();
-    let exact = {
-        let mut g = engine.inner.lock().unwrap();
+    // (Nobody looked on: nothing is packed yet. A first picture with a viewer is packed at once, not queued.)
+    let _viewer = engine.events.subscribe();
+    let (exact, generation) = {
+        let g = engine.inner.lock().unwrap();
         assert!(matches!(g.build, BuildStatus::Ok { .. }) && !g.refining);
-        g.begin_load();
-        g.shown.clone().unwrap()
+        (g.shown.clone().unwrap(), g.load_gen)
     };
     assert_ne!(preview.revision, exact.revision);
+    for shown in [&preview, &exact] {
+        engine.queue_warm(rt.handle(), generation, shown.revision);
+    }
+    engine.inner.lock().unwrap().begin_load();
     release.send(()).unwrap();
     drop(rt); // drains the blocking queue
     assert!(!preview.is_whole_warmed(Default::default()));
@@ -1330,6 +1442,9 @@ async fn profile_engine_api() {
     let _ = std::fs::remove_dir_all(&dummy_dir);
 }
 
+/// How long a rebuild may take on a machine doing much else before it is taken to be stuck: no promise of how soon it is there.
+const SETTLES: Duration = Duration::from_secs(60);
+
 #[tokio::test]
 async fn watch_loop_coalesces_five_rapid_writes_and_recovers_from_syntax_errors() {
     use axum::extract::State;
@@ -1363,7 +1478,7 @@ async fn watch_loop_coalesces_five_rapid_writes_and_recovers_from_syntax_errors(
     }
 
     let mut settled_revs = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + SETTLES;
     while settled_revs.is_empty() {
         assert!(Instant::now() < deadline, "burst rebuild never settled");
         if let Ok(Ok(EngineEvent::State { state })) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await
@@ -1400,7 +1515,7 @@ async fn watch_loop_coalesces_five_rapid_writes_and_recovers_from_syntax_errors(
     std::fs::write(&tmp_bad, "(import \"std\")\n(body broken (shape (unclosed").unwrap();
     std::fs::rename(&tmp_bad, &file).unwrap();
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + SETTLES;
     let mut saw_failed = false;
     while !saw_failed {
         assert!(Instant::now() < deadline, "broken edit never surfaced BuildStatus::Failed");
@@ -1418,7 +1533,7 @@ async fn watch_loop_coalesces_five_rapid_writes_and_recovers_from_syntax_errors(
     std::fs::write(&tmp_good, model(30)).unwrap();
     std::fs::rename(&tmp_good, &file).unwrap();
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + SETTLES;
     let mut recovered = false;
     while !recovered {
         assert!(Instant::now() < deadline, "restoring last-good bytes never recovered");
@@ -1475,7 +1590,7 @@ async fn helper_import_edit_rebuilds_root_and_evicts_dependent_recent_models() {
 
     // Edit the imported helper: root_b must automatically rebuild and root_a must be evicted from Recent.
     write_helper(24);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + SETTLES;
     let mut rebuilt = false;
     while !rebuilt {
         assert!(Instant::now() < deadline, "helper edit did not trigger root rebuild");
@@ -1613,41 +1728,64 @@ async fn whole_bundle_fetch_preserves_keeps_motion_so_first_edit_hits_prewarmed_
 }
 
 #[test]
-fn a_model_opened_again_shows_its_last_picture_first_and_is_exact_only_once_loaded() {
+fn a_model_opened_again_with_its_files_as_they_were_is_the_model_it_was() {
     let dir = std::env::temp_dir().join(format!("ink-engine-kept-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("model.ink");
     let two = "(import \"std\")\n(body block (shape (box 10 8 6)))\n(assembly root (instance a block) (instance b block (at (move 20 0 0))))\n";
     std::fs::write(&file, two).unwrap();
-    let open = |before: Option<&str>| {
+    let open = || {
         // A process of its own: only what is on disk is there.
         let cache = BodyCache::with_disk(dir.join("cache").join("fit-v2"));
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut shown = Vec::new();
-        let loaded = crate::load::load_progressive(&file, None, &Default::default(), &cache, &cancel, None, &[], &|_| {}, 0., |mut frame| {
+        let loaded = crate::load::load_progressive(&file, None, &Default::default(), &cache, &cancel, None, OnScreen::Other, &[], &|_| {}, 0., |mut frame| {
             shown.push((frame.exact(), frame.assembly.parts.len(), frame.shown.whole()?));
-            if let Some(text) = before {
-                std::fs::write(&file, text).unwrap();
-            }
             frame.shown.revision = shown.len() as u64;
             Ok(Arc::new(frame.shown))
         })
         .unwrap();
         (shown, loaded.exact(), loaded.assembly.parts.len(), loaded.shown.whole().unwrap())
     };
-    let (first, exact, parts, picture) = open(None);
+    // (Drawn of one that nothing was kept of or shown before: a slow fit fills in the first open's own, which keeps what it filled.)
+    let picture = crate::load::load_ink_exact(&file, None, &BodyCache::default()).unwrap().shown.whole().unwrap();
+    let (first, exact, parts, _) = open();
     assert!(exact && parts == 2 && first.iter().all(|(e, ..)| !e));
-    let (shown, exact, _, last) = open(None);
-    // One picture before the load is done: the whole of it, not yet to be asked of, and what the load comes to.
-    assert_eq!(shown.len(), 1);
-    assert!(!shown[0].0 && shown[0].1 == 2 && shown[0].2 == picture && exact && last == picture);
-    // The file edited behind that picture: what is loaded is what is read.
-    let (shown, exact, parts, last) = open(Some(&two.replace("(instance b block (at (move 20 0 0)))", "")));
-    assert!(shown.len() == 1 && shown[0].2 == picture && exact && parts == 1 && last != picture);
-    // And once edited, no picture of what it was.
-    assert!(open(None).0.iter().all(|(.., p)| *p != picture));
+    let (shown, exact, parts, last) = open();
+    assert!(shown.is_empty() && exact && parts == 2 && last == picture);
+    // Once edited, no picture of what it was.
+    std::fs::write(&file, two.replace("(instance b block (at (move 20 0 0)))", "")).unwrap();
+    let (shown, exact, parts, last) = open();
+    assert!(shown.iter().all(|(.., p)| *p != picture) && exact && parts == 1 && last != picture);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// What is kept of a real model is, to the last byte, what a load of it comes to: it is the model from then on, with no load
+/// behind it. Check the wired slide and its imported chain, plus the models INK_TEST_KEPT names (paths as PATH separates them, relative to this crate).
+#[test]
+fn a_real_model_kept_is_what_its_load_comes_to() {
+    let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let more = std::env::var_os("INK_TEST_KEPT").map(|v| std::env::split_paths(&v).map(|p| here.join(p)).collect::<Vec<_>>()).unwrap_or_default();
+    for file in std::iter::once(here.join("../../../kernel/examples/wired-slide.ink")).chain(more) {
+        let dir = std::env::temp_dir().join(format!("ink-engine-real-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let open = || {
+            let (cache, mut shown) = (BodyCache::with_disk(dir.join("fit-v2")), 0);
+            let loaded = crate::load::load_progressive(&file, None, &Default::default(), &cache, &Arc::default(), None, OnScreen::Other, &[], &|_| {}, 0., |frame| {
+                shown += 1;
+                Ok(Arc::new(frame.shown))
+            });
+            (shown, loaded.unwrap_or_else(|e| panic!("{}: {}", file.display(), e.message)))
+        };
+        let ((_, loaded), (shown, kept)) = (open(), open());
+        assert!(shown == 0 && kept.exact(), "{}: loaded again", file.display());
+        assert_eq!((&kept.assembly, &kept.studies, &kept.part_bounds, kept.boxes), (&loaded.assembly, &loaded.studies, &loaded.part_bounds, loaded.boxes), "{}", file.display());
+        assert!(kept.shown.whole().unwrap() == loaded.shown.whole().unwrap(), "{}: another picture", file.display());
+        let watched = |l: &crate::load::LoadedGeometry| l.watched.iter().map(|(p, at, of)| (p.clone(), format!("{at:?} {of:?}"))).collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(watched(&kept), watched(&loaded), "{}", file.display());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 /// Wires from one plug to another over a floor, unless what they are kept off is another box: eight, so that a guess is drawn
@@ -1668,7 +1806,7 @@ fn loose_wires(spare: f64, box_: &str) -> String {
 const FLOOR: &str = "-20 80 -20 230 -8 -5";
 const WALL: &str = "28 32 -900 900 -900 900";
 
-/// Loose wires nobody has settled are drawn where they may come to rest at first, with checks and Recent waiting as for any
+/// Loose wires nobody has settled are left out at first, with checks and Recent waiting as for any
 /// preview, till the model itself is there: what an open that waits for it comes to.
 #[test]
 fn loose_wires_are_shown_as_a_guess_till_the_model_is_there() {
@@ -1676,16 +1814,27 @@ fn loose_wires_are_shown_as_a_guess_till_the_model_is_there() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("model.ink");
+    crate::load::MODEL_AFTER_GUESS.lock().unwrap().push(file.clone());
     let spare = 9. + std::process::id() as f64 / 1e7;
     let open = |spare: f64, box_: &str, seconds: f64| {
         std::fs::write(&file, loose_wires(spare, box_)).unwrap();
         let (cache, cancel) = (BodyCache::default(), Arc::new(std::sync::atomic::AtomicBool::new(false)));
-        let mut shown = Vec::new();
-        let loaded = crate::load::load_progressive(&file, None, &Default::default(), &cache, &cancel, None, &[], &|_| {}, seconds, |mut frame| {
+        let (mut shown, settling) = (Vec::new(), std::sync::Mutex::new(Vec::new()));
+        let mut last = Instant::now();
+        let told = |p: OpenProgress| _ = (p.stage == OpenStage::Settling).then(|| settling.lock().unwrap().push((p.done, p.total)));
+        let loaded = crate::load::load_progressive(&file, None, &Default::default(), &cache, &cancel, None, OnScreen::Other, &[], &told, seconds, |mut frame| {
             frame.shown.revision = shown.len() as u64 + 1;
             shown.push((frame.exact(), frame.shown.whole()?));
+            last = Instant::now();
             Ok(Arc::new(frame.shown))
         });
+        let waited = last.elapsed();
+        // Of its eight wires, as many as have come to rest are counted, from the guess on.
+        let settling = settling.into_inner().unwrap();
+        assert!(settling.first().is_none_or(|&s| s == (0, 8)) && settling.is_sorted(), "{settling:?}");
+        assert!(settling.is_empty() || !shown.is_empty());
+        // The guess of a model held back for it is made again after a minute, which the model does not wait for.
+        assert!(waited < Duration::from_secs(60), "{waited:?}");
         (shown, loaded.map(|l| (l.exact(), l.shown.whole().unwrap())))
     };
     // Whether its parts are fitted before the first picture is due or after.
@@ -1706,6 +1855,124 @@ fn loose_wires_are_shown_as_a_guess_till_the_model_is_there() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A model closed as its loose wires settle opens next time as the guess it was, said to be one, till the model is there;
+/// and then as the model.
+#[test]
+fn a_model_closed_as_its_wires_settle_opens_as_the_guess_it_was() {
+    let dir = std::env::temp_dir().join(format!("ink-engine-guess-kept-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("model.ink");
+    crate::load::MODEL_AFTER_GUESS.lock().unwrap().push(file.clone());
+    std::fs::write(&file, loose_wires(9.8 + std::process::id() as f64 / 1e7, FLOOR)).unwrap();
+    let open = |close: bool| {
+        let (cache, cancel) = (BodyCache::with_disk(dir.join("cache/fit-v2")), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let mut shown = Vec::new();
+        let told = |p: OpenProgress| cancel.fetch_or(close && p.stage == OpenStage::Settling, std::sync::atomic::Ordering::Relaxed);
+        let seen = |l: &crate::load::LoadedGeometry| (l.assembly.picture_notes.clone(), l.assembly.parts.len(), l.shown.whole().unwrap());
+        let model = crate::load::load_progressive(&file, None, &Default::default(), &cache, &cancel, None, OnScreen::Other, &[], &|p| _ = told(p), 60., |frame| {
+            shown.push(seen(&frame));
+            Ok(Arc::new(frame.shown))
+        });
+        (shown, model.ok().map(|m| seen(&m)))
+    };
+    let (guess, None) = open(true) else { panic!("closed") };
+    let (shown, Some(model)) = open(false) else { panic!("opened") };
+    assert_eq!((&shown[0].0[..], shown[0].1), (&["Settling: 8 wires.".to_string()][..], guess.last().unwrap().1));
+    assert!(shown[0].2 == guess.last().unwrap().2 && shown[0].1 < model.1 && model.0.is_empty());
+    let (shown, again) = open(false);
+    assert!(shown.is_empty() && again == Some(model));
+    // One whose wires cannot be laid is not said to settle once that is known, the first time or the next.
+    std::fs::write(&file, loose_wires(10.8 + std::process::id() as f64 / 1e7, WALL)).unwrap();
+    for _ in 0..2 {
+        let engine = Engine::with_cache(dir.clone(), None, Arc::new(BodyCache::with_disk(dir.join("cache/fit-v2"))));
+        engine.spawn_open(file.clone(), None, None, None, 60., None).unwrap().join().unwrap();
+        let g = engine.inner.lock().unwrap();
+        assert!(matches!(g.build, BuildStatus::Failed { .. }) && g.shown.is_some());
+        assert!(g.assembly.picture_notes.iter().all(|n| !n.starts_with("Settling")), "{:?}", g.assembly.picture_notes);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// An edit can leave a wire in place, whether it follows a slider or a timeline.
+#[test]
+fn a_settled_machine_needs_no_guess_for_a_change_of_paint() {
+    use crate::load::{MODEL_AFTER_GUESS, TRIED_GUESS};
+    for drive in ["(param u 100 (limits 98 102))", "(t-span 0s 1s) (def u (+ 100 (* 2 (/ t 1s))))"] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("machine.ink");
+        let part = dir.path().join("post.ink");
+        let post = |w| std::fs::write(&part, format!(r#"(import "std") (def width {w})"#)).unwrap();
+        let write = |paint, y, limit| {
+            let src = format!(
+                r##"(import "std") (import "post.ink" as p) {drive}
+                (body socket (shape (box-bounds -2 2 -2 2 -4 0)) (port pin (at) (pins pin) (lead 4)))
+                (body post (shape (box p.width 16 120)) (attr color "{paint}"))
+                (assembly head (instance a socket (at (rot-y 90))) (instance b socket (at (rot-y -90) (move u 0 0)))
+                  (wiring loom (wire lead a/pin b/pin (fep-wire 24) (length 130))))
+                (assembly root (instance head head) (instance p post (at (move 50 {y} 0))))
+                (require test (value 1 <= {limit}))"##
+            );
+            std::fs::write(&file, src).unwrap();
+        };
+        post(8);
+        write("#110000", 30, 1);
+        // Open again from disk. Even before the background read, the saved drawing
+        // has its settled wires and the first edit can find their surroundings.
+        let cache = || BodyCache::with_disk(dir.path().join("cache/fit-v2"));
+        Engine::with_cache(dir.path().to_owned(), None, Arc::new(cache())).open_sync(file.clone(), None);
+        let opts = ink_viewport::ink_open::Options { pieces: true, fit_seconds: 0., ..Default::default() };
+        assert!(ink_viewport::ink_open::open_kept(&file, &opts, &cache()).is_some_and(|o| !o.checking && !o.hung.is_empty()));
+        let engine = Engine::with_cache(dir.path().to_owned(), None, Arc::new(cache()));
+        engine.open_sync(file.clone(), None);
+        let picture = || {
+            let g = engine.inner.lock().unwrap();
+            assert!(matches!(g.build, BuildStatus::Ok { .. }), "{:?}", g.last_build_error);
+            g.shown.as_ref().unwrap().whole().unwrap()
+        };
+        let before = picture();
+        {
+            let mut g = engine.inner.lock().unwrap();
+            let mut req = g.ask(file.clone(), None);
+            assert_eq!(g.on_screen(&req, true), OnScreen::SettledWires);
+            assert_eq!(g.on_screen(&req, false), OnScreen::Whole);
+            for bit in 0..3 {
+                (g.loading, g.refining, g.older) = (bit == 0, bit == 1, bit == 2);
+                assert_eq!(g.on_screen(&req, true), OnScreen::Whole);
+            }
+            g.older = false;
+            g.shown_inputs.sweep = Some(ink_viewport::ink_open::Sweep { name: "u".into(), lo: 98., hi: 102., t: 0. });
+            assert_eq!(g.on_screen(&req, true), OnScreen::Whole);
+            g.shown_inputs.sweep = None;
+            g.target = Some("root".into());
+            req.target = g.target.clone();
+            assert_eq!(g.on_screen(&req, true), OnScreen::Whole);
+            g.target = None;
+            let failed = BuildStatus::Failed { message: "broken".into() };
+            let saved = std::mem::replace(&mut g.build, failed);
+            req.target = None;
+            assert_eq!(g.on_screen(&req, true), OnScreen::Whole);
+            g.build = saved;
+        }
+        MODEL_AFTER_GUESS.lock().unwrap().push(file.clone());
+        let reload = |guess| {
+            let generation = engine.inner.lock().unwrap().load_gen;
+            engine.spawn_open(file.clone(), None, None, Some(generation), 0., None).unwrap().join().unwrap();
+            let mut tried = TRIED_GUESS.lock().unwrap();
+            let ran = tried.iter().position(|f| f == &file).map(|i| tried.swap_remove(i)).is_some();
+            drop(tried);
+            assert_eq!(ran, guess, "{drive}");
+            picture()
+        };
+        write("#ee0000", 30, 0);
+        assert!(reload(false) != before);
+        write("#ee0000", 20, 0);
+        reload(true);
+        post(6);
+        reload(true);
+    }
+}
+
 /// An edit that leaves a wire no way is shown as a guess at first. When it fails, the error stands over the model as it was:
 /// also where another edit, which fails too, came before the first was done.
 #[test]
@@ -1714,6 +1981,7 @@ fn a_wire_edited_to_have_no_way_leaves_the_model_as_it_was() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("model.ink");
+    crate::load::MODEL_AFTER_GUESS.lock().unwrap().push(file.clone());
     let spare = 9.5 + std::process::id() as f64 / 1e7;
     for (k, again) in [false, true].into_iter().enumerate() {
         std::fs::write(&file, loose_wires(spare + k as f64, FLOOR)).unwrap();
@@ -1748,5 +2016,167 @@ fn a_wire_edited_to_have_no_way_leaves_the_model_as_it_was() {
         let g = engine.inner.lock().unwrap();
         assert!(!g.refining && matches!(&g.build, BuildStatus::Failed { message } if message.contains("wire 'a0'") != again), "{:?}", g.last_build_error);
     }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn switching_models_fetches_the_saved_picture_once_and_checks_only_the_confirmed_revision() {
+    use super::loader::EVIDENCE_AFTER_COLD_BUNDLE;
+    use axum::extract::State;
+
+    let dir = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let (from, to) = (dir.path().join("from.ink"), dir.path().join("to.ink"));
+    let next = other.path().join("to.ink");
+    std::fs::write(&from, r#"(import "std") (body block (shape (box 5 6 7)))"#).unwrap();
+    std::fs::write(&to, r#"(import "std") (body wheel (shape (torus-z 9 2)))"#).unwrap();
+    std::fs::write(&next, r#"(import "std") (body peg (shape (cylinder-z 3 8)))"#).unwrap();
+    let cache = || Arc::new(BodyCache::with_disk(dir.path().join("fit-v2")));
+    let direct = crate::load::load_ink_exact(&to, None, &cache()).unwrap().shown.whole().unwrap();
+    let fallback = Duration::from_secs(10);
+    for change_project in [false, true] {
+        // As another build left them: a picture each, which this one's load is to confirm.
+        const ANOTHER: &str = "0000000000000001.open";
+        let kept: Vec<_> = std::fs::read_dir(dir.path().join("open")).unwrap().map(|e| e.unwrap().path()).collect();
+        for kept in kept.iter().filter(|p| !p.to_str().unwrap().ends_with(ANOTHER)) {
+            let key = kept.file_name().unwrap().to_str().unwrap().split_once('-').unwrap().0;
+            std::fs::rename(kept, kept.with_file_name(format!("{key}-{ANOTHER}"))).unwrap();
+        }
+        let engine = Engine::with_cache(dir.path().to_owned(), None, cache());
+        let _viewer = engine.events.subscribe();
+        engine.inner.lock().unwrap().evidence_defer = fallback;
+        engine.open_sync(from.clone(), None);
+        assert!(engine.inner.lock().unwrap().shown.is_some());
+
+        // Hold confirmation until the viewer has fetched the destination from disk.
+        let (send, seen) = tokio::sync::oneshot::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        let after = Box::new(move || {
+            send.send(()).unwrap();
+            let _ = wait.recv();
+        });
+        let worker = engine.spawn_open(to.clone(), None, None, None, 0., Some(after)).unwrap();
+        seen.await.expect("a preview was shown");
+        let response = crate::http::handle_bundle(State(engine.clone()), "/bundle".parse().unwrap()).await;
+        assert!(axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap() == direct);
+        let (revision, fetched) = {
+            let g = engine.inner.lock().unwrap();
+            assert_eq!(g.assembly.file, to);
+            assert!(g.refining && g.deferred_evidence.is_none());
+            (g.bundle_revision, g.bundle_fetched.unwrap())
+        };
+        if change_project {
+            let body = serde_json::json!({ "project": other.path(), "autoOpen": false }).to_string();
+            assert!(crate::http::handle_project(State(engine.clone()), body.into()).await.status().is_success());
+            engine.open_sync(next.clone(), None);
+        }
+        resume.send(()).unwrap();
+        worker.join().unwrap();
+        let g = engine.inner.lock().unwrap();
+        assert!(matches!(g.build, BuildStatus::Ok { .. }) && !g.refining && !g.older);
+        let (path, due, _) = g.deferred_evidence.as_ref().unwrap();
+        if change_project {
+            assert_eq!(path, &next);
+            assert!(g.bundle_revision > revision && *due >= fetched + fallback);
+        } else {
+            assert_eq!(path, &to);
+            assert_eq!(g.bundle_revision, revision);
+            assert_eq!(*due, fetched + EVIDENCE_AFTER_COLD_BUNDLE);
+        }
+    }
+}
+
+/// What another build of Ink left is looked at, and nothing is answered from it: nor, once this build has the model, from
+/// what was picked on it meanwhile.
+#[test]
+fn a_picture_another_build_left_answers_nothing() {
+    let dir = std::env::temp_dir().join(format!("ink-engine-older-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("model.ink");
+    std::fs::write(
+        &file,
+        "(import \"std\")\n(body block (shape (box 10 8 6)) (attr material \"abs\"))\n(assembly root (instance a block) (instance b block (at (move 20 0 0))))\n",
+    )
+    .unwrap();
+    let cache = || Arc::new(BodyCache::with_disk(dir.join("cache").join("fit-v2")));
+    crate::load::load_ink_exact(&file, None, &cache()).unwrap();
+    // As another build's: its file under another build's name.
+    let kept = std::fs::read_dir(dir.join("cache").join("open")).unwrap().next().unwrap().unwrap().path();
+    let name = kept.file_name().unwrap().to_str().unwrap().split_once('-').unwrap().0.to_string();
+    std::fs::rename(&kept, kept.with_file_name(format!("{name}-0000000000000001.open"))).unwrap();
+    let engine = Engine::with_cache(dir.clone(), None, cache());
+    let state = |g: &crate::inner::EngineInner| serde_json::to_value(g.viewer_state()).unwrap();
+    let (e, seen) = (engine.clone(), Arc::new(std::sync::Mutex::new(None)));
+    let saw = seen.clone();
+    let after = Box::new(move || {
+        let mut g = e.inner.lock().unwrap();
+        let part = g.assembly.parts[0].id.clone();
+        g.selection = Some(crate::inner::Pick { part, point: Some([1.0, 2.0, 3.0]), normal: None });
+        assert!(g.snapshot_dto().parts.iter().all(|p| p.size_mm.is_none() && p.material.is_none() && p.density_kg_m3.is_none()));
+        *saw.lock().unwrap() = Some((g.older, g.refining, state(&g)));
+    });
+    engine.spawn_open(file.clone(), None, None, None, 0., Some(after)).unwrap().join().unwrap();
+    let (older, refining, v) = seen.lock().unwrap().take().expect("the picture was shown");
+    assert!(older && refining && v["notes"][0].as_str().unwrap().contains("as it was last drawn"), "{v}");
+    assert!(v["selection"]["point"].is_null() && v["selection"]["material"].is_null() && v["selection"]["part"].is_string(), "{v}");
+    let g = engine.inner.lock().unwrap();
+    let v = state(&g);
+    assert!(!g.older && !g.refining && v["selection"]["point"].is_null() && v["selection"]["material"] == "abs", "{v}");
+    drop(g);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A slider taken hold of draws the parts it reshapes from formulas no preview has yet, and an edit wants its parts fitted
+/// again: over the model as it was, whole, neither takes a part away, however slow the machine
+/// (no time to fit anything in here). An edit shows them roughly meanwhile.
+#[test]
+fn a_whole_picture_is_never_replaced_by_one_that_lacks_a_part() {
+    let dir = std::env::temp_dir().join(format!("ink-engine-boxes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("model.ink");
+    let text = |r: u32| {
+        format!(
+            "(import \"std\")\n(param reach 12 (limits 10 20))\n(body ring (shape (torus-z reach 3)))\n(body wheel (shape (torus-z {r} 2)))\n(assembly root (instance r ring) (instance w wheel (at (move 0 0 20))))\n"
+        )
+    };
+    std::fs::write(&file, text(9)).unwrap();
+    let cache = BodyCache::new();
+    let whole = Arc::new(crate::load::load_ink_exact(&file, None, &cache).unwrap().shown);
+    let sweep = ink_viewport::ink_open::Sweep { name: "reach".into(), lo: 10., hi: 20., t: 0. };
+    let swept = crate::load::OpenInputs { sweep: Some(sweep), ..Default::default() };
+    let pictures = |inputs: &crate::load::OpenInputs, on_screen| {
+        let (cancel, mut up) = (Arc::default(), Vec::new());
+        let last = crate::load::load_progressive(&file, None, inputs, &cache, &cancel, Some(&whole), on_screen, &[], &|_| {}, 0., |mut frame| {
+            frame.shown.revision = up.len() as u64 + 2;
+            up.push(frame.shown.is_whole());
+            Ok(Arc::new(frame.shown))
+        })
+        .unwrap();
+        assert!(last.exact() && last.shown.is_whole());
+        up
+    };
+    assert!(pictures(&swept, OnScreen::Whole).is_empty(), "the slider's own ring has no shape before the last picture");
+    std::fs::write(&file, text(8)).unwrap();
+    let up = pictures(&Default::default(), OnScreen::Whole);
+    assert!(!up.is_empty() && up.iter().all(|w| *w), "{up:?}");
+    // With nothing whole up, what is ready is shown first.
+    std::fs::write(&file, text(7)).unwrap();
+    assert!(!pictures(&Default::default(), OnScreen::Other)[0]);
+
+    // The engine itself: the model opened cold, then edited.
+    let engine = Engine::with_cache(dir.clone(), None, Arc::new(BodyCache::new()));
+    let first = |reload: Option<u64>| {
+        let (send, seen) = std::sync::mpsc::channel();
+        let look = engine.clone();
+        let hook = Box::new(move || send.send(look.inner.lock().unwrap().shown.as_ref().unwrap().is_whole()).unwrap());
+        engine.spawn_open(file.clone(), None, None, reload, 0., Some(hook)).unwrap().join().unwrap();
+        seen.recv().unwrap()
+    };
+    assert!(!first(None));
+    std::fs::write(&file, text(6)).unwrap();
+    let generation = engine.inner.lock().unwrap().load_gen;
+    assert!(first(Some(generation)));
     std::fs::remove_dir_all(dir).unwrap();
 }

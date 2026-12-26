@@ -15,6 +15,7 @@ use rayon::prelude::*;
 
 use super::assemble::{Mesh, Model};
 use super::freeing::{Freed, release_terms};
+use super::held::Lent;
 use super::holds::Surfaces;
 use super::loads::{Loads, add_axis_moment};
 use super::rigid::{Rigid, mechanisms};
@@ -296,14 +297,20 @@ pub(super) fn reactions(model: &Model, sys: &System, u: &[f64], freed: &[Freed],
         add_push(cr.fix_a, cr.fix_b, false);
         add_push(cr.fix_b, cr.fix_a, true);
     }
-    for l in lent.iter() {
+    let pull = |l: &Lent| -> (V3, V3) {
         let nodes = sys.cells[final_of[l.to] as usize].nodes;
         let (ctr, size) = place(grid, &sys.cells[final_of[l.from] as usize]);
-        let pos = at_xi(ctr, size, l.t.xi);
-        for a in 0..ndof {
-            let force = model.lent_scale(sys, l) * l.w * (0..ne).map(|col| l.pf[a * ne + col] * u[nodes[col / ndof] as usize * ndof + col % ndof]).sum::<f64>();
-            reactions[l.fix].1[a] += force;
-            add_axis_moment(ndof, &mut reaction_moments[l.fix], pos, a, force);
+        let pf = l.pf(ndof, ne);
+        let force = |a: usize| model.lent_scale(sys, l) * l.w * (0..ne).map(|col| pf[a * ne + col] * u[nodes[col / ndof] as usize * ndof + col % ndof]).sum::<f64>();
+        (at_xi(ctr, size, l.t.xi), std::array::from_fn(|a| if a < ndof { force(a) } else { 0.0 }))
+    };
+    for some in lent.chunks(1 << 16) {
+        let pulls: Vec<(V3, V3)> = some.par_iter().map(pull).collect();
+        for (l, (pos, force)) in some.iter().zip(pulls) {
+            for a in 0..ndof {
+                reactions[l.fix].1[a] += force[a];
+                add_axis_moment(ndof, &mut reaction_moments[l.fix], pos, a, force[a]);
+            }
         }
     }
     Reactions { reactions, reaction_moments, free_motions, free_motion_fixes, amplitudes }
@@ -521,13 +528,17 @@ pub(super) fn fix_footprints(model: &Model, sys: &System, surf: &mut Surfaces) -
 // Each cell's material share held on every dof with no free motion: a load there moves nothing.
 pub(super) fn fully_held(model: &Model, sys: &System) -> Vec<f64> {
     let Study { s, ndof, ref grid, .. } = *model.st;
-    let (clamps, clamp_cells) = (&model.holds.clamps, &model.mesh.clamp_cells);
-    let mut held = vec![0.0f64; sys.cells.len()];
-    for &(cell, k) in clamp_cells.iter() {
-        let fx = &s.fixes[clamps[k].fix];
-        if fx.film.is_none() && !fx.normal && fx.free.is_empty() && fx.dofs[..ndof].iter().all(|&d| d) {
-            held[cell] += clamps[k].vol / (sys.cells[cell].frac * place(grid, &sys.cells[cell]).1.powi(3)).max(1e-300);
-        }
+    let mut held = vec![0.0; sys.cells.len()];
+    // The table splits a cell once across all fixes. Adding the volume
+    // of each clamp separately counted the same material twice.
+    for (i, cell) in sys.cells.iter().enumerate() {
+        let Some(table) = model.holds.tables.get(&model.mesh.classified_of[i]) else { continue };
+        let fixed = |b: usize| {
+            let fx = &s.fixes[table.fixes[b]];
+            fx.film.is_none() && !fx.normal && fx.free.is_empty() && fx.dofs[..ndof].iter().all(|&d| d)
+        };
+        let volume: f64 = table.held.iter().filter(|(mask, ..)| (0..table.fixes.len()).any(|b| mask >> b & 1 != 0 && fixed(b))).map(|p| p.2).sum();
+        held[i] = volume / (cell.frac * place(grid, cell).1.powi(3)).max(1e-300);
     }
     held
 }

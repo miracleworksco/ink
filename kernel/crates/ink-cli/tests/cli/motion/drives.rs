@@ -292,7 +292,7 @@ fn geared(wheel: Option<&str>, related: bool) -> String {
 const GEAR_TURN: &str = "(turn z (mesh-turn zp zw 0 (motor-turn output-rpm)))";
 
 #[test]
-#[ignore = "slow: owed for a change to gears, drives or measured motion claims"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to gears, drives or measured motion claims")]
 fn a_pinion_against_its_wheel_holds_measured_over_the_spin_up() {
     let s = Scratch::new("motion-geared-period");
     let unrelated = s.model("geared-unrelated.ink", &geared(None, false));
@@ -412,7 +412,7 @@ fn a_folds_seam_is_not_proven_away() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to gears, drives or measured motion claims"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to gears, drives or measured motion claims")]
 fn geared_drives_rotor_holds_against_its_wheel() {
     let d = Ink::new(["interfere", &fixture("geared-drive.ink")]).ok();
     let rotors: Vec<&Value> = rows(&d)
@@ -441,7 +441,7 @@ fn a_motion_repeats_only_over_its_real_period() {
     let s = Scratch::new("false-period");
     let f = s.model(
         "false-period.ink",
-        "(param p 0.1)\n(def a (warp (sin (* (+ x 1) (/ t 1s))) p y z))\n(def b (sin (* 1.1 (/ t 1s))))\n(t-span 0 100000000000000000s)\n(require same (value (abs (- a b)) < 0.001))\n",
+        "(param p 0.1)\n(def a (warp (sin (* (+ x 1) (/ t 1s))) p y z))\n(def b (sin (* 1.1000000000000001 (/ t 1s))))\n(t-span 0 100000000000000000s)\n(require same (value (abs (- a b)) < 0.001))\n",
     );
     let d = s.ink(["require", &f]).env("INK_NO_CACHE", "1").any();
     let c = &rows(&d)[0];
@@ -453,7 +453,7 @@ fn a_select_of_a_tolerance_is_real_in_a_period() {
     let s = Scratch::new("select-period");
     let f = s.model(
         "selected.ink",
-        "(param c -1)\n(param q 0 (tol -1 1))\n(def a (sin (* (+ 1 (select c 0.1 q)) (/ t 1s))))\n(def b (sin (* 1.1 (/ t 1s))))\n(t-span 0 100000000000000000s)\n(require same (value (abs (- a b)) < 0.001))\n",
+        "(param c -1)\n(param q 0 (tol -1 1))\n(def a (sin (* (+ 1 (select c 0.1 q)) (/ t 1s))))\n(def b (sin (* 1.1000000000000001 (/ t 1s))))\n(t-span 0 100000000000000000s)\n(require same (value (abs (- a b)) < 0.001))\n",
     );
     let d = s.ink(["require", &f]).env("INK_NO_CACHE", "1").any();
     let c = &rows(&d)[0];
@@ -532,7 +532,7 @@ fn a_motion_over_t_says_its_units() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to belts, couplings or claims over a motion"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to belts, couplings or claims over a motion")]
 fn a_belt_drive_of_real_parts_is_proven_at_both_wheels_and_its_jaw() {
     let s = Scratch::new("motion-belt-drive");
     let src = r#"(import "std")

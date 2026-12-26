@@ -17,6 +17,25 @@ const VIEW_CORPUS: [(&str, &str, &str, f64, f64); 5] = [
     ("painted", "(sphere 15)", "(attr color (vec (clamp (/ (+ x 15) 30) 0 1) 0.5 0.5))", 0.3, 9.2696e9),
 ];
 
+/// Many points read together, on tapes cut to where they lie, read what each reads alone.
+#[test]
+fn points_read_together_read_what_they_read_alone() {
+    let holes: String = (0..64).map(|i| format!(" (move (cylinder-z 1 9) {} {} 0)", i % 8 * 4, i / 8 * 4)).collect();
+    let doc = ink::load_str(&format!("(import \"std\")\n(body b (shape (subtract (box 70 70 3){holes})))"), "plate", Path::new(".")).unwrap();
+    let ctx = doc.ctx(&[], 0.0).unwrap();
+    let mut s = ModelView::new(doc, ctx);
+    let it = s.doc.items("b").unwrap().remove(0);
+    let (lo, hi, _) = s.item_bounds(&it).unwrap();
+    let tape = tape_of(&mut s, &it, lo, hi, 0.5);
+    // On faces, in the middle of holes and on the ties between them, as well as anywhere.
+    let pts: Vec<V3> = (0..900).map(|i| [(i % 30) as f64 - 1.0, (i / 30) as f64 - 1.0, [1.5, 0.0, 0.3][i % 3]]).collect();
+    let bits = |r: &(Vec<f64>, Option<ink::interval::I>)| (r.0.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), r.1.map(|b| (b.lo.to_bits(), b.hi.to_bits())));
+    let together = super::spatial::point_reads(&tape, &s.ctx, &pts, &[]);
+    for (p, r) in pts.iter().zip(&together) {
+        assert_eq!(bits(r), bits(&super::spatial::point_reads(&tape, &s.ctx, &[*p], &[])[0]), "{p:?}");
+    }
+}
+
 fn corpus_mesh(shape: &str, attr: &str, h: f64, count: bool) -> (ink::seen::Viewed, Option<counted::Cost>) {
     let doc = ink::load_str(&format!("(import \"std\")\n(body b (shape {shape}) {attr})"), "work", Path::new(".")).unwrap();
     let ctx = doc.ctx(&[], 0.0).unwrap();
@@ -191,6 +210,7 @@ fn a_blank_mesh_says_how_thin_and_a_res_the_cli_takes_that_draws_it() {
             quality,
             place: None,
             off: 0.0,
+            stl: None,
         };
         blank(&m, more)
     };

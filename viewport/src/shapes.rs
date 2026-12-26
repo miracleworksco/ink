@@ -1,4 +1,4 @@
-use crate::compiled::{Changing, PRELUDE};
+use crate::compiled::{Changing, LEAF, Leaf, PRELUDE, Says};
 use crate::grids::Grid;
 use crate::paint::Paint;
 use std::sync::Arc;
@@ -47,6 +47,22 @@ pub struct Moving {
     pub boxed: Vec<bool>,
 }
 
+impl MovingPart {
+    /// Whether its boxes at a moment are asked by its formula's range which hold any of it (`Moving::wgsl_ranges`).
+    pub(crate) fn ranged(&self) -> bool {
+        self.bodies.len() > 1 && self.formula.unprovable().is_none() && self.formula.steps(u32::MAX) <= SHADER_STEPS
+    }
+
+    /// How many moments its formulas and its paint read, one after another among the scene's.
+    fn moments(&self) -> u32 {
+        let paint = self.paint.as_ref().map_or(0, |q| q.f.moment_frontier(Some(&q.roots)).count());
+        (std::iter::once(&self.formula).chain(&self.own).map(|f| f.frontier.len()).sum::<usize>() + paint) as u32
+    }
+}
+
+/// The most elements WGSL promises an array may be written out with.
+const ARRAY_MOST: usize = 2047;
+
 pub(crate) const SPEED_UP_FORMULAS: usize = 2048;
 pub(crate) const SPEED_UP_STEPS: usize = 200_000;
 
@@ -81,6 +97,11 @@ impl Moving {
             return 0;
         }
         (((t - self.t0) / (self.t1 - self.t0) * n as f64).floor().max(0.0) as usize).min(n - 1)
+    }
+
+    /// Each body of windows, and which placing it is drawn from at `t`.
+    pub(crate) fn shown(&self, t: f64) -> impl Iterator<Item = (u32, u32)> {
+        self.parts.iter().enumerate().filter(|(_, p)| !p.bodies.is_empty()).map(move |(k, p)| (p.body, p.bodies[self.window(k, t)]))
     }
 
     /// GPU word order, shared by native playback and the browser's scalar program.
@@ -164,21 +185,101 @@ impl Moving {
     }
 
     pub fn wgsl(&self) -> String {
-        self.text(None, &|_| true, false)
+        self.text(None, &|_| true, Says::All)
     }
 
     pub fn wgsl_group(&self, g: &Group) -> String {
-        self.text(Some(g), &|_| false, false)
+        self.text(Some(g), &|_| false, Says::All)
     }
 
     /// A group for sampling marches only: each formula's
     /// value and slope, without the ranges the proving marches read.
     pub fn wgsl_sampled(&self, g: &Group) -> String {
-        self.text(Some(g), &|_| false, true)
+        self.text(Some(g), &|_| false, Says::Sampled)
+    }
+
+    /// The whole formula of each part that comes in windows, by its range alone (`changing_range`):
+    /// which of a window's boxes hold any of it at a moment. A window's boxes hold all it passes.
+    ///
+    /// Parts of one shape share a text, `changingN_ranged`: what differs among them is read from a table (`ranged_word`), whose first words
+    /// are each part's id, its text and where its own begin. (A harness's ten cores were ten texts, 7 s to compile; as one,
+    /// 0.6.)
+    pub fn wgsl_ranges(&self) -> Option<String> {
+        // (A shape's steps, and its parts: each one's formula, and what it reads.)
+        type Parts = Vec<(u32, Vec<Leaf>)>;
+        let mut shapes: Vec<(String, Parts)> = Vec::new();
+        let mut base = 0;
+        for p in &self.parts {
+            if p.ranged() {
+                let f = p.formula.range_shape();
+                let own = f.leaves.into_iter().map(|l| if let Leaf::Moment(i) = l { Leaf::Moment(base + i) } else { l }).collect();
+                match shapes.iter_mut().find(|(steps, _)| *steps == f.steps) {
+                    Some((_, parts)) => parts.push((p.first, own)),
+                    None => shapes.push((f.steps, vec![(p.first, own)])),
+                }
+            }
+            base += p.moments();
+        }
+        let parts = shapes.iter().map(|(_, parts)| parts.len()).sum::<usize>();
+        if parts == 0 {
+            return None;
+        }
+        let mut out = self.head();
+        let (mut table, mut words) = (Vec::new(), Vec::new());
+        for (n, (steps, parts)) in shapes.iter().enumerate() {
+            // (What every part of the shape reads alike is written out; the rest in as many words as differ.)
+            let mut at: std::collections::HashMap<Vec<Leaf>, usize> = std::collections::HashMap::new();
+            let mut rows: Vec<Vec<u32>> = vec![Vec::new(); parts.len()];
+            let mut read = |i: usize| {
+                let all: Vec<Leaf> = parts.iter().map(|(_, leaves)| leaves[i]).collect();
+                if all.iter().all(|&l| l == all[0]) {
+                    return all[0].wgsl();
+                }
+                let moment = matches!(all[0], Leaf::Moment(_));
+                let k = *at.entry(all).or_insert_with_key(|all| {
+                    let k = rows[0].len();
+                    for (row, l) in rows.iter_mut().zip(all) {
+                        match *l {
+                            Leaf::Moment(m) => row.push(m),
+                            Leaf::Const(lo, hi) => row.extend([lo, hi]),
+                        }
+                    }
+                    k
+                });
+                format!("ranged_{}(at + {k}u)", if moment { "moment" } else { "const" })
+            };
+            let text: String = steps.split(LEAF).enumerate().map(|(k, s)| if k % 2 == 0 { s.to_owned() } else { read(s[1..].parse().expect("a leaf's number")) }).collect();
+            out += &format!("fn changing{n}_ranged(ax: vec2f, ay: vec2f, az: vec2f, at: u32) -> vec2f {{\n  iv_begin();\n{text}}}\n");
+            for (&(id, _), row) in parts.iter().zip(rows) {
+                table.extend([id, n as u32, words.len() as u32]);
+                words.extend(row);
+            }
+        }
+        let first = table.len() as u32;
+        table.iter_mut().skip(2).step_by(3).for_each(|at| *at += first);
+        table.extend(words);
+        // (In arrays of as many as WGSL promises an array may be written out with: Safari takes no more.)
+        let arrays = table.chunks(ARRAY_MOST).len();
+        for (k, words) in table.chunks(ARRAY_MOST).enumerate() {
+            let list: Vec<String> = words.iter().map(|w| format!("{w}u")).collect();
+            out += &format!("const RANGED{k}: array<u32, {}> = array<u32, {}>({});\n", list.len(), list.len(), list.join(", "));
+        }
+        out += "fn ranged_word(i: u32) -> u32 {\n";
+        for k in 1..arrays {
+            out += &format!("  if i < {}u {{\n    return RANGED{}[i - {}u];\n  }}\n", k * ARRAY_MOST, k - 1, (k - 1) * ARRAY_MOST);
+        }
+        out += &format!("  return RANGED{}[i - {}u];\n}}\n", arrays - 1, (arrays - 1) * ARRAY_MOST);
+        out += "fn ranged_moment(i: u32) -> vec2f {\n  return iv_moment(changing_moment(ranged_word(i)));\n}\n";
+        out += "fn ranged_const(i: u32) -> vec2f {\n  return vec2f(bitcast<f32>(ranged_word(i)), bitcast<f32>(ranged_word(i + 1u)));\n}\n";
+        out += &changing_switch("ranged", &(0..shapes.len() as u32).collect::<Vec<_>>());
+        out += &format!(
+            "fn changing_range(k: u32, ax: vec2f, ay: vec2f, az: vec2f, pieces: u32) -> vec2f {{\n  var i = 0u;\n  while i < {first}u && ranged_word(i) != k {{\n    i += 3u;\n  }}\n  if i >= {first}u {{\n    return vec2f(1.0);\n  }}\n  return changing_ranged(ranged_word(i + 1u), ax, ay, az, ranged_word(i + 2u));\n}}\n"
+        );
+        Some(out)
     }
 
     pub fn wgsl_paint(&self) -> String {
-        self.text(Some(&Group::default()), &|_| true, false)
+        self.text(Some(&Group::default()), &|_| true, Says::All)
     }
 
     /// Like `wgsl_paint`, returning `None` without building megabytes of discarded WGSL when
@@ -191,11 +292,11 @@ impl Moving {
                 return None;
             }
         }
-        self.text_bounded(Some(&Group::default()), &|_| true, false, max_bytes)
+        self.text_bounded(Some(&Group::default()), &|_| true, Says::All, max_bytes)
     }
 
     pub fn wgsl_clear(&self, g: &Group, painted: &[usize]) -> String {
-        self.text(Some(g), &|k| painted.contains(&k), false)
+        self.text(Some(g), &|k| painted.contains(&k), Says::All)
     }
 
     pub fn ids(&self) -> Vec<u32> {
@@ -307,13 +408,12 @@ impl Moving {
         Ok(out)
     }
 
-    fn text(&self, group: Option<&Group>, paints: &dyn Fn(usize) -> bool, sampled: bool) -> String {
-        self.text_bounded(group, paints, sampled, None).expect("unbounded WGSL")
+    fn text(&self, group: Option<&Group>, paints: &dyn Fn(usize) -> bool, says: Says) -> String {
+        self.text_bounded(group, paints, says, None).expect("unbounded WGSL")
     }
 
-    /// (No word's place in the scene: its tail's from the end of its words, `back`, and each
-    /// moment's from the first, so the text is its formulas' alone.)
-    fn text_bounded(&self, group: Option<&Group>, paints: &dyn Fn(usize) -> bool, sampled: bool, max_bytes: Option<usize>) -> Option<String> {
+    /// What every text of the parts' formulas begins with: where the scene's words of them are, and the prelude.
+    fn head(&self) -> String {
         let back = self.back();
         let mut out = format!(
             "fn fence_word() -> u32 {{\n  return geo_word(lay.prg_len - {}u);\n}}\nfn changing_moment(i: u32) -> f32 {{\n  return bitcast<f32>(geo_word(lay.prg_len - {}u + i));\n}}\n{PRELUDE}",
@@ -322,6 +422,13 @@ impl Moving {
         if !self.grids.is_empty() {
             out += &format!("fn grids_at() -> u32 {{\n  return lay.prg_len - {}u;\n}}\n{}", back.grids, crate::grids::reading());
         }
+        out
+    }
+
+    /// (No word's place in the scene: its tail's from the end of its words, `back`, and each
+    /// moment's from the first, so the text is its formulas' alone.)
+    fn text_bounded(&self, group: Option<&Group>, paints: &dyn Fn(usize) -> bool, says: Says, max_bytes: Option<usize>) -> Option<String> {
+        let mut out = self.head();
         if max_bytes.is_some_and(|limit| out.len() > limit) {
             return None;
         }
@@ -335,7 +442,11 @@ impl Moving {
                 let id = p.first + j as u32;
                 if wanted(id) {
                     let moment = |i: usize| format!("changing_moment({}u)", b + i as u32);
-                    out += &if sampled { f.wgsl_sampled(&format!("changing{id}"), &moment) } else { f.wgsl(&format!("changing{id}"), &moment) };
+                    let name = format!("changing{id}");
+                    out += &match says {
+                        Says::All => f.wgsl(&name, &moment),
+                        Says::Sampled => f.wgsl_sampled(&name, &moment),
+                    };
                     ids.push(id);
                 }
                 base += f.frontier.len() as u32;
@@ -361,39 +472,12 @@ impl Moving {
                 out += &format!("  switch k {{\n    case {}: {{ return true; }}\n    default: {{ return false; }}\n  }}\n}}\n", cases.join(", "));
             }
         }
-        let switches = [
-            ("value", "p: vec3f", "p", "f32", "1.0"),
-            ("slope", "p: vec3f", "p", "vec4f", "vec4f(1.0, 0.0, 0.0, 0.0)"),
-            ("range", "ax: vec2f, ay: vec2f, az: vec2f", "ax, ay, az", "vec2f", "vec2f(1.0)"),
-            ("drange", "ax: vec2f, ay: vec2f, az: vec2f, dir: vec3f", "ax, ay, az, dir", "vec4f", "vec4f(1.0, 1.0, 0.0, 0.0)"),
-        ];
-        for &(name, args, call, ret, none) in &switches[..if sampled { 2 } else { 4 }] {
-            // (In switches of at most 8 cases, chosen by a switch of groups:
-            // the Radeon's compiler (RADV, Mesa 26.2) drew the heat
-            // exchanger's 17 formulas wrong from one switch of 17 cases
-            // once a formula's bound made them larger, and right from 16.)
-            let sfx = if name == "value" { String::new() } else { format!("_{name}") };
-            let groups: Vec<u32> = {
-                let mut g: Vec<u32> = ids.iter().map(|k| k / 8).collect();
-                g.dedup();
-                g
-            };
-            out += &format!("fn changing_{name}(k: u32, {args}, pieces: u32) -> {ret} {{\n  switch k / 8u {{\n");
-            for g in &groups {
-                out += &format!("    case {g}u: {{ return changing_{name}_{g}(k, {call}, pieces); }}\n");
-            }
-            out += &format!("    default: {{ return {none}; }}\n  }}\n}}\n");
-            for g in &groups {
-                out += &format!("fn changing_{name}_{g}(k: u32, {args}, pieces: u32) -> {ret} {{\n  switch k {{\n");
-                for k in ids.iter().filter(|k| *k / 8 == *g) {
-                    out += &format!("    case {k}u: {{ return changing{k}{sfx}({call}, pieces); }}\n");
-                }
-                out += &format!("    default: {{ return {none}; }}\n  }}\n}}\n");
-            }
+        for name in ["value", "slope", "range", "drange"].into_iter().take(if says == Says::Sampled { 2 } else { 4 }) {
+            out += &changing_switch(name, &ids);
         }
         // Only the proving marches look up the whole body. Repeating the entire scene's
         // variant table in every sampling group dwarfs the group after a partial refit.
-        if sampled || group.is_some_and(|g| g.code.is_empty() && g.mine.is_empty()) {
+        if says == Says::Sampled || group.is_some_and(|g| g.code.is_empty() && g.mine.is_empty()) {
             out += "fn changing_whole(k: u32) -> vec2u {\n  return vec2u(k, 0u);\n}\n";
         } else {
             let entries: Vec<(u32, u32, usize)> = self
@@ -433,6 +517,38 @@ impl Moving {
         out += &paint_switch(&painted);
         if max_bytes.is_some_and(|limit| out.len() > limit) { None } else { Some(out) }
     }
+}
+
+/// `changing_NAME`: formula `k`'s, of `ids`.
+fn changing_switch(name: &str, ids: &[u32]) -> String {
+    let (args, call, ret, none) = match name {
+        "value" => ("p: vec3f", "p", "f32", "1.0"),
+        "slope" => ("p: vec3f", "p", "vec4f", "vec4f(1.0, 0.0, 0.0, 0.0)"),
+        "range" => ("ax: vec2f, ay: vec2f, az: vec2f", "ax, ay, az", "vec2f", "vec2f(1.0)"),
+        // (`Moving::wgsl_ranges`: of a shape's parts, the one whose words begin at `pieces`.)
+        "ranged" => ("ax: vec2f, ay: vec2f, az: vec2f", "ax, ay, az", "vec2f", "vec2f(1.0)"),
+        _ => ("ax: vec2f, ay: vec2f, az: vec2f, dir: vec3f", "ax, ay, az, dir", "vec4f", "vec4f(1.0, 1.0, 0.0, 0.0)"),
+    };
+    // (In switches of at most 8 cases, chosen by a switch of groups:
+    // the Radeon's compiler (RADV, Mesa 26.2) drew the heat
+    // exchanger's 17 formulas wrong from one switch of 17 cases
+    // once a formula's bound made them larger, and right from 16.)
+    let sfx = if name == "value" { String::new() } else { format!("_{name}") };
+    let mut groups: Vec<u32> = ids.iter().map(|k| k / 8).collect();
+    groups.dedup();
+    let mut out = format!("fn changing_{name}(k: u32, {args}, pieces: u32) -> {ret} {{\n  switch k / 8u {{\n");
+    for g in &groups {
+        out += &format!("    case {g}u: {{ return changing_{name}_{g}(k, {call}, pieces); }}\n");
+    }
+    out += &format!("    default: {{ return {none}; }}\n  }}\n}}\n");
+    for g in &groups {
+        out += &format!("fn changing_{name}_{g}(k: u32, {args}, pieces: u32) -> {ret} {{\n  switch k {{\n");
+        for k in ids.iter().filter(|k| *k / 8 == *g) {
+            out += &format!("    case {k}u: {{ return changing{k}{sfx}({call}, pieces); }}\n");
+        }
+        out += &format!("    default: {{ return {none}; }}\n  }}\n}}\n");
+    }
+    out
 }
 
 /// Where a scene's tail (`Moving::tail`) holds its moments, its fence and its grids: words, or

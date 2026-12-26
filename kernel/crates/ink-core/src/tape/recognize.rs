@@ -6,6 +6,11 @@ use super::program::{OffsetAtom, Opposite, UnitRemainder};
 use super::{BOTH, FIRST, Ins, Op, SECOND, Tape};
 use crate::graph::{BinOp, UnOp, Var};
 
+// A shared operand cancels only under the same operation. Op::kind groups min and max together.
+fn same_extremum(a: Op, b: Op) -> bool {
+    matches!((a, b), (Op::Bin(x), Op::Bin(y)) if x == y && matches!(x, BinOp::Min | BinOp::Max | BinOp::Emax))
+}
+
 impl Tape {
     /// Their order is c's sign, so bounds of c decide it where bounds of the two,
     /// each reading a, cannot (a smooth blend below the min of what it blends).
@@ -194,7 +199,7 @@ impl Tape {
         }
         if depth > 0 {
             let (ia, ib) = (ssa[ba as usize], ssa[bb as usize]);
-            if matches!(ia.op, Op::Bin(BinOp::Max | BinOp::Min | BinOp::Emax)) && ia.op.kind() == ib.op.kind() {
+            if same_extremum(ia.op, ib.op) {
                 let pairs = [((ia.a, ib.a), (ia.b, ib.b)), ((ia.a, ib.b), (ia.b, ib.a))];
                 for ((same_a, same_b), (rem_a, rem_b)) in pairs {
                     let (sa, sna) = Self::peel_sign(ssa, ch, same_a);
@@ -281,11 +286,8 @@ impl Tape {
                 if bnegp != bnegq {
                     continue;
                 }
-                if bp != bq {
-                    let op_q = ssa[bq as usize].op;
-                    if !(matches!(op_p, Op::Bin(BinOp::Max | BinOp::Min | BinOp::Emax)) && op_p.kind() == op_q.kind()) {
-                        continue;
-                    }
+                if bp != bq && !same_extremum(op_p, ssa[bq as usize].op) {
+                    continue;
                 }
                 let (pos_node, neg_node) = if !negp { (np, nq) } else { (nq, np) };
                 let mut terms = [(OffsetAtom::Const(0.0), false); 4];

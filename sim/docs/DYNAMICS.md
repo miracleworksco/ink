@@ -87,7 +87,7 @@ within their proven bounds: 43.08. A motor too weak,
 (supports PATH S ...)                    ; the parts S hold what joint PATH carries: each is given its share (Ratings); in an assembly, its instances' paths
 (zmp R)                                  ; std: where a support's reaction R acts on its plane
 (slip R)                                 ; std: its force across the plane over its push
-(tension A B)                            ; a value: each line of A's and B's coupling's tension, a force
+(tension A B)                            ; a value: each line of A's and B's coupling's tension, a force (a belt written run by run: those from A to B, then those back)
 (effort-rms PATH)                        ; a value: the RMS over the span of actuator PATH's effort, a torque or a force
 (simulate X0 [V0])                       ; a coordinate's motion, simulated forward from its forces
 (command PATH EFFORT)                    ; actuator PATH's effort in a simulation, clamped to its limits
@@ -105,49 +105,75 @@ deg/s or mm/s.
   them (IR.md, Data for other packages).
 - `(gravity gx gy gz)`, in m/s², is the world's (`(gravity 0 0 0)` too).
   Only the file run's counts; twice is an error. There is no default:
-  `ink effort` without one is an error. Studies keep their own.
+  `ink effort` without one is an error. Studies keep their own. The wires
+  of a `(wiring ...)` hang that way.
 - `(effort-limits LO HI)` on a joint makes it an actuator, states what
   it can give and claims it. `(actuator LO HI)` states the same and
   claims nothing: the solver knows what the actuator can give (the
-  effort several actuators on one coordinate share, a command's clamp,
-  `ink effort`'s margin), and what is asked of it is its
-  part's rating. `(actuator)` states no limit: its effort is worked out,
-  with no margin. A catalog motor whose record carries its torque as a
-  rating (a stepper's pull-out curve, the Kraken's torque line) writes
-  `(actuator LO HI)` from the same record, and the rating is asked with
-  `(require NAME (within-ratings PATH))`: one check of the curve, and a
-  design placing the motor and asking nothing is asked nothing. Every
-  other joint supplies no effort. LO and HI are fields of params and t, so they
-  may read the drive's rate: a torque-speed line is an expression (std's
-  `dc-torque-max` and `dc-torque-min`, a DC motor's at full voltage, capped
-  at a current; `curve-at`, a published curve through its points). Limits
-  that cross (LO > HI) hold no effort: where an actuator's data ends. A
-  file with gravity claims each actuator under its root,
-  `effort-limits:PATH` (its instance path, `root/arm/s/output`):
-  `min(effort - LO, HI - effort) >= 0`, with `terms` effort, rate, lo and
-  hi. The run file owns the claim and supplies its motion, even when the
-  joint or root is imported. Without gravity
-  `ink check` names each unchecked limit under the root in `not_checked`.
-  `ink require` includes these placements, though their parts are imported. An unchecked
-  limit in the requested scope clears both hold summaries and gives exit 3. See Steps for how a
-  step decides a limit when gravity is given.
-  A design asks only what it places, so effort limits in an assembly the
-  file defines but its root never places (a part's moving drive written
-  beside the part, or every assembly of a file with no root) are claimed
-  by nothing. `ink check` lists each such limit once in
-  `effort_limits_not_placed` (its `assembly`, `instance` and
-  `declared_at`). An assembly built with other arguments by one nothing
-  places is listed by its build's name (`spare/x`), though root places it
-  with others; one imported is its own file's, wherever its arguments
-  are passed. The list is informational: no claim, `not_checked` entry or
-  exit status of `ink require` changes with it. A file placing the
-  assembly claims the limits there.
+  effort several joined actuators share, a command's clamp, `ink
+  effort`'s margin), and what is asked of it is its part's rating.
+  `(actuator)` states no limit: its effort is worked out, with no
+  margin. A catalog motor whose record carries its torque as a rating (a
+  stepper's pull-out curve, the Kraken's torque line) writes `(actuator
+  LO HI)` from the same record, and the rating is asked with `(require
+  NAME (within-ratings PATH))`: one check of the curve. Of a drive no
+  requirement covers, `ink check --stage proof` asks two things itself:
+  that it turns no faster than its limits are known to, and that they
+  hold its effort. One it finds past them fails the proof (`motors` in
+  `blockers`, with the moment, the speed, what is needed and what it can
+  give). Every other is named in `not_checked`, with what it has in hand
+  where an estimate says so, or why it could not be asked: this leaves
+  the verdict as it was, and `headline`, beside it, says so. Both are
+  asked at every case of the file's params. Each joint that moves, or
+  that is loaded, itself or through what couples it, with no such clause
+  and no `(stiffness ...)` on it or on a joint that moves with it, is
+  named there too (a motor whose file gives no figures, a drive never
+  written); one left free by `(simulate ...)` is not. They are of the
+  peak: neither says whether a motor stays cool, nor does its torque
+  curve. The proof says so of each motor until an answer holds its RMS
+  effort, `(effort-rms PATH)` or a rating of its `rms-torque`, below
+  what it gives at stall (a gearbox's rating above that says nothing of
+  heat). Stall is its record's figure, or what its limits give at rest,
+  or, of limits written for one speed alone, what they give there. A
+  stepper's heat is its driver's current, and is not asked. At rest,
+  what the couplings' friction may hold of a load is not known: limits
+  the load would pass with no friction are not settled where creeping
+  one way or the other would keep them, and fail where neither would.
+  Where nothing says how motors split a load (`(share WEIGHT)`), their
+  limits are not settled, but fail where all of them together, losing
+  nothing, cannot give it. Every other joint supplies no effort. LO and
+  HI are fields of params and t, so they may read the drive's rate: a
+  torque-speed line is an expression (std's `dc-torque-max` and
+  `dc-torque-min`, a DC motor's at full voltage, capped at a current;
+  `curve-at`, a published curve through its points). Limits that cross
+  (LO > HI) hold no effort: where an actuator's data ends. A file with
+  gravity claims each actuator under its root, `effort-limits:PATH` (its
+  instance path, `root/arm/s/output`): `min(effort - LO, HI - effort) >=
+  0`, with `terms` effort, rate, lo and hi. The run file owns the claim
+  and supplies its motion, even when the joint or root is imported.
+  Without gravity `ink check` names each unchecked limit under the root
+  in `not_checked`. `ink require` includes these placements, though
+  their parts are imported. An unchecked limit in the requested scope
+  clears both hold summaries and gives exit 3. See Steps for how a step
+  decides a limit when gravity is given. A design asks only what it
+  places, so effort limits in an assembly the file defines but its root
+  never places (a part's moving drive written beside the part, or every
+  assembly of a file with no root) are claimed by nothing. `ink check`
+  lists each such limit once in `effort_limits_not_placed` (its
+  `assembly`, `instance` and `declared_at`). An assembly built with
+  other arguments by one nothing places is listed by its build's name
+  (`spare/x`), though root places it with others; one imported is its
+  own file's, wherever its arguments are passed. The list is
+  informational: no claim, `not_checked` entry or exit status of `ink
+  require` changes with it. A file placing the assembly claims the
+  limits there.
 - `(attr spin-inertia J)` is a body's published moment about its own z
-  axis, and states it a rotor balanced about that axis (a datasheet's rotor
-  inertia, where the catalog models the rotor as its keyed shaft). It
-  replaces the measured moment about that axis; the mass and other moments
-  stay measured. Spinning about that axis, the body is read as round
-  (Steps).
+  axis (a datasheet's rotor inertia, where the catalog models the rotor as
+  its keyed shaft). It replaces the measured moment about that axis and
+  nothing else: the mass, its centre and the other moments stay the
+  shape's, so a lever stating one still weighs on its motor. One smaller
+  than the mass has at its centre alone, m r² (a CAD program's moment about
+  the part's own centre), is no part's and is refused.
 - A catalog drive is asked what it can give once. A motor whose record
   carries its torque as a rating is asked by that rating, `(require NAME
   (within-ratings PATH))`: the catalog's generated steppers (their
@@ -212,6 +238,38 @@ A moving coordinate or one held by a declared drive reports any effort
 left unsupplied as `unpowered`, and every actuator depending on that
 group of coordinates is undecided. A passive
 joint fixed in place carries its load.
+
+**Several motors on one coordinate.** Passing one argument to several
+joints says how they move, not that anything joins them. Each motor then
+carries its own joint's load, as it does with an argument of its own: a
+level arm of two 100 mm links with 1 kg at its end, both joints driven by
+one argument, asks 1,962 N mm of the shoulder and 981 of the elbow. Only
+motors that declared couplings join share a load, by the split above:
+those whose own loads the couplings' tensions reach and statics leaves
+open (gears, a belt or a shaft coupling from each to one shaft:
+Couplings). A belt that loads only an arm's bearing joins the arm's motor
+to nothing. Where such a group shares its coordinate with others, give
+each group an argument of its own, or how they share may be refused.
+
+A part that moves with the argument, at any time in the motion, and
+that nothing declared carries could load any of them: one placed by a
+formula of the argument, or on a joint that neither has limits nor is
+coupled. Their efforts are then refused, and `ink effort` gives no
+number: place the part on the frame of what carries it, or give it a
+joint of its own (no limits) and declare what drives that, a screw, a
+rack or a belt from each motor that does. A deck two screws lift is on a
+slide of its own, with `(relate m1 deck (lead-screw 8 0.9 (share 1)))`
+and the same from `m2`: half its load each. They are refused as well
+where the split by limits would have a cable, belt or tooth push.
+
+A drive of a fixed effort beside several motors helps those the
+couplings declared join it to; where its joint does not take all it
+gives and nothing passes on the rest, theirs are refused. Beside one
+motor that rest is taken to reach the motor, and its claim is settled
+only where the motor's own load without it meets the same end. A
+constant help or drag is plainest written as a load on what it
+pushes. What each motor's effort takes for granted is in its
+`assumes`, and in the notes of its claim in `ink check`.
 
 **Carried bodies.** A body whose `carried` says its material moves (its
 path or shift reads t or a moving coordinate, its profile neither: Paths)
@@ -473,6 +531,13 @@ angle, and the coupling says what passes between them.
 (assembly root (instance z (lift turned)))
 (require lift-ok (within-ratings root/z (excluding root/z/screw root/z/nut)))
 ```
+
+The pair also asks whether the whole nut stays on the thread throughout
+the move. Here the rod has no stated thread extent, so travel stays open.
+For a known thread mark its usable ends with frames `screw-start` and
+`screw-end` and the nut's ends with `nut-start` and `nut-end`. The paired
+body can sit inside a carriage. A negative `on-thread` value gives the
+overrun in mm at the reported pose.
 
 The motor's torque is the load's weight and what speeding it up takes,
 through the lead and the coupling's efficiency (3 kg on 8 mm a turn at
@@ -754,8 +819,10 @@ the radius. A chain's slack span pulls with none. A gear's tooth force is
 the torque over the pitch radius along the tangent, with Ft tan pa
 separating them (a bevel's at its mean radius, AGMA 2003); a screw's
 thrust is the nut's force. `(tension A B)` is `(vec T ...)` in its lines'
-order; `ink effort` gives each coupling's `tensions`, at a moment or where
-its tightest line peaks.
+order; of a belt round two pulleys written as two runs, the run from A
+to B, then the one back. Its tight side, as a `belt-drive`'s, is
+`(max (nth (tension A B) 0) (nth (tension A B) 1))`. `ink effort` gives each
+coupling's `tensions`, at a moment or where its tightest line peaks.
 
 A claim reading them is `unknown`, saying which, where a line no balance
 reads (two actuators driving one train), where the balances cannot all
@@ -785,8 +852,7 @@ carries (a coupler on a belt-driven crank, a deck sliding beside a
 screw's nut) is left out of the tensions, and `unseparated` names it. A
 loss resting on them can be off by at most its worst efficiency's share
 of what those bodies need (each stage's worst, multiplied along the stages
-moving it), and of the friction charged where a routed belt meets another
-stage: an effort claim is decided only where its margin passes that
+moving it): an effort claim is decided only where its margin passes that
 (`loss_bound`). A group spinning under a balancing joint with a
 departure from round (a keyed pulley, a set screw's hole) is read at rest
 as any group is (Steps), with its band carried through the balances: its
@@ -852,6 +918,49 @@ separated, and so is it from a part on what such a joint carries that no
 coupling reaches (a servo bolted to a belted carriage: the belt pulls the
 carriage, so the servo's reaction is its own bodies'); the rest stays in
 `moves_with`.
+
+**Side load on a motor shaft.** With dynamics, `ink check --stage proof`
+reports `shaft_load` for what each turning motor carries. It reads the
+reaction at the flange, including a written force or a cable on a drum.
+A reaction can show an overload even if the shaft between the mounted
+parts cannot be checked. In that case a smaller reaction leaves the
+answer open. The proof keeps the worst shaft result across the given
+inputs and the listed parameter cases and names the case that set it.
+For one rigid attachment, with at most one force at its origin and no
+applied couple, Ink bounds bending along the shaft by the flange bending
+plus the transverse force times the attachment's farthest reach. That
+reach must also fit inside the rated distance. Multiple attachments can
+hide opposing pulls, so the flange reaction alone cannot clear them.
+When a motor has no radial rating and carries only attachment weight,
+Ink groups those shafts in one question under `not_checked`. For rated
+motors it calls out weight above a quarter of the limit in the headline.
+
+Seat the wheel on the shaft frame and state the
+installed tension. A wheel turned on a separate joint, even on the same
+axis, does not tell Ink that the motor carries its load. A transmission
+drawn only as parts with catalog geometry also leaves the pull unknown.
+The motor record gives `mechanical.max-radial-load-N` at
+`mechanical.max-radial-load-offset-mm` from its mounting face or, for a
+foot-mounted motor, its `shaft-shoulder` frame. Ink adds
+the installed pulls of all runs on that shaft as vectors, and their
+moments about the flange. For a cable it uses the direction and point
+where the run leaves the drum. The peak includes the possible pull of
+an off-centre mass. An upper estimate alone cannot establish an overload.
+A set screw seated in the pulley moves with it and its mass still counts.
+The radial check covers sideways force and bending. A twist about the
+shaft and thrust along its centreline do not bend it. Torque and axial
+thrust have separate limits.
+Opposing pulls can cancel at the flange but
+load the shaft between wheels. If the shear or bending there exceeds
+the published load or its moment, the check stays open even when the
+flange loads fit. Ink also checks the joint's reaction at the
+motion's sampled moments, an estimate between them. A pull within the
+limit, no farther out and within the rated bending moment, is a yes by
+estimate. A load exceeding both force and bending together fails even
+if it is already present at installation. Other cases stay open in
+`not_checked`. One published point gives no rating curve. A motor's
+`mechanical.radial-load-reference` can give a figure from related
+motors for comparison only. It cannot pass or fail a check.
 
 A line with a length (a belt's span) meets an end that turns within
 that wheel's width along its axis: one drawn more than a millimetre past
@@ -956,73 +1065,125 @@ evaluated with finite values.
 **Efficiency.** E is the share of the power A gives that B receives, EB
 of what B gives that A receives (default E). A screw's EB is by default
 2 − 1/E (its thread's friction to first order); at or below 0 it
-self-locks, and lowering a load the motor drives it down. The loss is
-friction the coupling exerts on the part power enters it by, whichever
-end is written first (E where it enters by A, EB by B), along the joint
-that part rides, so what leaves is that share of what enters: a screw's
-drive torque is F lead / (2 pi E) and back-driven F lead EB / (2 pi)
-(Rexroth, screw assemblies, eq. 9 and 10). A single coupling's loss is on
-the power through each end's own joint. Where a joint that moves carries
-one end's axle and not the other's, that power is the parts' motion in
-the carrier's frame (Willis's), where the lines do no work as in the
-world's: the end it carries moves there by its own joint, the other by
-its own motion less the carrier's, held or along the carrier's motion (a
-sun held still, or coaxial with a turning carrier; a span's clamp, or a
-rack sliding beside a carriage), the carriers both ends ride aside (a
-pinion on a carriage on a turning arm, its rack on the arm), and the loss
-is charged there: a 0.98 mesh on a carrier driven round a held sun needs
-1010.2 N mm where the ideal is 1000; a pulley on a carriage rolling along a span clamped at its
-far end, 0.95, a 200 N mm drag on it at 10 rad/s, needs 2000 / 0.95 N
+self-locks, and lowering a load the motor drives it down. What leaves is
+that share of what enters, whichever end is written first (E where power
+enters by A, EB by B): a screw's drive torque is F lead / (2 pi E) and
+back-driven F lead EB / (2 pi) (Rexroth, screw assemblies, eq. 9 and 10).
+
+The loss is friction where something turns in the lines: a wheel, a drum,
+a pinion or a screw. A part the lines are clamped or tied to (a carriage
+on a belt, a load on a cord, a lid on its strap), a slide carrying a
+wheel's axle (a gantry pulling its idlers) and a rack slip on nothing:
+the lines balance such a part's own load whole, whichever way power
+passes, and E is not in it. A 1.7 kg carriage at 2.134 m/s2 has 3.628 N
+between its two spans speeding up and braking alike, a rack's teeth carry
+its whole load, and a cord a hung one's whole weight, raised, held or let
+down. Speeding up, the motor gives that over E at its pulley; braking,
+the wheels lose 1 − E of it and the motor holds back the rest. What a
+clamped part gives is lost at the wheels its belt runs on, each by its
+tighter side's pull times its speed, less what the wheel gives itself: a
+wheel whose lines are slack, or that barely turns, loses little, and none
+loses more than 1 − E of what its lines pass. (Where two coordinates move
+the belt at once, as a CoreXY's, by the least moments that do the work along
+each.) What a slide with a drive of its own gives is lost at the wheels no drive holds.
+A wheel loses in its own bearing: no guide that carries it, or that its
+lines are tied to, feels a moment of it.
+Where the wheels' lines pass less than the loss they are to take, or none
+turns, the train's tensions and reactions are not settled, saying so; its
+drives' efforts, which do not rest on where it is lost, are. Between two
+wheels statics does not say which loses: it is charged to the one power
+enters by, so the lines between them carry what leaves. They may carry up
+to what enters, 1 / E as much: allow for it where a belt's tight side or
+a tooth's load is close. A belt passes E of all the power that enters
+it, by however many parts: a motor of 10 mm raising a 10 kg cab as its
+9.9 kg counterweight comes down, 0.8, needs 10 mm x (98.1 / 0.8 - 97.119)
+N = 255.06 N mm. Where one turning part carries some of its wheels and the
+others stand or turn about that part's axis (a hub on the ground, an elbow
+and an idler on the arm), what enters is what that part sees: a held 20 mm
+hub belted at 0.8 to a 10 mm elbow carrying 1000 N mm asks 1500 N mm of the
+arm, 500 of it lost at the hub. Two cases are refused, under an efficiency
+other than 1, their loss not found: a routed belt whose wheels no one
+turning part's frame holds so (wheels on two arms, or an arm carrying a
+pulley and a slide past a drum on the ground beside its axis); and one that
+a sliding part with no drive of its own carries some wheels of past two
+others, that part held by another belt or moving apart from them (a
+CoreXY's gantry), but where it stands and its motors alone give power. No
+effort, tension or reaction of their trains is given, and no claim on one
+holds. For an answer, give the belt an efficiency of 1 and write its
+loss as a load on a wheel it passes, against its turn on the part that
+carries it: 1/E − 1 of the power it then gives all it moves, or 1 − E of
+what it is given where a drive holds that back and with this load still
+does, over the wheel's speed. Put the opposite torque on that part where
+it moves: it is what holds the wheel. A CoreXY's motors are the
+simplest: its gantry moved straight against F asks F R / 2 of each with
+nothing lost, and 1/E − 1 of that on each motor as its belt's loss makes
+the F R / 2E it takes. Where a
+turning joint carries a wheel of a drive between two parts and what is
+tied to its lines or slides gives the power (a cord tied to the ground,
+its drum on an arm; a rack sliding on an arm), the efforts are right and
+the tensions and reactions are refused. A single coupling's
+loss is on the power through each
+end's own joint. Where a joint that moves carries one end's axle and not
+the other's, that power is the parts' motion in the carrier's frame
+(Willis's), where the lines do no work as in the world's: the end it
+carries moves there by its own joint, the other by its own motion less
+the carrier's, held or along the carrier's motion (a sun held still, or
+coaxial with a turning carrier; a span's clamp, or a rack sliding beside
+a carriage), the carriers both ends ride aside (a pinion on a carriage on
+a turning arm, its rack on the arm), and the loss is charged there: a
+0.98 mesh on a carrier driven round a held sun needs 1010.2 N mm where
+the ideal is 1000; a pulley on a carriage rolling along a span clamped at
+its far end, 0.95, a 200 N mm drag on it at 10 rad/s, needs 2000 / 0.95 N
 mm/s from the carriage, and rolled back the drag driving it, the carriage
 gets 0.95 of the 2000. Where no one carrier's frame moves each end by one
 joint (a part on each of two carriers, or on two its partner does not
 ride; a pulley turning on a fixed axis belted to one on a carriage, which
-slides back across its turning in the carriage's frame), the loss is not found: such a coupling with an
-efficiency under 1 is taken as one that gives none, its efforts the
-least the motion needs and said as assumed, the reactions and tensions
-resting on it not settled; one giving none passes power so wherever its
-lines pull, though neither end turns on its own joint (wheels held still
-on two turning arms, belted, pass the arms' power as a parallelogram's
-coupler). A routed belt loses as one: its spans giving different
-efficiencies, or some none, are refused. A routed belt's (one
-mode of `belt-span`s) on the power each part gives it along each joint
-moving it, its own and those carrying that (a gantry's slide pulling its
-idlers' axles), but one moving every part of it. The friction is the
-actuators' to supply, and the parts': it is in the reactions carrying
-the part it acts on (a motor's shaft passes its effort), and where that
-part's joint balances couplings' tensions (an intermediate shaft, a
-passive output driving back), in its balance, so the stage driving it
-carries it, in its efforts and its tensions: each stage's loss is on the
-power entering it, its tensions what passes through it, and stages in
-series multiply, either way power flows (two 0.5 meshes lifting need the
-ideal torque over 0.25, the first's tooth force twice its ideal one;
-lowering, the motor brakes 0.25 of it). Where a friction's pair moves the
-balance of another joint than its own (a sun's, at its planet's axle, the
-carrier's), the stages that balance reads carry it too, so meshes sharing
-a planet and its carrier multiply as well: a sun driving a carrier round a
-held ring (20, 20 and 60 teeth) through two 0.98 meshes, 1000 N mm on the
-carrier, needs 1000 / (1 + 3 x 0.98^2) = 257.652 N mm, and driven back
-holds 1000 / (1 + 3 / 0.98^2) = 242.501. A friction in a joint's own
-balance whose pair moves another is in both: a second train's sun riding
-the first's shaft is paired at its planet's axle on the second carrier,
-whose ring's mesh carries it. Each balance a friction moves is carried by
-every stage reading it, however many meet there: the balances fix every
-tension (a tension they leave free, two belts in parallel, is refused,
-above), so the stages meeting in a joint pass power in series through it. Two
+slides back across its turning in the carriage's frame), the loss is not
+found: such a coupling with an efficiency under 1 is taken as one that
+gives none, its efforts the least the motion needs and said as assumed,
+the reactions and tensions resting on it not settled; one giving none
+passes power so wherever its lines pull, though neither end turns on its
+own joint (wheels held still on two turning arms, belted, pass the arms'
+power as a parallelogram's coupler). A routed belt loses as one: its
+spans giving different efficiencies, or some none, are refused. A routed
+belt's (one mode of `belt-span`s) on the power each part gives it along
+each joint moving it, its own and those carrying that (a gantry's slide
+pulling its idlers' axles), but one moving every part of it. What a
+clamped part or an axle gives is lost at the wheels that take it, each by
+the share the part's pull sends it. The friction is the actuators' to
+supply, and the parts': it is in the reactions carrying the part it acts
+on (a motor's shaft passes its effort), and where that part's joint
+balances couplings' tensions (an intermediate shaft, a passive output
+driving back), in its balance, so the stage driving it carries it, in its
+efforts and its tensions: each stage's loss is on the power entering it,
+its tensions what passes through it, and stages in series multiply,
+either way power flows (two 0.5 meshes lifting need the ideal torque over
+0.25, the first's tooth force twice its ideal one; lowering, the motor
+brakes 0.25 of it). Where a friction's pair moves the balance of another
+joint than its own (a sun's, at its planet's axle, the carrier's), the
+stages that balance reads carry it too, so meshes sharing a planet and
+its carrier multiply as well: a sun driving a carrier round a held ring
+(20, 20 and 60 teeth) through two 0.98 meshes, 1000 N mm on the carrier,
+needs 1000 / (1 + 3 x 0.98^2) = 257.652 N mm, and driven back holds 1000
+/ (1 + 3 / 0.98^2) = 242.501. A friction in a joint's own balance whose
+pair moves another is in both: a second train's sun riding the first's
+shaft is paired at its planet's axle on the second carrier, whose ring's
+mesh carries it. Each balance a friction moves is carried by every stage
+reading it, however many meet there: the balances fix every tension (a
+tension they leave free, two belts in parallel, is refused, above), so
+the stages meeting in a joint pass power in series through it. Two
 planetary trains in series, the first's carrier carrying the second's
 sun, multiply: at 0.6 a mesh, driven back by 1000 N mm on the second
-carrier, the first sun holds 1000 / (1 + 3 / 0.6^2)^2 = 11.480 N mm; turned
-the other way round, the first's carrier driving its sun into the second's,
-the carrier needs 1000 (1 + 3 / 0.6^2) / (1 + 3 x 0.6^2) = 4487.179. Three
-meshes meeting at a planet multiply alike (a Wolfrom train, 58:1 at 0.85 a
-mesh, needs 103.339 N mm for 1000, and driven back self-locks). Once the
-way power passes each stage is known its friction is linear in the
-others': they are solved at once, and the ways found again until they
-agree. Where a routed belt's part meets another stage in a joint (a head
-two belts drive: they work beside each other, not in series), its
-friction is in the joint's balance, but the stages driving it do not pass
-it on in the efforts: what they would add is in `loss_bound` (above), so
-a claim within it of its limit is undecided, never held.
+carrier, the first sun holds 1000 / (1 + 3 / 0.6^2)^2 = 11.480 N mm;
+turned the other way round, the first's carrier driving its sun into the
+second's, the carrier needs 1000 (1 + 3 / 0.6^2) / (1 + 3 x 0.6^2) =
+4487.179. Three meshes meeting at a planet multiply alike (a Wolfrom
+train, 58:1 at 0.85 a mesh, needs 103.339 N mm for 1000, and driven back
+self-locks). Once the way power passes each stage is known its friction
+is linear in the others': they are solved at once, and the ways found
+again until they agree. A routed belt's part passes its loss on alike:
+two reductions of 4 at 0.8, the first written run by run round an idler,
+driven back by 1600 N mm, hold 64 N mm at the motor.
 
 Newton's third law pairs the friction with the coupling's other part. A
 screw's is its thread's, a moment about its axis on the nut as on the
@@ -1034,8 +1195,10 @@ own, or in the carrier's frame its motion there: a sun held still turns
 back about the carrier's axis), so the pair does the loss along the joint
 it is charged on and nothing along the carrier's: a moment alone where one
 does (a rack's pinion's on the rack; across a bevel pair, about the
-driver's axis on the wheel), else a force through the other's axis level with the lines,
-across the line between the axes: two wheels on parallel shafts C apart
+driver's axis on the wheel; none on a slide or a post a drum's cord or
+belt is tied to, whose loss is in the drum's own bearing), else a force
+through the other's axis level with the lines, across the line between
+the axes: two wheels on parallel shafts C apart
 hold the friction's moment as a couple of that over C on their bearings,
 as the frame must (a belt drive's 1000 N mm at 0.9 puts 1.11 N across
 100 mm; a planet driving a held sun at 0.98 holds its 10 N mm as a force
@@ -1318,10 +1481,11 @@ examples/slider-loads.ink and Ratings above).
 
 A motor's continuous rating is against its RMS effort over a duty cycle:
 `(effort-rms PATH)` is the RMS over the file's `(t-span A B)` of the
-effort actuator PATH supplies, `ink effort`'s `rms`: the efforts' steps'
-middles (Steps) by the midpoint rule, an estimate; where groups are read
-round, its band is the most that moves the effort at a step. It is
-refused where a step is `unchecked` (an impulse).
+effort actuator PATH supplies, `ink effort`'s `rms`: of the curve through
+the efforts at the moments of their steps (Steps), an estimate; where
+groups are read round, its band is the most that moves the effort at a
+step. It is refused where a step is `unchecked` (an impulse) or `loose`
+(not followed).
 
 ```lisp
 (param rated-torque 0.98N*m)   ; the gearmotor's continuous rated torque, from its record
@@ -1370,7 +1534,8 @@ one's.
 
 `ink effort FILE [--target A] [--t T | --t-span A:B]` answers at a moment
 (`--t`), or over the span (`--t-span`, else the file's `(t-span ...)`;
-neither: at t = 0). `--modes` (Modes) gives its own answer.
+neither: at t = 0). `--series N` samples the span, for a graph (A load over
+time, below). `--modes` (Modes) gives its own answer.
 
 - `loaded_motion`: whether each actuator is shown to move what it
   carries within its limits over the span, an `(effort-limits LO HI)`'s
@@ -1381,21 +1546,45 @@ neither: at t = 0). `--modes` (Modes) gives its own answer.
   effort not bounded between its steps); `ink check` runs no effort and
   gives it `unchecked`. It holds the joint's limits alone: a catalog
   drive's other ratings are asked with `(require NAME (within-ratings
-  PATH))`.
+  PATH))`. A motion that uses estimated inputs names them and keeps a
+  detected overload. Otherwise its status remains `unknown`. The series
+  keeps sampled effort and power for affected drives without proven
+  extremes. An estimated drive motion also leaves the rate range unproven.
+  A design built from a measured estimate qualifies every answer.
+  With a released spring, the simulated effort and power have no proven
+  extremes. The rate still describes the command.
+  If a product weight has no bounds at the chosen size, check the
+  actuator's `refused` reason. The partial figure in `effort_incomplete`
+  or `peak_incomplete` cannot establish its margin.
+  If an applied load differentiates a motion that may jump, the affected
+  reactions and efforts stay open. For instance, a cable starting instantly
+  at constant speed needs an impulse, even though its acceleration reads
+  zero on either side. A join at rest resolved only to the precision of
+  the clock can supply an estimate, with no proven effort or power range.
+  An `effort-rms` claim checks the entire file span, even at one pose.
+  A simulation stops before a possible impulse. A later time window
+  cannot restore the missing history.
 - `actuators`: each one's `path`, `effort`, `rate`, `lo`, `hi`, `margin`
   (min(effort − lo, hi − effort)) and `reflected_inertia` (g mm² a turn, g
-  a slide: the effort per unit of its own acceleration); what its effort
+  a slide: the effort per unit of its own acceleration; null for one of
+  several motors on a coordinate, each at its own joint); for such a
+  motor, what its effort `assumes` of what joins them; what its effort
   `leaves_out`; the couplings whose loss it leaves out for want of an
   efficiency (`loss_unknown`); the most its couplings' loss can be off by
   (`loss_bound`); why its claim would be refused (`refused`, with no
-  rating margin in that case); and its `basis`: `rigid` (inverse dynamics), `command` (it moves simulated
+  rating margin in that case). Where what is refused is the effort itself,
+  `effort` is null, and what was found of it, without what `refused` says
+  is not known, is under `effort_incomplete`: no answer, and nothing to size
+  a motor by. Then its `basis`: `rigid` (inverse dynamics), `command` (it moves simulated
   coordinates alone: its command, clamped), or `spring` where the file's
   simulation releases its joint (Simulation). A `spring` actuator's effort
   is its spring's force, as its claims read it, its limits at the
   commanded speed; the rigid model's demand for the written motion is
   under `rigid`, `method` says so, and its `band`, at a moment or over a
   span, is its stiffness times the following error's band there, as its
-  effort-limits claim reads it (`band_kind` `measured`, no bound). Over a
+  effort-limits claim reads it (`band_kind` `measured`, no bound). One the
+  simulation refuses has `refused` and `rigid`, and at a moment its
+  `rate`, `lo` and `hi`, but no effort. Over a
   span it is read at the efforts' steps (Steps) and where
   the spring's force turns back, with its own `loose` and `partial`.
 - `coordinates`: each one's `name`, `value`, `rate`, `acceleration` and
@@ -1412,15 +1601,24 @@ neither: at t = 0). `--modes` (Modes) gives its own answer.
 - `unpowered` (each coordinate's effort nothing supplies),
   `driven_by_nothing` (bodies placed by t other than through a
   coordinate: their motion is charged to no actuator), `carried` (with
-  each one's mass), `deforming` (with mass, left out).
+  each one's mass), `deforming` (with mass, left out),
+  `left_out` (with the reason: bodies with a value that is refused, where
+  nothing moves them, and wires that could not be laid. Any other such
+  body is an error).
 - `simulated`, where the file simulates (Simulation).
 - `method`: how it was found; `accuracy` null (an estimate); `masses`:
   the bodies measured, those weighed from a published mass, those with a
   `spin-inertia`, the cells measured at, those `unsettled` (not measured
   to 2%).
 
+Each actuator's `nonzero_rate` says whether any moment read showed it
+moving, even if it was still at peak effort. A false value means no
+nonzero rate was observed. Rates may be unavailable, and the joint
+may move between readings.
+
 Over a span, each actuator's `peak` (effort, moment, rate, reflected
-inertia), `rms` and least `margin` (moment, effort, rate, limits); each
+inertia; `peak_incomplete` where its effort is refused at any moment read),
+`rms` and least `margin` (moment, effort, rate, limits); each
 coordinate's `peak` (value, rate, acceleration); each unpowered
 coordinate's `peak`; each reaction's `peak_force` and `peak_moment` (the
 moment its force, or moment, is largest, with both there), or where it is
@@ -1437,9 +1635,45 @@ the intervals `unchecked` and `loose` (adjacent steps joined), and
 (a simulation that stops short leaves the span past its stop unchecked):
 a loose one is read at its middle, coarser than the rule. The peaks and
 margins are of the moments counted, so at least that much where some are
-not; the RMS is of the same moments, each weighing its step, and null
-where a step is unchecked (a mean needs the whole span). `partial` is
+not; the RMS is of the curve through the same moments, and null where a
+step is unchecked (a mean needs the whole span); a claim on it is not
+settled where one is loose either. `partial` is
 true where any step is unchecked or loose.
+
+**A load over time.** `--series N` adds N even moments of the span, its two
+ends among them (2 to 10000; 200 with no number), found in the one run: a
+graph of a motor's torque needs no `--t` a point.
+
+<!-- run -->
+```sh
+ink effort examples/arm.ink --series 5
+```
+
+```json
+{"extremes": [{"path": "root/j/arm", "effort": {"proven": [-107.8, -63.4], "estimated": [-106.9, -63.7]}}],
+ "series": {"points": 5, "t": [0, 0.5, 1, 1.5, 2],
+            "actuators": [{"path": "root/j/arm", "position": [0, 45, 0, -45, 0],
+                           "effort": [-105.9, -86.1, -105.9, -63.7, -105.9]}]}}
+```
+
+- `series`: `t`, and under `actuators` each one's `position` (deg or mm),
+  `rate`, `effort`, `lo`, `hi` and `power_w` (W, effort times rate: below
+  0 where the load drives the motor); under `coordinates` the `value`,
+  `rate` and `acceleration`; under `couplings` each line's `tensions` (or
+  `torques`); under `reactions` the `force` and `moment`, a list for each
+  component. Each number is what `--t` gives at that moment, to 7 digits,
+  null where there is none (`refused`: the first moment refused, and why).
+- `extremes`: each actuator's least and most `effort`, `rate` and
+  `power_w`. A peak can fall between two samples, so no sample is one.
+  `proven` holds at every moment of the span, with the params as they are
+  set and the masses anywhere in their bounds, by the bounds of Steps,
+  within about 1% of the largest value read where 4096 pieces reach that;
+  null, with `why`, where no bound is made. `estimated` is the least and
+  most of every moment read, the steps' own among them, which seek each
+  peak out.
+- `--out loads.csv` writes the samples as a table instead, a line a moment
+  and a column a number, its unit in its heading. The effort's proven
+  least and most are columns too, empty where nothing is proven.
 
 Refused: a moving body without mass (named: no density is guessed); an
 actuator whose drive reads no coordinate. An actuator's effort rests on
@@ -1543,10 +1777,14 @@ the mechanism is stepped forward over the span. It is the argument itself
 of an instance root places, `(instance arm (arm (simulate -90)))` or
 through a def; every coordinate so passed is simulated together, the
 others follow their written motion. A file that says `(springs)` in
-its run simulates its springs too (below), for every claim it makes and
-`ink effort` alike; one that does not simulates its coordinates alone,
-its couplings and stiffnesses as an effort reads them, a stiffness no
-spring. What a file reads does not change its physics: a
+its run simulates its springs too (below) for dynamics claims and
+`ink effort`. Clearance checks follow the written coordinates and estimate the
+motion of simulated coordinates. They omit each released joint's extra
+displacement. Where that can change the relative position of two parts,
+a clash along the checked path still counts, and a gap leaves clearance open. To check the
+give itself, ask for `(following-error PATH)`. A file without `(springs)`
+simulates its coordinates alone, with the couplings and stiffnesses an
+effort reads. What a file reads does not change its physics: a
 `(following-error PATH)` is read only where it says `(springs)`, and is
 refused otherwise, saying so.
 
@@ -1575,11 +1813,19 @@ including claims on the simulated coordinate.
   to Radau IIA of order 5 where the motion is stiff and back once it is
   not; a simulation of springs uses Radau IIA throughout.
   `simulated.method` says which. Positions are held to 1e-8 a step. A
-  switch in t (a `select` or `floor` on t in a command, a limit, a load or
-  a written motion) is found by bisection and stepped across, so a pulse
-  is never stepped over (one shorter than the finest step, 1e-9 of the
-  span, may fall between a step's stages). Between steps the motion is
-  the quintic Hermite through each end's position, speed and
+  switch in t (a `select` or `floor` on t in a command, a limit, a load
+  or a written motion) is found by bisection and stepped across, so a
+  pulse is never stepped over (one shorter than the finest step, 1e-9 of
+  the span, may fall between a step's stages). A smooth one shorter than
+  a step is seen in the load itself: each load and command is bounded
+  over the whole step, and where one strays between the moments a step
+  reads by what would move a speed past the step's tolerance, or two of
+  them would and take each other back, the step is taken again, shorter.
+  So is one in which a written motion strays from the curve through
+  those moments by more than 1e-5 of the most it has been (its
+  acceleration by 1e-4): a machine that tips or turns and comes back
+  within a step turns what lands on its parts. Between steps the motion
+  is the quintic Hermite through each end's position, speed and
   acceleration.
 - **Sticking**: a coupling's loss is friction in the direction power
   passes it, so at rest it holds a range of drives: a screw raising a
@@ -1647,19 +1893,47 @@ including claims on the simulated coordinate.
   inertia along its own motion is held where the springs leave it. The
   deviations start where the springs hold the mechanism at rest at the
   span's start; where the written motion jumps, each keeps its place and
-  speed. A springs-only position claim can read the resulting jump in
-  following error. A speed claim across that jump is unknown. Speeds
-  used in the command itself must still be defined.
+  speed. What the motion throws a part with is taken where its springs
+  have let it to, in proportion to how far and how fast: a slide of mass m
+  sprung K on a table turning at w is held by K - m w², and one that gives
+  as the table turns pushes it sideways. A springs-only position claim can
+  read the resulting jump in following error. A speed claim across that
+  jump is unknown. Speeds used in the command itself must still be defined.
   `(following-error PATH)` is joint PATH's deviation at t (mm a
   slide, deg a turn; an error where PATH is no released joint or carries
   no inertia): `(require lag (value (abs (following-error root/xy/gantry))
   < 0.11))`. It is an estimate known either way to within its band: 100
   of its tolerances (each deviation held to 1e-6 of the largest so far at
-  the parts it moves, at least a nanometre), and 0.06 more for each step
+  the parts it and what it shares a part, a load or a spring line with
+  move, at least a nanometre), and 0.06 more for each step
   its simulation accepted to t, and more inside a step taken across a
-  switch in what drives it. The band is measured, no bound (DYNAMICS-VALIDATION.md);
+  switch in what drives it. A part's weight, and a load on it, are read
+  where its springs let it: an upright arm leans further by its own
+  weight, and a hanging one less. A load's point goes with the part, and
+  one written by its place alone, `(at (move ...))`, stays (a frame a
+  `def` holds is taken to go with the part); its direction
+  stays too, but turns with an assembly that states it and gives as a
+  whole. One whose components read frames reads them where the motion is
+  written. Where the springs are too soft to hold a part up, it is let go
+  at the start and falls: a claim it breaks on the way fails, and any
+  other is not settled and says so. The band also holds what forces read in proportion
+  to the gives leave out: as large a share of the deviation as a give
+  changes the inertia it is carried with (a slide 1 mm further out on a
+  sprung arm of 100 mm changes the arm's by about 2%), the square of the
+  give where one turn is sprung alone, more where the turning base eases
+  the spring, and what the other joints' own accelerations push by that.
+  Past a fifth the simulation stops there and names the part: claims
+  over the span are then not settled. Where a part gives too far, falls,
+  or is not held at the start, that is said of the released joints it
+  shares a part, a load or a spring line with, or that carry it or that
+  it carries. The rest are followed with those kept where they are
+  written (not beside a `(simulate ...)`). The band is measured, no bound (DYNAMICS-VALIDATION.md);
   a claim within it, and its masses' band (below), of its bound is
   undecided.
+  A released joint's `limits` and `speed-limits` still flag a command
+  outside the stated range. Inside it the answer is `unknown` because
+  spring deflection can change both travel and speed. To estimate loaded
+  travel, add `(following-error PATH)` to the command in a value claim.
   An actuator whose joint is released supplies its spring's force, its
   stiffness times its following error, which its effort-limits and
   effort-rms claims and `ink effort` read (`basis` `spring`), within its
@@ -1744,8 +2018,11 @@ launch its jerk and snap come
   swing, the `frequency` of the mode carrying most of it and that mode's
   `share`); the joints `held` without inertia; `spans`, each spring line's
   `least` and `most` tension with when (0 is slack); `still`, when the
-  written motion comes to rest for good. Where it does not start,
-  `simulated.refused` says why, the efforts standing.
+  written motion comes to rest for good. Where nothing starts,
+  `simulated.refused` says why, the efforts standing; where some parts are
+  not held at the start, `simulated.left` names each {joint, why}. Where
+  one gives way later, `end` and `stopped` are its, and every joint and
+  span that asks nothing of it is read over the whole span.
 - Only root's mechanism is simulated: `ink effort --target A` on another
   assembly reads its coordinates as written.
 
@@ -1787,19 +2064,31 @@ simulated coordinate moving nothing but released joints.
 Over a span an effort, and the claims on it, are measured at moments: the
 span's two ends and moments chosen from the motion. Steps are halved
 until, inside each, nothing the effort rests on (a coordinate's speed or
-acceleration, a body's motion, a load) strays from its value at the
-step's middle by more than 1% of its peak, and each effort lies within 4%
-of its peak of the line through its neighbours. An actuator's peak effort
-and least margin to its limits are read where they turn back, found by
-bisection, and a moment an actuator's limit jumps (a select or floor on
-t: a drive disabled for 0.2 ms) is found to the resolution of t and
-measured on both sides.
+acceleration, a body's motion, a load and the point it acts at, a belt's
+line, pretension and efficiency, the frame a reaction's claim is in)
+strays from its value at the step's middle by more than 1% of its peak,
+and each effort lies within 4% of its peak of the line through its
+neighbours. An actuator's peak effort and least margin to its limits are
+read where they turn back, found by bisection.
+
+Where a branch of any of those or of an actuator's limit flips (a select,
+floor, max or abs on t: a drive disabled for 0.2 ms, a push of 0.1 ms) is
+found from what it is written as, to the resolution of t, and measured on
+both sides. So a burst is read however short it is beside the motion, and
+at its height where it jumps to or from it; one
+written as a steep curve and not a branch (a narrow `exp`) is not
+stepped over but left `loose`.
 
 - A step where a coordinate's position or speed may jump is `unchecked`.
-- A step still coarser after 4096 adaptive steps, or one a limit may
-  jump in whose range over the step can cross the effort, is `loose`.
+- A step still coarser after 4096 adaptive steps, one a limit may jump
+  in whose range over the step can cross the effort, or one with more
+  flips than are followed (512), is `loose`.
 - A claim whose steps include a `loose` or `unchecked` one is `unknown`,
   unless a moment measured fails it.
+- Where a motion's pieces join (a `clamp`'s end, a start, a stop), each
+  piece is bounded on its own side and the claim must hold on both. A
+  smooth join settles as any moment does; where the acceleration jumps,
+  the effort just before it and just after are both judged.
 
 A body spinning with a link (a rotor, a pulley on its shaft, a grub
 screw in that pulley) is read with its spin at rest where its departure
@@ -1867,7 +2156,10 @@ What is not modelled:
   fail, not stops; nothing collides.
 - Damping: none is stated, so a ringing does not decay (the integrator
   damps it slightly, within the band).
-- Joints' friction; a coupling's loss where it gives no efficiency (its
+- A motor's rating, `effort-limits` and `effort-rms` name the joints and
+  cable chains whose friction the effort leaves out. A load can stand in
+  for that friction. `ink effort` lists them all (`friction_left_out`).
+  The rest: a coupling's loss where it gives no efficiency (its
   efforts, and its train's reactions and tensions, refused); the force a
   mesh's sliding friction puts along its line of centres, and what reacts
   a routed belt's friction through its other parts' supports.
@@ -1875,19 +2167,27 @@ What is not modelled:
   line, and so a lost step, is not seen.
 - Springs are linear and lossless: no tooth or mesh stiffness, no
   backlash, no sprung coupling's loss, no belts' own mass in modes or
-  springs, no gravity's or tensions' stiffness, no shaft coupling's
-  torsional stiffness (a shaft coupling is rigid; in modes it ties its
-  joints as any rigid line does).
+  springs, no tensions' stiffness, in modes no weight's or load's either,
+  no shaft coupling's torsional stiffness (a shaft coupling is rigid; in
+  modes it ties its joints as any rigid line does).
 - A shaft coupling's misalignment: its two shafts are on one axis, or
   it is refused; what a flexible coupling's offset or tilt pushes on the
   bearings is not given.
 - Rigid and sprung parts mixed: a rigid line between joints the springs
   release is refused, and an actuator whose coordinates move what the
   springs release has its effort refused.
-- Bodies whose shape moves with no `carried` describing them
+- Bodies whose shape moves with no `carried` describing them, or whose
+  mass or density is written to change,
   (`deforming`) are left out of every effort.
-- Actuators on one coordinate share by a fixed policy (The effort); shares
-  statics leaves open are refused (Supports).
+- How hard a wire of a `(wiring ...)` pulls where parts move apart, in a
+  cable chain or hanging, and what one weighs that hangs so, is not laid, or
+  is laid only as the model stands. Every effort, reaction and tension
+  that a joint it crosses, or one a coupling joins to that, is asked for
+  names it, and is an estimate whatever accuracy it states
+  (`wires_left_out` in `ink effort`). A part a wire only leans on is not
+  told of it.
+- Actuators that couplings join share by a fixed policy (The effort);
+  shares statics leaves open are refused (Supports).
 - No form closes a loop by solving it: a loop is placed by its closed
   form, and a relation closes it (Loops). Placed by its formulas alone,
   with no such relation, it gives no loads at its pins (a reaction on its

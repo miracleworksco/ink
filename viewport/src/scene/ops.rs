@@ -135,14 +135,19 @@ pub fn build_ops_reg64(geo: &[u8], meta_ops: u32, tree_at: u32, patch_ops: &[u32
 }
 
 impl super::Scene {
-    /// Apply only to the upload copy. Patched scenes can have more DAGs
-    /// outside the offset table, so use the full rewrite for those.
+    /// Every DAG as a GPU reads it best, in place of `meta`'s bytes from the first of these: made as its bodies were
+    /// packed. None of a patched scene, which has more DAGs, outside the offset table.
+    pub(crate) fn ops_reg64(&self) -> Option<(usize, &[u8])> {
+        let (at, bytes) = self.reg64.as_ref().filter(|_| self.patch_ops.is_empty())?;
+        Some((*at, bytes))
+    }
+
+    /// Apply only to the upload copy, in full where they are not at hand.
     pub(crate) fn upload_reg64(&self, bank: &mut [u8]) -> bool {
-        if let Some((at, bytes)) = &self.reg64
-            && self.patch_ops.is_empty()
+        if let Some((at, bytes)) = self.ops_reg64()
             && self.meta.len() * 4 <= bank.len()
         {
-            bank[*at..*at + bytes.len()].copy_from_slice(bytes);
+            bank[at..at + bytes.len()].copy_from_slice(bytes);
             return true;
         }
         let Some(writes) = build_ops_reg64(bank, self.meta_ops, self.meta.len() as u32, &self.patch_ops) else { return false };

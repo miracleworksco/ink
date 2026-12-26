@@ -3,14 +3,16 @@ use super::*;
 
 pub(crate) fn read_study(r: &mut Reader, form: &Sexp, args: &[Sexp]) -> R<Study> {
     let usage = "usage: (study name (shape f) (elastic (E v) (nu v) [(density v)] [(yield v)]) \
-                 [(mirror name axis coordinate)] (fix name region [(support)] [(dofs x y z)] [(move dx dy dz)] [(pivot (at x y z) [(axis dx dy dz)])] [(slide dx dy dz)]) (load name (force fx fy fz) | (pressure MPa) (region r)) [(gravity gx gy gz)] [(res h)] [(refine region h) ...] [(support-margin mm)] \
+                 [(mirror name axis coordinate)] (fix name region [(support)] [(dofs x y z)] [(move dx dy dz)] [(pivot (at x y z) [(axis dx dy dz)])] [(slide dx dy dz)]) (load name (force fx fy fz) | (torque tx ty tz) | (pressure MPa) (region r)) [(gravity gx gy gz)] [(res h)] [(refine region h) ...] [(support-margin mm)] \
 ); \
                  or with (heat (k v)), (temperature name region value), (source name (power w) (region r))";
     let Some((name, clauses)) = args.split_first() else { return Err(r.err_hint(form, "bad study", Some(usage.into()))) };
     let n = r.name(name)?;
     r.new_result_name(name, &n)?;
-    let (mut shape, mut physics, mut gravity, mut res, mut margin, mut modes) = (None, None, None, None, None, None);
+    let (mut physics, mut gravity, mut res, mut margin, mut modes) = (None, None, None, None, None);
+    let mut missing = None;
     let mut property_sites = std::collections::HashMap::new();
+    let mut material_warning = None;
     let mut material_from: Vec<(String, String)> = Vec::new();
     let mut transient = None;
     let mut timed_held: Option<Sexp> = None;
@@ -26,21 +28,36 @@ pub(crate) fn read_study(r: &mut Reader, form: &Sexp, args: &[Sexp]) -> R<Study>
             })
             .collect()
     };
-    for c in &r.clauses(clauses)? {
+    let clauses = r.clauses(clauses)?;
+    let target = clauses.iter().rev().find_map(|c| match c.head_args()? {
+        ("shape", [e]) => Some(e),
+        _ => None,
+    });
+    let target = target.ok_or_else(|| r.err(form, "study needs (shape field)"))?;
+    let shape = r.field(target)?;
+    for c in &clauses {
         let (head, args) = c.head_args().ok_or_else(|| r.err_hint(c, "study clauses are lists", Some(usage.into())))?;
+        if matches!(head, "heat" | "elastic") && (physics.is_some() || missing.is_some()) {
+            return Err(r.err(c, "give a study just one elastic or heat clause"));
+        }
         match (head, args) {
-            ("shape", [e]) => shape = Some(r.field(e)?),
+            ("shape", [_]) => {}
             ("elastic", kv) => {
                 let (mut e, mut nu, mut density, mut ys) = (None, None, None, None);
                 let kv = pairs(r, kv)?;
-                if let Some((_, m)) = kv.iter().find(|(k, _)| k == "material") {
-                    let m = r.material(m)?;
+                if let Some((m, source)) = study_material(r, &n, target, shape, &kv, &mut material_warning)? {
                     let num = |k: &str| m.get(k).and_then(|v| v.as_f64());
                     e = num("E").map(|v| r.graph().constant(v));
                     nu = num("nu").map(|v| r.graph().constant(v));
                     density = num("density").map(|v| r.graph().constant(v));
                     ys = num("yield").map(|v| r.graph().constant(v));
-                    material_from = from_material(&m, ["E", "nu", "density", "yield"], &kv);
+                    material_from = from_material(&m, ["E", "nu", "density", "yield"], source);
+                } else if kv.is_empty() {
+                    missing = Some(MissingMaterial {
+                        heat: head == "heat",
+                        why: material_warning.take().unwrap_or_else(|| format!("study {n} has no material. Give the body a material or name one in the study")),
+                    });
+                    continue;
                 } else {
                     material_from.clear();
                 }
@@ -69,18 +86,23 @@ pub(crate) fn read_study(r: &mut Reader, form: &Sexp, args: &[Sexp]) -> R<Study>
             ("heat", kv) => {
                 let (mut k, mut density, mut capacity) = (None, None, None);
                 let kv = pairs(r, kv)?;
-                if let Some((_, m)) = kv.iter().find(|(k, _)| k == "material") {
-                    let m = r.material(m)?;
+                if let Some((m, source)) = study_material(r, &n, target, shape, &kv, &mut material_warning)? {
                     let num = |key: &str| m.get(key).and_then(|v| v.as_f64());
                     k = num("k").map(|v| r.graph().constant(v));
                     density = num("density").map(|v| r.graph().constant(v));
                     capacity = num("capacity");
-                    material_from = from_material(&m, ["k", "density", "capacity"], &kv);
+                    material_from = from_material(&m, ["k", "density", "capacity"], source);
                     if !kv.iter().any(|(key, _)| key == "capacity")
                         && let Some(why) = capacity.and_then(|v| materials::CAPACITY.error(v))
                     {
                         return Err(r.err(c, why));
                     }
+                } else if kv.is_empty() {
+                    missing = Some(MissingMaterial {
+                        heat: head == "heat",
+                        why: material_warning.take().unwrap_or_else(|| format!("study {n} has no material. Give the body a material or name one in the study")),
+                    });
+                    continue;
                 } else {
                     material_from.clear();
                 }
@@ -309,29 +331,34 @@ pub(crate) fn read_study(r: &mut Reader, form: &Sexp, args: &[Sexp]) -> R<Study>
             _ => return Err(r.err_hint(c, format!("bad study clause '{head}'"), Some(usage.into()))),
         }
     }
-    let shape = shape.ok_or_else(|| r.err(form, "study needs (shape field)"))?;
-    let mut physics = physics.ok_or_else(|| r.err(form, "study needs (elastic ...) or (heat ...)"))?;
-    let site = |key: &str| property_sites.get(key).or_else(|| property_sites.get("material")).unwrap_or(form);
-    let density = match &mut physics {
-        StudyPhysics::Elastic { e, nu, density, yield_strength, .. } => {
-            r.guard_magnitude(site("E"), *e, Some(shape), MODULUS)?;
-            r.guard_magnitude(site("nu"), *nu, Some(shape), POISSON)?;
-            if let Some(y) = yield_strength {
-                r.guard_magnitude(site("yield"), *y, Some(shape), YIELD)?;
-            }
-            density
-        }
-        StudyPhysics::Heat { k, density, .. } => {
-            r.guard_magnitude(site("k"), *k, Some(shape), materials::CONDUCTIVITY)?;
-            density
-        }
+    let mut physics = match (physics, missing) {
+        (Some(p), _) => Ok(p),
+        (_, Some(m)) => Err(m),
+        _ => return Err(r.err(form, "study needs (elastic ...) or (heat ...)")),
     };
-    if let Some(f) = density {
-        r.guard_magnitude(site("density"), *f, Some(shape), materials::DENSITY)?;
-        let kg_m3 = r.graph().constant(1e6);
-        *f = r.graph().mul(*f, kg_m3);
+    let site = |key: &str| property_sites.get(key).or_else(|| property_sites.get("material")).unwrap_or(form);
+    if let Ok(resolved) = &mut physics {
+        let density = match resolved {
+            StudyPhysics::Elastic { e, nu, density, yield_strength, .. } => {
+                r.guard_magnitude(site("E"), *e, Some(shape), MODULUS)?;
+                r.guard_magnitude(site("nu"), *nu, Some(shape), POISSON)?;
+                if let Some(y) = yield_strength {
+                    r.guard_magnitude(site("yield"), *y, Some(shape), YIELD)?;
+                }
+                density
+            }
+            StudyPhysics::Heat { k, density, .. } => {
+                r.guard_magnitude(site("k"), *k, Some(shape), materials::CONDUCTIVITY)?;
+                density
+            }
+        };
+        if let Some(f) = density {
+            r.guard_magnitude(site("density"), *f, Some(shape), materials::DENSITY)?;
+            let kg_m3 = r.graph().constant(1e6);
+            *f = r.graph().mul(*f, kg_m3);
+        }
     }
-    let heat = matches!(physics, StudyPhysics::Heat { .. });
+    let heat = matches!(physics, Ok(StudyPhysics::Heat { .. }) | Err(MissingMaterial { heat: true, .. }));
     if heat && fixes.iter().any(|f| matches!(f.boundary, crate::Boundary::Mirror { .. })) {
         return Err(r.err(form, "mirror declares an elastic symmetry plane; a thermal symmetry face already has zero normal heat flow"));
     }
@@ -349,17 +376,18 @@ pub(crate) fn read_study(r: &mut Reader, form: &Sexp, args: &[Sexp]) -> R<Study>
     if heat && gravity.is_some() {
         return Err(r.err(form, "gravity does not apply to heat studies"));
     }
-    if gravity.is_some() && !matches!(physics, StudyPhysics::Elastic { density: Some(_), .. }) {
+    if gravity.is_some() && physics.is_ok() && !matches!(physics, Ok(StudyPhysics::Elastic { density: Some(_), .. })) {
         return Err(r.err(form, "gravity needs (density ...) in (elastic ...), e.g. (density 1270kg/m3)"));
     }
-    if modes.is_some() && !matches!(physics, StudyPhysics::Elastic { density: Some(_), .. }) {
+    if modes.is_some() && physics.is_ok() && !matches!(physics, Ok(StudyPhysics::Elastic { density: Some(_), .. })) {
         return Err(r.err(form, "(modes n) needs (elastic ... (density ...)), e.g. (density 1270kg/m3)"));
     }
     if let Some(tr) = &mut transient {
         match physics {
-            StudyPhysics::Heat { density: Some(_), capacity: Some(c), .. } => tr.capacity = c,
-            StudyPhysics::Heat { .. } => return Err(r.err(form, "transient heat needs (density ...) and (capacity J-per-kg-K) in (heat ...), e.g. (density 1270kg/m3)")),
-            StudyPhysics::Elastic { .. } => return Err(r.err(form, "(transient ...) applies to heat studies")),
+            Err(_) if heat => {}
+            Ok(StudyPhysics::Heat { density: Some(_), capacity: Some(c), .. }) => tr.capacity = c,
+            Ok(StudyPhysics::Heat { .. }) => return Err(r.err(form, "transient heat needs (density ...) and (capacity J-per-kg-K) in (heat ...), e.g. (density 1270kg/m3)")),
+            _ => return Err(r.err(form, "(transient ...) applies to heat studies")),
         }
     } else if loads.iter().any(|l| l.vector_t.is_some()) {
         return Err(r.err(form, "loads that depend on t need (transient (duration s) (steps n))"));
@@ -370,7 +398,7 @@ pub(crate) fn read_study(r: &mut Reader, form: &Sexp, args: &[Sexp]) -> R<Study>
     if moves && modes.is_some() {
         return Err(r.err(form, "a fix's (move ...) applies to static elastic studies (a modal study takes no loads)"));
     }
-    Ok(Study { name: n, shape, physics, fixes, loads, gravity, res, refinements, support_margin: margin, modes, transient, moved: moves, material_from })
+    Ok(Study { name: n, shape, physics, fixes, loads, gravity, res, refinements, support_margin: margin, modes, transient, moved: moves, material_warning, material_from })
 }
 
 /// Held temperature (`film` None) or convection.
@@ -390,8 +418,86 @@ fn thermal_fix(r: &mut Reader, fname: &Sexp, region: &Sexp, v: NodeId, film: Opt
     })
 }
 
-fn from_material<const N: usize>(m: &serde_json::Value, keys: [&str; N], kv: &[(String, Sexp)]) -> Vec<(String, String)> {
-    let written = kv.iter().find(|(k, _)| k == "material").map_or_else(String::new, |(_, v)| format!("(material {v})"));
+/// Follow aliases and unions to their body tags. A cut or a load region can
+/// mention another body without being made of it, so stop at other operations.
+fn study_material(r: &mut Reader, study: &str, target: &Sexp, shape: NodeId, kv: &[(String, Sexp)], note: &mut Option<String>) -> R<Option<(serde_json::Value, String)>> {
+    use crate::graph::{BinOp, Node};
+    use serde_json::Value as Json;
+    let named = kv.iter().find(|(k, _)| k == "material").map(|(_, v)| v);
+    if named.is_none() && !kv.is_empty() {
+        // Explicit properties stand alone. A typed modulus cannot borrow the body's strength.
+        return Ok(None);
+    }
+    let mut material = named.map(|at| r.material(at)).transpose()?;
+    let mut source = named.map(|at| format!("(material {at})")).unwrap_or_default();
+    let mut parts = Vec::new();
+    if let Some(("shape-of", [part])) = target.head_args() {
+        let name = r.name(part)?;
+        parts.extend(r.items(&name).map_err(|e| r.err(part, e))?.into_iter().map(|it| (it.label, it.attrs)));
+    } else {
+        let mut stack = vec![shape];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(f) = stack.pop() {
+            if !seen.insert(f) {
+                continue;
+            }
+            match r.graph().nodes[f as usize] {
+                Node::Tag(t, inner) => {
+                    let name = r.graph().tag_names[t as usize].clone();
+                    if let Some(b) = r.body(&name) {
+                        parts.push((name, b.attrs.clone()));
+                    } else {
+                        stack.push(inner)
+                    }
+                }
+                Node::Bin(BinOp::Min, a, b) => stack.extend([a, b]),
+                _ if named.is_none() => return Ok(None),
+                _ => {}
+            }
+        }
+    }
+    let key = |m: &Json| m.get("canonical-name").or_else(|| m.get("name")).and_then(Json::as_str).map(str::to_owned);
+    for (part, attrs) in parts {
+        let other = match attrs.iter().find(|(k, _)| k == "material").map(|(_, v)| v) {
+            Some(Value::Str(s)) => match materials::lookup(s) {
+                Some(m) => m,
+                None if named.is_none() => {
+                    *note = Some(format!("study {study} cannot use the unknown material '{s}' of {part}"));
+                    return Ok(None);
+                }
+                None => serde_json::json!({"name": s}),
+            },
+            Some(Value::Data(d)) => d.value().clone(),
+            _ if named.is_none() => return Ok(None),
+            _ => continue,
+        };
+        let Some(m) = &material else {
+            material = Some(other);
+            source = format!("material of {part}");
+            continue;
+        };
+        if m == &other || (m["canonical-name"].is_string() && m["canonical-name"] == other["canonical-name"]) {
+            continue;
+        }
+        let Some(at) = named else {
+            *note = Some(format!("study {study} has several materials. Give each property with (by-body target key)"));
+            return Ok(None);
+        };
+        let a = m["name"].as_str().unwrap_or("custom material");
+        let b = other["name"].as_str().unwrap_or("custom material");
+        let family = b.trim().to_ascii_lowercase().replace(['_', ' '], "-").replace("aluminium", "aluminum").replace("stainless-steel", "stainless");
+        if matches!(family.as_str(), "aluminum" | "stainless") && key(m).is_some_and(|k| k.starts_with(&format!("{family}-"))) {
+            *note = Some(format!("{part} says {b} without naming the alloy. Study {study} uses {a}."));
+        } else if a == b {
+            return Err(r.err(at, format!("study {study} and {part} give different properties for {a}")));
+        } else {
+            return Err(r.err(at, format!("study {study} says {a}, but {part} says {b}")));
+        }
+    }
+    Ok(material.map(|m| (m, source)))
+}
+
+fn from_material<const N: usize>(m: &serde_json::Value, keys: [&str; N], written: String) -> Vec<(String, String)> {
     keys.iter().filter(|k| m.get(**k).is_some_and(|v| v.is_number())).map(|k| (k.to_string(), written.clone())).collect()
 }
 

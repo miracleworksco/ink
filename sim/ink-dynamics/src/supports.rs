@@ -35,7 +35,7 @@ pub(super) fn carries(r: &mut Reader, items: &[ink_lang::Item], s: &str, at: &Se
                 return Err(InkError { hint: Some(hint.into()), ..r.err(at, format!("the support {s} is not one part: it places parts of {} files", spaces.len())) });
             };
             let spec = format!("{space}spec");
-            match r.value(&Sexp { k: ink_lang::sexp::SK::Sym(spec.clone()), line: at.line, col: at.col }) {
+            match r.value(&Sexp::new(ink_lang::sexp::SK::Sym(spec.clone()), at.line, at.col)) {
                 Ok(Value::Data(d)) => (d.value().clone(), spec),
                 _ => {
                     return Err(InkError {
@@ -61,8 +61,8 @@ pub(super) fn carries(r: &mut Reader, items: &[ink_lang::Item], s: &str, at: &Se
 
 pub(super) fn load_frame(r: &mut Reader, items: &[ink_lang::Item], s: &str, at: &Sexp) -> R<Xf> {
     let frame_of = |r: &mut Reader, p: &str| {
-        let sym = |x: &str| Sexp { k: ink_lang::sexp::SK::Sym(x.into()), line: at.line, col: at.col };
-        match r.value(&Sexp { k: ink_lang::sexp::SK::List(vec![sym("frame-of"), sym(p), sym("load")].into()), line: at.line, col: at.col }) {
+        let sym = |x: &str| Sexp::new(ink_lang::sexp::SK::Sym(x.into()), at.line, at.col);
+        match r.value(&Sexp::new(ink_lang::sexp::SK::List(vec![sym("frame-of"), sym(p), sym("load")].into()), at.line, at.col)) {
             Ok(Value::Frame(x, _)) => Some(x),
             _ => None,
         }
@@ -178,8 +178,14 @@ fn is_support(doc: &ink_lang::Doc, items: &[ink_lang::Item], target: &str, path:
     record.and_then(|r| r.get("load-ratings")).is_some_and(|r| split::Carries::of(r).is_some())
 }
 
+/// The parts under `target` whose shape and place have a value: another has no box to be near.
+fn known(v: &mut ModelView, target: &str) -> R<Vec<ink_lang::Item>> {
+    let items = v.doc.items(target).map_err(InkError::msg)?;
+    Ok(items.into_iter().filter(|it| v.doc.why_none(&it.reads(), &v.ctx).is_none()).collect())
+}
+
 pub fn sits_on(v: &mut ModelView, target: &str, place: &str) -> Option<(String, Vec<String>)> {
-    let items = v.doc.items(target).ok()?;
+    let items = known(v, target).ok()?;
     if !is_support(&v.doc, &items, target, place) {
         return None;
     }
@@ -246,7 +252,7 @@ pub fn sits_on(v: &mut ModelView, target: &str, place: &str) -> Option<(String, 
 }
 
 pub fn supports_floating(v: &mut ModelView, target: &str, held: &[(String, Vec<String>)]) -> Vec<(String, String)> {
-    let Ok(items) = v.doc.items(target) else { return vec![] };
+    let Ok(items) = known(v, target) else { return vec![] };
     let paths: Vec<String> = held.iter().map(|(path, _)| path.clone()).collect();
     let (carried, _) = model::carried(&items, &paths);
     let mut out: Vec<(String, String)> = vec![];
@@ -287,7 +293,7 @@ pub fn supports_near(v: &mut ModelView, target: &str, held: &[(String, Vec<Strin
     if held.is_empty() {
         return Ok(());
     }
-    let items = v.doc.items(target).map_err(InkError::msg)?;
+    let items = known(v, target)?;
     let paths: Vec<String> = held.iter().map(|(path, _)| path.clone()).collect();
     let (carried, _) = model::carried(&items, &paths);
     for ((path, supports), carried) in held.iter().zip(&carried) {

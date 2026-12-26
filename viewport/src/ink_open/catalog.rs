@@ -72,6 +72,8 @@ pub struct Product {
     pub placed: Option<String>,
     pub catalog: CatalogPart,
     pub undrawn: Vec<String>,
+    /// `placed::Batch::uneven`: how many products its pieces are of is not certain.
+    pub uneven: bool,
 }
 
 fn bought(v: &serde_json::Value) -> Option<CatalogPart> {
@@ -122,7 +124,9 @@ impl placed::Records for DisplayRecords<'_> {
     }
 
     fn assembly(&mut self, a: &ink::lang::Assembly, spec: Option<CatalogPart>) -> Option<CatalogPart> {
-        spec.or_else(|| self.doc.record_of(a.scope()).and_then(bought))
+        // A cable chain a drive made is one of its link's product.
+        let scope = a.chain.as_ref().and_then(|_| self.doc.body(&a.instances.first()?.child)).map_or(a.scope(), ink::lang::Body::scope);
+        spec.or_else(|| self.doc.record_of(scope).and_then(bought))
     }
 
     fn piece(&mut self, it: &ink::lang::Item) -> Result<placed::Piece<CatalogPart>, ()> {
@@ -151,19 +155,21 @@ pub fn products(doc: &ink::lang::Doc, items: &[ink::lang::Item], target: Option<
     let mut placed = display_placed(doc, items, target);
     let mut ids = Ids::new(items);
     let mut out = vec![None; items.len()];
+    let mut whole = std::collections::HashMap::new();
     // Allocate assembly IDs first, in encounter order, before synthetic piece IDs.
     placed.batches.sort_by_key(|b| (!matches!(b.origin, placed::Origin::Assembly), b.order[0]));
     for batch in placed.batches {
-        for mut unit in batch.units {
+        let uneven = batch.uneven();
+        for unit in batch.units {
             let (id, placed) = match &batch.origin {
                 placed::Origin::Assembly => (ids.fresh(unit.path.clone()), Some(unit.path)),
                 placed::Origin::Body if placed.standalone[unit.members[0]] => continue,
                 placed::Origin::Body => (unit.path, None),
                 placed::Origin::Parts { parent } => {
-                    // Label standalone definitions through BodyInfo even when
-                    // they are members of a larger purchase (e.g. a gimbal rotor).
-                    unit.members.retain(|&k| !placed.standalone[k]);
-                    if unit.members.is_empty() {
+                    // Alone, a body the catalog also places by itself is labelled through BodyInfo.
+                    if let [k] = unit.members[..]
+                        && placed.standalone[k]
+                    {
                         continue;
                     }
                     let id = if unit.members.len() == 1 {
@@ -180,11 +186,19 @@ pub fn products(doc: &ink::lang::Doc, items: &[ink::lang::Item], target: Option<
                     (id, None)
                 }
             };
-            let product = Product { id, placed, catalog: unit.record, undrawn: Vec::new() };
+            let product = Product { id, placed, catalog: unit.record, undrawn: Vec::new(), uneven };
             for k in unit.members {
                 out[k] = Some(product.clone());
             }
+            if let Some(path) = &product.placed {
+                whole.insert(path.clone(), product);
+            }
         }
+    }
+    // What is not bought by itself is still a body of the product placed whole with it, as a filter's grille.
+    for (k, ()) in placed.unresolved {
+        let above = std::iter::successors(Some(placed::parent_of(&items[k].label)), |p| Some(placed::parent_of(p)));
+        out[k] = above.take_while(|p| !p.is_empty()).find_map(|p| whole.get(p)).cloned();
     }
     out
 }

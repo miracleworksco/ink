@@ -550,9 +550,13 @@ fn up(a: [f64; 2], b: [f64; 2]) -> String {
 }
 
 fn brake(outline: &str, bends: &[String]) -> (Sheet, ink::lang::brake::Report) {
+    brake_with_holes(outline, "", bends)
+}
+
+fn brake_with_holes(outline: &str, holes: &str, bends: &[String]) -> (Sheet, ink::lang::brake::Report) {
     use ink::lang::brake::{Rules, plan};
     let part = sheet(&format!(
-        "(def S (sheet {outline} (vec) {OSH_T} 0.4 (vec {})))
+        "(def S (sheet {outline} (vec {holes}) {OSH_T} 0.4 (vec {})))
 (def f (sheet-folded S))
 (body flat (shape (sheet-flat S)) (mark bend (sheet-bend-lines S)))
 (require reliefs (empty (sheet-unrelieved S)))
@@ -614,6 +618,75 @@ fn tray_bends(e: f64) -> Vec<String> {
     let [w, l, _] = TRAY;
     // north, east, south, west, each folding the arm outside the base
     vec![up([e, l], [w - e, l]), up([w, l - e], [w, e]), up([w - e, 0.0], [e, 0.0]), up([0.0, e], [0.0, l - e])]
+}
+
+#[test]
+fn press_brake_measures_the_round_at_the_end_of_the_bend() {
+    // The bend at x = -2 has 14 mm to the left edge. At y = ±12
+    // only 14 - r remains. The 12.8016 mm V needs 6.4008 mm even
+    // before the stroke, and draws in a little more as it closes.
+    let bend = [up([-2., -12.], [-2., 12.])];
+    for outline in ["(rect-2d 32 24)", "(rounded-rect-2d 32 24 3)", "(polygon (vec (vec -16 -12 0 3) (vec 16 -12 0 3) (vec 16 12 0 3) (vec -16 12 0 3)))"] {
+        pressed(&brake(outline, &bend).1);
+    }
+    let short = brake("(rounded-rect-2d 32 24 10)", &bend).1;
+    refused(&short);
+    assert!(short.issues.iter().any(|i| i.starts_with("Insufficient flange support") && i.contains("only 4.00 mm") && i.contains("needs 6.40 mm")), "{short:?}");
+    // One corner alone can fail. At r = 7.7 the tip leaves 6.30 mm,
+    // but even 0.016 mm in from the end it appears to reach 6.80.
+    let tip = brake("(polygon (vec (vec -16 -12 0 7.7) (vec 16 -12) (vec 16 12) (vec -16 12)))", &bend).1;
+    assert!(tip.issues.iter().any(|i| i.starts_with("Insufficient flange support") && i.contains("only 6.30 mm")), "{tip:?}");
+    // 7 mm reaches the open die, but cannot be credited with the
+    // full 14 mm of the enclosing rectangle through the stroke.
+    let marginal = brake("(rounded-rect-2d 32 24 7)", &bend).1;
+    refused(&marginal);
+    assert!(marginal.issues.iter().any(|i| i.contains("shoulder")), "{marginal:?}");
+    // Two half-circle ends, each tangent to the long edges.
+    pressed(&brake("(polygon (vec (vec -28 -12) (vec 28 -12 1) (vec 28 12) (vec -28 12 1)))", &bend).1);
+}
+
+#[test]
+fn press_brake_measures_the_round_end_of_a_relief() {
+    // At the high end of the bend, a 2 mm wide slot must reach 3.87 mm
+    // to the right of x = -2. Its round end reaches x = 3 or x = 1.5.
+    let bend = [up([-2., -12.], [-2., 10.])];
+    let slot = |width| format!("(subtract (rect-2d 32 24) (move (rounded-rect-2d {width} 2 1) -10 11 0))");
+    pressed(&brake(&slot(26), &bend).1);
+    let cut = "(move (slot-2d 2 26) -10 11 0)";
+    pressed(&brake(&format!("(subtract (rect-2d 32 24) {cut})"), &bend).1);
+    pressed(&brake_with_holes("(rect-2d 32 24)", cut, &bend).1);
+    // Same open slot drawn with an inside corner radius at its root.
+    let notch = "(polygon (vec (vec -16 -12) (vec 16 -12) (vec 16 12) (vec 3 12) (vec 3 10 0 1) (vec -16 10)))";
+    pressed(&brake(notch, &bend).1);
+    pressed(&brake(&format!("(subtract {notch} (move (rect-2d 2 2) 10 0 0))"), &bend).1);
+    let roots = "(polygon (vec (vec -16 -12) (vec 16 -12) (vec 16 12) (vec -0.5 12) (vec -0.5 7) (vec 3 7 0 1) (vec 3 4 0 1) (vec -16 4)))";
+    pressed(&brake(roots, &[up([-2., -12.], [-2., 4.])]).1);
+    let short = brake(&slot(23), &bend).1;
+    assert!(short.issues.iter().any(|i| i.contains("without relief")), "{short:?}");
+}
+
+#[test]
+fn press_brake_keeps_the_full_depth_at_the_middle_of_a_rounded_channel() {
+    // The 2 mm rounds leave 36 mm of full-depth wall. A 120 mm wall
+    // still traps the punch over a 40 mm web, in either order.
+    for outline in ["(rounded-rect-2d 280 40 2)", "(polygon (vec (vec -140 -20 0 2) (vec 140 -20 0 2) (vec 140 20 0 2) (vec -140 20 0 2) (vec -140 -20)))"] {
+        let p = brake(outline, &[up([20., 20.], [20., -20.]), up([-20., -20.], [-20., 20.])]).1;
+        refused(&p);
+        assert!(p.issues.iter().any(|s| s.contains("No collision-free sequence")), "{p:?}");
+    }
+}
+
+#[test]
+fn press_brake_forms_a_tray_with_inside_and_outside_rounds() {
+    // A 5 mm notch with an inside radius of 1 leaves at least 4 mm
+    // behind the bend, just over the 3.87 mm needed. The 2 mm outside
+    // rounds leave 23 mm on each of the four flanges.
+    let blank = "(polygon (vec
+        (vec 5 -25 0 2) (vec 115 -25 0 2) (vec 115 5 0 1)
+        (vec 145 5 0 2) (vec 145 75 0 2) (vec 115 75 0 1)
+        (vec 115 105 0 2) (vec 5 105 0 2) (vec 5 75 0 1)
+        (vec -25 75 0 2) (vec -25 5 0 2) (vec 5 5 0 1)))";
+    pressed(&brake(blank, &tray_bends(5.)).1);
 }
 
 #[test]

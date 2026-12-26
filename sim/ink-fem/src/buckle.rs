@@ -411,7 +411,7 @@ pub(crate) fn buckle_with_prestress<'a>(
                     mg.vcycle_into(sys, &gx, &mut pr, &mut scratch1);
                     distance(&gx, &pr)
                 });
-                if !converged || nu.first().is_none_or(|&n| low_end(n, delta) < STABLE_TO) {
+                if nu.first().is_none_or(|&n| converged && low_end(n, delta) < STABLE_TO) {
                     unwanted.store(true, Ordering::Relaxed);
                 }
                 (nu, vecs, extra_pairs, iterations, converged, delta)
@@ -448,22 +448,23 @@ pub(crate) fn buckle_with_prestress<'a>(
         };
         let failure = if !(nu[0].is_finite() && delta.is_finite() && shape.iter().all(|v| v.is_finite())) {
             Some("the buckling eigensolver broke down: a value not finite".to_string())
-        } else if !converged {
-            Some(format!(
-                "the buckling eigensolver did not resolve the lowest buckling factor to {}% in {iterations} iterations: the loads' \
-                 lowest modes too close for it to part",
-                BUCKLING_TOL * 100.0
-            ))
         } else {
             None
         };
+        let unresolved = (!converged).then(|| {
+            format!(
+                "the buckling eigensolver did not resolve the lowest buckling factor to {}% in {iterations} iterations: the loads' \
+                 lowest modes too close for it to part",
+                BUCKLING_TOL * 100.0
+            )
+        });
         let none = nu[0] >= 0.0;
         let norm2 = |n: usize| (0..3).map(|d| shape[n * 3 + d].powi(2)).sum::<f64>();
         let at = (0..shape.len() / 3).max_by(|&a, &b| norm2(a).total_cmp(&norm2(b))).map_or([0.0; 3], |n| pos[n]);
         let nu0 = nu[0];
         let pairs: Vec<(f64, Vec<f64>)> = if !extra_pairs.is_empty() { extra_pairs } else { nu.into_iter().zip(vecs).collect() };
         let mut early = early.filter(|_| !unwanted.load(Ordering::Relaxed));
-        let (low, factor, checks, failure) = finish_search(nu0, delta, failure, |x: f64| {
+        let (low, factor, checks, failure) = finish_search(nu0, delta, failure, unresolved, |x: f64| {
             if x == STABLE_TO
                 && let Some(answer) = early.take()
             {

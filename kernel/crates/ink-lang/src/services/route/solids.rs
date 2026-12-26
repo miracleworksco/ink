@@ -3,7 +3,7 @@
 use super::*;
 
 /// How far one solid may be in another and still only touch it, mm: a mount is stuck to its face.
-const TOUCH: f64 = 0.003;
+pub(super) const TOUCH: f64 = 0.003;
 /// The ways round a bundle a tie's lock is tried, degrees.
 const TURNS: [f64; 12] = [0., 180., 90., 270., 45., 135., 225., 315., 22.5, 157.5, 202.5, 337.5];
 
@@ -11,14 +11,17 @@ const TURNS: [f64; 12] = [0., 180., 90., 270., 45., 135., 225., 315., 22.5, 157.
 #[derive(Clone)]
 pub(super) struct Solid {
     pub(super) name: String,
-    pub(super) hold: Option<usize>,
+    /// The holds it is of: a comb is one part and has many.
+    pub(super) holds: Vec<usize>,
     pub(super) node: NodeId,
     pub(super) bounds: [I; 3],
+    /// A part the model places: whether it has room there is asked of it as of any part.
+    pub(super) placed: bool,
 }
 
 /// Why wires are not laid: trouble that has yet to be put in words, or what already is.
 pub(super) enum No {
-    Trouble(loose::Trouble),
+    Trouble(loose::Refusal),
     Own(InkError),
     /// Nobody has settled them yet, and this load may guess (`As::Guess`).
     Unsettled,
@@ -38,8 +41,22 @@ fn tie_name(tie: &loose::Tied) -> String {
 }
 
 /// The box round pieces, a wire of this radius.
-fn round(path: &[Piece], radius: f64) -> [I; 3] {
+pub(super) fn round(path: &[Piece], radius: f64) -> [I; 3] {
     path.iter().map(|p| p.bounds(radius)).reduce(|a, b| std::array::from_fn(|i| I::new(a[i].lo.min(b[i].lo), a[i].hi.max(b[i].hi)))).expect("a wire has a piece")
+}
+
+/// Where in this box a field is under 0 deeper than a touch, or is not shown not to be.
+pub(crate) fn shared(g: &graph::Graph, both: NodeId, ctx: &Ctx, b: [I; 3], finest: f64) -> Option<V3> {
+    let (lo, hi) = (b.map(|i| i.lo), b.map(|i| i.hi));
+    let proof = ink_kernel::query::prove_empty(&Arc::new(Tape::new(g, both)), ctx, lo, hi, None, finest, TOUCH);
+    match proof.verdict {
+        ink_kernel::query::Verdict::Proven => None,
+        ink_kernel::query::Verdict::Disproven { witness, .. } => Some(witness),
+        ink_kernel::query::Verdict::Unknown { cell, .. } => {
+            let [lo, hi] = cell.unwrap_or([lo, hi]);
+            Some(mid(lo, hi))
+        }
+    }
 }
 
 impl Doc {
@@ -54,7 +71,7 @@ impl Doc {
             let node = self.as_field(shape.clone(), e)?;
             let name = if hold.is_some() { format!("the {kind} of {name}") } else { name.to_string() };
             let Some((lo, hi, _)) = self.bounded_at_load(e, &name, node, ctx)?.found else { continue };
-            out.push(Solid { name, hold, node, bounds: std::array::from_fn(|i| I::new(lo[i], hi[i])) });
+            out.push(Solid { name, holds: hold.into_iter().collect(), node, bounds: std::array::from_fn(|i| I::new(lo[i], hi[i])), placed: false });
         }
         Ok(out)
     }
@@ -65,93 +82,124 @@ impl Doc {
     }
 
     /// Where solid f, in this box, is in another, or is not shown to be out of it.
-    fn route_within(&mut self, (f, b): (NodeId, [I; 3]), other: NodeId, ctx: &Ctx) -> Option<V3> {
+    pub(super) fn route_within(&mut self, (f, b): (NodeId, [I; 3]), other: NodeId, ctx: &Ctx) -> Option<V3> {
         self.route_fields(&[other]);
         if eval::eval_interval(&self.route_tapes[&other], ctx, b, None).lo > 0.0 {
             return None;
         }
         let both = self.g.max(f, other);
-        let (lo, hi) = (b.map(|i| i.lo), b.map(|i| i.hi));
-        let proof = ink_kernel::query::prove_empty(&Arc::new(Tape::new(&self.g, both)), ctx, lo, hi, None, self.finest(), TOUCH);
-        match proof.verdict {
-            ink_kernel::query::Verdict::Proven => None,
-            ink_kernel::query::Verdict::Disproven { witness, .. } => Some(witness),
-            ink_kernel::query::Verdict::Unknown { cell, .. } => {
-                let [lo, hi] = cell.unwrap_or([lo, hi]);
-                Some(mid(lo, hi))
-            }
-        }
+        shared(&self.g, both, ctx, b, self.finest())
     }
 
     /// Every hold has room where it is: what it grips of each wire is clear of the parts and of what holds are made of,
     /// and those are clear of the parts and of each other.
-    pub(super) fn route_stands(&mut self, e: &Sexp, all: &holds::Loom) -> R<()> {
-        let holds::Loom { wires, holds, solids, places, nodes, ctx, gap, .. } = all;
+    /// Else which wires have none, and why.
+    pub(super) fn route_stands(&mut self, e: &Sexp, all: &holds::Loom) -> R<Vec<(Vec<usize>, InkError)>> {
+        let holds::Loom { wires, holds, solids, places, nodes, ctx, .. } = all;
+        let mut out = Vec::new();
         for (h, hold) in holds.iter().enumerate() {
             let on: Vec<(usize, holds::Place)> = places.range((h, 0)..(h + 1, 0)).map(|(&(_, w), (p, _))| (w, *p)).collect();
-            let own: Vec<usize> = (0..solids.len()).filter(|&s| solids[s].hold == Some(h)).collect();
+            let gap = on.iter().map(|(w, _)| wires[*w].gap).fold(0., f64::max);
+            let own: Vec<usize> = (0..solids.len()).filter(|&s| solids[s].holds.contains(&h)).collect();
             let around: Vec<NodeId> = nodes.iter().copied().chain(solids.iter().map(|s| s.node)).collect();
-            let sizes: Vec<f64> =
-                on.iter().flat_map(|(w, p)| [p.at[0], p.at[1], wires[*w].kind.radius]).chain([hold.grip, *gap, own.len() as f64, own.first().map_or(-1., |s| *s as f64)]).collect();
-            let key = self.route_key("a hold", &(hold.at, hold.axes, sizes, self.finest()), &around, ctx);
-            let clash = kept_route(crate::code(), key, || {
-                for &(w, p) in &on {
+            let sizes: Vec<f64> = on.iter().flat_map(|(w, p)| [p.at[0], p.at[1], wires[*w].kind.radius]).chain([hold.grip, gap]).collect();
+            // (Which solids are its own, and which the model places, decides what is asked of each.)
+            let asked: Vec<(bool, bool)> = solids.iter().map(|s| (s.holds.contains(&h), s.placed)).collect();
+            let key = self.route_key("a hold", &(hold.at, hold.axes, sizes, asked, self.finest()), &around, ctx);
+            let clashes = kept_route(crate::code(), key, || {
+                let mut found: Vec<Clash> = Vec::new();
+                let of_hold = |solid: &Solid| solid.holds.contains(&h);
+                'wires: for &(w, p) in &on {
                     let [a, b] = [-0.5, 0.5].map(|s| add(hold.on(p), scale(hold.axes[2], s * hold.grip)));
                     let bore = [Piece { a, b, arc: None }];
-                    let drawn = |doc: &mut Self, r: f64| Ok((doc.route_drawn(e, &bore, r).map_err(Clash::Own)?, round(&bore, r)));
+                    let drawn = |doc: &mut Self, r: f64| Ok::<_, Vec<Clash>>((doc.route_drawn(e, &bore, r).map_err(|no| vec![Clash::Own(no)])?, round(&bore, r)));
                     let (wide, bare) = (drawn(self, wires[w].kind.radius + gap)?, drawn(self, wires[w].kind.radius)?);
                     for &n in nodes {
                         if let Some(at) = self.route_within(wide, n, ctx) {
-                            return Err(Clash::Wire(w, Err(n), at));
+                            found.push(Clash::Wire(w, Err(n), at));
+                            continue 'wires;
                         }
                     }
                     for (s, solid) in solids.iter().enumerate() {
-                        if let Some(at) = self.route_within(if solid.hold == Some(h) { bare } else { wide }, solid.node, ctx) {
-                            return Err(Clash::Wire(w, Ok(s), at));
+                        if let Some(at) = self.route_within(if of_hold(solid) { bare } else { wide }, solid.node, ctx) {
+                            found.push(Clash::Wire(w, Ok(s), at));
+                            continue 'wires;
                         }
                     }
                 }
-                for &s in &own {
-                    for other in nodes.iter().map(|n| Err(*n)).chain((0..s).map(Ok)) {
+                'solids: for &s in own.iter().filter(|s| !solids[**s].placed) {
+                    for other in nodes.iter().map(|n| Err(*n)).chain((0..solids.len()).filter(|&o| o < s && !(solids[o].placed && solids[o].holds.contains(&h))).map(Ok)) {
                         if let Some(at) = self.route_within((solids[s].node, solids[s].bounds), other.map_or_else(|n| n, |o: usize| solids[o].node), ctx) {
-                            return Err(Clash::Solid(s, other, at));
+                            found.push(Clash::Solid(s, other, at));
+                            break 'solids;
                         }
                     }
                 }
-                Ok(())
+                if found.is_empty() { Ok(()) } else { Err(found) }
             });
-            let Err(clash) = clash else { continue };
+            let Err(clashes) = clashes else { continue };
+            // (What is not shown clear once the time is up may be clear.)
+            if self.nobody_waits()() {
+                return Err(self.unwaited(e));
+            }
             let place = |p: V3| format!("({:.1}, {:.1}, {:.1})", p[0], p[1], p[2]);
             let what = |doc: &Self, by: Result<usize, NodeId>| {
                 by.map_or_else(|n| doc.route_named(n).map_or("a part".to_string(), |n| format!("the part '{n}'")), |s| solids[s].name.clone())
             };
-            return Err(match clash {
-                Clash::Own(no) => no,
-                Clash::Wire(w, by, at) => {
-                    let own = by.is_ok_and(|s| solids[s].hold == Some(h));
-                    let (what, name) = (what(self, by), &wires[w].name);
-                    let how = if *gap > 0. { format!("in {what}, or nearer to it than {}", mm(*gap)) } else { format!("in {what}") };
-                    let hint = if own {
-                        "a (seat NAME X Y) is off the hold's origin: on a tie mount, whose bridge is 4.6 mm high, Y is that and the wire's radius or more"
-                    } else {
-                        "only a wire's own ends go into a part. Move or turn the hold, or cut the part there for the wire"
-                    };
-                    self.err_hint(e, format!("loose wire {name} would be {how}, where {} grips it, at {}", if own { "that" } else { &hold.name }, place(at)), Some(hint.into()))
-                }
-                Clash::Solid(s, by, at) => {
-                    let what = what(self, by);
-                    let hint = "move or turn the hold: its x is across the wires, its y off the face it is on, and a tie's lock is on its +x side";
-                    self.err_hint(e, format!("{} would stand in {what}, at {}", solids[s].name, place(at)), Some(hint.into()))
-                }
-            });
+            for clash in clashes {
+                out.push(match clash {
+                    Clash::Own(no) => return Err(no),
+                    Clash::Wire(w, by, at) => {
+                        let own = by.is_ok_and(|s| solids[s].holds.contains(&h));
+                        // (A part with several holds is named by the one that is meant.)
+                        let what = if by.is_ok_and(|s| own && solids[s].holds.len() > 1) { hold.name.clone() } else { what(self, by) };
+                        let name = &wires[w].name;
+                        let how = if gap > 0. { format!("in {what}, or nearer to it than {}", mm(gap)) } else { format!("in {what}") };
+                        let hint = if own {
+                            "a (seat NAME X Y) is off the hold's origin: on a tie mount, whose bridge is 4.6 mm high, Y is that and the wire's radius or more"
+                        } else {
+                            "only a wire's own ends go into a part. Move or turn the hold, or cut the part there for the wire"
+                        };
+                        (
+                            vec![w],
+                            self.err_hint(
+                                e,
+                                format!("loose wire {name} would be {how}, where {} grips it, at {}", if own { "that" } else { &hold.name }, place(at)),
+                                Some(hint.into()),
+                            ),
+                        )
+                    }
+                    Clash::Solid(s, by, at) => {
+                        let what = what(self, by);
+                        let hint = "move or turn the hold: its x is across the wires, its y off the face it is on, and a tie's lock is on its +x side";
+                        (on.iter().map(|o| o.0).collect(), self.err_hint(e, format!("{} would stand in {what}, at {}", solids[s].name, place(at)), Some(hint.into())))
+                    }
+                });
+            }
         }
-        Ok(())
+        Ok(out)
+    }
+
+    /// [`Self::route_beside`], where there was time for it: what is not shown clear once the time is up may be clear, and is no
+    /// reason to refuse a wire or to turn a tie.
+    pub(super) fn beside_in_time(
+        &mut self,
+        e: &Sexp,
+        looms: &[loose::Loose],
+        around: &[NodeId],
+        solids: usize,
+        ctx: &Ctx,
+        settled: &loose::Settled,
+    ) -> Result<Vec<loose::Tied>, No> {
+        let found = self.route_beside(e, looms, around, solids, ctx, settled);
+        if self.nobody_waits()() { Err(No::Own(self.unwaited(e))) } else { found }
     }
 
     /// Settled wires beside what is drawn with them: each clear of the mount and the tie that hold it, and each tie,
     /// its lock turned to where there is room, clear of all but what it only touches. `solids`: where in `around` those begin.
-    pub(super) fn route_beside(&mut self, e: &Sexp, looms: &[loose::Loose], around: &[NodeId], solids: usize, ctx: &Ctx, settled: &loose::Settled) -> Result<Vec<loose::Tied>, No> {
-        let trouble = |t| Err(No::Trouble(t));
+    fn route_beside(&mut self, e: &Sexp, looms: &[loose::Loose], around: &[NodeId], solids: usize, ctx: &Ctx, settled: &loose::Settled) -> Result<Vec<loose::Tied>, No> {
+        // (Laid another way they may have room: it is asked among all.)
+        let trouble = |t: loose::Trouble| Err(No::Trouble(loose::Refusal { looked: Some([[f64::NEG_INFINITY; 3], [f64::INFINITY; 3]]), ..t.into() }));
         let mut drawn = Vec::new();
         for (w, (l, path)) in looms.iter().zip(&settled.paths).enumerate() {
             let wire = (self.route_drawn(e, path, l.kind.radius).map_err(No::Own)?, round(path, l.kind.radius));

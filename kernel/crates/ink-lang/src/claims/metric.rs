@@ -5,9 +5,9 @@ struct Decided {
     crossing: Option<(String, String)>,
 }
 
-fn metric_status(c: Comparison, measured: &Measured, margin: Option<f64>, refused: bool) -> Decided {
+fn metric_status(c: Comparison, measured: &Measured, margin: Option<GridError>, refused: bool) -> Decided {
     let (Ok(x), false) = (&measured.value, refused) else { return Decided { status: Status::Unknown, crossing: None } };
-    let e = margin.unwrap_or(0.0);
+    let e = margin.unwrap_or(GridError::either_way(0.0));
     let band = measured.band.as_ref().filter(|_| !measured.proven);
     let read = measured.read_error;
     let (lo, hi) = band.map_or(spread(*x, e, read), |b| (spread(b.low, e, read).0, spread(b.high, e, read).1));
@@ -16,12 +16,12 @@ fn metric_status(c: Comparison, measured: &Measured, margin: Option<f64>, refuse
         _ => Status::Unknown,
     };
     let crossing = band.filter(|_| status == Status::Unknown).map(|b| {
-        let parts = b.parts.iter().cloned().chain(margin.map(|e| ("grid".to_string(), e)));
+        let parts = b.parts.iter().cloned().chain(margin.map(|e| ("grid".to_string(), e.over)));
         let dominant = parts.max_by(|a, b| a.1.total_cmp(&b.1)).map_or("its band".to_string(), |p| p.0);
-        let widened = margin.map_or(String::new(), |e| format!(" with its grid error ({} to {} measured, grid error {})", sig(b.low), sig(b.high), sig(e)));
+        let widened = margin.map_or(String::new(), |e| format!(" with its grid error ({} to {} measured, grid error {})", sig_down(b.low), sig_up(b.high), e.said()));
         let narrows = b.narrows.iter().find(|n| n.0 == dominant).map_or("(res r) finer narrows each", |n| n.1.as_str());
         (
-            format!("its measured band, {} to {}{widened}, crosses the bound; most of the band's width comes from {dominant}", sig(lo), sig(hi)),
+            format!("its measured band, {} to {}{widened}, crosses the bound; most of the band's width comes from {dominant}", sig_down(lo), sig_up(hi)),
             format!("to narrow the band: {narrows}; or move the bound past the band"),
         )
     });
@@ -61,11 +61,22 @@ pub(super) fn metric_claim(v: &mut ModelView, m: &FormMetric, c: Comparison, res
 }
 
 fn metric_claim_at(v: &mut ModelView, m: &FormMetric, c: Comparison, res: Option<f64>, accuracy: Option<f64>, excluding: &[&str]) -> Result<Check, InkError> {
-    let mut measured = match v.measure(m, RunOpts { res, tol: LADDER_TOL, accuracy, split_as: None, both_ways: false }) {
+    let opts = RunOpts { res, tol: LADDER_TOL, accuracy, split_as: None, both_ways: false };
+    let mut measured = match v.measure(m, opts) {
         Ok(m) => m,
         Err(e) if !m.form.is_empty() => return Ok(checked(Status::Unknown, Evidence::Unsolved(e)).estimate()),
         Err(e) => return Err(e),
     };
+    if let Err(why) = &measured.value
+        && m.shape.is_none()
+        && let Some(mut view) = v.remainder(m, opts)
+        && let Ok(mut check) = metric_claim_at(&mut view, m, c, res, accuracy, excluding)
+        && check.status == Status::Fails
+        && let Evidence::Metric { measured, .. } = &mut check.evidence
+    {
+        measured.warnings.push(format!("{why}. The remaining loads alone already fail this requirement."));
+        return Ok(check);
+    }
     let on_grid = |m: &Measured| !m.proven && m.unseen.is_none() && m.res.is_some() && m.value.is_ok();
     let proven_decides = |m: &Measured| {
         let allows = |x: f64, r: ReadError| I::new(r.span(x).0, r.span(x).1);
@@ -75,6 +86,12 @@ fn metric_claim_at(v: &mut ModelView, m: &FormMetric, c: Comparison, res: Option
     let ladder = (on_grid(&measured) && !proven_decides(&measured)).then(|| ladder(v, m, accuracy, &measured));
     if let Some(Ok(l)) = &ladder {
         measured = l.finest.clone();
+        if let Some(ex) = l.peak_strayed() {
+            measured.excluded.retain(|e| e.key != ex.key || e.value == l.worse(e.value, ex.value));
+            if measured.excluded.iter().all(|e| e.key != ex.key) {
+                measured.excluded.push(ex);
+            }
+        }
     }
     let head = v.doc.ext_form(Some(m.package), &m.form).map_or("form", |e| e.head);
     let mut undecided: Option<(Vec<String>, Vec<String>)> = None;
@@ -84,7 +101,7 @@ fn metric_claim_at(v: &mut ModelView, m: &FormMetric, c: Comparison, res: Option
     };
     let banded = |m: &Measured| !m.proven && m.band.is_some();
     let mut refused = false;
-    let mut margin: Option<f64> = None;
+    let mut margin: Option<GridError> = None;
     let mut exact = measured.proven;
     if let Ok(x) = measured.value.clone() {
         let measured_status = status;
@@ -113,7 +130,7 @@ fn metric_claim_at(v: &mut ModelView, m: &FormMetric, c: Comparison, res: Option
             } else if point_status(c, ex.value) == counted {
                 format!("Including its value ({}{at}), the verdict is {}", fmt_val(ex.value), counted.as_str())
             } else {
-                format!("Including its value ({}{at}), which may lie from {} to {}, the verdict may be {}", fmt_val(ex.value), sig(lo), sig(hi), counted.as_str())
+                format!("Including its value ({}{at}), which may lie from {} to {}, the verdict may be {}", fmt_val(ex.value), sig_down(lo), sig_up(hi), counted.as_str())
             };
             if excluding.contains(&ex.key) {
                 exact = false;
@@ -196,13 +213,15 @@ fn metric_claim_at(v: &mut ModelView, m: &FormMetric, c: Comparison, res: Option
                 let [_, h2, h4] = &l.named;
                 let (e, how) = l.error();
                 grid_err = Some((e, how));
-                margin = Some(e);
+                let sides = l.sides();
+                margin = Some(sides);
                 let read = format!("{how}: {} on cells of {h2}, {} on cells of {h4}", sig(x2), sig(x4));
-                grid = Some(match e.is_finite() {
-                    true => format!("its grid error about {} ({read})", sig(e)),
+                let readable = sides.under.is_finite() || sides.over.is_finite();
+                grid = Some(match readable {
+                    true => format!("its grid error {} ({read})", sides.said()),
                     false => format!("no grid error read from its grids ({read})"),
                 });
-                let (lo, hi) = spread(x, e, measured.read_error);
+                let (lo, hi) = spread(x, sides, measured.read_error);
                 if !banded(&measured) && (point_status(c, lo) != status || point_status(c, hi) != status) {
                     status = Status::Unknown;
                     let u = undecided.get_or_insert_with(Default::default);
@@ -215,8 +234,8 @@ fn metric_claim_at(v: &mut ModelView, m: &FormMetric, c: Comparison, res: Option
                             .collect();
                         format!(", and the value may lie up to {} ({})", sides.join(" or "), r.how)
                     });
-                    if e.is_finite() {
-                        u.0.push(format!("{read_as} at {} on cells of {h} mm, but its grid error is about {} ({read}){off}, more than its margin to the bound", sig(x), sig(e)));
+                    if readable {
+                        u.0.push(format!("{read_as} at {} on cells of {h} mm, but its grid error is {} ({read}){off}, more than its margin to the bound", sig(x), sides.said()));
                         u.1.push(if m.form.is_empty() {
                             format!("refine it, (res r) at {} mm or finer, until its value moves by less than its margin", h / 2.0)
                         } else {
@@ -274,6 +293,10 @@ fn metric_claim_at(v: &mut ModelView, m: &FormMetric, c: Comparison, res: Option
         let measured_read = read.filter(|r| !r.proven).map_or(String::new(), |r| format!("; and its read's error ({})", r.how));
         proven.or_else(|| grid.map(|g| format!("{on}; {g}{measured_read}"))).unwrap_or(on)
     });
-    let check = Check { held, ..checked(status, Evidence::Metric { measured, head, form: m.form.clone(), of: m.of.clone(), quantity, undecided, estimate, grid_error: grid_err }) };
+    let grid_under = margin.filter(|m| m.under != m.over).map(|m| m.under);
+    let check = Check {
+        held,
+        ..checked(status, Evidence::Metric { measured, head, form: m.form.clone(), of: m.of.clone(), quantity, undecided, estimate, grid_error: grid_err, grid_under })
+    };
     Ok(if exact { check } else { check.estimate() })
 }

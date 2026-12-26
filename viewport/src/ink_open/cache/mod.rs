@@ -206,6 +206,11 @@ impl BodyCache {
         Some(self.disk.as_ref()?.with_file_name("open"))
     }
 
+    /// Where bodies packed for the GPU are kept: with the fits.
+    pub(super) fn fits_dir(&self) -> Option<PathBuf> {
+        self.disk.clone()
+    }
+
     pub(super) fn gpu_cache(&self, fitted: &[Option<Arc<Fitted>>], keys: &[Option<Key>]) -> Option<(PathBuf, Vec<Option<Key>>)> {
         let dir = self.disk.clone()?;
         let i = self.inner.lock().unwrap();
@@ -444,8 +449,12 @@ pub(super) fn build() -> u64 {
         let exe = if cfg!(target_os = "linux") { Some(PathBuf::from("/proc/self/exe")) } else { std::env::current_exe().ok() };
         // Unknown, this process's own: then no motion is read from another's.
         let Some(m) = exe.and_then(|p| std::fs::metadata(p).ok()) else { return std::process::id() as u64 ^ std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos() as u64) };
-        let at = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as u64);
-        m.len() ^ at.rotate_left(29)
+        let at = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).unwrap_or_default();
+        // (An archive may give every file one date of long ago: then it is told by what is in it.)
+        if at.as_secs() < 1 << 30 {
+            return ink::cache::program().map_or(m.len(), |p| p as u64);
+        }
+        m.len() ^ (at.as_nanos() as u64).rotate_left(29)
     })
 }
 

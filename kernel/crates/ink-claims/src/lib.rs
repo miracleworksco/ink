@@ -24,6 +24,32 @@ impl fmt::Display for About {
     }
 }
 
+/// Whose a missing figure is to say: the maker's of a part, the design's, or one that can also be measured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Whose {
+    Maker,
+    Design,
+    Measured,
+}
+
+/// A figure that nobody states and an answer waits for: `figure` with `{}` where what it is of stands.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Lack {
+    pub figure: String,
+    pub of: String,
+    pub whose: Option<Whose>,
+}
+
+pub fn lack(whose: Whose, figure: &str, of: &str) -> Lack {
+    Lack { figure: figure.into(), of: of.into(), whose: Some(whose) }
+}
+
+impl fmt::Display for Lack {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(&self.figure.replace("{}", &self.of))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Yes,
@@ -36,9 +62,15 @@ pub enum Verdict {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unsettled {
     Lacks,
+    UnreadableRating,
     Undecided,
     Straddles,
+    NoWorkingLimit,
     Disagree,
+    /// Searched for faults and none found, by a source that never says yes: nothing is proven by it.
+    NoFault,
+    /// The same, and it found what is a fault unless something that nobody said is otherwise.
+    Hangs,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,9 +94,13 @@ impl fmt::Display for Verdict {
             Verdict::Yes => "yes",
             Verdict::No => "no",
             Verdict::NotSettled(Unsettled::Lacks) => "not settled: the design lacks something",
+            Verdict::NotSettled(Unsettled::UnreadableRating) => "not settled: a rating could not be read",
             Verdict::NotSettled(Unsettled::Undecided) => "not settled: a source could not decide",
             Verdict::NotSettled(Unsettled::Straddles) => "not settled: the band reaches across the limit",
+            Verdict::NotSettled(Unsettled::NoWorkingLimit) => "not settled: no working limit is stated",
             Verdict::NotSettled(Unsettled::Disagree) => "not settled: sources disagree",
+            Verdict::NotSettled(Unsettled::NoFault) => "not settled: no fault found",
+            Verdict::NotSettled(Unsettled::Hangs) => "not settled: a fault unless something not said is otherwise",
             Verdict::NotAvailable(Unavailable::NoSource) => "not available: nothing states it or offers it",
             Verdict::NotAvailable(Unavailable::Outside) => "not available: outside what its source covers",
             Verdict::NotAvailable(Unavailable::Circular) => "not available: it rests on itself",
@@ -104,6 +140,12 @@ pub struct Fact {
     pub margin: Option<f64>,
     pub used: Vec<About>,
     pub notes: Vec<String>,
+    /// What it would take to answer it, where that is known.
+    pub lacks: Vec<Lack>,
+    /// A safety question that must stay visible even in a summary of missing figures.
+    pub safety_critical: bool,
+    /// Of those, one that is no question yet, with what has to be known before it is: what a contact may carry, with a load on it that nobody said.
+    pub after: Vec<(Lack, Lack)>,
 }
 
 impl Fact {
@@ -138,6 +180,11 @@ pub struct Rule {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Says {
     Ordered(Vec<Term>),
+    Factored(Vec<Term>),
+    /// A maker’s working limit on a demand, with a source.
+    WorkingLimit(Vec<Term>),
+    /// A reference figure can rule a demand out, never establish a working limit.
+    RejectAbove(Vec<Term>),
     Within(String),
     WithinBut(String, Vec<String>),
 }
@@ -409,7 +456,7 @@ impl<'a> Claims<'a> {
         loop {
             let moved = self.moved;
             let fact = match &rule.says {
-                Says::Ordered(terms) => {
+                Says::Ordered(terms) | Says::Factored(terms) | Says::WorkingLimit(terms) | Says::RejectAbove(terms) => {
                     let read: Vec<Option<Fact>> = terms.iter().map(|t| reads(t).map(|a| self.answer(a))).collect();
                     let fact = ordered(rule, terms, &read);
                     // Too close to call on a tool's fact: the next tool that settles one of them gives it.
@@ -431,7 +478,27 @@ impl<'a> Claims<'a> {
         let at = |on: &str, path: &str| on == path || on.strip_prefix(path).is_some_and(|rest| rest.starts_with('/'));
         let under = |on: &str| at(on, path) && !but.iter().any(|left| at(on, left));
         let design = self.index.design;
-        let answers: Vec<Fact> = design.rules.iter().map(|r| &r.about).filter(|a| under(&a.on) && **a != rule.about).map(|a| self.answer(a)).collect();
+        let mut results: Vec<_> = design.rules.iter().filter(|r| under(&r.about.on) && r.about != rule.about).map(|r| (r, self.answer(&r.about))).collect();
+        // A passing working limit settles the same demand on the same part. A reference may still
+        // fail or be outside its scope, but it never supplies a yes or weakens a working answer.
+        if results.iter().any(|(r, _)| matches!(r.says, Says::RejectAbove(_))) {
+            let mut working = std::collections::HashSet::new();
+            for (r, answer) in &results {
+                if let Says::WorkingLimit(terms) = &r.says
+                    && answer.held == Some(Verdict::Yes)
+                    && let Some(key) = demand_key(r, terms)
+                {
+                    working.insert(key);
+                }
+            }
+            results.retain(|(r, answer)| match &r.says {
+                Says::RejectAbove(terms) if answer.held == Some(Verdict::NotSettled(Unsettled::NoWorkingLimit)) => !demand_key(r, terms).is_some_and(|k| working.contains(&k)),
+                _ => true,
+            });
+            // Keep missing inputs ahead of a missing working limit in both the verdict and the explanation.
+            results.sort_by_key(|(_, a)| a.held == Some(Verdict::NotSettled(Unsettled::NoWorkingLimit)));
+        }
+        let answers: Vec<Fact> = results.into_iter().map(|(_, a)| a).collect();
         let held: Vec<Verdict> = answers.iter().map(|a| a.held.unwrap_or(Verdict::NotAvailable(Unavailable::Outside))).collect();
         // A no is decided by its strongest failing rating; a yes needs all of them.
         let fails = answers.iter().filter(|a| a.held == Some(Verdict::No)).max_by_key(|a| rank(a.strength));
@@ -566,6 +633,12 @@ pub fn over<'t>(design: &Design, asked: &About, variable: &str, tools: &[&dyn To
     (fact, worst)
 }
 
+fn demand_key<'a>(rule: &'a Rule, terms: &'a [Term]) -> Option<(&'a str, &'a About, bool)> {
+    let [.., demand, _] = terms else { return None };
+    let read = reads(demand)?;
+    Some((&rule.about.on, read, matches!(demand, Term::Size(_))))
+}
+
 fn reads(t: &Term) -> Option<&About> {
     if let Term::Read(a) | Term::Size(a) = t { Some(a) } else { None }
 }
@@ -656,6 +729,36 @@ fn ordered(rule: &Rule, terms: &[Term], read: &[Option<Fact>]) -> Fact {
             }
             _ => None,
         };
+        if matches!(rule.says, Says::Factored(_)) && ranges.len() == 2 {
+            let [(lo, hi), (min, max)] = ranges[..] else { unreachable!() };
+            let unit = units[0];
+            if unit != units[1] || lo < 0.0 {
+                settle(&mut fact, Verdict::NotAvailable(Unavailable::Outside));
+                return fact;
+            }
+            // Compare the raw demand first, even if the factor is missing.
+            if lo > max && !same(lo, max) {
+                fact.notes.push(format!("{lo} {unit} exceeds {max} {unit} at yield even before applying a safety factor"));
+                settle(&mut fact, Verdict::No);
+                return fact;
+            }
+            let Some((a, b)) = range else {
+                if read.as_ref().is_some_and(|f| f.held == Some(Verdict::NotAvailable(Unavailable::NoSource))) {
+                    fact.notes.push(format!("{hi} {unit} against {min} {unit} at yield. No safety factor stated. The maker includes none. State min-safety-factor."));
+                }
+                settle(&mut fact, read.as_ref().and_then(|f| f.held).filter(|v| v.open()).unwrap_or(Verdict::NotAvailable(Unavailable::Outside)));
+                return fact;
+            };
+            if a < 1.0 || !b.is_finite() || units.pop().is_none_or(|u| !u.is_empty()) {
+                fact.notes.push("min-safety-factor must be a number of at least 1 without units".into());
+                settle(&mut fact, Verdict::NotAvailable(Unavailable::Outside));
+                return fact;
+            }
+            ranges[0] = (lo * a, hi * b);
+            let value = if a == b { a.to_string() } else { format!("{a} to {b}") };
+            fact.notes.push(format!("{hi} {unit} with your factor {value} gives {} {unit} against {min} {unit} at yield", hi * b));
+            break;
+        }
         let Some(range) = range else {
             settle(&mut fact, read.as_ref().and_then(|f| f.held).filter(|v| v.open()).unwrap_or(Verdict::NotAvailable(Unavailable::Outside)));
             return fact;
@@ -670,6 +773,9 @@ fn ordered(rule: &Rule, terms: &[Term], read: &[Option<Fact>]) -> Fact {
         Verdict::NotAvailable(Unavailable::Empty)
     } else if units.windows(2).any(|w| w[0] != w[1]) {
         Verdict::NotAvailable(Unavailable::Units)
+    } else if matches!(rule.says, Says::WorkingLimit(_) | Says::RejectAbove(_)) && units[0] == "N" && ranges.len() == 2 && ranges[0].0 < 0.0 {
+        fact.notes.push("A load magnitude cannot be negative. Check the direction or state the absolute load.".into());
+        Verdict::NotAvailable(Unavailable::Outside)
     } else if ranges.windows(2).any(|w| w[0].0 > w[1].1 && !same(w[0].0, w[1].1)) {
         Verdict::No
     } else if ranges.windows(2).all(|w| w[0].1 <= w[1].0 || same(w[0].1, w[1].0)) {
@@ -677,6 +783,22 @@ fn ordered(rule: &Rule, terms: &[Term], read: &[Option<Fact>]) -> Fact {
     } else {
         Verdict::NotSettled(Unsettled::Straddles)
     };
+    // Nothing asked is within any limit, stated or not.
+    if held == Verdict::Yes && matches!(rule.says, Says::RejectAbove(_)) && ranges[ranges.len() - 2] != (0.0, 0.0) {
+        settle(&mut fact, Verdict::NotSettled(Unsettled::NoWorkingLimit));
+        let [.., (_, demand), (limit, _)] = ranges.as_slice() else { unreachable!() };
+        if units[0] == "N" && *limit > 0.0 && *demand >= 0.0 && demand.is_finite() && limit.is_finite() {
+            fact.notes.push(format!(
+                "Your load reaches {} N, about {} of the stated {} N. Ask the maker for a working load under these conditions.",
+                fmt_at(*demand),
+                fmt_at(demand / limit),
+                fmt_at(*limit)
+            ));
+        } else {
+            fact.notes.push("Ask the maker for a working limit under these conditions.".into());
+        }
+        return fact;
+    }
     settle(&mut fact, held);
     fact
 }

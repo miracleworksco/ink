@@ -409,7 +409,9 @@ fn side(strip: &Strip, done: u64, active: usize, out: bool, zone: (usize, f64), 
         }
         (s, heading, from) = (s + b.allowance, heading + turn, Pt::Leg(p));
     }
-    run.unwrap_or(total)
+    // A common section proves collisions all the way to the straight
+    // end. At the edges of the bend the die has less to rest on.
+    run.unwrap_or(total - strip.corner)
 }
 
 fn mul(a: I, b: f64) -> I {
@@ -774,7 +776,7 @@ mod tests {
     /// 1.5 mm sheet, 1.5 mm inside radius, K 0.4, 12 mm die.
     fn strip(length: f64, bends: &[(f64, f64)]) -> Strip {
         let bends = bends.iter().enumerate().map(|(id, &(x, angle))| Fold { id, x, angle, radius: 1.5, allowance: angle.abs().to_radians() * (1.5 + 0.4 * T) }).collect();
-        Strip { thickness: T, length, bends, opening: 12.0, named_radius: false }
+        Strip { thickness: T, length, corner: 0., bends, opening: 12.0, named_radius: false }
     }
 
     const TOOLS: [Tool; 4] = [Tool::StraightRight, Tool::StraightLeft, Tool::GooseneckLeft, Tool::GooseneckRight];
@@ -876,7 +878,7 @@ mod tests {
         let ba = std::f64::consts::FRAC_PI_2 * (r + 0.4 * th);
         let (a, b) = (leg, leg + web + ba / 2.0);
         let bends = [(a, 90.0), (b, 90.0)].iter().enumerate().map(|(id, &(x, angle))| Fold { id, x, angle, radius: r, allowance: ba }).collect();
-        Strip { thickness: th, length: b + 56.0, bends, opening: 8.0 * th, named_radius: true }
+        Strip { thickness: th, length: b + 56.0, corner: 0., bends, opening: 8.0 * th, named_radius: true }
     }
 
     #[test]
@@ -912,7 +914,7 @@ mod tests {
         // 0.5 mm sheet on a 4 mm die. Both punches have an R1 nose: a drawn 0.5 mm radius is the nose's 1 mm in the part.
         let thin = |r: f64, named: bool| {
             let bends = vec![Fold { id: 0, x: 30.0, angle: 90.0, radius: r, allowance: std::f64::consts::FRAC_PI_2 * (r + 0.4 * 0.5) }];
-            Strip { thickness: 0.5, length: 60.0, bends, opening: 4.0, named_radius: named }
+            Strip { thickness: 0.5, length: 60.0, corner: 0., bends, opening: 4.0, named_radius: named }
         };
         assert!((nose_radius(&ACUTE, ACUTE_TIP) - 1.0).abs() < 1e-3 && (nose_radius(&SWAN, SWAN_TIP) - 1.0).abs() < 1e-3);
         for tool in TOOLS {
@@ -937,7 +939,7 @@ mod tests {
         let r = 1.65;
         let ba = std::f64::consts::FRAC_PI_2 * (r + 0.4 * th);
         let bends = bends.iter().enumerate().map(|(id, &(x, angle))| Fold { id, x, angle, radius: r, allowance: ba * angle.abs() / 90.0 }).collect();
-        Strip { thickness: th, length, bends, opening: 8.0 * th, named_radius: false }
+        Strip { thickness: th, length, corner: 0., bends, opening: 8.0 * th, named_radius: false }
     }
 
     #[test]

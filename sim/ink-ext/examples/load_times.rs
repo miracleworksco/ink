@@ -40,6 +40,18 @@ fn shapes(d: &ink_ext::lang::Doc) -> u64 {
     h.finish()
 }
 
+/// What a load's bodies and placements are, whatever else is in its graph or where: a first load, which samples and
+/// settles what later ones find in the cache, leaves nodes behind that nothing reads.
+fn means(d: &ink_ext::lang::Doc) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let params: Vec<f64> = d.params.iter().map(|p| p.default).collect();
+    let placed = d.assemblies.iter().flat_map(|a| &a.instances).flat_map(|i| i.at.r.into_iter().flatten().chain(i.at.t));
+    let roots: Vec<u32> = d.bodies.iter().map(|b| b.shape).chain(placed).collect();
+    d.g.fingerprint_roots(&roots, &params, true).hash(&mut h);
+    (&d.load_warnings, d.asserts.iter().map(|a| (&a.name, &a.text)).collect::<Vec<_>>()).hash(&mut h);
+    h.finish()
+}
+
 fn load(path: &Path, dirs: &[PathBuf], keep: bool) -> Result<(f64, ink_ext::lang::Doc), String> {
     // SAFETY: this program loads on its main thread alone, and reads no other variable as it sets this one.
     unsafe {
@@ -63,7 +75,13 @@ fn main() -> Result<(), String> {
     if n == 0 {
         // The file itself, as an open of it loads it: its last load's hints (`profile::prefetch`) are its own.
         let (ms, d) = load(&model, &dirs, true)?;
-        println!("{{\"what\":\"open\",\"ms\":{ms:.1},\"files\":{},\"nodes\":{},\"shapes\":\"{:016x}\"}}", d.files_read().len(), d.g.nodes.len(), shapes(&d));
+        println!(
+            "{{\"what\":\"open\",\"ms\":{ms:.1},\"files\":{},\"nodes\":{},\"shapes\":\"{:016x}\",\"means\":\"{:016x}\"}}",
+            d.files_read().len(),
+            d.g.nodes.len(),
+            shapes(&d),
+            means(&d)
+        );
         return Ok(());
     }
     let text = std::fs::read_to_string(&model).map_err(|e| format!("{}: {e}", model.display()))?;

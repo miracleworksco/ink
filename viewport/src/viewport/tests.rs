@@ -90,7 +90,7 @@ fn dropping_a_viewport_stops_and_joins_active_and_retired_opens() {
         let (resume, paused) = mpsc::channel::<()>();
         let (entered, ready) = mpsc::channel();
         let stopped = stopped.clone();
-        let pending = Pending::spawn(false, move |stop, in_gpu| {
+        let pending = Pending::spawn(&Default::default(), Default::default(), false, move |stop, in_gpu| {
             in_gpu.store(true, Ordering::SeqCst);
             entered.send(()).unwrap();
             while !stop.load(Ordering::Relaxed) {
@@ -137,7 +137,7 @@ fn dropping_a_viewport_detaches_an_open_stuck_in_the_kernel() {
     let (started, ready) = mpsc::channel();
     let (resume, paused) = mpsc::channel();
     let (exited, done) = mpsc::channel();
-    vp.pending = Some(Pending::spawn(false, move |stop, _| {
+    vp.pending = Some(Pending::spawn(&Default::default(), Default::default(), false, move |stop, _| {
         started.send(()).unwrap();
         paused.recv().unwrap();
         exited.send(stop.load(Ordering::SeqCst)).unwrap();
@@ -300,6 +300,23 @@ fn a_kept_picture_is_checked_and_answers_for_nothing_meanwhile() {
     assert!(matches!(&events[..], [Event::Refined(i)] if !i.checking) && !last.checking);
     let (waited, ..) = open(false);
     assert!(!waited.checking, "a caller that waits for the model was given the picture kept of it");
+    // Another build's: no picture is taken of it, and it says whose it is, until this build comes to the same.
+    let mut vp = Viewport::new_in_memory(gpu.clone(), wgpu::TextureFormat::Rgba8Unorm, (64, 64), 1.0);
+    vp.cache = Arc::new(ink_open::BodyCache::with_disk(dir.join("cache").join("fit-v2")));
+    ink_open::kept::as_another_build_left_it(&vp.cache);
+    let older = vp.load_ink_with(&file, opts(true)).unwrap();
+    assert!(older.older && older.checking && vp.v.provisional.is_some_and(|w| w.contains("last drawn")));
+    assert!(vp.snapshot(1).is_err_and(|e| e.contains("last drawn")));
+    while vp.refining() {
+        vp.poll_watch();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let now = vp.model().unwrap();
+    assert!(!now.older && now.whole() && vp.v.provisional.is_none() && vp.snapshot(1).is_ok());
+    assert!(!vp.busy() && vp.poll_watch().is_none(), "it is watched as this build read it");
+    // Another window of this build may have it first: what is kept is then the model, and another build's picture is not.
+    let behind = |of| vp.job(&file, vp.march).refine(of, &Arc::default(), &AtomicBool::new(false), &|| true, &|_| {}).unwrap_or_else(|e| panic!("{}", e.error));
+    assert!(behind(load::Shown::Kept).is_none() && behind(load::Shown::Older).is_some());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -329,7 +346,7 @@ fn loose_wires_are_a_guess_until_they_settle() {
         (vp, info)
     };
     let (mut vp, first) = open(true);
-    assert!(first.guessed == 1 && first.checking && vp.refining() && vp.v.guessed, "{first:?}");
+    assert!(first.guessed == 1 && first.checking && vp.refining() && vp.v.provisional.is_some(), "{first:?}");
     assert!(vp.snapshot(1).is_err());
     let mut last = first.clone();
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -340,7 +357,7 @@ fn loose_wires_are_a_guess_until_they_settle() {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(last.whole() && last.guessed == 0 && !vp.v.guessed && vp.snapshot(1).is_ok(), "{last:?}");
+    assert!(last.whole() && last.guessed == 0 && vp.v.provisional.is_none() && vp.snapshot(1).is_ok(), "{last:?}");
     let low = |i: &ModelInfo| i.parts[0].lo[2];
     // (A part's box is an outer one, and a wire's a little more than the wire.)
     assert!(low(&last) > -7. && low(&first) < -12., "through the floor as a guess, on it when settled: {} {}", low(&first), low(&last));
@@ -360,7 +377,7 @@ fn loose_wires_are_a_guess_until_they_settle() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(matches!(&failed, Some(Event::ReloadFailed(e)) if e.message.contains("wire 'a'")), "{failed:?}");
-    assert!(vp.v.guessed && !vp.refining() && vp.poll_snapshot().unwrap().is_err());
+    assert!(vp.v.provisional.is_some() && !vp.refining() && vp.poll_snapshot().unwrap().is_err());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -377,4 +394,60 @@ fn set_camera_rejects_infinite_and_nan_distance() {
         assert_eq!(after.target, before.target, "distance {bad_dist} should be rejected");
         assert!(after.eye().iter().all(|v| v.is_finite()), "distance {bad_dist} produced non-finite eye");
     }
+}
+
+#[test]
+fn what_is_saved_just_after_a_reload_begins_begins_it_again_and_later_waits() {
+    let Some((_lock, gpu)) = test_gpu() else { return };
+    let dir = std::env::temp_dir().join(format!("ink-saves-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("model.ink");
+    std::fs::write(&file, "(import \"std\")").unwrap();
+    let mut vp = Viewport::new_in_memory(gpu, wgpu::TextureFormat::Rgba8Unorm, (64, 64), 1.0);
+    let mut saved_after = |began: Instant, text: &str| {
+        (vp.file, vp.watch) = (Some(file.clone()), Some(Watch::file(&file)));
+        let mut reload = Pending::spawn(&Default::default(), Default::default(), true, |stop, _| {
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(load::Failed { error: LoadError { path: PathBuf::new(), stage: Stage::Open, message: "cancelled".into() }, files: Vec::new() })
+        });
+        reload.began = began;
+        vp.pending = Some(reload);
+        std::fs::write(&file, text).unwrap();
+        let t = Instant::now();
+        let mut again = false;
+        while !again && t.elapsed() < Duration::from_secs(1) {
+            again = matches!(vp.poll_watch(), Some(Event::Reloading));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let first = vp.pending.as_ref().map(|p| p.began);
+        vp.retire_opens();
+        (again, first)
+    };
+    // (Begun a while from now, so that a slow machine is still in time.)
+    let soon = Instant::now() + Duration::from_secs(60);
+    assert_eq!(saved_after(soon, "(import \"std\") "), (true, Some(soon)), "begun again, as one change");
+    let (again, first) = saved_after(Instant::now() - SAVES, "(import \"std\")  ");
+    assert!(!again && first.is_some(), "the reload on its way is shown first");
+    drop(vp);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_readback_whose_answer_was_dropped_is_read_all_the_same() {
+    // (As wgpu drops them where it refuses to set a surface up: `Gpu::configure`.)
+    let Some((_one, gpu)) = test_gpu() else { return };
+    let src = crate::readback::upload(&gpu.device, &gpu.queue, "eight", &[7u8; 8], wgpu::BufferUsages::COPY_SRC);
+    let read = || {
+        let dst = crate::readback::landing(&gpu.device, 8);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        enc.copy_buffer_to_buffer(&src, 0, &dst, 0, 8);
+        crate::readback::submit(&gpu.device, &gpu.queue, enc, &dst, 8).unwrap().unanswered()
+    };
+    assert_eq!(read().wait(&gpu.device).unwrap().0, [7; 8]);
+    // (Not there yet, it is an error, not a wrong picture; there, it is read.)
+    let later = read();
+    gpu.wait();
+    assert_eq!(later.poll(&gpu.device).unwrap().unwrap().0, [7; 8]);
 }

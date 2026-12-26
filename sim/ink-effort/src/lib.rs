@@ -65,7 +65,11 @@ pub struct Effort<'a> {
     reactions: RefCell<HashMap<(String, usize), Result<([f64; 3], [f64; 3]), String>>>,
     shares: RefCell<HashMap<(usize, usize), Result<(Vec<[f64; 6]>, Option<f64>), String>>>,
     run: OnceCell<Result<Read, String>>,
+    unfollowed: OnceCell<Unfollowed>,
+    /// When each moment of the run is.
+    times: OnceCell<Vec<f64>>,
     runs: Cell<usize>,
+    books: OnceCell<books::Books>,
     /// Joint-moments `books` balanced apart from the solve, forces then moments.
     balanced: Cell<usize>,
     balanced_moments: Cell<usize>,
@@ -157,7 +161,10 @@ impl<'a> Effort<'a> {
             reactions: RefCell::default(),
             shares: RefCell::default(),
             run: OnceCell::new(),
+            unfollowed: OnceCell::new(),
+            times: OnceCell::new(),
             runs: Cell::new(0),
+            books: OnceCell::new(),
             balanced: Cell::new(0),
             balanced_moments: Cell::new(0),
             left: RefCell::default(),
@@ -215,6 +222,10 @@ impl<'a> Effort<'a> {
         seen
     }
 
+    pub fn weighs(&self) -> bool {
+        ink_dynamics::gravity(&self.view.borrow().doc).is_some()
+    }
+
     pub fn runs(&self) -> usize {
         self.runs.get()
     }
@@ -229,15 +240,12 @@ impl<'a> Effort<'a> {
         (moment < known).then_some(AtMoment { effort: self, moment, early })
     }
 
-    /// None where a rate reads a solve or simulation, a param is ranged, or a rate is not finite.
+    /// None where a rate reads a solve or simulation, or is not finite. Where one reads a ranged param it is at one value of that: `reads_ranged` says so.
     fn kin(&self) -> Option<&Kin> {
         self.kin
             .get_or_init(|| {
                 let view = &*self.view.borrow();
                 let rates: Vec<ink_dynamics::Rate> = self.rates.iter().copied().collect::<Option<_>>()?;
-                if !view.ctx.p_spans.is_empty() {
-                    return None;
-                }
                 let span = view.motion.or(view.doc.t_span);
                 let t: Vec<f64> = match span {
                     Some((a, b)) => {
@@ -255,6 +263,12 @@ impl<'a> Effort<'a> {
                 rate.iter().flatten().all(|x| x.is_finite()).then_some(Kin { t, rate, span })
             })
             .as_ref()
+    }
+
+    /// Whether a rate reads a param that is ranged: one value of it says nothing of the rest. (A range that only something else reads is none of its.)
+    pub(crate) fn reads_ranged(&self, rate: ink_dynamics::Rate) -> bool {
+        let view = self.view.borrow();
+        !view.ctx.p_spans.is_empty() && view.doc.params_read(&[rate]).iter().any(|&k| view.ctx.p_spans.get(k as u32).is_some())
     }
 
     /// Why an early tool's `Kin` moment has no run fact of the same index (they coincide only at the
@@ -353,12 +367,12 @@ impl<'a> Effort<'a> {
             if let Some(steps) = &run.steps {
                 let mut gaps: Vec<(f64, f64)> = steps.unchecked.iter().chain(&steps.loose).chain(&run.gaps[k]).copied().collect();
                 gaps.sort_by(|a, b| a.0.total_cmp(&b.0));
-                left.extend(ink_lang::motion::not_followed(ink_lang::motion::MODEL_GAP, &gaps));
+                left.extend(ink_lang::motion::not_followed(&strays(run), &gaps));
             }
             left.extend(unsettled_masses(run));
             left
         });
-        fact.left_out.extend(left.iter().cloned());
+        fact.left_out.extend(left.iter().cloned().chain([run.model.effort_wires(k), run.model.effort_friction(k)].into_iter().flatten().filter(|_| effort)));
         fact.notes.push(run.method.into());
         Ok((run, k, fact))
     }
@@ -367,11 +381,30 @@ impl<'a> Effort<'a> {
     /// (`unfollowed`) lies between it and a neighbour (the span's end, past the first or last), where its
     /// band, of the moments the run reads, bounds nothing.
     fn beside_gap(&self, run: &Read, moment: usize) -> Option<String> {
-        let (span, gaps) = (run.span?, unfollowed(run));
+        let (span, gaps) = (run.span?, self.unfollowed(run));
         let t = |i: usize| run.at.get(i).map(|(_, m)| m.t);
         let before = moment.checked_sub(1).and_then(t).unwrap_or(span.0);
         let after = t(moment + 1).unwrap_or(span.1);
-        gaps.iter().any(|g| g.0 <= after && g.1 >= before).then(|| ink_lang::motion::not_followed(ink_lang::motion::MODEL_GAP, &gaps)).flatten()
+        let begun = gaps.reach.partition_point(|g| g.0 <= after);
+        (begun > 0 && gaps.reach[begun - 1].1 >= before).then(|| gaps.why.clone()).flatten()
+    }
+
+    fn times(&self, run: &Read) -> &[f64] {
+        self.times.get_or_init(|| run.at.iter().map(|(_, m)| m.t).collect())
+    }
+
+    fn unfollowed(&self, run: &Read) -> &Unfollowed {
+        self.unfollowed.get_or_init(|| {
+            let mut gaps: Vec<(f64, f64)> = run.steps.iter().flat_map(|s| s.unchecked.iter().chain(&s.loose)).copied().collect();
+            gaps.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let why = ink_lang::motion::not_followed(&strays(run), &gaps);
+            let mut most = f64::NEG_INFINITY;
+            gaps.iter_mut().for_each(|g| {
+                most = most.max(g.1);
+                g.1 = most;
+            });
+            Unfollowed { reach: gaps, why }
+        })
     }
 
     /// The run for a load or tension, or `fact` opened: no gravity, run failed, or a ranged param read.
@@ -425,6 +458,26 @@ impl<'a> Effort<'a> {
     }
 }
 
+// A negative power at the drive means the load is doing work on it.
+// A lossless solution is then no lower bound on the effort. A screw
+// can even lock and require the motor to drive in the other direction.
+fn backdriven(run: &Read, k: usize, m: &Moment, unit: &str) -> Option<String> {
+    let effort = m.effort[k];
+    if !run.model.backdriven(k, m) {
+        return None;
+    }
+    let losses = run.model.unknown_losses(k, m);
+    if losses.is_empty() {
+        return None;
+    }
+    let why = if losses.iter().any(|n| n.ends_with(" (lead-screw)")) {
+        "Without the screw’s efficiency Ink cannot tell whether the motor brakes or must push the load along."
+    } else {
+        "With no losses the load drives the motor. Give the transmission’s efficiency to find the motor effort."
+    };
+    Some(format!("{why} With no loss in {}, the effort would be {effort:.3} {unit} at t = {}.", losses.join(", "), m.t))
+}
+
 impl Tool for Effort<'_> {
     fn measures(&self) -> Option<ink_claims::Worse> {
         Some(ink_claims::Worse::More)
@@ -443,12 +496,14 @@ impl Tool for Effort<'_> {
         if let Some((t, why)) = run.at.iter().find_map(|(_, m)| Some((m.t, run.model.refusal_lossless(k, m)?))) {
             return Some(open_fact(fact, Verdict::NotSettled(Unsettled::Undecided), format!("refused at t {t}: {why}")));
         }
+        if let Some(why) = run.at.iter().find_map(|(_, m)| backdriven(run, k, m, unit)) {
+            return Some(open_fact(fact, Verdict::NotSettled(Unsettled::Lacks), why));
+        }
         let m = &run.at.iter().max_by(|x, y| x.1.effort[k].abs().total_cmp(&y.1.effort[k].abs())).expect("a run reads a moment").1;
         let (peak, rate) = (m.effort[k], m.rate[k]);
         // Where the run does not follow a step, the peak may lie there, at any size and speed: no less than
         // the moments' peak, with no top.
-        let gaps = unfollowed(run);
-        let unfollowed = ink_lang::motion::not_followed(ink_lang::motion::MODEL_GAP, &gaps);
+        let unfollowed = &self.unfollowed(run).why;
         if let Some(why) = unfollowed.clone().filter(|_| speed) {
             return Some(open_fact(fact, Verdict::NotSettled(Unsettled::Undecided), format!("the peak may lie where the run does not read it: {why}")));
         }
@@ -523,11 +578,17 @@ fn jump_note((a, b): (f64, f64)) -> String {
 }
 
 /// The steps the run does not follow, by time: unchecked (no moment read in them) and loose (still bent at
-/// their finest). A limit's own steps (`Read::gaps`) are its effort-limits claim's, not a rating's.
-fn unfollowed(run: &Read) -> Vec<(f64, f64)> {
-    let mut gaps: Vec<(f64, f64)> = run.steps.iter().flat_map(|s| s.unchecked.iter().chain(&s.loose)).copied().collect();
-    gaps.sort_by(|a, b| a.0.total_cmp(&b.0));
-    gaps
+/// their finest). A limit's own steps (`Read::gaps`) are its effort-limits claim's, not a rating's. Found once
+/// a run: every moment of every rating asks.
+struct Unfollowed {
+    /// Where each begins, and the furthest any up to it reaches.
+    reach: Vec<(f64, f64)>,
+    why: Option<String>,
+}
+
+/// Why a run's steps do not follow it, naming what they do not.
+fn strays(run: &Read) -> String {
+    ink_lang::motion::model_gap(run.steps.as_ref().map_or(&[], |s| &s.strays))
 }
 
 fn unsettled_masses(run: &Read) -> impl Iterator<Item = String> + '_ {

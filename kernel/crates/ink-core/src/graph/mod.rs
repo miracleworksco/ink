@@ -4,12 +4,15 @@ mod build;
 mod differentiate;
 mod exact;
 mod fingerprint;
+mod graft;
 mod grid;
 mod index;
 mod motion;
 mod node;
 mod rewrite;
+mod save;
 mod scalar;
+mod steps;
 mod traverse;
 
 #[cfg(test)]
@@ -37,6 +40,9 @@ const PARTIAL: u8 = 32;
 /// No fold or identity drops a marker: 0 times it and it less itself keep their
 /// form.
 const MARKED: u8 = 64;
+/// An operation read as a number (`Graph::read_as_numbers`): a root of a negative
+/// and arithmetic on infinity have no result there, where in a field they are 0.
+const NUMBER: u8 = 128;
 
 /// `Graph::var_mask`.
 const VAR_X: u8 = 1;
@@ -44,6 +50,8 @@ const VAR_Y: u8 = 2;
 const VAR_Z: u8 = 4;
 const VAR_T: u8 = 8;
 const VAR_PARAM: u8 = 16;
+/// Not a variable: a constant kept apart from the same float written otherwise (`beside`).
+const WRITTEN: u8 = 64;
 const VAR_SPATIAL: u8 = VAR_X | VAR_Y | VAR_Z;
 /// A node pushed past `intern` (`nodes` is public): what it reads is found by walking.
 const VAR_UNKNOWN: u8 = 128;
@@ -100,15 +108,22 @@ pub struct Graph {
     pub corners: Vec<(NodeId, NodeId)>,
     corner_index: HashMap<(NodeId, NodeId), u32>,
     wild: std::sync::atomic::AtomicU64,
+    /// Times a fold dropped a number that may have no result, as `strict` would not (`hides`).
+    dropped: std::sync::atomic::AtomicU64,
     /// Per node: `EXACT` (kept apart from the same number written, so a fold of one
     /// is exact or a band, never a rounding), `REAL` (in `reals`), `OWNED` (`own`),
-    /// `ALIAS` (in `domains.original`), and `FIXED`, `PARTIAL` and `MARKED`.
+    /// `ALIAS` (in `domains.original`), and `FIXED`, `PARTIAL`, `MARKED` and `NUMBER`.
     flags: Vec<u8>,
     /// Each such constant is a node of its own, never shared with the same float
     /// made otherwise.
     reals: HashMap<NodeId, exact::RealConstant>,
-    /// Times a node already made was owned (`own`): the one change to a made node,
-    /// so with `strict`, the rules a rewrite folds by (`rules`).
+    /// Of a float in a number that reads t, the number written that it took the place of (`stands_for`).
+    stood_for: HashMap<NodeId, crate::exact::Exact>,
+    /// Each of those kept apart from the float's own node (`beside`), by its float's bits and what it is (`written_as`).
+    written: HashMap<(u64, i128, i128), NodeId>,
+    /// Times a node already made was owned (`own`) or first read as a number
+    /// (`read_as_numbers`): the only changes to a made node, so with `strict`, the
+    /// rules a rewrite folds by (`rules`).
     owned_late: u32,
     /// Per node, the variables its value or bounds read (`depends_on`): `VAR_X`, `VAR_Y`,
     /// `VAR_Z`, `VAR_T`, and `VAR_PARAM` for any param.
@@ -117,7 +132,7 @@ pub struct Graph {
     substs: HashMap<(NodeId, Vec<(Var, NodeId)>), (NodeId, (bool, u32))>,
 }
 
-// Field by field (its `wild` is an atomic), so a field added is a field copied.
+// Field by field (it holds atomics), so a field added is a field copied.
 impl Clone for Graph {
     fn clone(&self) -> Graph {
         let copy = || Graph {
@@ -142,8 +157,11 @@ impl Clone for Graph {
             corners: self.corners.clone(),
             corner_index: self.corner_index.clone(),
             wild: std::sync::atomic::AtomicU64::new(self.wild.load(std::sync::atomic::Ordering::Relaxed)),
+            dropped: std::sync::atomic::AtomicU64::new(self.dropped()),
             flags: self.flags.clone(),
             reals: self.reals.clone(),
+            stood_for: self.stood_for.clone(),
+            written: self.written.clone(),
             owned_late: self.owned_late,
             var_mask: self.var_mask.clone(),
             substs: self.substs.clone(),

@@ -165,7 +165,10 @@ impl<'a> Reader<'a> {
     }
 
     pub fn claim(&mut self, c: &Sexp) -> R<(Claim, Option<NodeId>)> {
-        let (claim, bound) = self.doc.claim(c)?;
+        let (claim, bound) = match self.doc.claim_and_mass(c)? {
+            (_, Some(of)) => self.doc.no_claim_of_mass(c, &of)?,
+            (made, None) => made,
+        };
         match &claim {
             Claim::Metric { metric, .. } => self.record_metric(metric),
             c => self.reads.fields.extend(c.fields()),
@@ -268,6 +271,9 @@ impl<'a> Reader<'a> {
     pub fn items(&mut self, target: &str) -> Result<Vec<Item>, String> {
         let (_, items) = self.doc.scoped_items(target)?;
         for it in &items {
+            if it.attrs.iter().any(|(key, _)| key == "color") {
+                self.doc.load_reads.read_color.set(true);
+            }
             self.reads.fields.push(it.shape);
             if let Some((_, xf)) = &it.instance {
                 self.record_value(&Value::Frame(*xf, Arc::from([])));
@@ -334,7 +340,11 @@ impl<'a> Reader<'a> {
     }
 
     pub fn body(&self, name: &str) -> Option<&Body> {
-        self.doc.body(&self.doc.resolve(name).ok()?)
+        let body = self.doc.body(&self.doc.resolve(name).ok()?)?;
+        if body.attrs.iter().any(|(key, _)| key == "color") {
+            self.doc.load_reads.read_color.set(true);
+        }
+        Some(body)
     }
 
     pub fn forms<T: Form>(&mut self) -> Vec<&T> {

@@ -7,10 +7,10 @@ mod tests;
 use ink_core::V3;
 
 pub use measures::{
-    Buckle, Footprint, SurfaceMeasure, cells_of, interface_shared_what, interface_stepped_what, material_left_warning, material_left_what, parting_cell, sig_down, spread_of,
-    thin_left_warning,
+    Buckle, Footprint, SurfaceMeasure, cells_of, claim_res, interface_shared_what, interface_stepped_what, material_left_warning, material_left_what, parting_cell, settling_res,
+    sig_down, spread_of, thin_left_warning, thin_left_what, told_gap,
 };
-pub(crate) use measures::{Gather, PRESSURE_COVERAGE_LIMIT, glued_warning_with};
+pub(crate) use measures::{Gather, PRESSURE_COVERAGE_LIMIT, glued_warning_with, rounded_width};
 pub(crate) use messages::Warning;
 pub use messages::{Actor, HeldIssue, Incomplete, NamedMessage, Subject};
 
@@ -160,9 +160,16 @@ pub struct Report {
     #[serde(default)]
     pub unstated_holds: Vec<usize>,
     #[serde(default)]
+    /// The cells that glue a gap shut, and the narrowest of it: its middle and its width, as read (told: `told_gap`).
     pub glued: Option<(usize, V3, f64)>,
+    /// The two parts the gap in `glued` lies between, where the model names them (`name_gap`).
+    #[serde(skip)]
+    pub glued_between: Option<[String; 2]>,
     #[serde(default)]
     pub thin_left: Option<(usize, V3)>,
+    /// How wide the narrowest gap in `thin_left` is, mm, where all of it is air.
+    #[serde(default)]
+    pub thin_gap: Option<f64>,
     #[serde(default)]
     pub material_left: Option<(usize, V3)>,
     #[serde(default)]
@@ -276,6 +283,18 @@ impl Report {
             Warning::Plain(s) => !s.starts_with("buckles") && !s.starts_with("buckling not resolved"),
             _ => true,
         });
+    }
+
+    /// Names the two parts the glued gap lies between, once its warnings are rendered.
+    pub fn name_gap(&mut self, parts: Option<[String; 2]>) {
+        if let Some([a, b]) = &parts {
+            for w in &mut self.warnings {
+                if let Some(rest) = w.strip_prefix("a gap is glued shut") {
+                    *w = format!("the gap between '{a}' and '{b}' is glued shut{rest}");
+                }
+            }
+        }
+        self.glued_between = parts;
     }
 
     pub(crate) fn render_warnings(&mut self, loads: &[&str], fixes: &[&str]) {

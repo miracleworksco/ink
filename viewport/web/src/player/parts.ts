@@ -1,12 +1,11 @@
 // The player's parts: which are selected, overridden (placed, recolored, hidden), cut by a plane,
 // arrowed, or overlaid with a simulation's fields, and focusing them.
 
-import type { SceneManifest } from '../bundle';
-import { type PartOverride, type V3, cloneOverride, type OverrideDiff } from '../nav';
+import { type PartOverride, type SceneState, type V3, cloneOverride, type OverrideDiff } from '../nav';
 import { type SlicePlane } from '../renderer';
 import type { ScalarFieldOverlay, SimOverlay } from '../overlay';
 import { cleanArrows, type OverlayArrow } from '../arrows';
-import { type Pass, type PassJob } from '../shader_plan';
+import { type Pass, type PassJob, type ShaderPlan, veilFillJobs } from '../shader_plan';
 import type { ViewPresetName } from '../spacemouse';
 import { PlayerCamera } from './camera';
 
@@ -17,13 +16,37 @@ export type OverrideEntry = { exactPath?: string; query?: string; index?: number
 /** Copies of `entries`, each override its own (`cloneOverride`). */
 const cloneEntries = (entries: OverrideEntry[]): OverrideEntry[] => entries.map((e) => ({ ...e, override: cloneOverride(e.override) }));
 
+type Occurrence = { path: string; ordinal: number };
+
+/** Keep the same occurrence of a repeated path across edits, in selection order. */
+export function occurrences(state: SceneState, indices: readonly number[]): Occurrence[] {
+  if (!indices.length) return [];
+  const { instances } = state.bundle.manifest;
+  const counts = new Map<string, number>();
+  const byIndex = new Map<number, Occurrence>();
+  for (const i of indices) {
+    const path = instances[i].path;
+    counts.set(path, 0);
+    byIndex.set(i, { path, ordinal: 0 });
+  }
+  for (let i = 0; i < instances.length; i++) {
+    const path = instances[i].path;
+    const n = counts.get(path);
+    if (n === undefined) continue;
+    const part = byIndex.get(i);
+    if (part) part.ordinal = n;
+    counts.set(path, n + 1);
+  }
+  return [...byIndex.values()];
+}
+
 /** What the user asks of the parts shown. */
 export abstract class PlayerParts extends PlayerCamera {
-  protected lastSelectedPaths: string[] = [];
+  protected savedSelection: Occurrence[] = [];
   protected pendingSelectedQuery: string | null = null;
   protected pendingSelectedIndices: number[] | null = null;
   protected lastOverrideEntries: OverrideEntry[] | null = null;
-  protected sheetsOverrideJob: PassJob | null = null;
+  protected sheetsOverrideJobs: ShaderPlan['sheetsOverrideJobs'] | null = null;
   protected sheetsOverrideLoading = false;
   protected onScalarOverlayChange?: (active: { title: string; scalar: ScalarFieldOverlay } | null) => void;
 
@@ -48,10 +71,14 @@ export abstract class PlayerParts extends PlayerCamera {
     this.overridesChanged(this.restoreOverrides(entries));
   }
 
-  /** The selected instances' paths. */
-  protected selectedPaths(): string[] {
-    const instances = this.state!.bundle.manifest.instances;
-    return Array.from(this.selectedSet).map((i) => instances[i]?.path).filter((p): p is string => Boolean(p));
+  /** Missing occurrences drop out, even if another instance has the same path. */
+  protected resolveOccurrences(selected: readonly Occurrence[]): number[] {
+    if (!selected.length) return [];
+    const { instances } = this.state!.bundle.manifest;
+    const slots = new Map<string, number[]>();
+    for (const { path } of selected) slots.set(path, []);
+    for (let i = 0; i < instances.length; i++) slots.get(instances[i].path)?.push(i);
+    return selected.flatMap(({ path, ordinal }) => slots.get(path)![ordinal] ?? []);
   }
 
   /** `indices` (each a valid instance, once) added to the selection's set and bits. */
@@ -59,33 +86,23 @@ export abstract class PlayerParts extends PlayerCamera {
     for (const idx of indices) {
       if (!this.selectedSet.has(idx)) {
         this.selectedSet.add(idx);
-        this.selectedWords[idx >>> 5] |= 1 << (idx & 31);
+        for (const i of this.state!.drawnAs(idx)) this.selectedWords[i >>> 5] |= 1 << (i & 31);
       }
     }
     this.selectedCount = this.selectedSet.size;
     this.selectedInst = this.selectedCount > 0 ? this.selectedSet.values().next().value! : -1;
   }
 
-  /** The instances at `paths` (or explicit `indices`) selected, in a selection buffer for `instances`. */
-  protected selectPaths(instances: SceneManifest['instances'], paths: string[] | null, indices?: readonly number[] | null): void {
-    const selWordCount = Math.max(4, Math.ceil(Math.max(instances.length, 1) / 32));
+  /** A selection buffer sized for the new scene. */
+  protected initSelection(indices: readonly number[]): void {
+    const { bundle: { manifest: { instances } }, instances: drawn } = this.state!;
+    const selWordCount = Math.max(4, Math.ceil(Math.max(drawn.length, 1) / 32));
     this.selectedWords = new Uint32Array(selWordCount);
     this.selectedBuf?.destroy();
     this.selectedBuf = this.storageBuf('selected-bits', selWordCount * 4);
     this.selectedSet.clear();
-    this.selectedCount = 0;
-    this.selectedInst = -1;
-    if (indices && indices.length > 0) {
-      this.addSelected(indices.filter((idx) => Number.isInteger(idx) && idx >= 0 && idx < instances.length));
-    } else if (paths && paths.length > 0) {
-      const pathToIdx = new Map<string, number>();
-      for (let i = 0; i < instances.length; i++) {
-        pathToIdx.set(instances[i].path, i);
-      }
-      this.addSelected(paths.map((p) => pathToIdx.get(p)).filter((i): i is number => i !== undefined));
-    }
+    this.addSelected(indices.filter((idx) => Number.isInteger(idx) && idx >= 0 && idx < instances.length));
     this.device.queue.writeBuffer(this.selectedBuf, 0, this.selectedWords);
-    this.lastSelectedPaths = this.selectedPaths();
   }
 
   matchParts(query: string): number[] {
@@ -110,7 +127,7 @@ export abstract class PlayerParts extends PlayerCamera {
   selectInstances(indices: readonly number[]): void {
     if (!this.state || !this.selectedBuf) {
       this.pendingSelectedQuery = null;
-      this.lastSelectedPaths = [];
+      this.savedSelection = [];
       const clean = indices.filter((raw) => Number.isInteger(raw) && raw >= 0);
       this.pendingSelectedIndices = clean.length > 0 ? clean : null;
       return;
@@ -123,7 +140,6 @@ export abstract class PlayerParts extends PlayerCamera {
     this.selectedSet.clear();
     this.selectedWords.fill(0);
     this.addSelected(indices.filter((idx) => Number.isInteger(idx) && idx >= 0 && idx < nInst));
-    this.lastSelectedPaths = this.selectedPaths();
     this.device.queue.writeBuffer(this.selectedBuf, 0, this.selectedWords);
     this.recomposite();
   }
@@ -140,7 +156,7 @@ export abstract class PlayerParts extends PlayerCamera {
     if (!this.state) {
       this.pendingSelectedQuery = query.trim();
       this.pendingSelectedIndices = null;
-      this.lastSelectedPaths = [];
+      this.savedSelection = [];
       return [];
     }
     const matches = this.matchParts(query);
@@ -225,22 +241,41 @@ export abstract class PlayerParts extends PlayerCamera {
     return diff;
   }
 
+  /** The overridden looks' passes made: the resting one, then a moving picture's own, which draws with the resting one till it is. */
   protected ensureSheetsOverride(): void {
-    const job = this.sheetsOverrideJob;
-    if (!job || this.passes.sheetsOverride || this.sheetsOverrideLoading || this.destroyed) return;
+    const jobs = this.sheetsOverrideJobs;
+    // (This scene's: a load puts others in their place, and these are then nobody's.)
+    const passes = this.passes;
+    if (!jobs || passes.sheetsOverride || this.sheetsOverrideLoading || this.destroyed) return;
     this.sheetsOverrideLoading = true;
     const gen = this.generation;
-    void this.pipes.compute(job.label, job.entry, job.code)
-      .then((pipeline) => {
-        this.sheetsOverrideLoading = false;
+    const made = async (job: PassJob): Promise<Pass> =>
+      ({ pipeline: await this.pipes.compute(job.label, job.entry, job.code), bindings: job.bindings, group: null });
+    const install = async (from: { tiles: PassJob; left: PassJob | null }, tiles: 'sheetsOverride' | 'sheetsOverrideFast', left: 'sheetsOverrideLeft' | 'sheetsOverrideLeftFast') => {
+      // (Together: tiles drawn without the pass for what they leave would have holes.)
+      const [a, b, plan] = await Promise.all([made(from.tiles), from.left && made(from.left), from.left && made(jobs.planLeft)]);
+      if (this.stale(gen)) return;
+      if (this.roomPixels > 0) for (const pass of [a, b, plan]) if (pass) this.bindPass(pass);
+      passes.planOverrideLeft = plan;
+      passes[tiles] = a;
+      passes[left] = b;
+    };
+    void install(jobs.rest, 'sheetsOverride', 'sheetsOverrideLeft')
+      .then(() => {
         if (this.stale(gen)) return;
-        const pass: Pass = { pipeline, bindings: job.bindings, group: null };
-        if (this.roomPixels > 0) this.bindPass(pass);
-        this.passes.sheetsOverride = pass;
-        if (this.state && this.state.hasAppearanceOverrides()) this.markDirty(false);
+        this.sheetsOverrideLoading = false;
+        if (this.state?.hasAppearanceOverrides()) this.markDirty(false);
+        return install(jobs.fast, 'sheetsOverrideFast', 'sheetsOverrideLeftFast');
+      })
+      .then(async () => {
+        const { planCoarse, planFill, gather, fill } = veilFillJobs;
+        const all = await Promise.all([planCoarse, planFill, gather, fill].map(made));
+        if (this.stale(gen)) return;
+        if (this.roomPixels > 0) for (const pass of all) this.bindPass(pass);
+        passes.veilFill = { planCoarse: all[0], planFill: all[1], gather: all[2], fill: all[3] };
       })
       .catch(() => {
-        this.sheetsOverrideLoading = false;
+        if (!this.stale(gen)) this.sheetsOverrideLoading = false;
       });
   }
 
@@ -266,6 +301,11 @@ export abstract class PlayerParts extends PlayerCamera {
       return;
     }
     this.overridesChanged(this.applyOverrideMapToState(overrides));
+  }
+
+  /** The wires drawn between parts moved by hand apart from each other, by path: carried along with them, a guess. */
+  carriedWires(): string[] {
+    return this.state?.carriedWires() ?? [];
   }
 
   clearPartOverrides(): void {
@@ -296,6 +336,7 @@ export abstract class PlayerParts extends PlayerCamera {
       return;
     }
     this.overridesDirty = true;
+    this.restBands = { px: -1, paced: true };
     this.dirtyOverrideInsts.clear();
     this.histValid = false;
     this.markDirty(true);
@@ -356,7 +397,7 @@ export abstract class PlayerParts extends PlayerCamera {
   setSimOverlays(overlays: readonly SimOverlay[]): void {
     const hadScalar = this.simOverlay.hasScalar();
     if (this.state) {
-      this.simOverlay.setPartPaths(this.state.bundle.manifest.instances.map((i) => i.path));
+      this.simOverlay.setPartPaths(this.state.instances.map((i) => i.path));
     }
     this.simOverlay.setOverlays(overlays, () => {
       if (this.simOverlay.hasScalar()) {

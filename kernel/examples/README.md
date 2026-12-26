@@ -1,14 +1,17 @@
 # Examples
 
-Small models, each showing one thing ink does. Each holds every claim it
-states except those it marks as meant to fail (`; expect-status: NAME
-fails`). Each line names the section of
+Small models, each showing one thing ink does. Each model names any claim
+expected to fail (`; expect-status: NAME fails`) or stay open
+(`; expect-status: NAME unknown`). Each line names the section of
 [the worked example](../docs/guide/walkthrough.md) it goes with.
 
+- [arm-leads.ink](arm-leads.ink) follows six loops of servo cable as the five joints of an arm turn. ([5. Motion](../docs/guide/walkthrough.md#5-an-assembly-that-moves))
 - [build-order.ink](build-order.ink): an assembly order checked step by step: each part comes in clear of those placed before it, and a screw too long for its blind tap fails. ([5. Motion](../docs/guide/walkthrough.md#5-an-assembly-that-moves))
+- [cable-chain.ink](cable-chain.ink): a cable chain beside a linear axis: its links hinged at every pose, enough of them for the travel, clear of the machine as it runs. ([5. Motion](../docs/guide/walkthrough.md#5-an-assembly-that-moves))
 - [chain-drive.ink](chain-drive.ink): a roller chain on two sprockets, every link a part, checked for interference as the chain runs. ([5. Motion](../docs/guide/walkthrough.md#5-an-assembly-that-moves))
 - [curves.ink](curves.ink): profiles, curves and sweeps from the standard library. ([3. A part](../docs/guide/walkthrough.md#3-ask-for-a-part))
 - [desk-lamp.ink](desk-lamp.ink): a lamp whose centre of mass stays over its base on a 10° slope with the arm swung any way, and a long-armed copy that tips: measured claims, holding and failing. ([4. Answers](../docs/guide/walkthrough.md#4-read-the-answer))
+- [filament-tube.ink](filament-tube.ink) follows a 390 mm tube from a fixed inlet to a moving printer head. ([5. Motion](../docs/guide/walkthrough.md#5-an-assembly-that-moves))
 - [frames.ink](frames.ink): a pin and a bearing seated by frames, with claims that fail if the pin floats or the bearing floats or sinks. ([5. Motion](../docs/guide/walkthrough.md#5-an-assembly-that-moves))
 - [geared-drive.ink](geared-drive.ink): a motor, a pulley on its shaft and a 15:45 gear pair, the teeth checked over the motor's angle. ([5. Motion](../docs/guide/walkthrough.md#5-an-assembly-that-moves))
 - [gyroid-heat-exchanger.ink](gyroid-heat-exchanger.ink): one gyroid wall splitting a barrel into two channels that never meet. ([3. A part](../docs/guide/walkthrough.md#3-ask-for-a-part))
@@ -26,3 +29,4 @@ fails`). Each line names the section of
 - [sls-hollow.ink](sls-hollow.ink): a hollowed SLS knob, its escape holes and enclosed voids checked. ([6. Can it be made?](../docs/guide/walkthrough.md#6-can-it-be-made))
 - [spring-press.ink](spring-press.ink): a spring whose shape compresses as the press moves. ([5. Motion](../docs/guide/walkthrough.md#5-an-assembly-that-moves))
 - [two-link-arm.ink](two-link-arm.ink): a two-link arm on servos, each placed on the one before, its tip checked where the angles put it. ([5. Motion](../docs/guide/walkthrough.md#5-an-assembly-that-moves))
+- [wired-slide.ink](wired-slide.ink): a power cable, a sensor cable and an air tube through a cable chain to a carriage: each placed in the chain, hung, cut to length and held to its maker's bend as it rolls. ([5. Motion](../docs/guide/walkthrough.md#5-an-assembly-that-moves))

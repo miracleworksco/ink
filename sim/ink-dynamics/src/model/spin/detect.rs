@@ -1,7 +1,6 @@
 use crate::model::{M3, ROUNDING, V3, mv, tr};
 use ink_core::eval::Ctx;
 use ink_core::graph::{Graph, NodeId, UnOp, Var};
-use ink_core::v3::norm;
 use ink_lang::view::ModelView;
 use ink_lang::{Value, Xf};
 use std::collections::HashSet;
@@ -106,7 +105,6 @@ pub(in crate::model) fn spin(
     v: &mut ModelView,
     it: &ink_lang::Item,
     density: Option<NodeId>,
-    balanced: bool,
     changes: &dyn Fn(&Graph, NodeId) -> bool,
     turning: &[Turning],
     eps: &[u32],
@@ -147,8 +145,6 @@ pub(in crate::model) fn spin(
     let at = |n: NodeId| v.doc.scalar(n, &v.ctx);
     let (r, t): (M3, V3) = (std::array::from_fn(|i| std::array::from_fn(|j| at(c.r[i][j]))), std::array::from_fn(|i| at(c.t[i])));
     let point = mv(&tr(&r), &t).map(|x| -x);
-    let near = ROUNDING * (1.0 + norm(t));
-    let balanced_about = balanced && [r[axis][0], r[axis][1], point[0], point[1]].iter().all(|x| x.abs() <= near);
     let [x, y, z] = [Var::X, Var::Y, Var::Z].map(|k| v.doc.g.var(k));
     let onto_z = match axis {
         0 => [(Var::X, z), (Var::Y, x), (Var::Z, y)],
@@ -160,7 +156,7 @@ pub(in crate::model) fn spin(
         let h = v.doc.g.subst(h, &onto_z);
         matches!(turn_symmetry(&v.doc.g, h).order, Order::Every | Order::Of(3..))
     };
-    let round = balanced_about || (round(it.shape) && density.is_none_or(round));
+    let round = round(it.shape) && density.is_none_or(round);
     let rest = entries(&v.doc.compose(&c, &frame));
     Some(Spin { rest, angle, radians, axis: (point, r[axis]), round, link: path, frame, turn_axis: axis, within: (r, t), slack })
 }

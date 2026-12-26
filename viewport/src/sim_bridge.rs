@@ -81,7 +81,8 @@ fn run_flow(doc: &mut ink::lang::Doc, ctx: &ink::eval::Ctx, (picked, nodes): &Pi
 pub fn solve_overlays_for_file(path: &Path, target_name: Option<&str>, active_field: FlowOverlayField, colormap_override: Option<Colormap>) -> Result<Vec<SimOverlay>, String> {
     let dirs: Vec<_> = crate::ink_open::import_root(path).into_iter().collect();
     let mut doc = ink::load_file_importing(path, &[], &dirs).map_err(|e| e.message)?;
-    let ctx = doc.ctx(&[], doc.t_span.map_or(0.0, |s| s.0))?;
+    // (A claim that is not settled is none of what a study reads.)
+    let ctx = doc.pose(&[], doc.t_span.map_or(0.0, |s| s.0))?.solved().map_err(|e| e.message)?.each(&doc, &[]).0;
 
     // Try structural/thermal `(study ...)` first when present and matching `target_name`,
     // otherwise fall back seamlessly to `(flow ...)`.

@@ -34,6 +34,9 @@ pub struct Solution {
     pub(crate) node_reliable: Vec<bool>,
     #[serde(with = "crate::packed::vec")]
     pub u: Vec<f64>,
+    /// A temperature difference or nonzero assembled power at some step.
+    #[serde(default)]
+    pub thermal_drive: bool,
     #[serde(default, with = "crate::packed::vec")]
     pub(crate) rhs: Vec<f64>,
     #[serde(default, with = "crate::packed::vec")]
@@ -638,7 +641,7 @@ impl Solution {
         self.fields_set = true;
     }
 
-    fn loads(&self) -> Option<(&Corners, &Geometry, &Loads)> {
+    pub(crate) fn loads(&self) -> Option<(&Corners, &Geometry, &Loads)> {
         let c = self.corners.as_deref()?;
         let geo = c.geometry(self);
         Some((c, geo, ink_kernel::once::get_or_compute(&self.loads, || Loads::new(self, c, geo))))
@@ -726,15 +729,23 @@ impl Solution {
     pub fn loaded_corner(&self) -> Option<V3> {
         let (c, geo, loads) = self.loads()?;
         *ink_kernel::once::get_or_compute(&self.left.1, || {
-            let first = loads.order.chunks(BATCH).find_map(|chunk| {
-                let batch: Vec<usize> = chunk.iter().map(|&k| k as usize).collect();
-                c.survey(self, &batch);
-                let found = geo.found.lock().expect("corners");
-                batch.iter().find_map(|&k| found[k].as_ref().and_then(|f| f.as_ref()).filter(|f| f.loaded(loads)).map(|f| f.crease.at))
-            });
-            c.keep();
-            first
+            self.corner_of(c, geo, loads).or_else(|| {
+                let whole = c.whole.as_deref()?;
+                let geo = whole.geometry(self);
+                self.mirror_corner(c, whole, loads).or_else(|| self.corner_of(whole, geo, &Loads::new(self, whole, geo)))
+            })
         })
+    }
+
+    fn corner_of(&self, c: &Corners, geo: &Geometry, loads: &Loads) -> Option<V3> {
+        let first = loads.order.chunks(BATCH).find_map(|chunk| {
+            let batch: Vec<usize> = chunk.iter().map(|&k| k as usize).collect();
+            c.survey(self, &batch);
+            let found = geo.found.lock().expect("corners");
+            batch.iter().find_map(|&k| found[k].as_ref().and_then(|f| f.as_ref()).filter(|f| f.loaded(loads)).map(|f| f.crease.at))
+        });
+        c.keep();
+        first
     }
 
     /// Band-wide sharp inside corner check over `u(dp) = u_0 + sum_k dp_k * u_k` with `|dp_k| <= |w_k|`.
@@ -749,14 +760,18 @@ impl Solution {
         let Some(loads) = Loads::over(self, rates, c, geo) else {
             return Err("cannot pair stress reads across mismatched basis solutions".into());
         };
-        let first = loads.order.chunks(BATCH).find_map(|chunk| {
-            let batch: Vec<usize> = chunk.iter().map(|&k| k as usize).collect();
-            c.survey(self, &batch);
-            let found = geo.found.lock().expect("corners");
-            batch.iter().find_map(|&k| found[k].as_ref().and_then(|f| f.as_ref()).filter(|f| f.loaded(&loads)).map(|f| f.crease.at))
-        });
-        c.keep();
-        Ok(first)
+        if let Some(at) = self.corner_of(c, geo, &loads) {
+            return Ok(Some(at));
+        }
+        let Some(whole) = c.whole.as_deref() else { return Ok(None) };
+        if let Some(at) = self.mirror_corner(c, whole, &loads) {
+            return Ok(Some(at));
+        }
+        let geo = whole.geometry(self);
+        let Some(loads) = Loads::over(self, rates, whole, geo) else {
+            return Err("cannot pair stress reads across mismatched basis solutions".into());
+        };
+        Ok(self.corner_of(whole, geo, &loads))
     }
 
     #[doc(hidden)]

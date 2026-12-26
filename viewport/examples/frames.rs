@@ -12,6 +12,46 @@ fn percentiles(label: &str, mut samples: Vec<f64>) {
     println!("{label} ({}): p50 {:.3} ms, p95 {:.3} ms, p99 {:.3} ms", samples.len(), at(50), at(95), at(99));
 }
 
+/// Turned from its first picture until every body is shown fitted, as a window would be: how evenly its
+/// pictures come meanwhile.
+fn while_refining(vp: &mut Viewport, gpu: &Gpu, view: &wgpu::TextureView, file: &std::path::Path, opts: OpenOptions, size: (u32, u32)) {
+    let opened = Instant::now();
+    vp.load_ink_with(file, opts).unwrap();
+    println!("first open: {:.2} s", opened.elapsed().as_secs_f64());
+    let (cx, cy) = (size.0 as f64 / 2.0, size.1 as f64 / 2.0);
+    vp.input(Input::Cursor { x: cx, y: cy });
+    vp.input(Input::Press(Drag::Orbit));
+    let period = Duration::from_secs_f64(1.0 / vp.target_fps());
+    let (t, mut k, mut last) = (Instant::now(), 0u32, None::<Instant>);
+    let (mut intervals, mut shares, mut turns) = (Vec::new(), Vec::new(), Vec::new());
+    while vp.refining() {
+        if let Some(wait) = (t + period * k).checked_duration_since(Instant::now()) {
+            std::thread::sleep(wait);
+        }
+        let turn = Instant::now();
+        if let Some(ink_viewport::Event::Refined(i)) = vp.poll_watch() {
+            println!("  {:.2} s: {} fitted, {} left; handed over in {:.1} ms", opened.elapsed().as_secs_f64(), i.fitted_bodies, i.fit_pending, turn.elapsed().as_secs_f64() * 1e3);
+        }
+        vp.input(Input::Cursor { x: cx + 6.0 * k as f64, y: cy + 2.0 * (k as f64 * 0.1).sin() });
+        vp.tick(period.as_secs_f64());
+        if let Some(f) = vp.poll_frame().unwrap() {
+            shares.push(f.share);
+        }
+        if vp.submit_frame(view).unwrap() == FrameSubmission::Submitted
+            && let Some(at) = last.replace(Instant::now())
+        {
+            intervals.push(at.elapsed().as_secs_f64() * 1e3);
+        }
+        turns.push(turn.elapsed().as_secs_f64() * 1e3);
+        k += 1;
+    }
+    gpu.wait();
+    println!("while it was fitted: {} pictures in {:.1} s, share {:.2}", intervals.len() + 1, t.elapsed().as_secs_f64(), shares.iter().sum::<f64>() / shares.len().max(1) as f64);
+    println!("longest between two: {:.1} ms; over 25 ms: {}", intervals.iter().copied().fold(0.0, f64::max), intervals.iter().filter(|ms| **ms > 25.0).count());
+    percentiles("frame interval", intervals);
+    percentiles("a turn of the host's loop", turns);
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let file = std::path::PathBuf::from(args.next().expect("FILE.ink"));
@@ -24,6 +64,9 @@ fn main() {
     let mut no_upgrade = false;
     let mut rest_only = false;
     let mut play = false;
+    let mut refining = false;
+    // A part alone solid, the rest ghosts, as a host inspects it; looked at close; and where to leave the picture at rest.
+    let (mut inspect, mut close, mut png) = (None, false, None);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--no-fit" => {
@@ -42,6 +85,14 @@ fn main() {
                 play = true;
                 continue;
             }
+            "--close" => {
+                close = true;
+                continue;
+            }
+            "--refining" => {
+                refining = true;
+                continue;
+            }
             "--rest-only" => {
                 rest_only = true;
                 continue;
@@ -50,6 +101,8 @@ fn main() {
         }
         let v = args.next().expect("a value");
         match a.as_str() {
+            "--inspect" => inspect = Some(v),
+            "--png" => png = Some(v),
             "--size" => size = v.split_once('x').map(|(w, h)| (w.parse().unwrap(), h.parse().unwrap())).expect("WxH"),
             "--look" => {
                 look = match v.as_str() {
@@ -102,6 +155,21 @@ fn main() {
     if no_fit {
         opts.fit = false;
     }
+    let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    if refining {
+        while_refining(&mut vp, &gpu, &view, &file, opts, size);
+        return;
+    }
     let rounds: &[&str] = if once { &["first open"] } else { &["first open", "open again"] };
     for &round in rounds {
         let t = Instant::now();
@@ -136,17 +204,6 @@ fn main() {
         }
         println!("  settled: {:.2} s", t.elapsed().as_secs_f64());
     }
-    let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
-        label: None,
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        view_formats: &[],
-    });
-    let view = tex.create_view(&Default::default());
     if let Some(normal) = slice_axis {
         let origin = vp.camera().map(|c| c.target).unwrap_or([0.0; 3]);
         vp.set_slice_plane(Some(SlicePlane { origin, normal }));
@@ -154,6 +211,24 @@ fn main() {
     }
     let (cx, cy) = (size.0 as f64 / 2.0, size.1 as f64 / 2.0);
     vp.input(Input::Cursor { x: cx, y: cy });
+    if let Some(part) = &inspect {
+        if close {
+            assert!(vp.focus_part(part), "no part {part}");
+            (0..8).for_each(|_| vp.tick(0.1));
+        }
+        vp.set_focus_prefix(Some(part));
+        let ghosts = vp.instance_modes().iter().filter(|m| **m == ink_viewport::InstanceMode::Ghost).count();
+        println!("inspecting {part}{}: {ghosts} ghosts", if close { ", close" } else { "" });
+        let t = Instant::now();
+        let (img, f) = vp.snapshot(16).unwrap();
+        println!("  settled after {:.2} s, 16 pictures; the last {:.1} ms", t.elapsed().as_secs_f64(), f.map_or(0.0, |f| f.ms));
+        if let Some(png) = &png {
+            let mut e = png::Encoder::new(std::fs::File::create(png).unwrap(), img.width, img.height);
+            e.set_color(png::ColorType::Rgba);
+            e.set_depth(png::BitDepth::Eight);
+            e.write_header().unwrap().write_image_data(&img.rgba).unwrap();
+        }
+    }
     if rest_only {
         let mut rest = Vec::new();
         let t0 = Instant::now();
@@ -202,8 +277,18 @@ fn main() {
     let t = Instant::now();
     let mut ticked = t;
     for k in 0..420 {
-        if let Some(wait) = (t + period * k).checked_duration_since(Instant::now()) {
-            std::thread::sleep(wait);
+        // (As a window does: a picture on its way is looked for each millisecond till the next is due.)
+        while let Some(wait) = (t + period * k).checked_duration_since(Instant::now()) {
+            if !vp.frame_pending() {
+                std::thread::sleep(wait);
+                break;
+            }
+            std::thread::sleep(wait.min(Duration::from_millis(1)));
+            if let Some(f) = vp.poll_frame().unwrap()
+                && pending_at.take().is_some_and(|k| k >= 60)
+            {
+                moving.push(f);
+            }
         }
         if play {
             // (As a window does: the time since the picture before, however late it was.)
@@ -259,6 +344,7 @@ fn main() {
     }
     percentiles("GPU frame time", moving.iter().filter_map(|f| f.gpu_ms).collect());
     percentiles("frame interval (target ready to present)", intervals);
+    percentiles("from its submission until it was there", moving.iter().map(|f| f.wall_ms).collect());
     let mean = |k: usize| moving.iter().map(|f| f.passes[k]).sum::<f64>() / moving.len().max(1) as f64;
     println!("passes, mean ms: {}", PASSES.iter().enumerate().map(|(k, p)| format!("{p} {:.2}", mean(k))).collect::<Vec<_>>().join(", "));
     println!("longest submission: {:.1} ms", moving.iter().map(|f| f.longest_ms).fold(0.0, f64::max));
@@ -279,7 +365,14 @@ fn main() {
         if m.is_empty() { (0.0, 0.0, 0.0) } else { (m[0], m[m.len() / 2], m[m.len() * 9 / 10]) }
     };
     let share = moving.iter().map(|f| f.share).sum::<f64>() / moving.len().max(1) as f64;
-    println!("moving: {} frames, {} incomplete, mean share {share:.2}, look {:?}", moving.len(), moving.iter().filter(|f| !f.complete).count(), moving.last().map(|f| f.look));
+    // (Of the solid parts: ghosts among them are traced coarser.)
+    let solid = moving.iter().map(|f| f64::from(f.width) / f64::from(size.0)).sum::<f64>() / moving.len().max(1) as f64;
+    println!(
+        "moving: {} frames, {} incomplete, mean share {share:.2}, drawn at {solid:.2}, look {:?}",
+        moving.len(),
+        moving.iter().filter(|f| !f.complete).count(),
+        moving.last().map(|f| f.look)
+    );
     let (r0, r50, r90) = ms(&rest);
     println!("at rest: {} frames, least {r0:.2} ms, median {r50:.2} ms, 90th {r90:.2} ms, look {:?}", rest.len(), rest.last().map(|f| f.look));
 }

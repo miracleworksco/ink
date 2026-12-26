@@ -250,16 +250,17 @@ pub(super) fn assemble(
         sys.across = across_of(st, settled, lent, &final_of, &remap, nn, &sys);
     }
     // Held-value work at unit scale: a redesign refuses moved fixes, so it is never rescaled.
-    for l in lent {
+    for l in lent.iter().filter(|l| l.t.v != [0.0; 3]) {
+        let pf = l.pf(ndof, ne);
         for col in 0..ne {
             let to = masters(&sys, sys.cells[final_of[l.to] as usize].nodes[col / ndof]);
             for a in 0..ndof {
                 for &(q, wq) in &to {
                     let dof = q as usize * ndof + col % ndof;
-                    let term = l.w * l.pf[a * ne + col] * l.t.v[a] * wq;
+                    let term = l.w * pf[a * ne + col] * l.t.v[a] * wq;
                     f[dof] -= term;
                     let t_abs = ink_core::interval::mul_dir(
-                        ink_core::interval::mul_dir(ink_core::interval::mul_dir(l.w.abs(), l.pf[a * ne + col].abs(), true), l.t.v[a].abs(), true),
+                        ink_core::interval::mul_dir(ink_core::interval::mul_dir(l.w.abs(), pf[a * ne + col].abs(), true), l.t.v[a].abs(), true),
                         wq.abs(),
                         true,
                     );
@@ -335,60 +336,94 @@ fn across_of(st: &Study, cells: &Cells, lent: &[Lent], final_of: &[u32], remap: 
         groups.push((start, end));
         start = end;
     }
-    let triplets: Vec<(u32, u32, u32, f64)> = groups
-        .par_iter()
-        .enumerate()
-        .flat_map_iter(|(gid, &(a, b))| {
-            let first = &lent[order[a]];
-            let scale = lent_scale(final_of, sys, first);
-            let mut blk = [0.0; 576];
-            for &idx in &order[a..b] {
-                let l = &lent[idx];
-                let sw = -scale * l.w;
-                let ns: [f64; 8] = std::array::from_fn(|i| sw * shape_n(i, l.t.xi));
-                for col in 0..ne {
-                    for ax in 0..ndof {
-                        let pf = l.pf[ax * ne + col];
-                        if pf == 0.0 {
-                            continue;
-                        }
-                        for i in 0..8 {
-                            blk[(i * ndof + ax) * ne + col] += ns[i] * pf;
-                        }
-                    }
-                }
-            }
-            let from_nodes = cell_nodes[first.from];
-            let to_nodes = cell_nodes[first.to];
-            let mut out = Vec::new();
-            let mut s_p = [(0u32, 1.0)];
-            let mut s_q = [(0u32, 1.0)];
-            let g = gid as u32;
-            for i in 0..8 {
-                let mp = sys.node_masters(remap[from_nodes[i] as usize], &mut s_p);
+    let mut blocks = vec![0.0; groups.len() * ne * ne];
+    blocks.par_chunks_mut(ne * ne).zip(&groups).for_each(|(blk, &(a, b))| {
+        let scale = lent_scale(final_of, sys, &lent[order[a]]);
+        for l in order[a..b].iter().map(|&i| &lent[i]) {
+            let sw = -scale * l.w;
+            let ns: [f64; 8] = std::array::from_fn(|i| sw * shape_n(i, l.t.xi));
+            let pf = l.pf(ndof, ne);
+            for col in 0..ne {
                 for ax in 0..ndof {
-                    let row = i * ndof + ax;
-                    for col in 0..ne {
-                        let v = blk[row * ne + col];
-                        if v == 0.0 {
-                            continue;
-                        }
-                        let mq = sys.node_masters(remap[to_nodes[col / ndof] as usize], &mut s_q);
-                        let d = (col % ndof) as u32;
-                        for &(p, wp) in mp {
-                            let r = p * ndof as u32 + ax as u32;
-                            for &(q, wq) in mq {
-                                let c = q * ndof as u32 + d;
-                                let val = v * wp * wq;
-                                out.push((r, c, g, val));
-                                out.push((c, r, g, val));
-                            }
+                    let pf = pf[ax * ne + col];
+                    if pf == 0.0 {
+                        continue;
+                    }
+                    for i in 0..8 {
+                        blk[(i * ndof + ax) * ne + col] += ns[i] * pf;
+                    }
+                }
+            }
+        }
+    });
+    // The entries group `g` adds in the rows `band`.
+    let entries = |g: usize, band: &std::ops::Range<u32>, out: &mut Vec<(u32, u32, f64)>| {
+        let first = &lent[order[groups[g].0]];
+        let blk = &blocks[g * ne * ne..(g + 1) * ne * ne];
+        let (mut s_p, mut s_q) = ([(0u32, 1.0)], [(0u32, 1.0)]);
+        for i in 0..8 {
+            let mp = sys.node_masters(remap[cell_nodes[first.from][i] as usize], &mut s_p);
+            for ax in 0..ndof {
+                for col in 0..ne {
+                    let v = blk[(i * ndof + ax) * ne + col];
+                    if v == 0.0 {
+                        continue;
+                    }
+                    let mq = sys.node_masters(remap[cell_nodes[first.to][col / ndof] as usize], &mut s_q);
+                    let d = (col % ndof) as u32;
+                    for &(p, wp) in mp {
+                        let r = p * ndof as u32 + ax as u32;
+                        for &(q, wq) in mq {
+                            let c = q * ndof as u32 + d;
+                            let val = v * wp * wq;
+                            out.extend([(r, c, val), (c, r, val)].into_iter().filter(|e| band.contains(&e.0)));
                         }
                     }
                 }
             }
+        }
+    };
+    // A band of rows at a time, by the groups that reach it: all their entries at once, before the many that
+    // fall on one another are summed, took several times what is left of them.
+    let rows = (nn * ndof) as u32;
+    let bands = rows.div_ceil(BAND_ROWS) as usize;
+    let mut reach: Vec<Vec<u32>> = vec![Vec::new(); bands];
+    for (g, &(a, _)) in groups.iter().enumerate() {
+        let l = &lent[order[a]];
+        let mut single = [(0u32, 1.0)];
+        for n in cell_nodes[l.from].iter().chain(&cell_nodes[l.to]) {
+            for &(m, _) in sys.node_masters(remap[*n as usize], &mut single) {
+                for band in (m * ndof as u32) / BAND_ROWS..=(m * ndof as u32 + ndof as u32 - 1) / BAND_ROWS {
+                    let to = &mut reach[band as usize];
+                    if to.last() != Some(&(g as u32)) {
+                        to.push(g as u32);
+                    }
+                }
+            }
+        }
+    }
+    let banded: Vec<Vec<(u32, u32, f64)>> = reach
+        .into_par_iter()
+        .enumerate()
+        .map(|(band, of)| {
+            let at = band as u32 * BAND_ROWS..(band as u32 + 1) * BAND_ROWS;
+            let mut out = Vec::new();
+            of.iter().for_each(|&g| entries(g as usize, &at, &mut out));
+            // In the groups' order where one entry has several terms (the sort is stable), so summed alike.
+            out.sort_by_key(|e| (e.0, e.1));
+            out.dedup_by(|e, kept| {
+                let same = (e.0, e.1) == (kept.0, kept.1);
+                if same {
+                    kept.2 += e.2;
+                }
+                same
+            });
+            out.shrink_to_fit();
             out
         })
         .collect();
-    Some(DofMatrix::from_triplets(nn * ndof, triplets))
+    Some(DofMatrix::from_bands(rows as usize, banded))
 }
+
+/// Rows of the lent tractions' matrix made at a time.
+const BAND_ROWS: u32 = 3 * 1024;

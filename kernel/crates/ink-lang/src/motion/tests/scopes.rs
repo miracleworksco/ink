@@ -267,7 +267,7 @@ fn jumps_marks_whole_claim_undecided_when_deadline_stops_before_a_later_drive() 
     let claim = Claim::Value(c, Cmp::Lt, 1e9);
     let roots = vec![c];
     // Baseline: no between-drives stop. `jumps` narrows to one drive's region.
-    let (baseline_check, baseline) = span::jumps_with_stop(&mut v, &claim, &roots, || false, || false).expect("drives jump");
+    let (baseline_check, baseline) = span::jumps_with_stop(&mut v, &claim, &roots, 1e-3, || false, || false).expect("drives jump");
     assert!(baseline.is_some(), "without a stop, the search narrows to the first drive's region");
     let baseline_undecided = baseline_check.motion.expect("motion").motion.undecided;
     assert_eq!(baseline_undecided.len(), 1, "baseline reports one undecided interval: {baseline_undecided:?}");
@@ -275,7 +275,7 @@ fn jumps_marks_whole_claim_undecided_when_deadline_stops_before_a_later_drive() 
     // Fix: with the between-drives stop firing, the whole claim span is undecided — in
     // both the returned witness interval and the reported `motion.undecided` — since an
     // unchecked drive could jump in the prefix a drive 1 cleared.
-    let (stopped_check, stopped) = span::jumps_with_stop(&mut v, &claim, &roots, || false, || true).expect("drives jump");
+    let (stopped_check, stopped) = span::jumps_with_stop(&mut v, &claim, &roots, 1e-3, || false, || true).expect("drives jump");
     assert_eq!(stopped, Some((0.0, 1.0)), "whole claim span must be undecided when a required drive is left unchecked");
     let stopped_undecided = stopped_check.motion.expect("motion").motion.undecided;
     assert_eq!(stopped_undecided, vec![(0.0, 1.0)], "motion.undecided must cover the full claim span when a later drive is unchecked");
@@ -435,16 +435,81 @@ fn clearance_refines_a_short_excursion_and_keeps_its_witness() {
 #[test]
 fn clearance_cannot_cover_an_out_of_range_piece() {
     // Beyond coordinate reach, then inside reach but too far for the requested accuracy.
-    for x in ["1e12", "1e8"] {
+    for x in ["1e14", "1e10"] {
         let src = format!(
             r#"(import "std")
 (t-span 0 1s)
-(def moving (move (box 1 1 1) (select (- t 0.99s) 5 {x}) 0 0))
+(def moving (move (box 1 1 1) (+ 5 (* {x} (max 0 (- (/ t 1s) 0.98)))) 0 0))
 (require apart (clearance moving (box 1 1 1) 1) (accuracy 0.01))"#
         );
         let c = &asserted(&src)[0].check;
         assert!(c.status == Status::Unknown && c.accuracy.is_none(), "{c:?}");
         let m = &c.motion.as_ref().unwrap().motion;
         assert!(m.steps > 0 && m.undecided.iter().any(|&(a, b)| 0.0 < a && a <= 0.99 && b == 1.0), "{m:?}");
+    }
+}
+
+#[test]
+fn a_moving_part_cannot_clear_a_part_whose_shape_is_unavailable() {
+    let src = r#"(import "std")
+        (t-span 0 1s)
+        (def stop (select (estimate-when 0 0 "stop unavailable") (box 3 2 2) (box 2 2 2)))
+        (def moving (move (box 2 2 2) (+ 10 (/ t 1s)) 0 0))
+        (require gap (clearance stop moving 1))
+        (require apart (disjoint moving stop))"#;
+    let mut v = view(src, (0., 1.));
+    v.set_motion(v.doc.t_span).unwrap();
+    let gap = v.doc.asserts[0].claim.clone();
+    assert_eq!(claims::check(&mut v, gap, None, ClaimOptions::default()).unwrap().status, Status::Unknown);
+    let statuses: Vec<_> = asserted(src).iter().map(|a| a.check.status).collect();
+    assert_eq!(statuses, [Status::Unknown; 2]);
+}
+
+#[test]
+fn a_limit_is_worked_out_before_it_is_compared() {
+    // Each claim alone, the first of its model to read the estimate: a limit nobody had worked out was read as 0.
+    let asked = |given: &str, claim: &str| {
+        let src = format!("(import \"std\")\n{given}\n(def n (box 10 10 10))\n(def far (move (box 10 10 10) 15 0 0))\n(require one {claim})");
+        asserted(&src).remove(0).check.status
+    };
+    for given in ["", "(t-span 0 1s)"] {
+        for (claim, yes, no) in [
+            ("(volume n > LIMIT)", 500., 5000.),
+            ("(volume n < LIMIT)", 5000., 500.),
+            ("(integral n 2 > LIMIT)", 500., 5000.),
+            ("(mean n (+ x 7) > LIMIT)", 5., 50.),
+            ("(clearance n far LIMIT)", 4., 50.),
+            ("(value (+ 1 2) > LIMIT)", 2., 50.),
+            ("(value (+ 1 2) < LIMIT)", 50., 2.),
+        ] {
+            let limit = |x: f64, applies: u8| claim.replace("LIMIT", &format!("(estimate-when {x} {applies} \"no limit\")"));
+            assert_eq!(asked(given, &limit(yes, 1)), Status::Holds, "{given} {claim} {yes}");
+            assert_eq!(asked(given, &limit(no, 1)), Status::Fails, "{given} {claim} {no}");
+            // Past every size, a limit is still one; and no number compares with what is none.
+            let (above, unbounded) = (claim.contains('>'), claim.contains("< LIMIT"));
+            if above || unbounded {
+                assert_eq!(asked(given, &claim.replace("LIMIT", "(* (estimate-when 1 1 \"\") inf)")), if above { Status::Fails } else { Status::Holds }, "{given} {claim} inf");
+            }
+            for x in [yes, no] {
+                assert_eq!(asked(given, &limit(x, 0)), Status::Unknown, "{given} {claim} refused");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_limit_that_is_no_number_is_neither_met_nor_missed() {
+    let mut v = view("(import \"std\")\n(def n (box 10 10 10))\n(def far (move n 15 0 0))\n(def three (+ 1 2))", (0., 1.));
+    let (n, far, three, one) = (field(&v, "n"), field(&v, "far"), field(&v, "three"), v.doc.g.constant(1.0));
+    use crate::{Claim, Cmp};
+    for cmp in [Cmp::Lt, Cmp::Le, Cmp::Gt, Cmp::Ge] {
+        for claim in [
+            Claim::Value(three, cmp, f64::NAN),
+            Claim::Clearance(n, far, f64::NAN),
+            Claim::Integral { parts: vec![(n, vec![one])], frames: vec![None], cmp, bound: f64::NAN },
+            Claim::Mean { parts: vec![(n, one, vec![one])], frames: vec![None], cmp, bound: f64::NAN },
+        ] {
+            assert_eq!(claims::check(&mut v, claim, None, ClaimOptions::default()).unwrap().status, Status::Unknown);
+        }
     }
 }

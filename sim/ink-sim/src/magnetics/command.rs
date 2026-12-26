@@ -6,7 +6,7 @@ use crate::V3;
 use ink_core::v3;
 use ink_fem::magnetostatics::{Ranged, Rig, UNBOUNDED, Uniformity, length};
 use ink_io::export;
-use ink_lang::command::{Args, Command, Opt, bounds, form_named, inexact_reads, measured, n, option_number, parse_points, solved, v3 as triple};
+use ink_lang::command::{Args, Command, Opt, bounds, form_named, inexact_reads, measured, n, option_number, parse_points, v3 as triple};
 use ink_lang::view::ModelView;
 use ink_lang::{InkError, Quantity};
 use serde_json::{Value as J, json};
@@ -66,7 +66,6 @@ fn over_json(u: &Uniformity) -> J {
 }
 
 fn cmd_magnetics(s: &mut ModelView, a: &Args) -> Result<J, InkError> {
-    solved(s)?;
     let name = form_named::<MagneticsDef>(s, "magnetics", a, "name")?;
     let placed = s.doc.form::<MagneticsDef>(&name).expect("a named form").placed(&s.doc, &s.ctx)?;
     let (rig, mut warnings) = (&placed.rig, placed.warnings.clone());

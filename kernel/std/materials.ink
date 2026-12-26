@@ -10,8 +10,8 @@
 ; (material NAME).
 ; Printed values apply only to the named process/direction.
 ; Compatibility aliases resolve silently; lookup retains the requested name and
-; adds canonical-name. Another spelling of one of these is refused with the name
-; to write; a name of none, or of several (nylon), warns. See std/README.md.
+; adds canonical-name. Another spelling of one of these, in any case, is that
+; material; a name of none, or of several (nylon), warns. See std/README.md.
 
 ; pla: Prusament PLA, FFF horizontal ISO 527-1 specimens; MK3, 0.20 mm layers, 100% rectilinear infill, 2 perimeters. See source p3 for full process; not across-layer Z strength.
 (def pla-prusament-fff-horizontal (data
@@ -747,6 +747,7 @@
 ; A designation may name a metal family directly, e.g. 6061 is aluminum.
 (def stock-classes (data
   (carbon-steel steel) (mild-steel steel) (steel-1018 steel)
+  (aluminum aluminum) (aluminium aluminum) (stainless metal) (stainless-steel metal)
   (titanium metal) (iron metal) (zinc metal) (magnesium metal) (chromoly metal)
   ("6061" aluminum) ("7075" aluminum) ("5052" aluminum) ("5052-h32" aluminum)
   (rubber elastomer) (ceramic ceramic) (ferrite ceramic) (neodymium metal)
@@ -757,11 +758,21 @@
   ("1045" steel) ("4130" steel) ("4140" steel) (spcc steel) (s235 steel) (s355 steel) ("42crmo4" steel) (en1 steel)
   (resin plastic) (plastic plastic) (nylon plastic) (asa plastic) (pe plastic) (tpe elastomer)
   (pei plastic) (pps plastic) (ldpe plastic) (pa plastic) (pa11 plastic) (hips plastic)
+  (polyamide plastic) (pbt plastic) (lcp plastic) (ppa plastic) (phenolic plastic) (vinyl plastic) (polyester plastic)
+  (polyphenylene plastic) (thermoplastic plastic) (polymer plastic) (polyacetal plastic)
+  (elastomer elastomer) (epdm elastomer) (polyurethane elastomer) (pur elastomer) (neoprene elastomer) (chloroprene elastomer) (hnbr elastomer)
 ))
 
 (def other-names (data
   (aluminium-6061 aluminum-6061)
   (al6061 aluminum-6061)
+  (aluminum-6061-t6 aluminum-6061)
+  (aluminum-6063-t5 aluminum-6063)
+  (aluminum-5052-h32 aluminum-5052)
+  (aluminum-7075-t6 aluminum-7075)
+  (a36 steel)
+  (steel-a36 steel)
+  (astm-a36 steel)
   (aluminium-7075 aluminum-7075)
   (al7075 aluminum-7075)
   (ss304 stainless-304)
@@ -769,12 +780,8 @@
   (plexiglass pmma)
   (perspex pmma)
   (pc polycarbonate)
-  (aluminium aluminum-6061)
-  (aluminum aluminum-6061)
   (aluminium-6063 aluminum-6063)
   (aluminium-5052 aluminum-5052)
-  (stainless stainless-304)
-  (stainless-steel stainless-304)
   (pp polypropylene)
   (nylon-66 nylon-pa66)
   (delrin pom)

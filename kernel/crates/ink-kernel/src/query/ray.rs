@@ -89,7 +89,9 @@ fn search_ray(local: &Local, o: V3, dir: V3, (t0, t1): (f64, f64), side: Side, e
             return RayHit { t, rounding: None };
         }
         let r = point(t);
-        let sure = decide(r).1 || (0..=20).rev().map(|i| t + eps * 0.5f64.powi(i)).filter(|&s| s <= t1).any(|s| decide(point(s)).1);
+        // Looked for just past the hit, however coarse the search: material further on is another hit's.
+        let ahead = eps.min(1e-9 * t1.abs().max(1.0));
+        let sure = decide(r).1 || (0..=20).rev().map(|i| t + ahead * 0.5f64.powi(i)).filter(|&s| s <= t1).any(|s| decide(point(s)).1);
         RayHit { t, rounding: (!sure).then(|| r.lo.abs().max(r.hi.abs())) }
     };
     let start = f(t0);

@@ -67,10 +67,8 @@ pub fn modes(reload: &Reload, target: &str, t: f64) -> Result<Modes, InkError> {
     if doc.assembly(target).is_none() {
         return Err(InkError::msg(format!("'{target}' is not a top-level assembly of the file: modes are of the mechanism an assembly's instances pass arguments to")));
     }
-    let (ctx, unsolved) = doc.ctx_at(&reload.overrides, t).map_err(InkError::msg)?;
-    let mut v = ModelView::new(doc, ctx);
+    let mut v = doc.pose(&reload.overrides, t).map_err(InkError::msg)?.view(doc);
     v.overrides = reload.overrides.clone();
-    v.unsolved = unsolved;
     let items = v.doc.items(target).map_err(InkError::msg)?;
     let relations: Vec<crate::coupling::Related> = crate::coupling::related(&mut v.doc, target).into_iter().filter(|r| r.couple.is_some()).collect();
     let stiff = |r: &crate::coupling::Related, k: bool| r.couple.as_ref().unwrap().lines.iter().any(|l| l.stiffness.is_some() == k);

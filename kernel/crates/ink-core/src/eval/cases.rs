@@ -205,6 +205,56 @@ pub fn eval_interval_cases_none_inside(tape: &Tape, ctx: &Ctx, b: [I; 3]) -> boo
     cases(tape, ctx, b, &mut Reader::new(tape, ctx, b), true).none_inside()
 }
 
+/// How many bounds `eval_interval_switches_none_inside` takes at most.
+const SWITCH_BOUNDS: usize = 32;
+
+/// Whether the plain bound shows nothing inside once a switch it leaves open is taken each way, then another. One
+/// often settles those that read what it picks (which of two faces is nearer, then every round rolled on the one
+/// picked), so many open together take few cases, where `eval_interval_cases` takes each with each. The switch taken
+/// is the one whose worse side is bounded highest. At any point every read of one condition picks the same side, so
+/// the two sides cover the box.
+pub fn eval_interval_switches_none_inside(tape: &Tape, ctx: &Ctx, b: [I; 3]) -> bool {
+    use crate::tape::{BOTH, FIRST, SECOND};
+    // Its lower bound and the tape with what the box settles taken, or None where the bound shows nothing inside.
+    let narrowed = |tape: &Tape| {
+        let mut ch = vec![BOTH; tape.ssa.len()];
+        let v = eval_interval(tape, ctx, b, Some(&mut ch));
+        (!v.none_inside()).then(|| (v.lo, tape.simplify(&ch)))
+    };
+    let mut left = SWITCH_BOUNDS;
+    let mut todo: Vec<Tape> = narrowed(tape).map(|x| x.1).into_iter().collect();
+    while let Some(tape) = todo.pop() {
+        let mut open: Vec<u32> = (0..tape.ssa.len()).filter(|&i| matches!(tape.ssa[i].op, Op::Select) && !same_branches(&tape, i)).map(|i| tape.ssa[i].a).collect();
+        open.sort_unstable();
+        open.dedup();
+        let mut best: Option<(f64, Vec<Tape>)> = None;
+        for on in open {
+            if left < 2 {
+                return false;
+            }
+            left -= 2;
+            let (mut worse, mut sides) = (f64::INFINITY, Vec::new());
+            for side in [FIRST, SECOND] {
+                let picked: Vec<u8> = tape.ssa.iter().map(|i| if matches!(i.op, Op::Select) && i.a == on { side } else { BOTH }).collect();
+                if let Some((lo, side)) = narrowed(&tape.simplify(&picked)) {
+                    worse = worse.min(lo);
+                    sides.push(side);
+                }
+            }
+            let settled = sides.is_empty();
+            if best.as_ref().is_none_or(|x| worse > x.0) {
+                best = Some((worse, sides));
+            }
+            if settled {
+                break;
+            }
+        }
+        let Some((_, sides)) = best else { return false };
+        todo.extend(sides);
+    }
+    true
+}
+
 /// Once plain evaluation proves a select's side, its condition and the other
 /// branch can be discarded. Only the remaining output cone needs to be finite
 /// for scope arithmetic. Returns the bound and whether that cone was finite.
@@ -404,6 +454,10 @@ pub(super) fn cases(tape: &Tape, ctx: &Ctx, b: [I; 3], reader: &mut Reader, stop
                 return interval::meet(v, h);
             }
             hull = Some(h);
+        } else {
+            // Distinct real roots can still overlap in floats: adding and
+            // subtracting a large offset can round a whole interval to zero.
+            check_floats = true;
         }
         let Some(g) = (0..pick.len()).find(|&g| pick[g] + 1 < cases[g].len()) else { break };
         pick[g] += 1;

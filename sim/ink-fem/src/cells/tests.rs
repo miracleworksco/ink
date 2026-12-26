@@ -138,6 +138,7 @@ fn cell(g: [i64; 3], side: i64, mask: u64) -> Classified {
         sub: g.map(|v| (v.rem_euclid(n) / side) as u16),
         thinnest: None,
         lam: None,
+        gap: None,
     }
 }
 
@@ -268,4 +269,45 @@ fn a_line_recast_by_the_binary_search_is_not_recast_again() {
     let along = 0.9 + 1.2 / 1.7 * 2f64.sqrt();
     let got = chords[0][0].expect("a material chord");
     assert!(got >= along && got <= along + 0.25, "chord {got}, n1's {along}");
+}
+
+/// Whole cells that meet by an edge or a corner alone are paired whatever their sizes, once, and not where a third
+/// joins them face to face.
+#[test]
+fn whole_cells_that_meet_by_an_edge_alone_are_paired() {
+    let a = ([8, 8, 8], 8);
+    for (why, others, paired) in [
+        ("by an edge", vec![([16, 8, 16], 8)], true),
+        ("by a corner", vec![([0, 16, 0], 8)], true),
+        ("by a face", vec![([16, 8, 8], 8)], false),
+        ("a third between them", vec![([16, 8, 16], 8), ([16, 8, 8], 8)], false),
+        ("a child on its edge", vec![([6, 12, 16], 2)], true),
+        ("a child on its edge, another between them", vec![([6, 12, 16], 2), ([4, 12, 12], 4)], false),
+        ("two about a corner join it", vec![([16, 16, 16], 8), ([16, 8, 8], 8), ([16, 16, 8], 8)], false),
+        ("one about a corner does not", vec![([16, 16, 16], 8), ([16, 8, 8], 8)], true),
+    ] {
+        let cells: Vec<Classified> = std::iter::once(a).chain(others).map(|(g, side)| cell(g, side, ALL)).collect();
+        let pairs = meet_by_an_edge(&cells, [4; 3]);
+        assert_eq!(pairs.iter().any(|&(i, j)| (i.min(j), i.max(j)) == (0, 1)), paired, "{why}: {pairs:?}");
+        assert!(pairs.iter().all(|&(i, j)| i != j && !pairs.contains(&(j, i))), "{why}: {pairs:?}");
+    }
+}
+
+/// A sample as far from its part's hidden end, where the next part goes on flush, as from the face beside it read the
+/// mean of the two ways, and a solid joint as 0.2 mm thin along it.
+#[test]
+fn a_sample_between_two_faces_reads_its_chord_square_to_each() {
+    let mut g = ink_core::graph::Graph::new();
+    let (x, z) = (g.var(ink_core::graph::Var::X), g.var(ink_core::graph::Var::Z));
+    let from = g.constant(-0.15);
+    let start = g.sub(from, x);
+    let end = g.max(x, z);
+    let near = g.max(end, start);
+    let back = g.neg(x);
+    let next = g.max(back, z);
+    let root = g.min(near, next);
+    let ctx = Ctx::new(0.0, Vec::new());
+    let read = |shape| sample_chords(&Arc::new(Tape::new(&g, shape)), None, None, &ctx, &[[-0.03125, 0.0, -0.03125]], 0.25, 0.5)[0][0];
+    assert_eq!(read(root), Some(f64::INFINITY), "the two parts are one");
+    assert!(read(near).is_some_and(|c| (0.15..0.25).contains(&c)), "the first alone is 0.15 thick");
 }

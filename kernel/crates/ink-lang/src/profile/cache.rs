@@ -1,6 +1,7 @@
 //! Solved polygons, memoized per load and shared across the process, and the hints that let a cold load solve ahead.
 
 use super::*;
+use std::sync::atomic::Ordering::Relaxed;
 
 pub(super) type Flat = Result<(T, (P, P)), String>;
 pub(super) type Draft = Result<walls::Drafted, String>;
@@ -14,9 +15,25 @@ pub(crate) struct Solved {
     pub(super) asked: std::sync::Mutex<Vec<(bool, Vec<u64>)>>,
     /// Each vendored font's glyph as its loads first asked it (`font::glyph_ahead`).
     pub(crate) glyphs: std::sync::Mutex<Vec<crate::font::GlyphAsk>>,
+    /// Where the loads' hints are kept (`expecting`), until they are read (`read_ahead`).
+    hints: std::sync::Mutex<Option<u128>>,
+    read: std::sync::OnceLock<std::sync::Arc<std::sync::OnceLock<Hints>>>,
+    /// A load started from what another process kept (`warm::stored`), so `asked` is not all of it.
+    pub(crate) partial: std::sync::atomic::AtomicBool,
 }
 
 impl Solved {
+    pub(crate) fn expecting(hints: u128) -> Solved {
+        Solved { hints: std::sync::Mutex::new(Some(hints)), ..Solved::default() }
+    }
+
+    /// What this file's last load asked is made ahead on other threads, for a load that starts at its first form.
+    pub(crate) fn read_ahead(&self) {
+        if let Some(key) = lock(&self.hints).take() {
+            _ = self.read.set(prefetch(key));
+        }
+    }
+
     /// Its solves and asks added to `to`'s: a load that starts from another's (`warm`)
     /// has the solves and asks that load had made by then.
     pub(crate) fn copy_into(&self, to: &Solved) {
@@ -24,6 +41,7 @@ impl Solved {
         lock(&to.drafted).extend(lock(&self.drafted).iter().map(|(k, v)| (k.clone(), v.clone())));
         lock(&to.asked).extend(lock(&self.asked).iter().cloned());
         lock(&to.glyphs).extend(lock(&self.glyphs).iter().cloned());
+        to.partial.fetch_or(self.partial.load(Relaxed), Relaxed);
     }
 }
 
@@ -119,7 +137,7 @@ enum Job<'a> {
 
 pub(super) const HINTS: &str = "load-hints";
 
-pub(crate) fn prefetch(key: u128) -> std::sync::Arc<std::sync::OnceLock<Hints>> {
+fn prefetch(key: u128) -> std::sync::Arc<std::sync::OnceLock<Hints>> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     const MAX_PREFETCH: usize = 4;
     static ACTIVE: AtomicUsize = AtomicUsize::new(0);
@@ -155,6 +173,7 @@ pub(crate) fn prefetch(key: u128) -> std::sync::Arc<std::sync::OnceLock<Hints>> 
             }
         };
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1)).clamp(1, jobs.len().clamp(1, 4));
+        let threads = std::env::var("INK_PROJECT_PREFETCH").ok().and_then(|v| v.parse::<usize>().ok()).map_or(threads, |limit| threads.min(limit));
         std::thread::scope(|s| {
             for _ in 1..threads {
                 if std::thread::Builder::new().name("ink-prefetch".into()).spawn_scoped(s, work).is_err() {
@@ -192,16 +211,20 @@ fn solve_ahead(job: Job) {
 }
 
 /// Kept for the next load where it differs from what this one read.
-pub(crate) fn remember(key: u128, read: &std::sync::OnceLock<Hints>, solved: &Solved, files_read: &[(std::path::PathBuf, Option<u128>)]) {
+pub(crate) fn remember(key: u128, solved: &Solved, files_read: &[(std::path::PathBuf, Option<u128>)], hint_path: impl Fn(&std::path::Path) -> std::path::PathBuf) {
+    if solved.partial.load(Relaxed) {
+        return;
+    }
+    let read = solved.read.get_or_init(Default::default);
     let mut dirs: Vec<std::path::PathBuf> = Vec::new();
     for (f, _) in files_read.iter().filter(|(f, k)| k.is_some() && f.file_name().is_some_and(|n| n == crate::family::INDEX)) {
-        if let Some(d) = f.parent().filter(|d| !dirs.iter().any(|x| x == d)) {
-            dirs.push(d.to_path_buf());
+        if let Some(d) = f.parent().map(&hint_path).filter(|d| !dirs.contains(d)) {
+            dirs.push(d);
         }
     }
     let mut seen = std::collections::HashSet::new();
     let sources: Vec<std::path::PathBuf> =
-        files_read.iter().filter(|(f, k)| k.is_some() && f.extension().is_some_and(|x| x == "ink") && seen.insert(f.as_path())).map(|(f, _)| f.clone()).collect();
+        files_read.iter().filter(|(f, k)| k.is_some() && f.extension().is_some_and(|x| x == "ink") && seen.insert(f.as_path())).map(|(f, _)| hint_path(f)).collect();
     let mut glyphs = lock(&solved.glyphs).clone();
     let mut seen = std::collections::HashSet::new();
     glyphs.retain(|g| seen.insert(g.id()));

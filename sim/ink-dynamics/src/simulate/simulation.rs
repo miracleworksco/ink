@@ -1,13 +1,14 @@
 use super::Trajectory;
 use super::following::{holds, rest};
 use super::forces::{Eval, forces, said};
+use super::large::{Unread, too_far, unread};
 use super::linalg::modes_of;
 use super::masses::Sensitivity;
 use super::sticking::{Holds, Settled, settle};
 use super::types::{Grip, Layout, Stepped};
 use super::{DEVIATION, PER_STEP, RESOLVE, UNRESOLVED};
 use crate::model::{Model, ROUNDING};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub(super) struct Progress {
     pub(super) traj: Trajectory,
@@ -25,7 +26,7 @@ pub(super) struct Progress {
     pub(super) stiff: bool,
     pub(super) stiffs: usize,
     pub(super) calm: usize,
-    pub(super) scale: f64,
+    pub(super) scale: Vec<f64>,
     pub(super) rho: f64,
     pub(super) resume: Option<f64>,
     pub(super) switches: usize,
@@ -42,13 +43,18 @@ pub(super) struct Progress {
     pub(super) sticks: usize,
     /// What holds each held coordinate at the last knot, where it is read there under the grips that stand.
     pub(super) holds: Option<Holds>,
+    /// How far each written motion has been, as its steps are held to follow it (`unread`).
+    pub(super) reached: Vec<super::unread::Reached>,
+    /// The joint that gave way, where that is what stopped it.
+    pub(super) gave: Option<usize>,
 }
 
 pub struct Simulation {
-    pub(super) model: Model,
+    pub(super) model: Arc<Model>,
     pub(super) lay: Layout,
     pub(super) span: (f64, f64),
     pub(super) progress: Mutex<Progress>,
+    rest: OnceLock<Result<Arc<Simulation>, String>>,
 }
 
 pub(super) fn deriv(y: &[f64], ev: &Eval) -> Vec<f64> {
@@ -60,8 +66,34 @@ pub(super) fn deriv(y: &[f64], ev: &Eval) -> Vec<f64> {
     rate
 }
 
+/// What each released joint asks of its springs, those left where they are written asking nothing.
+pub(super) fn asks(fr: &[f64], left: &[(usize, String)]) -> Vec<f64> {
+    fr.iter().enumerate().map(|(j, f)| if left.iter().any(|l| l.0 == j) { 0.0 } else { *f }).collect()
+}
+
 impl Simulation {
     pub fn start(model: Model, span: (f64, f64), start: &[(f64, f64)]) -> Result<Simulation, String> {
+        Simulation::without(Arc::new(model), span, start, Vec::new())
+    }
+
+    /// The motion with the joints `left` where they are written, and each group of joints that gives way at the start.
+    fn without(model: Arc<Model>, span: (f64, f64), start: &[(f64, f64)], mut left: Vec<(usize, String)>) -> Result<Simulation, String> {
+        let group = if model.simulated.is_empty() { model.sprung_groups() } else { Vec::new() };
+        loop {
+            let mut gave = None;
+            let why = match Simulation::begin(&model, &group, span, start, &left, &mut gave) {
+                Ok(sim) => return Ok(sim),
+                Err(why) => why,
+            };
+            let Some(g) = gave.and_then(|j| group.get(j)) else { return Err(why) };
+            left.extend((0..group.len()).filter(|&j| group[j] == *g).map(|j| (j, why.clone())));
+            if left.len() == group.len() {
+                return Err(why);
+            }
+        }
+    }
+
+    fn begin(model: &Arc<Model>, group: &[usize], span: (f64, f64), start: &[(f64, f64)], left: &[(usize, String)], gave: &mut Option<usize>) -> Result<Simulation, String> {
         let (ns, nr, t0) = (model.simulated.len(), model.released().len(), span.0);
         if ns == 0 && nr == 0 {
             return Err("nothing is simulated: no coordinate is passed as (simulate X0 [V0]), and nothing under root states a stiffness (a belt's \
@@ -92,17 +124,19 @@ impl Simulation {
                 return Err(at_start(why.clone()));
             }
             let st = m.springs.as_ref().expect("the springs at a state of a model with springs");
-            for j in 0..nr {
+            for j in (0..nr).filter(|&j| !left.iter().any(|l| l.0 == j)) {
                 if m.gm[nq + j][nq + j] > ROUNDING * m.heft[nq + j] {
                     w.push(j);
                 } else {
                     y.push(j);
                 }
             }
-            let held = rest(st, &m.fr, &m.noise_r);
+            let asks = asks(&m.fr, left);
+            let held = rest(st, &asks, &m.noise_r, &w);
             if let Err(j) = held {
-                let (d0, joints) = (rest(st, &m.fr, &vec![f64::INFINITY; nr]).unwrap_or_default(), model.released());
+                let (d0, joints) = (rest(st, &asks, &vec![f64::INFINITY; nr], &w).unwrap_or_default(), model.released());
                 let fs = st.force(&d0);
+                *gave = Some(j);
                 {
                     let unit = if joints[j].1 { "N mm" } else { "N" };
                     return Err(at_start(format!(
@@ -126,13 +160,16 @@ impl Simulation {
                 own.push((1e6 * k[j][j] / m.gm[nq + j][nq + j]).sqrt().max(slowest));
             }
         }
-        let mut lay = Layout { ns, w, y, nr, gyration, own };
+        let turn = w.iter().map(|&j| model.released()[j].1).collect();
+        let mut lay = Layout { ns, w, y, nr, gyration, own, turn, group: group.to_vec(), left: left.to_vec(), falls: None };
         let n = lay.n();
         let mut y0: Vec<f64> = start.iter().map(|s| s.0).chain(lay.w.iter().map(|&j| d0[j])).collect();
         y0.extend(start.iter().map(|s| s.1).chain(lay.w.iter().map(|_| 0.0)));
         let mut evaluations = 0;
-        let Settled { grip, ev, holds: held } =
-            settle(&model, &lay, t0, &y0[..n], &y0[n..], &vec![0.0; n], &mut evaluations, &[]).map_err(|f| at_start(said(&model, t0, &y0[n..], f)))?;
+        let settled = |lay: &Layout, y0: &[f64], evaluations: &mut usize| {
+            settle(model, lay, t0, &y0[..n], &y0[n..], &vec![0.0; n], evaluations, &[]).map_err(|f| at_start(said(model, t0, &y0[n..], f)))
+        };
+        let Settled { mut grip, mut ev, holds: mut held } = settled(&lay, &y0, &mut evaluations)?;
         let nw = lay.w.len();
         if nw > 0 {
             let m: Vec<Vec<f64>> = (0..nw).map(|a| (0..nw).map(|b| ev.mss[ns + a][ns + b]).collect()).collect();
@@ -152,25 +189,48 @@ impl Simulation {
                     )));
                 }
             }
+            if let Some((lam, shapes)) = modes_of(&m, &ev.held(ns))
+                && let Some(q) = (0..nw).find(|&q| lam[q] <= 0.0)
+            {
+                let size = |w: usize| (shapes[q][w] * lay.gyration[ns + w]).abs();
+                let most = (0..nw).max_by(|&a, &b| size(a).total_cmp(&size(b))).expect("a sprung joint");
+                let falls = model.released()[lay.w[most]].0;
+                let why = format!(
+                    "the springs are too soft to hold {falls} up: once it leans, its weight or a load on it pushes it over harder than they pull it back: \
+                     hold it stiffer"
+                );
+                lay.falls = Some((lay.w[most], why));
+                // Let go where the springs alone would hold it, short of anywhere it could stand.
+                let st = still_state.as_ref().and_then(|m| m.springs.as_ref().map(|st| (m, st))).expect("the springs at the start");
+                let d0 = rest(st.1, &asks(&st.0.fr, left), &st.0.noise_r, &[]).unwrap_or_else(|_| vec![0.0; nr]);
+                y0[ns..n].iter_mut().zip(&lay.w).for_each(|(y, &j)| *y = d0[j]);
+                Settled { grip, ev, holds: held } = settled(&lay, &y0, &mut evaluations)?;
+            }
         }
         for i in 0..ns {
             let delta = 1e-7 * y0[i].abs().max(1.0);
             let mut q = y0[..n].to_vec();
             q[i] += delta;
             evaluations += 1;
-            if let Ok(e) = forces(&model, &lay, &grip, t0, &q, &y0[n..], &ev.acc) {
+            if let Ok(e) = forces(model, &lay, &grip, t0, &q, &y0[n..], &ev.acc) {
                 let own = ((e.acc[i] - ev.acc[i]) / delta).abs().sqrt();
                 if own.is_finite() {
                     lay.own[i] = own.max(slowest);
                 }
             }
         }
-        let (sens, lost) = match Sensitivity::start(&model, &lay, &grip, t0, &y0, &ev, &still) {
+        let (sens, lost) = match Sensitivity::start(model, &lay, &grip, t0, &y0, &ev, &still) {
             Ok(s) => (s, None),
             Err(why) => (None, Some((t0, why))),
         };
+        if let Some((j, why)) = too_far(model, &lay, &y0, &ev) {
+            *gave = Some(j);
+            return Err(at_start(why));
+        }
+        let begins: Vec<[f64; 3]> = (0..ns).map(|i| [y0[i], y0[n + i], ev.acc[i]]).collect();
+        let reached = super::unread::reached(model, span, &begins);
         let f0 = deriv(&y0, &ev);
-        let scale = (ns..n).map(|i| lay.gyration[i] * y0[i].abs()).fold(0.0, f64::max);
+        let scale = lay.furthest(&vec![0.0; n], &y0);
         let traj = Trajectory {
             t: vec![t0],
             displacement: Vec::new(),
@@ -179,7 +239,8 @@ impl Simulation {
             own: lay.own.clone(),
             x: vec![(0..n).map(|i| [y0[i], y0[n + i], ev.acc[i]]).collect()],
             tensions: vec![ev.tensions.clone()],
-            scale: vec![scale],
+            scale: vec![scale.clone()],
+            unread: vec![unread(&vec![Unread::default(); n], &lay, &y0, &ev)],
             gyration: lay.gyration.clone(),
             mass: Vec::new(),
             lost,
@@ -220,12 +281,54 @@ impl Simulation {
             cuts: 0,
             sticks: 0,
             holds: Some(held),
+            reached,
+            gave: None,
         };
-        Ok(Simulation { model, lay, span, progress: Mutex::new(progress) })
+        Ok(Simulation { model: model.clone(), lay, span, progress: Mutex::new(progress), rest: OnceLock::new() })
     }
 
     pub fn model(&self) -> &Model {
         &self.model
+    }
+
+    /// Where a part gives way in this motion, the motion of the joints that ask nothing of it, it and all that moves with it
+    /// kept where they are written: none where nothing gives way, or nothing else is held.
+    pub(super) fn rest(&self) -> Option<Result<Arc<Simulation>, String>> {
+        let apart = |j: usize| !self.lay.left.iter().any(|l| l.0 == j);
+        let first = (0..self.lay.group.len()).find(|&j| apart(j))?;
+        if (0..self.lay.group.len()).all(|j| !apart(j) || self.lay.group[j] == self.lay.group[first]) {
+            return None;
+        }
+        let (gave, why) = self.gave()?;
+        let made = ink_kernel::once::get_or_compute(&self.rest, || {
+            let mut left = self.lay.left.clone();
+            left.extend((0..self.lay.group.len()).filter(|&j| self.lay.group[j] == self.lay.group[gave]).map(|j| (j, why.clone())));
+            Simulation::without(self.model.clone(), self.span, &[], left).map(Arc::new)
+        });
+        Some(made.clone())
+    }
+
+    /// The joint that gives way over the whole span, and why.
+    fn gave(&self) -> Option<(usize, String)> {
+        let mut p = self.progress.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.step(&mut p, self.span.1);
+        p.gave.zip(p.traj.stopped.as_ref().map(|s| s.1.clone()))
+    }
+
+    /// The motion the released joint `path` is read from: this one, or its rest where what gives way is no part of its group.
+    pub(crate) fn followed(self: &Arc<Self>, path: &str) -> Result<Arc<Simulation>, String> {
+        let j = self.model.released().iter().position(|r| r.0 == path);
+        match (j, self.rest()) {
+            (Some(j), Some(rest)) => {
+                let rest = rest?;
+                if rest.lay.left.iter().any(|l| l.0 == j) { Ok(self.clone()) } else { rest.followed(path) }
+            }
+            _ => Ok(self.clone()),
+        }
+    }
+
+    pub fn left(&self) -> &[(usize, String)] {
+        &self.lay.left
     }
 
     pub fn released(&self, path: &str) -> Result<(usize, bool), String> {
@@ -238,6 +341,9 @@ impl Simulation {
                 format!("{path} is no joint released for springs (those are: {})", names.join(", "))
             });
         };
+        if let Some((_, why)) = self.lay.left.iter().find(|l| l.0 == j) {
+            return Err(why.clone());
+        }
         match self.lay.w.iter().position(|&w| w == j) {
             Some(i) => Ok((self.lay.ns + i, joints[j].1)),
             None => Err(format!("{path} carries no inertia along its own motion: it is held where its springs leave it at each state, and its deviation is not stepped")),
@@ -271,6 +377,8 @@ impl Simulation {
             (0.906179845938664, 0.236926885056189),
         ];
         self.reach(span.1, |traj| {
+            // The last quadrature point can precede a stop just short of the end.
+            traj.at(i, span.1)?;
             let mut ends: Vec<f64> = traj.t.iter().copied().filter(|&t| t > span.0 && t < span.1).collect();
             ends.insert(0, span.0);
             ends.push(span.1);
@@ -306,7 +414,8 @@ impl Simulation {
 
     fn settled_in(traj: &Trajectory, i: usize, t: f64) -> f64 {
         let k = traj.t.partition_point(|&x| x <= t).clamp(1, traj.t.len()) - 1;
-        (UNRESOLVED + PER_STEP * k as f64) * DEVIATION.max(RESOLVE * traj.scale[k]) / traj.gyration[i]
+        let unread = if i < traj.ns { 0.0 } else { traj.unread[k][i].band() };
+        (UNRESOLVED + PER_STEP * k as f64) * DEVIATION.max(RESOLVE * traj.scale[k][i]) / traj.gyration[i] + unread
     }
 
     pub fn switch_band(&self, i: usize, t: f64) -> [f64; 5] {

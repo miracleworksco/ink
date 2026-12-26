@@ -108,9 +108,9 @@ A wrong placement passes check, so claim where each part must be
 `ink help` lists the commands, among them `interfere` (parts that
 overlap, at rest or moving) and `mesh --out FILE.stl` (or .3mf, .glb). A parts catalog,
 installed apart from ink, adds parts: `(import "parts/FAMILY/NAME.ink" as
-b)` names its bodies `b.NAME` and its record `b.spec` (Top-level forms: Libraries).
+b)` names its bodies `b.NAME` and its record `b.spec` (Top-level forms).
 With none installed, ink asks [ink.parts](https://ink.parts) for each part as
-a model first names it (Libraries). To use one you have, point `INK_PATH` at
+a model first names it (Top-level forms). To use one you have, point `INK_PATH` at
 the directory that holds the catalog's `parts/`, not at `parts/` itself, then load a model that imports one of its parts:
 
 <!-- not run: it needs a parts catalog, which ink does not ship -->
@@ -423,7 +423,7 @@ library code:
 (sin a) (cos a) (tan a) (floor a)
 (deg->rad a) (rad->deg a)  degrees in radians and back, pi exact
 (sin-cos-deg a)         [sine, cosine] of a turn in degrees
-(select c a b)          a where c < 0, else b
+(select c a b)          a where c < 0, else b; (> p q) is 1 or 0, never below 0, so no comparison is a c
 (== "a" "b")            1 for byte-identical strings, else 0 (case-sensitive, no normalization); broadcasts over vecs; a string and a number are a load error
 (real a)                use the value of a as an operand of real arithmetic
 (emax a b ...)          Euclidean max: sqrt(a^2 + b^2) where both are > 0, else max
@@ -432,6 +432,7 @@ library code:
 (tag name f [opaque])   f, its construction named (Names)
 (probe x y z)           a point, for claims that it is in a shape or not (Claims: Points)
 (by-body PATH KEY [d])  each body under PATH's KEY where it is (its attr, else its material's; else d)
+                        (in an integral or mean over one of them, that one's)
 (corner-reach a b r [g])  std's blends' corner test: a and b at the centres of r-balls along each other's gradients, where g < 0
 pi inf x y z t          constants (inf: +infinity) and inputs
 ```
@@ -460,6 +461,16 @@ or it has no answer, whatever the moment asked. Beside tolerances, the
 condition is shown over their ranges too, at each moment and over each
 span of t. One limit: a `warp` of a solved parameter can check the
 condition at the wrong moment.
+
+Refused, it has no value, and no command gives a number for it. Each names
+under `not_available` the targets whose shape, place or asked attribute reads
+it, with the `reason`, answers for the others and exits 3. What it says of all
+of them together (a mass's `total`, the bounds' `union`, the `nearest` hit) is
+`null`. An error, exit 1, where no target is left, and for `ink distance`, a
+STEP file, a drawing, a parts list or `ink mesh --strict`, which are one
+answer. A reason behind the branch a `select` does not take, or in a part
+nobody asked of, is not said. An animation leaves out a part whose shape or
+place is refused at any moment of it.
 
 ### The one promise
 
@@ -494,12 +505,55 @@ none, so an answer gives an infinite number as `null`. The
 transcendentals are Rust's `libm` everywhere. conformance/README.md
 states the rules exactly.
 
+This 0 is a rule of shapes, kept on purpose: the tip of a cone divides 0 by 0
+and is a point of its surface. So a shape evaluated with an input that has no
+value would show as if that input were 0. The commands never evaluate one
+(`not_available`, above), and a single number that reads such an input is
+`null`. The viewer does draw it, and its notes say that it is no answer.
+
 `ink check` warns where its sampled survey of a body's field finds it
 passing through an undefined case, naming the construction (a 0 in a
 shape is not inside it). `ink eval` lists them per point under
 `undefined`; one in a number used while the file loads is reported at its
-line. Only a branch taken counts. Proofs cover every value an undefined
-case could take.
+line. In a field, proofs cover every value an undefined case could take.
+
+Nothing is proven of a number that has none. One a claim compares, or
+that places a part (`at`, `axes`, a joint, a `warp`'s coordinates), gives
+no verdict where it is undefined; there a `sqrt` of a negative and
+arithmetic on `inf` are too, which in a shape are 0 and empty space. In a
+shape's formula, named or not, 0 times such a number is 0: a row of one
+copy is spaced by 0 / 0 times a step of 0. A `sqrt` whose operand rounding alone took below 0 is 0, judged by the
+numbers written: `(sqrt (- 0.3 (+ 0.1 0.2)))` is 0, `(sqrt -1e-17)` is no
+number. A branch counts where it is taken anywhere in the span of t and
+the params asked. A `sqrt` that reads those is looked at over the span at
+its ends and 64 places between: negative at one, it is no number.
+
+A file also goes by numbers as it loads: an `if`'s condition, a count, an
+index, a range, a value given an import, a name or a text made from a
+number, the ends of a `t-span`, a number `bounds` finds of a shape. One
+of these with no value decided something by the 0 that stands for it, so
+nothing is proven of the whole model: every requirement, rating and
+`interfere` answers `not available`, and names the number and its line,
+whether or not what it chose reaches them. The model still loads, with
+the warning, and is drawn, listed and measured as ever.
+
+What a package works out, a force in a joint, a study's field, a
+`within-ratings`, is not available either where a number it works by has
+no value at the moment asked, or for a while of the motion: all in the
+assembly solved, and in the form. One that has none only as it passes a
+moment is the solve's to follow or refuse.
+
+A number a person gives is the decimal they wrote, wherever they gave it:
+in the file, with a unit, by `--param`, in the app, or as an end of a
+tolerance or a range. A `value` claim compares those: with `(param room
+2.2 (tol -0.1 0.1))` the least of `(- room 2)` is 0.1, not more than 0.1,
+whatever its floats say. Ink uses fractions for sums of params and t
+and for the bounds of products, squares and other arithmetic where
+fractions carry them. A bound can prove a claim. To disprove it Ink
+needs one setting that reaches a violation. For example, half of 3.7
+squared meets 3.4225 exactly, so it fails a strict lower limit of 3.4225.
+Some functions, such as sine, have only rounding bounds at an end. A
+comparison inside those bounds can stay `unknown`.
 
 An expression of constants and params only is its f64 value; one reading
 a ranged param, x, y, z or t is proven as a real number. Arithmetic on
@@ -582,6 +636,10 @@ branches that meet, and a range clear of the switch, are bounded as ever.
     trailing `at` steps apply in that frame's local coordinates, so
     `(frame-of part anchor (rot-z 90) (move 0 0 5))` is equivalent to
     `(at (rot-z 90) (move 0 0 5) (frame-of part anchor))`.
+    To carry a knee 68 mm along a turning thigh, write
+    `(instance knee servo (at (move 68 0 5) (frame-of thigh)))`.
+    Putting the move last offsets the knee in the parent axes instead.
+    If the thigh turns in place, the knee then turns at a fixed point.
   - `(attr-of PATH NAME)`: attribute NAME of the body PATH ends at, as
     written, read at load time (a catalog part's record: `(attr-of
     root/screw spec)`).
@@ -622,10 +680,23 @@ builds it is small and functional:
 (read-json "file.json")        numbers, strings, arrays; objects become data (found as an import
                                is: beside the file the expression is written in, else Libraries)
 (get data "key" [default])     default (evaluated only then) where data has no such key
-(bounds f [default])           proven bounding box, as (vec (vec x0 y0 z0) (vec x1 y1 z1)); default
+(member-frames END FIRST LAST)  in a relation kind, a list of pairs of placed frames named FIRST and LAST,
+                               one pair per body with both frames at END, including bodies inside an
+                               assembly. END is either frame passed to the kind.
+(bounds f [default [ends]])
+                               proven bounding box, as (vec (vec x0 y0 z0) (vec x1 y1 z1)); default
                                (evaluated only then) where f is empty, else that is an error; of a
-                               field that reads t, over its file's (t-span) stated before it and t = 0,
-                               and of a ranged param, over its band and value: runs beyond are refused
+                               field that reads t, over the least span holding its file's (t-span) and its
+                               imports', stated before it, and t = 0,
+                               and of a ranged param, over its band and value: runs beyond are refused.
+                               With ends as (ends x res), enclose the two x ends between proven air and
+                               material to the requested resolution where possible. Claims retain
+                               any remaining uncertainty. Likewise for y and z.
+                               With (runs z res) instead, give a list of (vec lo hi) intervals of
+                               material along z, likewise for x and y. The inner bounds of each run
+                               cover only a continuous projection certified by material. The outer
+                               bounds can include unresolved gaps. A run can have zero certain width.
+                               Sampled fields cannot certify runs.
 (grid-bake f [(res mm)])       sample a field onto a grid (trilinear; a cache for expensive fields)
 (import-stl "part.stl" [(res mm)] [(region (x0 y0 z0) (x1 y1 z1))])
                                a triangle mesh as a signed distance field (sampled; with a
@@ -861,8 +932,10 @@ part's record wherever the design is.
 
 Where none of these holds a parts catalog, a `parts/...` file is asked of
 the catalog's server, https://ink.parts (`INK_PARTS_URL`), with all it
-loads, and kept in `~/.ink/catalog` (`INK_CATALOG_CACHE`, a directory). Kept
-parts load with no network. Once a day the first load to use one asks
+loads, and kept in `~/.ink/catalog` (`INK_CATALOG_CACHE`, a directory), in a
+folder for the catalog this Ink reads, `v2`: Ink 0.3.10 and older read `v1` and keep it
+apart, and neither reads the other's. A server without this Ink's catalog is an error
+that says so. Kept parts load with no network. Once a day the first load to use one asks
 whether the catalog changed, and if so every kept part is replaced together;
 a server that does not answer, or not in full, changes nothing. One load
 reads one state of the catalog, and loads again if that changes under it. A part the
@@ -1003,7 +1076,9 @@ cases read different revisions of the same file, the run returns an error.
   (attr tolerance 0.2mm)          ; as made: its claims' accuracy (Claims)
   (attr spec (data (tensile 50 "MPa")))
   (frame mount (at (move 0 0 5)))  ; a named frame, in the body's coordinates
-  (mark scribe (vec (- x 20) (box 40 20 5))))  ; a curve drawn on it (Marks)
+  (port gnd (at (move 9 0 5)))     ; where a wire goes, and what its pins do (Ports)
+  (hold clip (at (move 0 9 5)) (grip 6mm))  ; where it holds wires (Wiring)
+  (mark scribe (vec (- x 20) (box 40 20 5))))  ; a curve drawn on it (below)
 ```
 
 An attribute has any name and a number, string, data or field (a graded
@@ -1102,12 +1177,19 @@ arguments, and their `frame-of` paths start from the top level. See
   (instance NAME (CHILD ARG ...) ...)         ; a body or an assembly given arguments
   (instance NAME CHILD WHERE (swap INST NEW))  ; CHILD an assembly, its instance INST made NEW
   (frame FNAME F)                             ; a frame, in this assembly's coordinates
+  (port PNAME F ...)                          ; where a wire goes, and what its pins do (Ports)
+  (hold HNAME F (grip MM) ...)                ; where it holds wires (Wiring)
   (contact A B ZONE)                          ; overlap of A and B inside ZONE (in A's local frame) is intended
   (relate A B KIND)                           ; what A and B are to each other: a zone, claims, data
-  (bolt-pattern NAME FRAMES-OR-STACK (bolt B [CF]) [(nut N [GRIP [PITCH]] [CF])] [(nylock [M])] [(contact [T] Z)])
-  (drive NAME MEMBER STATION ... OPTION ...)   ; one belt, chain or cable drive: its body, its runs' couplings, its wheels' turns, its claims
+  (bolt-pattern NAME FRAMES-OR-STACK (bolt B [CF]) [(nut N [GRIP [PITCH]] [CF])] [(held bolt)] [(held nut)] [(nylock [M])] [(contact [T] Z)])
+  (drive NAME MEMBER STATION ... OPTION ...)   ; one belt, chain, cable or cable chain: its body, its runs' couplings, its wheels' turns, its claims
+  (wiring NAME WIRE ...)                      ; what is wired to what, and which way it goes (Wiring)
   (attr mass 280g))                           ; the published mass of the bodies it places
 ```
+
+Model what holds each part. A contact zone only allows overlap.
+If a fixture outside the model holds two parts apart, see
+`ink spec --section 'Held parts'` for how to declare that assumption.
 
 For a published assembly mass, `ink check` reports `met: null` when
 the known bodies' bounds still straddle the total after refinement, or an
@@ -1135,17 +1217,30 @@ placement's. Swap one level down; a deeper instance is swapped in the
 assembly that places it.
 
 **Bolt patterns.** `(bolt-pattern NAME FRAMES-OR-STACK (bolt BOLT [CFRAME])
-[(nut NUT [GRIP [PITCH]] [CFRAME])] [(nylock [MARGIN])] [(contact [TARGET]
+[(nut NUT [GRIP [PITCH]] [CFRAME])] [(held bolt)] [(held nut)] [(nylock [MARGIN])] [(contact [TARGET]
 ZONE)])` expands a list of bolt-head face frames — or a `std`
 `(fastener-stack frames grip hole-r [pitch [depth]])` — into `NAME-bolt-0` ..
 `NAME-bolt-k` (mated via `CFRAME`, defaulting to `seat` when declared),
 optional properly flipped in-phase `NAME-nut-0` .. `NAME-nut-k` at distance
 `GRIP` along each bolt's shank, and per-fastener contact zones. A `PITCH`
-not written (nor given the stack) is the catalog nut's or bolt's record's
-(`dimensions` `pitch` or `p`), so a catalog pair's threads mesh in phase; a
+not written on `(nut ...)` is the catalog nut's or bolt's record's
+(`dimensions` `pitch` or `p`), so a catalog pair's threads mesh in phase;
+`fastener-stack` defaults `pitch` to `#10-32`, so pass the fasteners' pitch there. A
 nut and bolt of different pitches, or a stack's pitch not theirs, is an
-error. When a nut
-body tags `nylon-insert` (all catalog nylock nuts), `(bolt-pattern ...)`
+error. One of the two keeps the frame's orientation, and the other turns to mesh
+with it, so changing the grip (adding a washer) changes only the other's angle:
+- A bolt whose **head has corners** (a hex head), a T-slot bolt and a square-neck
+  carriage bolt keep it, and the nut turns. Orient the frame as the head sits in
+  its pocket.
+- Any other screw turns, and the nut keeps it. A nut for a slot always does,
+  unless the bolt is a T-slot or carriage bolt. Orient the frame as the nut sits.
+- `(held nut)` beside `(nut ...)` keeps the nut in its pocket under a hex-head
+  bolt. `(held bolt)` keeps a bolt whose head Ink does not know has corners, or
+  a hex bolt in a pocket whose nut is in a slot.
+
+When both are held, neither turns. The grip must span a whole number of thread
+pitches. Ink reports the distance to the nearest match.
+When a nut body tags `nylon-insert` (all catalog nylock nuts), `(bolt-pattern ...)`
 automatically attaches the `nylock-zone` contact (`margin` default `0.1 mm`)
 between each nut and bolt unless an explicit `(nylock [MARGIN])` or
 `(contact ...)` is given.
@@ -1153,15 +1248,17 @@ between each nut and bolt unless an explicit `(nylock [MARGIN])` or
 #### Drives
 
 `(drive NAME MEMBER STATION ... OPTION ...)` is one whole drive by a
-belt, a roller chain or a cable, written once, after the wheels it runs
-round. Its stations are instances already placed, in the order the member
+belt, a roller chain or a cable, or a cable chain between two parts that
+move apart, written once, after the wheels it runs round. Its stations are instances already placed, in the order the member
 meets them: their frames give its path, so no centre, wrap or phase is
 typed twice. MEMBER says which:
 
 - `(timing-belt PROFILE WIDTH)`, a synchronous belt on pulleys;
 - `(chain STANDARD)`, a roller chain on sprockets;
 - `(cable DIAMETER ROPE)` (or `tendon`), a wire rope or cord on sheaves
-  and capstans, whose axes need not be parallel.
+  and capstans, whose axes need not be parallel;
+- `(cable-chain LINK COUNT)`, a drag chain that carries cables to what
+  moves, between two clamps and round no wheel.
 
 A belt and a chain run in one plane, every wheel square to it. Such a
 member keeps one face to one side, so it runs one way round every wheel on
@@ -1178,13 +1275,19 @@ round that wheel, about its z, going from the first station to the last,
 `(pulley motor 20 cw)`. The rest follow. A member that crosses itself both
 ways is an error. The way is settled as the model loads; a wheel that lifts off
 its belt or goes through it later in the motion fails `way`, which says
-when. The solved drive says each wheel's way (`wraps`). A cable
-leaves the plane, so each of its wheels says its own (the sign of RADIUS).
-Never draw
-any of them as a slab, a ring or a tube laid where it should run: the
-drive makes the body and proves it fits.
+when. The solved drive says each wheel's way (`wraps`) as seen from its
+positive z axis. It also says whether the placed wheel frame, including
+any groove frame, is mirrored (`mirrored`). A mirror can reverse the order
+of the teeth without reversing z. A cable leaves the plane, so each of its
+wheels says its own (the sign of RADIUS). Never draw any of them as a slab,
+a ring or a tube laid where it should run. The drive makes the body and
+proves it fits.
 
 ##### A timing belt
+
+Define `installed-tension` from the belt and drive requirements. Check
+the combined pull of both runs against the motor's radial load limit at
+the pulley's position on the shaft.
 
 ```lisp fragment
 (drive belt (timing-belt gt2-2mm 6)             ; MEMBER: a belt profile and its width
@@ -1192,7 +1295,7 @@ drive makes the body and proves it fits.
   (pulley driven 60)
   (idler tensioner 8)                           ; a smooth wheel of radius 8 on the belt's back
   (teeth 140)                                   ; the loop bought: it must close on them
-  (tension 15lbf 0.95)                          ; each run a coupling at this tension, this efficient
+  (tension installed-tension 0.95)              ; tension per run and coupling efficiency
   (attr density 1.31g/cm3) (attr sku "..."))    ; the belt body's attributes
 ```
 
@@ -1437,6 +1540,998 @@ run. Runs are numbered from 1 in station order, including seated ends.
 A cable is not drawn wound more than
 once round a wheel: a wrap is under a turn.
 
+##### A cable chain
+
+```lisp fragment
+(import "parts/cable-carrier/IGUS-06.20.028.0.ink" as igus)
+(import "parts/cable-carrier/IGUS-060.20.1.ink" as socket)
+(import "parts/cable-carrier/IGUS-060.20.2.ink" as pin)
+(assembly (axis (travel 0))
+  ...
+  (instance fixed-end socket.end (frame-of beam seat) mount)      ; what holds each end, as any part
+  (instance moving-end pin.end (frame-of carriage seat) mount)
+  (drive chain (cable-chain igus.link 18)                         ; MEMBER: one link, and how many
+    (clamp fixed-end chain)                                       ; link 0's hinge turns on this frame
+    (clamp moving-end chain)                                      ; and the last link's on this
+    (climb beam ledge 60)))                                       ; the edge its run is lifted over
+```
+
+A cable chain (drag chain, energy chain) leaves both its clamps the same
+way, turns half round and comes back; as one clamp moves along that way,
+the bend rolls after it at half the speed. It runs level, hung or on its
+side, the way its clamps' frames put it, in one plane. `(clamp PATH
+FRAME)`: FRAME is the hinge the chain's end turns on, a frame of PATH's or
+`(at ...)` in its coordinates, **x the way the chain leaves it, z along
+the pin**. The first clamp holds link 0 by its near hinge, the second the
+last link by its far one, so the order says which of a pair of ends, the
+one with pins or the one with holes, is where.
+
+**LINK** is a body, one link, that says of itself:
+
+- `(frame hinge-a F)` and `(frame hinge-b F)`, its two hinges, each on the
+  middle of its pin: x toward the next link, z along the pin, so that the
+  chain bends clockwise about z (the inside of the bend is their -y). Its
+  pitch is what they stand apart;
+- `(attr bend-radius MM)`, the least radius the line of its hinges bends
+  to, 0.8 of its pitch or more;
+- and, for what is to lie in it, `(attr cable-chain (data width MM inside
+  MM outside MM cable MM))`: the room between its sides, from the hinge
+  line to the wall toward the bend's centre and to the one away from it,
+  and the largest cable its maker lets in. Each may be left out: it is then
+  not known. A link with dividers or a shelf in it says the rooms those leave,
+  `lanes (vec (vec LEFT RIGHT LOW HIGH) ...)`: mm across it from its middle,
+  to the right as the chain leaves its first clamp with the inside of the bend
+  up, and from the hinges' line toward that inside.
+
+The parts catalog's chains (igus, McMaster-Carr, Tsubaki, WCP) say
+all that of their `link`, and their ends have a frame `chain` for the
+clamp. A chain of two kinds of link in turn is `(cable-chain L.link
+L.inner-link 20)`, both of one file, which is one chain's; it bends no
+tighter and has no more room than the stricter of the two.
+
+From the drive come:
+
+- **the links**, the instances `NAME/link-0` to `NAME/link-(N-1)`, LINK as
+  it is, each hinged on the next at every pose. They are rigid parts: each
+  is drawn, weighed and held clear of the rest of the machine as any part
+  that moves. Hinges stand on the bend's circle a pitch apart; a link on its
+  way from a straight into the bend is drawn pitch² / 250 radius off its
+  pins there (0.05 mm for 20 mm links round 28);
+- **one chain**: its links' places on each other are its maker's, so `ink
+  interfere` does not ask them of each other and says so (`not_asked`,
+  `pairs_not_asked`), and `ink check --stage proof` lists it with what is
+  `not_checked`. Nothing else is left out this way;
+  `ink bom` bills one chain of so many links (or as many lengths as cover
+  it, where it is sold in lengths); `ink verify draft-sequence` lays it in
+  as one thing that bends;
+- **its claims**: `closure` (its ends are not pulled: a whole link stays
+  straight at each at every moment; where it fails it says how many links
+  the drawn course takes; a run that climbs leaves its own straight before it
+  does), `bend` (half what its two runs are apart, less what
+  one climbs, is LINK's least radius or more), and where the clamps can
+  move out of it, `in-plane` (within `(fit MM)`, 0.01 mm unless given) and
+  `square-PATH`;
+- **the solved chain**, `(attr drive ...)` on each link: its links, length,
+  radius, room and straights, and whether it sags; and the path of what
+  lies in it, `h` inside the hinge line and `w` along the pins (`std`:
+  cable-chain-path): what `(wiring ...)` lays a wire along. It is lines
+  and arcs of one length at every pose, the links' less pi `h`, and a
+  little more, as a bend is longer than its links' chords (1.9 mm for
+  20 mm links round 28). A link is straight where a wire is not, so it
+  has that much less room than its window: the bend's sagitta, 1.9 mm on
+  the outside of those links.
+
+`(climb PATH POINT [FROM])` lifts one run over what stands in its way near
+a clamp: POINT is the edge it has to clear, the one nearest the clamp, a
+frame of PATH's or `(vec x y z)`. The run lies flat until the bend comes to
+that edge, then climbs straight to it from FROM mm along (where it leaves
+what it lies on: unless given, as near the clamp as leaves a whole link
+straight there), 0.5 mm clear, and on past it at
+that slope. The bend tightens by half of what the run rises, and `bend`
+holds it to LINK's radius there too.
+
+A bend is drawn as a half-circle between two level runs. When the runs are
+more than twice the minimum bend radius apart, the links can also take
+two tighter turns with a straight between them. Reach and clearance cover
+only the drawn course. Check how the chain actually turns and recheck
+clearance through travel after adding links. A longer chain can reach both
+clamps and still hit the frame. It pulls nothing, so it
+takes no `(tension ...)`; its attributes are its LINK's. Refused when the
+model loads: clamps that leave opposite ways or at an angle (a quarter
+turn, a chain round a circle or one that twists), pins that are not
+parallel, runs nearer than a link is long, a LINK without its hinges or
+its radius or whose hinges move, two links of different chains, and a
+climb over an edge that is not in the way, that stands
+over a fifth of the chain's whole height into it, or that the bend meets
+before it has left what it lies on.
+
+### Ports
+
+Use `ink inspect PART.ink --ports` on your supply model
+to see the pin names and states on the supply body. Read `pins_do` on the
+inner body even when the assembly passes its ports through. A catalog inlet
+may only be a connector. In that case model the upstream supply separately,
+with its actual AC rating in `gives` and `(earth pe origin)` on its incoming
+protective earth pin named `pe`. Bonding a chassis does not make it an origin.
+
+A part that takes wires says where its pins are and what they do. A body or
+an assembly declares both beside its frames, from the maker's page:
+
+```lisp
+(import "std")
+(body supply (shape (box 60 40 30))
+  (port out (at (rot-x -90) (move 0 20 0)) (pins v+ v-) (pitch 9.5mm) (seats 2) (limit 20A)
+    (gives (v+ v-) 24V 8.8A (trip 11A)))
+  (port in (at (rot-x 90) (move 0 -20 0)) (pins l n pe) (pitch 9.5mm)
+    (takes (l n) (range 100V 240V) 2.5A ac) (earth pe)))
+(assembly root
+  (instance psu supply)
+  (port dc (frame-of psu out)))        ; the supply's own port, passed on
+```
+
+`(port NAME FRAME (pins PIN ...) OPTION ... FACT ...)`. FRAME is the
+middle of the row or rows: z the way a wire leaves, x along a row, the
+first pin at -x. A PIN is a word or a whole number, in the maker's order
+and names, or in quotes where it starts with a digit and is no number:
+`"3V3"`, `"1B"`, `"5V"`. A port with no `(pins ...)` is one pin.
+
+FRAME stands where what goes on the port stops against it: a socket's floor, not
+its pins' tips. On a bare terminal, a screw or a solder pad, it is where the
+wire's metal lands.
+
+A port is a frame of its part too, and each pin is one by PORT/PIN:
+`(frame-of psu out)`, `(frame-of psu out/v+)`. Two pins or two ports of
+one name are errors, and so are a port and an instance of one name.
+
+- `(pitch MM)`: from pin to pin along a row.
+- `(rows N MM row-major)` or `(rows N MM column-major)`: N rows, MM
+  apart. The pins fill the grid in that order, the first at -x -y.
+- `(pin NAME FRAME)`, in place of a PIN: one off the grid, at a frame in the
+  part's coordinates.
+- `(pin NAME (ring R [Z]))`: a full circle about the port's z axis, at
+  radius R and signed height Z in mm (zero at the face). For example,
+  `(pins (pin + (ring 1.05)) (pin - (ring 2.75)))` describes the contacts
+  of a centre-positive 5.5 × 2.1 mm plug. Give both halves the nominal
+  mating dimensions. A spring touching just one spot stays a point.
+  For a single contact on the axis, such as a banana plug and its socket,
+  use a plain point on both halves.
+  The pin frame is at the circle's centre. End a wire on a separate point
+  terminal connected to the ring with `joins`.
+- `(lead MM)`: how far a wire is straight, inside the housing.
+- `(seats N)`: how many terminations stand on one contact (1). Wires on one contact lie
+  beside each other there, those of a part that is wired inside too. Each
+  distinct contact a pin meets by `mate` occupies one seat on that pin. `wiring:ROOT/seats`
+  fails where there are more than N, and names them.
+- `(mates PART (crimp PART ... (ways N)))`: what goes on it and the crimp each
+  wire gets, both imported above, and how many wires a crimp takes (1). A PART
+  with one contact, a lug or a ferrule, goes on each pin a wire goes to; one
+  with more goes on the port once, each contact on the pin it stands on, so a
+  numbered housing goes on a socket whose pins have names. PART says by a `(frame
+  mate F)` where the port's own frame meets it, face to face. Where it says both
+  its sides, the port that faces as `mate` does meets the socket; the other takes
+  the wires, behind the contacts of the same names, or in the same order where
+  the two sides share none.
+- `(crimp PART ... (ways N) (all))`, on the port of a housing that wires go into: the
+  contacts its maker has for it, in the maker's order. The wire picks: the first whose
+  `takes-wire` surely takes all that go in that way is drawn there, its own port on the
+  pin, whether the housing is placed or put on by a socket's `mates`, whose list goes
+  before it, and `fits` names it. One that the design places on that pin itself,
+  `(frame-of HOUSING PORT/PIN)`, is the one; else one that is named, by `(end from PART)`
+  on the wire or alone in `mates`. With `(all)` the maker's sheet has no other, and one
+  that is not listed is an error. Where none surely takes the wires, or one of them states
+  no size, or a contact stands in the way but not on its pin, none is drawn: that end is
+  not settled, and the claim says what to write. `fits` says no only by `(all)`, or by the
+  housing's own `takes-wire`, and is open where that is. The contact is worked out once, by the
+  assembly that wires that way: a wire or a contact that another assembly puts there as
+  well is an error, which names both.
+- `(leads MAKE MM COLOUR ...)`: the wires the part comes with, their make, how
+  long they are and each one's colour in the pins' order. Leave out what no
+  maker says. The fixed end has no separate contact to rate. The wire itself
+  and any splice or plug at its far end are still checked. Write `(leads)` if
+  the make is unknown. This leaves the wire type open and supplies no wire
+  for `(supplied)`. A wire drawn there describes the proposed run.
+- `(takes-wire (mm2 0.2 0.5) (awg 24 20) (over 1.6mm))`: the wire one contact takes,
+  as its maker's sheet prints it: the least and the most conductor, by area, by gauge
+  or both, and how thick over its insulation, the most or `(over 0.9mm 1.6mm)`. Say
+  `mm2` or `awg` once for each kind of conductor the sheet tells apart, and the thickest
+  alone, `(mm2 6)` or `(awg 10)`, where it prints no thinnest: a thinner wire is then not settled. The claim
+  `fits` checks each wire by it, in the wire's own unit, and two in one crimp by their
+  copper together. It is not settled where only a kind of conductor decides, or a
+  maker who prints none of the wire's unit is within a gauge.
+  For a choice of crimps, write each contact separately, as in
+  `(takes-wire (contact (awg 30 24) (over 0.8mm 1.5mm)) (contact (awg 32 28) (over 0.5mm 0.9mm)))`.
+  The same contact must take both the conductor and its insulation.
+  What is said of the port, `(strip ...)` and `(ferrules ...)`, stands beside the contacts.
+  In the same clause, `(strip 7mm 8mm)` gives the shortest and longest bare end
+  the terminal maker asks for. Use `(strip 8mm)` for one printed length. A longer
+  ferrule pin leaves the fit open unless the maker gives a hard maximum, written
+  `(strip 7mm (most 8mm))` or `(strip (most 8mm))`. A shorter pin gets a note.
+  `(ferrules no)` rules ferrules out. `(ferrules not-advised)` gives a warning.
+  A terminal may state these alone, for example `(takes-wire (strip 8mm))`.
+  On a ferrule used as a wire end, give the wire port the name `wire` and put
+  frames `tip` and `collar` at the ends of the exposed pin. Ink measures between
+  them. A missing length leaves the fit open. On the terminal body, an
+  `(attr spec ...)` record can give the maker's sentence and page in
+  `ferrule-advice`. Use `strip-family` to name a family sheet when the exact
+  part is unknown. A family length only raises a question.
+  In the wire itself, `(strip to MM)` still tells how much jacket comes off.
+- `(limit 3A 250V)`: what each contact may carry. Of a contact that opens, a limit of
+  `ac` or `dc` is what it switches there, and one of neither, `(limit 10A)`, what it
+  carries while it is closed, its thermal current. Give switching duty with amps, volts and their kind, as
+  in `(limit 0.55A 125V dc (duty DC13))`. AC15 and DC13 are for coils, AC1 and
+  DC1 for resistive loads, and `motor` for a motor current the maker rates explicitly.
+  Add `exact` inside duty for a figure valid only at the stated voltage. A known
+  coil or motor needs its own switching figure. Without one, a current above
+  even the applicable resistive rating fails. A current within it still needs
+  the matching figure. Between two switching points of the same duty, the
+  higher voltage gives a current known to work and the lower voltage gives
+  a ceiling. Ask for a rating between those currents. Shaft power is not current.
+  For a solid ferrule, ring or
+  fork clamped under a screw, `(limit as-wire)` says the wire's ampacity governs
+  when it fits the same port's `(takes-wire ...)`. It states no amps and does
+  not apply to a spring contact such as a quick disconnect or pin socket, and a port
+  with `(crimp ...)` or `(mates ...)` is refused it: say it on the contact.
+  A source's continuous output applies to the only wired terminal on a pole.
+  With several wired terminals on that pole, each still needs its own limit.
+  A catalog body may also give `contact-current` in its part record. For example,
+  `{"source":"maker’s reference guideline","wire-port":"wires","awg":[20,24],"loaded":[[2,4,3],[6,3,2]]}`
+  gives amps per contact. Each row starts with the number carrying current together,
+  followed by amps in order of increasing AWG. Count one face of the housing in each
+  state, including returns. Round up to the next count and towards thinner wire.
+  Above the guideline or outside the table, check the temperature rise. Only
+  exceeding every applicable figure proves a current fault. Where standards differ,
+  give their single-contact ratings in `"single":{"IEC":5,"UL":8}` and use the
+  lower figure for the port limit.
+
+In an assembly `(port NAME (frame-of INSTANCE THERE))`, with nothing more,
+passes on what a part inside has. THERE is its port, one pin of it, or
+a plain frame, and what the part says of it still holds. Do so for a bought plug in an
+assembly of your own, and draw its pins no second time: only then does Ink know that a
+wire there goes into that plug, and `ink bom` which contact to buy for it.
+
+```lisp fragment
+(import "std") (import "parts/electronics/XHP-3.ink" as xhp3)
+(assembly plug
+  (instance housing xhp3.part) (frame mate (frame-of housing mate))
+  (port wires (frame-of housing wires))      ; not (port wires (at (move 0 0 9.8)) (pins 1 2 3) ...)
+  (port pins (frame-of housing pins)))
+```
+
+ A body drawn over another
+part takes a whole port of it the same way, `(port in (frame-of BODY in))`, with
+the facts all of whose pins it takes, and what a supply gives there though its input is
+not taken: whether that has power is then a question. Of an assembly of two alike, a state that both
+have goes by the part it is of, `pair/right/shut`.
+
+**What the pins do** is said in facts, inside the port or beside it. Inside,
+a bare name is one of the port's own pins. On the part a pin is PORT/PIN (unquoted even for a quoted pin name, as `hdr/3V3`),
+and PORT all of them. A source's and a load's pins stand + before -, in one
+list with the return, or are all the phases.
+
+| | |
+|---|---|
+| `(gives (v+ v-) 24V 8.8A)` | a source. Give its full operating range with `(range 9.6V 12.6V)` in place of one number. A load must withstand the high end and may stop before the low end. If only nominal voltage is known, use `22.2V (nominal "At 4.2 V per cell the pack would reach" 25.2V)`. The optional example explains why the range matters and cannot prove a fault or clear one. Also `ac`; `(trip 10A)`, where an overload makes it cut out and stay off, or `(most 12A)`, the most it goes on feeding one (hiccup, constant current). `(ambient -25degC 1 50degC 1 70degC 0.6)`, the share of its amps it gives by how warm it is there. Where its amps go by the volts on its input, those in place of them, `(range 85V 3.6A 115V 4.5A 264V 4.5A)`, with that input in its `(when (powered in/l in/n))`; `(shared)`, where another may feed the same +; `(when CONDITION)` |
+| `(flyback A K)` | A diode conducts from anode A to cathode K when a switch opens. Say this only for a documented diode, including one built into an output. Use `(flyback OUT GND clamp)` for a low-side driver that clamps from OUT to GND at turn-off, or `(flyback A B either-way)` for a bidirectional TVS, varistor or suitable RC snubber across the winding. These describe transient paths only. Neither implies a forward diode. Ink asks once per switch that interrupts a DC coil or motor without a return path across the winding or a clamp across the opening switch. It skips reversing drives. A diode forward across a live DC source shorts it. This checks neither pulse ratings nor release time. |
+| `(takes (1 2) 24V 0.2A)` | a load. Its volts may be `(range 20V 28V)`, or left out where current drives it. Amps that go by the volts, as a converter's do, are said with them: `(range 9V 6.2A 24V 3A 36V 2.1A)`. Use `(load coil)` on a relay, contactor or solenoid coil and `(load motor)` on a motor input, only where the pins feed that load directly. Use `(load resistive)` only for a documented resistive load such as a heater, never inferred from a name or used for a lamp. A drive’s supply does not inherit the motor’s load type. Also `ac`, `(peak 0.5A)`, and `either-way` where which way round does not matter (a heater, a relay's coil, a brushed motor, a stepper's winding): without it the wires changed over are a no, or a question where neither its names nor its volts say which is +; `alone`, on each way into the part of which one may be fed at a time: one fed is enough, two are a no, and `(when "115V")`, the place of a switch it takes this in. Inside a port `(takes ? 220V 5A)` says it is a load and nobody publishes which pin is which |
+| `(signal rx in 3.3V uart-rx)` | `in`, `out` or `both`, its level, and a name. Use `(signal lead/1 in (range 2V 5V) pwm)` for the inclusive limits of a high, without the nominal allowance. On `both` the range applies only when listening. An out may say `(sinks)` (NPN, open collector) or `(sources)` (PNP); an in `(pulled-up)` or `(pulled-down)`, `(can-pull-up)` for a pull-up firmware can enable, `(no-pull)` if its maker rules out an internal pull, `(undriven low)`. An input or sinking output may say the most voltage it survives, e.g. `(signal irq out 2.8V (sinks) (stands 3.6V))` |
+| `(earth pe)` | bonded metal. `(earth pe origin)`: where the building's earth comes in |
+| `(limit (h3/v h5/v) 6A)` | what these pins may carry together. Also volts, and `ac` or `dc` where it is of one alone |
+| `(joins a b)` | one piece of copper inside the part. Port to port joins the pins of one name. `(opens (hold 5A) (trip 10A) 32V dc)` makes it a fuse. Give breaking voltages separately as `250V ac 150V dc`. A bare voltage covers both kinds. A missing kind leaves its protection unknown. What it holds and opens by may go by how warm it is there (below). `(ohms 1100)` makes a resistor, `(when CONDITION)` a contact |
+| `(unused 3 4)` | may stay unwired wherever the part is placed. Also a whole port. Of one placed part its wiring says it |
+
+**How warm it is there** changes what a breaker or a fuse holds and opens by, what a contact
+carries, and the amps a supply gives. Where a maker prints them by temperature, copy the points
+beside the rating: `(hold 30A (range 20degC 27A 65degC 23A))`, and so in `(trip ...)` and in a port's
+own `(limit ...)`, or `(range LIST)` of a record's `(vec (vec 20degC 27A) ...)`. A supply says shares
+of its amps in `(ambient ...)`, from the coldest its maker's curve begins at. Between two points Ink
+takes the worse of the two for a yes and the better for a no, and beyond the last nothing is said: one
+point stands at its own temperature alone.
+
+What a part carries is asked at the warmest that the `(ambient ...)` of the wiring on it says, what a
+fuse lets through to a wire at the coldest. The points add a fault or a question to what the rating
+says, and take none away: where it is cold nothing is loaded with more than its rating, and where it is
+warm a fuse is not taken to open any sooner. A wiring that says none has that of the assembly round it,
+where the wirings there agree. Where nobody says, Ink assumes 30 degC on a wire by AWG and 40 on one by
+mm2, as in the tables those are rated by, and asks whether it may be as warm as it is elsewhere in the
+design. The answer names that, and never proves a fault by it.
+
+Many a supply's curve is told for one way to mount it. The part says so with a state,
+`(states horizontal not-horizontal)` and `(ambient -25degC 1 50degC 1 70degC 0.6 (when horizontal))`,
+and a design says how it stands, `(state psu horizontal)`. Until it does, what the supply gives is a
+question.
+
+For an input behind a series resistor, give its pull resistance, for example
+`(signal rx in 5V (pulled-down 10kohm))`, or bound the magnitude of its
+input current with `(leakage 5uA)`. With both, the leakage is in addition
+to the pull. Ink adds the loads on all inputs sharing the wire. A stated
+pull alone models a resistor. Leakage alone bounds the current either way.
+A pull without its resistance leaves the level open. A discrete pull to
+a rail uses `(joins ... (ohms ...))` as usual.
+
+This checks the settled levels for one push-pull output at its stated
+voltage and zero, or one open-drain output pulling to zero and then
+letting go. When it lets go, the pull-up and the input current set the
+high. A weak pull can lose that high. A large series resistance can keep
+the low too high. Drive strength, timing and more complex networks stay open.
+
+A fuse's hold current applies continuously. For a single starting pulse, a load
+can give its duration, `(peak 10A 10ms)`. A fuse can give one point on its
+maker's curve, `(opens (hold 5A) (at 10A 150ms 5s) 32V dc)`. At 10 A it opens
+between 150 ms and 5 s. For that current on one unsplit load, a pulse lasting
+at least 5 s is a fault. A pulse ending before 150 ms finds no fault for that
+start alone. Repeated pulses and preheating are outside this check. Between
+those times, at another peak above hold or without the times, the answer
+stays open. Ink does not interpolate between test currents.
+
+For a wire above its continuous rating only at that peak, Ink checks one
+start from the stated ambient or the rating table's ambient. It counts all
+the heat in the copper, at the resistance at the insulation limit. If that
+could reach the limit the question stays open, since heat can escape.
+This check leaves repeated starts open. It never excuses an overload in
+continuous use.
+
+A part that takes its power by one way in or another, a board by a pin or by USB, says a
+`takes` for each, and gives the same with either: `(gives (3v3 gnd) 3.3V 0.3A (when
+(powered vin gnd)))` and once more `(when (powered usb/vbus usb/gnd))`. Then one of them
+is enough, and the other may stay bare.
+
+Batteries, panels or outputs in series, the `-` of one on the `+` of the next, feed a
+load across all of them as one source: their volts together, and the amps of the
+weakest. The wiring says it; there is no word for it. A load on one of them beside
+that is fine. Whether their makers let them be put in series, and what a panel gives
+on the coldest day and by its maker's tolerance, is named as not checked. With one
+`(gives ?)` among them its power is a question. The most volts of a system that a
+panel's sheet states is what its contacts bear, `(limit 20A 1000V)`.
+
+CONDITION is a state of the part, `(when released)`, after `(states released
+pressed)`, the first being how the machine runs (one that starts with a
+digit in quotes, as a pin is: a jumper's `(states "24V" "12V")`); `(when
+(powered a1 a2))` or `(when (unpowered a1 a2))`, a load of the part having
+power or not, as its coil makes a relay's contact or breaks it; or `(when
+(high enable))` or `(when (low enable))`, one of its inputs. Several,
+`(when jumper-on (powered v+ v-))`, are all to hold.
+
+Two facts of one kind on the same pins are alternatives: `(takes (l n) 115V
+4A ac)` beside `(takes (l n) 230V 2.2A ac)` is a load for either. Pins may
+give and take too, one at a time, as a board's 5 V pin does. What a part gives `(when (powered ...))` and also takes at
+the same pins, 3.3 V made of its 5 V or brought to it, are two ways in, and one of them is enough.
+
+A battery's contacts carry both ways: what is said there with volts is the discharge, and without them the
+charge, `(takes (+ -) 0.5A)` what the cell may be charged with, `(gives (+ -) 0.2A)` what the board charges it
+with, and `(set board/battery 0.1A)` what you changed that to. A charger that is a part of its own says the same,
+`(gives (+ -) 2A)` without volts and with no `takes` there; say on the battery what it may be charged with, or
+that the two meet is `a fault unless` the one charges the other. A drive's output reads the same, so of a charger
+with signals, more outputs or a dc input say also what it takes there, the battery's volts and `0A`.
+
+On a charger or pack body, give the maker's charging target in volts with
+`(attr spec (data electrical (data charge-voltage-V 12.6)))`. Keep the charger’s
+`gives` in amps alone. On a battery with no separate charging target, the high
+end of its stated operating range is taken as full charge. A single discharge
+voltage or a nominal example cannot supply a missing charging target.
+
+For a common-port protection board, give one part `(states normal tripped)`, pins B+ and B- on the cell
+side and P+ and P- on the protected side. Join each B to the matching P, with `(when normal)` on the
+pole or poles the board opens. For example, `(joins cells/B- pack/P- (when normal))` and `(joins cells/B+ pack/P+)`.
+The report names packs without known protection and the length of wire before the first fuse on the
+positive lead. A bare DC source with only a discharge rating can also get the length warning.
+
+A charger, supply or known power load wired around the cutout is a fault. Where resistance leaves the
+current in doubt, check the leakage with the cutout open. For other loads the answer asks
+whether the maker calls for a direct cell connection. For a gauge or balancer that needs one, cite the
+maker in the part record's `cell-side` field or in the body, for example
+`(attr spec (data cell-side "maker drawing, page and connection"))`. This describes the part, so use it
+only for a part whose inputs belong on the cell side.
+
+In a `range` with amps the volts rise, and two points at the same volts are a step. A
+supply gives what the straight line between two points says, and at a step the lower
+side. What a part takes between two points is between their amps, no nearer: a converter
+takes watts over volts, which is no straight line.
+
+On a load, `2A typical` is a planning figure. A maker and test voltage can be given as
+`2A (typical "Mean Well" 230V)`. A current curve can likewise carry `(typical "Mean Well")`.
+Mark a peak separately, as in `(peak 3A typical)`. The current and voltage-drop checks name
+the typical figures they use. An overload that depends on them is conditional. A rating
+exceeded even without them remains a fault.
+
+**A switch that sets which volts a part takes**, a supply's 115/230 V slide switch, is said with
+one `takes` for each place of it, named as it is printed there:
+
+```lisp fragment
+(states "115V" "230V")
+(takes (l n) (range 90V 132V) 4A ac (when "115V")) (takes (l n) (range 180V 264V) 2.2A ac (when "230V"))
+```
+
+On the wrong mains such a part is destroyed, so its place is never assumed, the first state neither.
+A wiring says it, `(state psu "230V")`. Until it does, `wiring:power/...` of a part that is fed stays
+open and names the place it has to stand in; said as the mains does not fit, it is a `no`. Nobody moves
+the switch while the machine runs, so it is a switch of its own: each of its places has a `takes` on
+those pins, each `takes` there names one, and no `joins` and no `gives` goes by it. Two plain ranges,
+without a `when`, are for a part that finds its mains by itself.
+
+Say only what the maker publishes. A fact left out is unknown, never
+assumed. `ink inspect FILE --targets root/psu --ports` lists every pin, where
+it is and, in its `says`, what it does: `takes 24V 0.1A as +, with lead/-;
+limit 5A`. One its part says nothing of says so.
+
+### Wiring
+
+An assembly says once what is wired to what, and which way it goes. Ink
+draws every wire, hangs it by its weight and stiffness, puts on the plugs and
+ties, and keeps what came of it for the bill and the checks:
+
+```lisp
+(import "std")
+(body deck (shape (box-bounds -90 90 -50 50 -3 0)))
+(body supply (shape (box-bounds -15 15 -10 10 0 20)) (attr material "steel")
+  (port out (at (rot-x 90) (move 0 -10 10)) (pins + -) (pitch 6) (lead 3)
+    (gives (+ -) 24V 3A (trip 4A)) (limit 5A)))
+(body switch (shape (box-bounds -8 8 -8 8 0 16)) (attr material "steel") (states on off)
+  (port poles (at (rot-x 90) (move 0 -8 8)) (pins 1 2) (pitch 6) (lead 3) (limit 5A)
+    (joins 1 2 (when on))))
+(body lamp (shape (box-bounds -8 8 -8 8 0 14)) (attr material "steel")
+  (port in (at (rot-x 90) (move 0 -8 7)) (pins + -) (pitch 6) (lead 3) (seats 2) (limit 5A)
+    (takes (+ -) 24V 0.5A)))
+(body fan (shape (box-bounds -20 20 -5 5 0 40)) (attr material "steel")
+  (port lead (at (rot-x 90) (move 0 -5 6)) (pins + -) (pitch 2.54) (limit 5A)
+    (leads (pvc-wire 22) 300 "red" "black")          ; it comes with its own two wires
+    (takes (+ -) 24V 0.1A)))
+(body mount (shape tie-mount-shape) (hold clip (at) (grip 9.2) (face 4.6) (wide 9.2) (tie 1.2)))
+(assembly root
+  (instance deck deck)
+  (instance psu supply (at (move -70 30 0)))
+  (instance switch switch (at (move -25 30 0)))
+  (instance lamp lamp (at (move 15 30 0)))
+  (instance fan fan (at (move 65 30 0)))
+  (instance tie-a mount (axes (origin -45 -20 0) (x 0 1 0) (z 1 0 0)))
+  (instance tie-b mount (axes (origin 0 -20 0) (x 0 1 0) (z 1 0 0)))
+  (instance tie-c mount (axes (origin 40 -20 0) (x 0 1 0) (z 1 0 0)))
+  (wiring loom
+    (wire live psu/out/+ switch/poles/1 (pvc-wire 20 "red") tie-a)
+    (wire switched switch/poles/2 lamp/in/+ (pvc-wire 20 "red") tie-b)
+    (wire return lamp/in/- psu/out/- (pvc-wire 20 "black") tie-b tie-a)
+    (wire fan-plus fan/lead/+ lamp/in/+ (supplied) (spare 5) tie-c)
+    (wire fan-minus fan/lead/- lamp/in/- (supplied) (spare 5) tie-c)))
+(require off (unpowered root/fan (state root/switch off)))
+```
+
+`ink require` answers what it claims and what is wrong with it, `ink inspect FILE
+--ports` shows what is wired to what, and `ink bom` lists the wires to cut, the fan's own two among them.
+
+`(wiring NAME CLAUSE ...)` places an instance NAME, an assembly with a
+body for each wire by its name. It names parts placed in the assembly, above
+it or below: wires are laid once the whole machine is placed, and go round all
+of it (What is round them, below). The machine's are laid, and those of an
+assembly without arguments that the file has beside it. One with arguments,
+`(assembly (loom (far 50)) ...)`, is a pattern: its wires are laid where it is
+placed, not once more at its defaults, and so are an import's assemblies. Asked
+for by name (`--target loom`), they are laid then; `ink check` says
+`wires_not_laid` of one until it is. A pin is PATH/PORT/PIN, and PATH/PORT where the port has one (Ports). A
+plain frame, PATH/FRAME, takes a wire too, as an earth screw does.
+
+- `(wire NAME FROM TO MAKE STEP ...)`: from a pin to a pin. Between two ports of
+  several pins, a cable's cores pair the pins of one name, and only where
+  both rows have the same names. Otherwise it is an error that shows both
+  rows, and you say which core goes where:
+- `(wire NAME MAKE (cores (CORE FROM TO) ...) STEP ...)`: each core's two
+  pins, or `open`. Every core is named.
+- `(way NAME STEP ...)`: a run many wires share, used by its name as a step.
+- `(part NAME PATH)`: a short name for a placed part, the head of any path here:
+  `(part board cab/electronics/controller)`, then `board/motor-1/a+`.
+- `(mate PORT PORT)`: two halves plugged together. Pins of one name are one, or
+  those that meet where the halves name theirs differently,
+  and the claim `seats` asks that each stands on its own.
+  With a ring on either side, the port origins must coincide and their z axes
+  face opposite ways. Position alone decides which pins meet, even for equal
+  names. A ring meets another ring or a point at the same radius and axial
+  position at any turn. Two points must still coincide. A ring meeting two
+  springs fails the one-to-one check, even if one spring is marked `unused`.
+- `(tied MM WIRE ...)`: a tie round wires where they hang, MM along the first.
+- `(ties MAKER NUMBER)`: which cable ties its are, `(ties "HellermannTyton" "T18R")`.
+  They are drawn 2.5 mm wide.
+- `(apart WIRE WIRE MM)`: a claim that two wires keep that far apart.
+- `(unused PATH/PORT ...)` or `(unused PATH/PORT/PIN ...)`: what stays bare on purpose
+  of a part placed here, a board's bed output, or the two pins of a header that a
+  smaller plug leaves free. Nothing asks for a wire, for power or for a contact there,
+  but for the earth of a part that takes mains, makes them or passes them on.
+- `(set board/io/D2 pulled-up)` says the program uses this pin as an input with its internal pull-up on. Only a signal marked `(can-pull-up)` accepts it. The marking alone leaves the pull off.
+- `(state PATH STATE)`, `(set PATH 1.5A (peak 2A))` and `(ambient 40degC)`: what
+  state a part is in, what a drive is set to draw in place of the most it can,
+  and how warm it is there, or its coldest and its warmest, `(ambient 5degC 40degC)`. The electrical
+  checks read them. PATH may be written
+  as answers print it, with the assembly's own name before it: `root/board/drive`.
+  In `(set board/drive 0.8A (most 35V))`, 35 V is the design's upper bound
+  on the output voltage. Only contact ratings use it. A contact rated for
+  50 V covers the range. One rated for 30 V still needs a better bound.
+  The bound cannot be below a voltage the same output is known to give.
+- `(clearance MM)`: how far wires are kept from parts and from each other. Unsaid,
+  they may rest on both.
+- `(held every MM)`: a claim that no wire runs farther than that with nothing holding it.
+- `(attr KEY VALUE)`: an attribute of every wire.
+
+**MAKE** is what a wire is cut from: `(fep-wire 24 "red")`, `(pvc-wire
+18)`, `(silicone-wire 12)`, `(h07v-k 2.5 "blue")` by its mm2 for mains, or `stranded-wire` and `wire-make` with a maker's
+numbers (Loose wires). `silicone-wire` supplies neither a voltage nor a temperature
+rating. Use the wire maker's published values. For example, only for wire rated
+300 V and 80 °C, use
+`(concat (silicone-wire 14 "red") (vec (vec "volts" 300V) (vec "insulation" 80degC)))`.
+The colour is `"#RRGGBB"` or a wire's, and a second one its
+stripe, `(pvc-wire 18 "red" "white")`: black, brown,
+red, orange, yellow, green, green-yellow, blue, violet, grey, white, pink,
+clear. `(made-by MAKE MAKER NUMBER)` says which wire you buy; of one that does
+not, the bill says that no maker is given. `(supplied)` is the wires the part at FROM comes with, by its port's
+`(leads ...)`: as long as its maker cuts them, or cut to the `(length MM)` or
+`(spare MM)` the wire says, and not bought again. Another wire goes
+on from where they end: a plug's pin, or a splice, a small part placed where the
+joint lies, whose port `(joins a b)` or `(seats 2)` makes the two one. What hangs on its
+wires like that says so, `(relate splice loom/live hanging)`: a wire holds no part up (Held parts).
+
+**A flat cable** is `(ribbon 10 3mm)`, grey ribbon of ten wires at 1.27 mm that you bend
+no tighter than 3 mm, or `(flat-cable N WIDTH THICK BEND GRAMS "STOCK")`, a flex by its
+maker's numbers. It goes from one port to one port. Its cores lie in one row, evenly
+across it, and each has to be on its own pin there, or it is refused: so give it the
+plug it is pressed into, `(end from PLUG)`, a part whose port has the pins in one row at
+the ribbon's pitch. It bends about its width, and turns aside only by folding flat at 45
+degrees; `(folded 1.5mm)` is the radius it folds round, its bend where that is not said.
+A ribbon's first wire is drawn red, by which one sees which way round it goes, or say its
+colour and that wire's, `(ribbon 10 3mm "white" "blue")`. No other wire goes on its contacts. Which way it wraps and folds follows from the pins
+at both ends. It takes `(length MM)`, and no other step yet, nor a tie or a strip, and
+one that a part comes with is not laid. Flat cables are laid before all else, the
+shortest clear way found, and round wires go round them. That is no answer about how one
+hangs, so what reads one is an estimate.
+
+#### The way a wire goes
+
+**STEP** says it, in order from FROM:
+
+- a placed part that holds the wire, by its path: a tie mount, a clip, a gland.
+  Where it holds in several places, a comb, PATH/HOLD. An assembly's own
+  `(hold NAME ...)` is named by NAME alone. Wires that name one
+  hold share it, and each gets a place there;
+- `(held PATH/FRAME)`: a clip or a notch that is part of a bigger part, z along the
+  wire;
+- a cable chain, `(drive NAME (cable-chain ...) ...)`, by its name, or PATH/NAME in an
+  assembly placed here: in at the clamp it comes to and out at the other (Wires that move);
+- a frame, PATH/FRAME or `(at ...)`: laid through there and let go. It says which
+  side of a thing a wire goes. `ink inspect FILE --ports` says how far from it the wire
+  came to rest, in `led`: far off, it did not go where you wanted it, so hold it there;
+- a way's name;
+- `(spare MM)`: how much longer than its way that stretch is, 0 for drawn straight.
+  Unsaid, a stretch between two holds is drawn tight, and one at a wire's end gets 4 mm,
+  less where it is too short to bow by that within its bend, or as much more as it needs
+  to come to rest;
+- `(stretch MM)` gives the length between the two holds or ends on
+  either side. For example, `(held base/clip) (stretch 85mm) (held arm/clip)`
+  gives the loop between the clips 85 mm, from the middle of one grip
+  to the middle of the other, including its straight ends. Say either
+  a stretch or a spare between those two places.
+- `(length MM)`, anywhere, gives the whole wire's length, pin to pin.
+  Without it, the bill adds up the stretches. With both, they must agree. What the rest does not take lies
+  at the end with the longer way, unless both say a spare.
+- `(strip from MM)` or `(strip to MM)`, anywhere: how much of a cable's cores is loose at
+  that end; or `(strip to HOLD)`, from that hold on; or `(strip to FRAME)`, where its
+  jacket ends.
+
+**Where a jacket ends.** The jacket of a cable stops, and each core goes on alone, where
+the wire says. `(strip to 40mm)`: straight out from the port most of its cores go to, or
+from between those that face alike, so far that the core with the longest way is 40 mm
+long; each other is cut to its own pin. Where one has something to go round, the jacket
+ends that much nearer. `(strip to tie-2)`, the last hold in its way or for `from` the first:
+just past that, in line with where the cable lies in it. `(strip to FRAME)`, PATH/FRAME or
+`(at ...)`: there.
+Cores that go to different ports need one of the three, and a hold or a frame where as many
+go to one port as to another that faces another way. Cut at a hold or a frame, each core is
+as long as it needs to lie well, or longer than its way by the `(spare MM)` written between
+that strip and the end. The make says what a core is without its
+jacket, `(vec "core" (fep-wire 22))` for all of them, and over that `(vec "core" "2"
+(fep-wire 22 "blue"))` for one. Each is a body of the wiring, `WIRE.CORE-to`, with its own
+claims, and hangs by its own weight. Those of one end leave the jacket side by side, and
+may touch each other. They are laid before any jacket. `(length MM)` is the jacket's and
+the longest core's at each end, together.
+
+`(end from PART)` or `(end to PART)`, anywhere: what the wire has on that end in
+place of what its port says, a ring for a fork. `(ways 2)` after PART: it takes two
+wires, and both say so there.
+
+**A part that holds wires** says where and how, beside its ports: `(hold NAME
+FRAME (grip 9.2mm) [(face 4.6mm)] [(wide 9.2mm)] [(tie ...)])`. FRAME's z runs along
+the wires and its y points off the face they lie on. `grip` is how much of each
+wire is held straight, `face` how far off FRAME the wires begin (else they lie
+about it), and `wide` how wide a row of them may be. With `(tie)` a cable tie
+goes round the wires that lie there; with `(tie 1.2mm)` round that much under
+the face too, as a tie mount's bridge is; and with `(tie (vec X Y) ...)` round
+those points of the hold's x and y, where it runs in a slot behind the wires. In
+an assembly `(hold NAME (frame-of INSTANCE HOLD))` passes on one of a part
+inside. A hold is a frame of its part.
+
+**What is worked out**: what is in the way, the plug a port `mates` with (placed
+face to face by its frame `mate` and sideways by its contacts, not its case;
+where the plug's wires leave another way than the port faces, `mate` is a port
+with the pins it meets it by), the crimp it says on each pin a wire goes to (its
+own port on the pin), where each wire lies in a hold, the ties, and each wire's length. Two wires on one
+contact lie on each other there.
+
+**A wire that does not fit** takes no other with it. It gets a claim that is not `yes`,
+`wiring:ASSEMBLY/NAME/laid/WIRE`, which says where it goes wrong, the part in its way
+and what to change, and every such wire of a load is said at once. The rest are
+laid, and kept: when you change one, only what lies near it is laid again. The refused
+wire is drawn see-through where it was last tried, which is a guess: it is in nothing's
+way, it has no length on the bill, which names it, and any other question that reads it
+is refused. One whose hold is drawn so that it would be in the very part that holds
+it (the `(face MM)` is too low) is refused before any is laid, and not searched for. That is a
+`no`, and proven, only where geometry shows it: the length you gave is shorter than the straight way between its
+ends, or no curve of that length keeps within its bend. Else Ink could not lay it, which proves nothing: it is
+not settled, with the same words on what is in its way. Until it lies, whether the wiring's wires bend too tight, and whether another
+wire of it is clear of everything, is not settled either. Of
+a wire that cable chains part, only the stretch that finds no rest is a guess.
+
+**Which way is down** is the machine's: its root's -z, or as the model's `(gravity
+...)` says where dynamics is there. An assembly's wires hang as the machine places it,
+even when a joint turns it on its side or upside down. An assembly is drawn once however often it is
+placed, so one with wires stands one way up: another way up is refused, and wants an
+assembly of its own, or the wiring written in the assembly that places the two.
+
+**What is round them** is the machine, whichever of its assemblies the wiring is written
+in: wires go round what stands beside their assembly, levels up or in another, as the
+model loads. A wire that keeps its shape does not know what moves into it later: `ink
+interfere` finds it. One that bends as the machine moves goes round what moves there too.
+An assembly placed more than once has its wires laid round all that is round any of its
+places, and that is right in each unless they lean where there is nothing to lean on in
+another, or on the wires of its other copy: then it is refused, as with two ways up. What
+the machine states a `(contact ...)` of a wire with is not in its way there.
+
+#### What a wiring claims
+
+Of each wiring: `wiring:ASSEMBLY/NAME/bend`, that no wire bends
+tighter than its make allows; `ends`, that each ends on the part its port is of; `mates/PORT`, that two halves, or a plug and its
+port, meet face to face and pin on pin, one to one: every contact of either is
+nearer to its own than half the pitch, and within 0.5 mm of home along the way they
+go together (a mate with rings uses the nominal positions above instead); `apart`; where it says no clearance, `clear`, that no wire of it lies in
+another of the same assembly where the model loads, a flat cable or one across a
+moving joint left out (wires of two assemblies are for `ink interfere`); and `held`,
+where the wiring says `(held every MM)`. Of the whole
+machine, once all of it is placed: `wiring:root/seats`, that no contact has more on
+it than its port seats, a wire each and a plug or a crimp as one, and no crimp more
+wires than it takes; `wiring:root/fits`, that every wire is one its contact takes, by
+the conductors in it together and the insulation of each, over the contacts whose port
+says so (`takes-wire`); and `wiring:PATH/clear`, where a
+wiring says a clearance, that its wire at PATH keeps it from everything: other
+assemblies' parts and wires too, as a `(clearance A B MM)` of your own would.
+The part that holds it may touch it at the grip, as may a tie round it.
+Only its own terminal may enter the insulation drawn on a straight lead,
+and it must leave room for the conductor except at the tip. Just past
+the lead, the terminal may touch the wire at the rim. No clearance
+allows it to overlap the jacket there. Where a free wire hangs is worked out from
+a calculated stiffness, so every answer that reads one, or a tie on one, here or in
+a claim of your own, is an estimate and says why. No change to the model makes it
+proven: `ink check --require-proven` never passes a machine with a wire that hangs
+free. Read what it leaves, look at the wires, and say that they are estimated.
+
+**How far a wire runs with nothing holding it** is measured along it, from one pin, hold or
+cable chain to the next: a tie round wires that hang holds none of them up, and a loop between
+parts that move apart is left out, as it has to hang free, and named with its length. A frame,
+`(held PATH/FRAME)`, counts where its part is drawn within 1 mm of the wire there. Where a wiring
+has no run to measure, `held` is not settled. `ink inspect FILE --ports` says each
+wire's longest such run, `longest_unheld`. Where the wiring asks nothing of it, `ink require`
+and the proof name the wires that run over 305 mm, the longest first, among what was not
+asked (`wires_unheld`): NFPA 79, 13.1.5.2, supports a cable that often on a level run.
+
+**Slack where parts move apart.** A wire there is to be at least a ninth longer, free between
+its two leads, than its ends ever come apart. One nearer to straight is pulled tight if it is
+cut a little short, and drags on both parts. `ink require` and the proof name it among what was
+not asked (`wires_taut`), with the length to write. They look at the ends and middles of the
+travel of its first four sliders and at 65 moments of `t`: naming none is no proof.
+
+All wirings of an assembly
+are laid together, thickest wire first, each as clear as its own wiring asks, and
+nothing turns on the order they are written in. Of two assemblies whose wires come near
+each other, one that is in the other has its wires first, as it is wired before it is put
+there; and else the one with the thickest wire.
+
+#### Faults in the circuit
+
+The whole placed machine is searched for faults, every wiring in it together, from what its parts say of their pins (Ports). **It finds faults. It
+never says that a wiring is safe, and it is no safety certificate: have mains wiring
+and every emergency stop checked by someone who knows them.** It switches the machine
+on, puts each switch in each of its states and back, one at a time, lets contacts
+move in the orders they may, and looks at every state that comes to rest. Where it comes
+to none, a contactor that pulls in and drops out without end, that is told by its name.
+There a short, or a stop that does not hold, is a `no` where it comes up again and again
+whichever contact moves first; and too many amps, or too few volts, where they are there
+all the way round. An overload that comes and goes is `not settled`, for how long each
+part of a round lasts decides it. An answer is `no`, with the wire, the pins, the
+numbers, what to change and how the machine gets there; `not available`, naming the pin
+and the fact to add; or `not settled`: `no fault found`, with the states it looked at
+and what it did not look at, or `a fault unless something not said is otherwise`, with
+the fault and how things stood where it was found. What nobody said, as the level of an
+input that nothing drives, may be either in each state anew: a fault is a `no` where the
+machine comes to it all the same. Inputs that a contact joins have one level. Where
+there are more states than it looks at, `wiring:rest/states` says how many it did, a
+fault found among them is told, and all else is `not settled` for that; a `no` then
+turns on nothing that is not said. What nothing ties together is searched apart, and a
+question changes no answer but its own. A fault search never returns yes. The faults stand first. `ink require`
+answers beside the wirings' own claims:
+
+- `wiring:capacitance/...` reports a separate measurement. A catalog record can specify
+  `supply-bypass` with ordered positive and negative `pins` (two port/pin names), minimum
+  `uF` and maker's `advice`. An `electrolytic` record gives ordered `pins`, nominal `uF`
+  and rated `V`. A reversed or underrated capacitor gives no. Yes requires the recommended
+  total on permanent connections, at least one known DC supply, and a complete search
+  with sufficient ratings through the upper end of each supply range. An open supply
+  switch adds no voltage requirement. A switch or fuse between capacitor and load
+  excludes it from the total. Shared capacitors and both wire lengths are reported.
+  This does not establish proximity, transient suppression or circuit safety.
+- `wiring:rest/...`: what goes round without end, with what is pressed, and how;
+- `wiring:power/...`: a load no source reaches, or the wrong way round, or at volts
+  it does not take after what the wires lose; one that no state tried gives power, which
+  is a fault unless another would. A load that a pulled plug or a stop leaves in line with others, as two
+  lamps are whose common wire is out, gets only an estimate of the split. In a plain line where
+  every load says `(load resistive)` and gives one rated voltage and current, each resistance
+  is its volts divided by its amps. The sum includes any series resistors. The check uses
+  the resulting current through the line and the voltage across each load. A voltage
+  fault stays conditional if moving nominal loads to opposite ends of the usual
+  voltage band at rated current could clear it. This checks sensitivity to the
+  nominal values. It does not state a maker's resistance tolerance.
+  For one resistive load behind a series resistor, include the cold and hot wire
+  resistance. Where amps are stated for a voltage range, use both ends to bound
+  the load resistance. A voltage entirely outside the stated range fails.
+  With only a nominal voltage, a shortfall or excess stays conditional unless
+  even a load that held its voltage would be overdriven or get only a trickle. A supply that gives `(when (powered ...))` with
+  nothing on that input, or without those pins, leaves what it feeds `not available`: one
+  question names the supply, what waits for it and what to write. It is a `no` only
+  where the input is said to be `(unused ...)`; an `earth` with no way to a building's earth, or one
+  something can open;
+- `wiring:signal/...`: an out that meets no in, or one at a level it does not take, or whose return some plug or
+  switch takes away while both parts still have power;
+- `wiring:unwired/...`: a pin of a load or an earth, or the return of a source in use,
+  left bare. A spare output or contact may stay so, and is named as left open. The
+  connectors of a part that have not one wire on them are named together;
+- `wiring:colours/...`: no fault: red on the 0 V of a dc supply while black is on its
+  live side, told once;
+- `wiring:charge/...`: a battery charged with more amps than its maker allows, a `no` only where one output that always
+  charges is on one battery, and nothing else on their + could take of it. With a shared load the upper bound
+  sends the whole charge current into the pack. A trip that disconnects it does not erase the connected answer.
+  Check wire and contact current during charging separately.
+- `wiring:charge-voltage/...` compares the charger’s target with the pack and its protection board separately.
+  A mismatch is a fault. A missing rating leaves a question. For a single series string, the targets add.
+  Check voltage tolerance, chemistry, cell balance, temperature, termination and the voltage at other loads while charging separately.
+- `wiring:cutout/...`: both leads of a charger or load reach the cell even with the protection contact open.
+  This checks the disconnect only. It cannot check current sensing on a shared return or the balance taps;
+- `wiring:current/...`: a wire, contact or source that carries more than it is good for;
+- `wiring:protected/...`: a wire that gets too hot before anything opens its loop, such
+  as a thin one behind a board's big fuse. Nothing is wrong with it as the machine runs,
+  only once something shorts or draws too much; so it is `a fault unless` what is on the
+  wire can draw no more than it bears and a dead short on it is broken in time, which
+  IEC 60204-1, 7.2.1, and IEC 60364-4-43, 433.3.1 b, let pass and no wiring list shows,
+  and a `no` where the wire carries too much as it runs. All that one fuse or supply
+  lets burn is one finding, with each wire and contact listed and the thinnest first. It
+  says the fuse, the size of wire or the contact that would do. A board that holds an
+  output back by itself says so in its facts: `(most 1A)` on what it `gives`, or `(opens
+  (hold 0.75A) (trip 1.4A) 30V)`, a resettable fuse, on what it `joins`. It tells too of
+  the wire that earths a part and is thinner than IEC 60204-1 and NFPA 79 want it: `no`
+  where it is under both, whatever a machine is built to, and thinner than 0.75 mm2;
+  else with what would make it right;
+- `wiring:insulated/...`: a wire at more volts than its insulation bears, or a contact
+  at more than its connector is for, whether anything flows or not: against earth, and
+  against what lies with it in one jacket, bundle or connector, so that +48 V beside
+  -48 V is 96 V. Ac is held to its rms value, as cables are printed: 230 V mains, 325 V at
+  the peak, is right on 300 V wire. A make says `(vec "volts" 300V)`, or
+  `(vec "volts" 300V 500V)` where it is printed 300/500 V: to earth, and between two
+  cores. Where nobody says which joint of several supplies is on the earth, what may be
+  between two cores, or what a supply is set to, a fault that hangs on it says so.
+
+Said twice, and not alike, by whatever wirings of the machine, one switch is `wiring:state/...`, a `no`,
+and neither is believed. Where the wiring says the state of a part, `(state board jumper-12v)`, what goes wrong only
+in another is told as left open, not as a fault: the wiring is right while the jumper
+stands as it says.
+
+A design asks for more: `(require off (unpowered root/lamp (state stop pressed)))`,
+that something live reaches a part in that state, with each other switch in each of its
+states meanwhile; and `(require bond (earthed root/frame))`, that metal has
+no bond. Their best answer is `no fault found` too. Where nobody asks, no fault can tell
+that a wire leads power past the stop, or that an earth was left out. So `ink require` and the proof name,
+before all else (`wiring_unasked`), what only its designer can say and has not, how the switch of a supply
+stands, what a drive or a charger is set to, each with lines to put into its wiring as they are, and the answers
+that lack one only wait for it; each emergency stop that no `(unpowered ...)` presses, by its
+catalog record's `family` or your own part's `(attr spec (data family "emergency stop"))`,
+each that no wire goes to or whose part says no contacts, and mains wired into a machine
+with metal parts of which none is asked to be `earthed`.
+
+On two-wire AC mains, mark the source terminals L and N. A second path between
+neutral and protective earth outside a supply that bonds them is a fault. If the
+source bond is unknown, Ink asks where neutral is meant to meet earth. For a
+two-pole residual current device give its body
+`(attr spec (data family "residual current device"))` and one `joins` for each
+pole. Ink checks whether line to a load must go through it while neutral can
+return outside it, or neutral meets earth on the load side. This says nothing
+about trip current or time. A part name alone does not identify such a device.
+
+If a load also marks L and N and the wires cross, Ink asks whether the input
+takes either orientation. A single fuse or switch in neutral that leaves the
+other terminal live makes the reversal a fault. Say `either-way` on an input
+known to accept either orientation.
+
+**What it does not look at:** what the design meant, as a signal that reads the other way
+up or live and neutral swapped at a part that takes either; two switches out of their places
+at once, but for a stop asked for as above; what reaches an input through a load; how
+thick an earth wire is; and whether a dead short is broken in time.
+
+An open answer here does not hold a proof up, and is no part of it: `ink check
+--stage proof` can pass, and then says beside it, in `coverage_line`,
+`wiring_not_proven_safe` and `not_checked`, that the wiring was only searched.
+`all_yes` and `all_proven` of `ink require` stay false. A fault fails the proof.
+
+`ink interfere` asks whether anything is in anything else, wires and all. A wire's end is
+in the clamp, crimp or socket it goes into, that very body and no other, so no `(contact
+...)` is to be written for it. It is stripped there: metal may be in its insulation as it is
+drawn, as far as it is held straight, and in its copper at the tip alone. (Copper as thick as
+one round conductor of the make's gauge; of a cable, a tube or a make that says none, half
+its radius.) A wall across its way, a hole too narrow for the copper or beside it, or the
+next pole's screw through it is a clash: the port stands in the wrong place, or the wire is
+too thick. So is another part on the wire there, or the same body farther along it.
+
+**Which body a port is of.** One: that its place is written on, `(port wire (frame-of housing
+back) ...)`, by name through every frame and port between, for each pin its own; else that the
+middle of the wire's end is on; else that which the rest of that end touches, as the back of a
+housing whose hole is narrower than the wire, and the wire may touch that at its face alone. Two
+to choose from are refused by name. So a port goes on the face or the tip a wire comes out of,
+or as far in as its wire goes, with a `lead` as long as that.
+
+**Whether a wire is on it.** `wiring:ASSEMBLY/NAME/ends` measures from the copper at the wire's
+end to that body, in mm: insulation that touches connects nothing. It says yes within 0.05 mm,
+as near as parts are placed, and where the end stands in a hole of the body: that is all round
+it, no more than 3 mm from the wire. (The widest in the catalog is a contactor's well, 2.9 mm
+from a thin wire: its clamp is not drawn.) A gap in that by which its copper could leave makes
+it none: between the prongs of a fork a wire is in the air till it touches one, so a port in a
+clamp that closes goes on a face of it. Farther off than the body is drawn to it says no, and
+`off-mm` how far the farthest is; up to that it is not settled. Nor is it in a clamp that is
+drawn open for the thickest wire its port says it takes (`takes-wire`), where the wire is no
+farther off than that leaves. A body is drawn to its `(attr tolerance x)`, or where it states
+none to 0.2 mm, as ISO 2768-1 class m has it for a size of 6 to 30 mm, a connector's or a
+terminal's. A wire in a crimp is measured to the crimp, not to the housing round it, and may
+meet what the crimp is on right behind its end. Where the body moves against its port, or an
+allowance takes it away, the claim is asked over all of that: no is a place where the wire is
+off it, and where neither is shown it is not settled.
+
+A wire on a housing's plastic is on its body and still not connected. So unless the wire is
+the part's own (`leads`), it is to touch metal, all through what moves or varies: by the
+body's `material`; or, where none is stated, by its look, `metallic` one half or more at the
+place the wire touches, and all round the wall of a hole. A crimp, and a body that a port is
+written on by name, is taken for metal unless it states a `material` that is none, or that
+Ink does not know. Else the claim is not settled, and says where the nearest metal of the
+part is, in mm: write the port from there. A yes by its look says so, "on metal, as it is
+drawn (no material stated)": plastic that is painted as metal passes.
+
+`ink inspect FILE --ports` shows what is wired to what, `ink bom` the cut list. Its
+`circuit` is the solved one, for a tool that reads it: each `load` in the state the
+machine runs in, then in each other (`set`) that feeds it another way, with its `source`, the
+`volts` that reach it, its `amps` and `peak`, and in `ways`, for each of its pins, the
+wires, fuses, contacts and resistors from the source to it in order, each with the amps
+of everything that goes through it. `null` is what nobody said.
+
+#### Wires that move
+
+A wire whose ends and holds ride one part hangs still on it while the
+part keeps the same tilt. When a joint tilts the part, the free wire
+hangs under gravity at each pose, even if the two plugs stay the same
+distance apart. In that case the load pose can supply the cut length.
+It keeps clear of what goes by it at any moment of a motion in `t`.
+A stretch guided along a tilting link is drawn as it lay on that link
+at load. Ink leaves checks on that shape at other tilts unanswered.
+For a guided stretch, write the wiring in the assembly that places
+the tilting link.
+
+**Free wires between moving parts.** Give each joint limits. Give the loop
+across it a `(stretch MM)` or let it take what remains of the whole wire's
+`(length MM)` or supplied length. One whole length can fix only one
+remaining loop. Each free loop runs between its own two ports or holds.
+It may follow a cable chain: `chain base/clip (stretch 90mm)` is held where it
+leaves the chain and bends from the clip on to a head that moves on it.
+A hold where the loop begins takes that wire alone. Its `(tie ...)` goes
+round the wire there as at any hold, and rides the hold's part: the wire
+bends from the tie's edge on, or the end of the grip where that is
+farther. Along the loop itself there is no tie, cable chain or way point.
+A loop may stand off either side of a hold, so the hold beside it has to be
+told which way the wire goes through: by the next hold or end on its other
+side, where that lies more along the hold than across it, or by a frame of
+the part a few mm behind the hold, away from the loop, named as the step
+next to it: `arm/clip arm/behind-clip`. Otherwise the wire is refused.
+**One cable in one clip.** A round cable with several cores hangs as one
+rod. Its cut length is the rod's. Give the make `(vec "cores" "sig" "v" "g")`
+and route the cable through the clip once. For example, with the clip and
+the servo on the same moving part and the servo in line with the clip,
+
+```lisp fragment
+(wire lead cable
+  (cores (sig board/p/1 servo/p/1) (v board/p/2 servo/p/2) (g board/p/3 servo/p/3))
+  (stretch 90mm) arm/clip)
+```
+
+Here the servo tells which way the cable runs through the clip. Separate
+wires cannot share a hold beside a moving loop. Flat ribbon cannot pass
+through a hold. A round cable model does not check a flat lead's bend.
+Give the make its moving bend radius with `(vec "moving-bend" MM)`.
+
+For a motion in `t`, Ink follows the rest in each direction from where the
+model loads. Gravity, stiffness, contact and friction can put the same wire
+in different places depending on the way it came. The claims under
+`wiring:ASSEMBLY/NAME/WIRE/motion` are about that path. Ink bounds the
+length (`reach`) and bend of its smooth arcs throughout the motion.
+The drawing may differ from the cut by at most 0.02 mm. Where the
+wiring asks for clearance, `clear` checks the wire over the motion
+against the whole machine, except at its own contacts.
+
+Ink reports each moving stretch's bend separately. A failed walk leaves
+the bends of wires that might touch it open unless their ends alone prove
+a failure. A separate group can still settle its own bends. The whole
+drawing and its clearance checks still need all the paths.
+
+A jump of the estimated rest leaves a gap. Ink draws no path across it.
+It reports the fits on either side, any disagreement on a finer walk, and
+where it stopped. After the gap it follows one possible history from the
+last rest. Across the gap it can exclude parts beyond the wire's reach.
+The sum of the distances from a point on the wire to its two pins cannot
+exceed the length of the wire. A part still in reach may be clear.
+After four jumps Ink leaves further jumps to investigate. The motion
+stays unsettled. Where the lead tips alone settle whether the wire can
+span the straight distance between them, `reach` says so.
+
+Without a moving bend rating the bend claim stays open unless the wire already
+fails its ordinary bend limit. The saved path follows changes in tilt
+whether the wiring belongs to the turning part or its parent assembly.
+The same assembly placed twice must hang the same way throughout.
+
+For sliders, `reach` asks whether the wire can span the straight distance
+between the tips of its leads over every combination of the limits.
+With both sliders and `t`, this distance check includes both. The path
+itself is followed over `t` with the sliders at their load values. Where that distance alone is more
+than the wire has, at any moment of the motion or any slider's value, `reach` is a no and says
+where it is worst and how much is missing, whether or not the wire could be followed there. A
+turn or obstacle may need more length. Sometimes Ink can name a pose where
+even the bend alone needs more. A drawing follows the poses visited and
+gives no clearance or bend guarantee for the box of sliders. `ink require`
+and a proof name each such wire and its sliders among what they left out. See
+[the six servo loops](../examples/arm-leads.ink) and
+[the filament tube](../examples/filament-tube.ink).
+
+**Wires in a cable chain.** For a wire carried between two parts, give the chain and a hold at each end.
+
+```lisp fragment
+(drive chain (cable-chain igus.link 18) (clamp fixed-end chain) (clamp moving-end chain))
+(wiring loom
+  (wire power supply/out/+ head/in/+ (pvc-wire 18) relief-a chain relief-b)
+  (wire signal supply/io/a head/io/a (fep-wire 24) relief-a chain relief-b)
+  (within chain (rows (power signal))))             ; only to lay them by hand
+```
+
+A chain parts a wire into stretches, a body each: NAME-1 lies free on what the
+one clamp rides, NAME-2 in the chain, NAME-3 on what the other rides. They meet
+at the chain's end hinges, straight on. The one in the chain is as long at every pose, bends
+as the chain does and is drawn as rigid pieces; `ink bom` bills one wire of the
+whole length, and `ink inspect FILE --ports` says each stretch's. Hold a wire near
+each clamp, by any part that says a hold: that is its strain relief.
+
+**Its place in the chain** Ink gives: as far off the walls and each other as makers advise
+(a tenth of a cable's diameter and 1 mm at least, 15% and 2 mm for an air tube),
+the heavy ones outside and as heavy on the left as on the right, those of one kind side by side, none crossing.
+Where the link says lanes, each wire lies in one. By hand: `(within CHAIN (rows (WIRE ...) ...))`, rows from the wall
+outside the bend in, each left to right, or `(seat WIRE X Y)` for each, mm as a link's lanes count them. A wire has one
+place, and a link's lanes share none of their room.
+
+**Its claims.** Of each wire in a chain, `wiring:PATH-2/in-chain`: that it keeps the wiring's
+clearance from the links, dividers and all, and from the wires beside it, at every moment of the
+travel; where no clearance is said, that it is clear of them. Wires in a chain may lie nearer than
+elsewhere: `(within CHAIN (clearance MM))` says how near is enough there. Of all in each
+chain: `wiring:ASSEMBLY/CHAIN/fits`, in the room its links say they leave and off
+each other, and none thicker than its maker lets in; `fill`, no more than 60% of its room; and for each make
+`bend/WIRE`, that the wire nearest the inside of the bend bends no tighter than
+its maker lets it while it moves, in the bend and where the chain starts to climb. That is `(vec "moving-bend" MM)` in its MAKE; where it
+says none the claim is not available. What these answer `ink interfere` does not ask again.
+Where the wiring says a clearance, each stretch keeps it from all else by a claim of its own, `wiring:PATH-1/clear`.
+
+A wire through the same chain twice, a cable whose loose cores go to parts
+that move apart, a flat cable held or led on its way, and one whose ends move or
+that a part comes with are still refused.
+
 ### Facts and requirements
 
 An instance may state numbers about the part
@@ -1453,7 +2548,8 @@ against the facts stated where the part is placed. The file is all yes only wher
 the design is under some requirement or left out by name
 (`parts_under_no_requirement`). `(within-ratings PATH (excluding P
 ...))` leaves the parts P under PATH out of the question on purpose,
-and the answer says so. What a part works out, a formula's fact or a
+and the answer says so. A fact no rating asked reads leaves `ink check
+--stage proof` incomplete (blocker `fact_not_read`). What a part works out, a formula's fact or a
 duty's (`mean-speed`, `duty-load`, `rms-torque`), is not the design's to state: an
 error, where it is written. A frame an assembly
 writes as exactly `(frame NAME (frame-of INSTANCE ITS))` is that
@@ -1489,6 +2585,31 @@ down to the line stating each number (`--plain`: in words), a claim
 with the prover's witnesses and hints (Claims). `within-ratings` is no
 where one rating fails, else open where one is, else yes; not available
 where PATH carries none.
+
+A rating marked `reject-above` in place of `ordered` compares a demand
+with a reference figure such as a breaking load. A number above it fails.
+At or below it the answer stays **not settled** unless an explicit
+`working-limit` passes for the same demand on the same part and frame,
+with the same treatment of sign. A relationship such as load below preload
+cannot supply that limit. Both forms take a read followed by a number
+(literal or record), with an optional numeric lower bound before the read.
+A reference may also read a limit derived by the part, for example
+when only pure tension is covered. An upper force limit alone expects
+a nonnegative magnitude. Name the maker's source in `from`.
+Readers that only know `ordered` stop
+on the new forms.
+
+For a yield capacity with no margin, an `ordered` rating marked
+`"factored": true` reads the nonnegative load, its product with
+`min-safety-factor` (derived by the part, guarded at a factor of at least
+one, for older readers), and the capacity. Ink itself multiplies the load
+by the factor. A raw overload fails even without a factor.
+Otherwise the product must be known and within the capacity. State the
+actual load here, without multiplying it yourself.
+
+For other ratings apply a design factor once, in the instance's fact giving the load magnitude, e.g.
+`(fact load (* factor (abs demand)))` (or `(fact load child ...)` on an assembly). This changes the demand Ink
+checks. It cannot establish a maker's working load.
 
 **Verdicts.** Each answer is yes, no, not settled (something could still
 decide it: the design lacks something, a source could not decide, the
@@ -1551,7 +2672,7 @@ fastener contacts accepted)" rather than that no two parts overlap, and
 `allowed_overlap` (`placement.auto_fastener_contact_pairs` counts them).
 Parts nothing outside their group comes within 1 mm of
 and no relation or joint joins are named (`placement.loose`) and change
-no verdict. Over 60 parts only the loose parts are found and the clashes
+no verdict; `placement.loose_open` names those left open (`ink interfere`). Over 60 parts only the loose parts are found and the clashes
 are left to `ink interfere`, saying so (`placement.clashes_not_checked`,
 no `placement.clashes`); a file with no motion or no root is not checked,
 saying why. The rest of the motion is `ink interfere`'s.
@@ -1643,27 +2764,76 @@ its limits claimed by the file and line that passed them.
 
 **Published mass.** `(attr mass M)` on an assembly, such as a part's
 record mass on its root, is the total mass of the bodies it places, each
-counted as often as it is placed. Bodies with a density of their own weigh
-what it says; the rest share the density that makes up M, found from
-their volume at the params' defaults, or at those `(attr mass-params
-(read-json "mass-params.json"))` gives; params the mass expression reads
-keep their current values there. So mass scales with volume. Where a body
-sharing it deforms (its shape reads t), the mass is published at t = 0:
-each body keeps the mass it has there, a deforming one's density its mass
-over its volume at each moment, so a spring that shrinks does not pass its
-mass to the rigid base beside it. An
-envelope body's `(attr mass M)` works the same way. A mass less than the
-bodies with their own density weigh is an error; one that gives no body a
-density is unused, and `ink check` warns. The derived density is an
-estimate (Geometric queries: `ink mass`). M as written is exact, as every
-number is; where M is nearly all known bodies a small error in it is a
-large one in what is left (a 4.19 g assembly really weighing 4.1909 g
-moves a 1.2 mg remainder to 2.1 mg), so write what it is known to:
-`(param m 4.19g (tol -0.5mg 0.5mg))` and `(attr mass m)`. A claim reading
-the shared density is then asked over the tolerance, the density found
-again at each mass (a tolerance on a param a shape reads is not carried:
-the claim is refused, as for any solve); `ink mass` and `ink check`
-report at M's value.
+counted as often as it is placed. A body with its own density or an
+inner assembly's mass keeps it. The remaining bodies share a density
+for this assembly alone. Two assemblies can give different weights to
+the same body. Ask for the instance path to get its share. A bare body
+can inherit a unique allocation from its own file, even when imported.
+If the file assigns several, the bare body has no single weight.
+
+Ink finds that density from the volume at the defaults in the file
+that states M. A 100 mm rail marked 38 g weighs 95 g at 250 mm, whether
+the length comes from an import or `--param`. To use a different
+reference size, give `(attr mass-params (data length 100))` or
+`(attr mass-params (read-json "mass-params.json"))`. Params the mass
+expression reads keep their current values, including choices made
+when the file loads (an `if`, an index, a def, an argument, a text).
+Ink also loads the file at the reference size when that size selects
+geometry, such as a count of holes. If that load has no such part or
+another mass, give the reference configuration with `mass-params`.
+An assembly built again with a different mass weighs that amount.
+Other sizes use the definition's density. If a body or assembly takes a
+catalog weight as an argument, supplying an independent weight in its
+place gives the weight of this build, even at the same number of grams.
+The same holds for an explicit weight argument alongside a `swap`.
+For example, in a 10 g kit with a replacement base weighing 2 g, the
+other parts share 8 g. Passing the cited weight through a def or a
+parameter still cites the catalog.
+
+Moving a rigid part leaves its mass alone. A box drawn longer adds
+material. If it represents the exposed length of a rod sliding out of
+a case, write `(attr mass-params (data out "pose"))` beside the mass.
+Ink then finds density at the current value of `out`. Size and pose can
+go together, as in `(attr mass-params (data length 100 out "pose"))`.
+A numeric body argument can also be a pose. For example, the tooth
+phase of a fixed-length belt can change while the belt keeps its weight.
+Ink uses the new pose only if all other body arguments match their defaults.
+A file parameter takes precedence over a body argument of the same name.
+A setting that also controls a dimension or material still needs a weight for that configuration.
+
+A catalog record's whole-product `mass-g`, with a citation in
+`source-fields` and no reference size, describes one product. When a
+setting changes the drawing, Ink reports that weight as an estimate.
+The setting could select another product. Claims that depend on that
+weight stay open until you declare the pose, give a reference size,
+or supply a weight for the selected part.
+
+Where a body sharing
+it deforms (its shape reads t), the mass is published at t = 0: each
+body keeps the mass it has there, a deforming one's density its mass
+over its volume at each moment, so a spring that shrinks does not pass
+its mass to the rigid base beside it. An envelope body's `(attr mass M)`
+works the same way. A mass less than the bodies with their own density
+weigh is an error; one that gives no body a density is unused, and `ink
+check`, `ink mass` and `ink require` warn. A density integral covering
+that assembly then reports a model estimate. Its individual parts keep
+their own weights. The derived density is an estimate
+(Geometric queries: `ink mass`). M as written is exact, as every number
+is; where M is nearly all known bodies a small error in it is a large
+one in what is left (a 4.19 g assembly really weighing 4.1909 g moves a
+1.2 mg remainder to 2.1 mg), so write what it is known to: `(param m
+4.19g (tol -0.5mg 0.5mg))` and `(attr mass m)`. A claim reading the
+shared density is then asked over the tolerance, the density found again
+at each mass (a tolerance on a param a shape reads is not carried: the
+claim is refused, as for any solve); `ink mass` and `ink check` report
+at M's value. For a weight, ask `(integral TARGET (attr density) < M)`,
+which is `ink mass`'s. Its bounds describe the model. A separate catalog
+weight or missing leads can leave the product weight unverified even if
+the integral meets the limit. No claim is decided on the mass itself read as a
+number (`(attr mass)`, `(attr-of PATH mass)`, `(by-body PATH mass)`,
+straight or through a def, a param or an `if`): M is what the part was
+published at, and here it may weigh otherwise. A part's own shape,
+density or mass may read another's.
 
 **Contact.** `(contact A B ZONE)`: A and B are instance names or paths
 into sub-assemblies (`left/shelf-l`); **ZONE is evaluated in instance A's
@@ -1709,7 +2879,9 @@ turn). Threads placed by hand can be out of phase and overlap (an M3
 screw in its nut, turned 180 degrees, 0.08 mm deep). Faces seated by
 CFRAME need no zone: touching faces are proven to the accuracy.
 
-**Relations.** `(relate A B KIND)` says what A and B (named as in
+#### Relations
+
+`(relate A B KIND)` says what A and B (named as in
 `contact`) are to each other: claims and data, checked where it is used,
 and a zone where the parts are meant to overlap. Gears in mesh are
 related by std's `gear-mesh`, `bevel-mesh` or `rack-mesh` (Standard
@@ -1740,36 +2912,49 @@ attach directly at named frames (`(relate (idler sprocket) (stage1 clamp-tie)
 anything.
 
 `(relation NAME [(zone WHAT ZA [ZB])] (claim CNAME VALUE LO HI
-[(accuracy x)]) ... [(data KEY VALUE ...)] [CLAUSE ...])` is what the
+[(accuracy x) | (strict)]) ... [(data KEY VALUE ...)] [CLAUSE ...])` is what the
 kind returns:
 
 - zone: overlap inside both ZA (in A's coordinates) and ZB (in B's;
   omitted, everywhere) is intended, as a contact's. WHAT says what it
   leaves unchecked.
 - claim: the value claim `relate:ASSEMBLY/A~B/CNAME`, LO <= VALUE <= HI,
-  checked like a joint's limits, exactly or to `(accuracy x)`. VALUE
-  reads numbers, params, t and the frames.
+  checked like a joint's limits, exactly or to `(accuracy x)`. With
+  `(strict)` it requires LO < VALUE < HI. VALUE reads numbers, params,
+  t and the frames.
 - data: shown with the pair.
 - CLAUSE: a package's (Data for other packages).
 
 `ink check` lists an assembly's relations; `interfere` names them in the
 pair's row with what a zone left unproven (`"skipped"`).
 
-**Held parts.** A part touching nothing passes check, require and
+##### Held parts
+
+A part touching nothing passes check, require and
 interfere (require and interfere name one proven more than 1 mm from the
 rest, `loose`, and pass it). `ink check --stage proof` fails it
 (`checks.connectivity`). There a `(contact ...)` zone holds nothing, since
 it only allows overlap: a part is held by what comes within 1 mm of it, by
-a joint, or by a `(relate ...)`. A body written as a union of solids whose
+a joint, or by a `(relate ...)`. One held only by way of an estimate or a
+refused value is left open (`open`), and the check is not passed. A wire, a
+cable or a hose holds nothing up: what only one joins to the rest is loose, a tie
+mount in the air with a wire tied to it. Where a part sits there on purpose, as a
+splice, a joint between two cables or a hose clamp does, say on which: `(relate splice loom/live
+hanging)`. It says so of a part that is on
+that wire, and of what is fixed to it: a crumb that floats beside them is loose. A body written as a union of solids whose
 boxes stand apart is asked solid by solid (`split` boxes them, largest
 first). The largest keeps the part's name, joint and relations, and each
 of the rest (`root/screw (piece 2)`) must come within 1 mm of something:
 a screw's detached tip fails while inserts seated in their bores pass. A
 part severed another way (a cut through it) is not seen: claim
-`(single-solid (shape-of part) > 0)`. Where what holds a part is not in
-the file, say so: `(relate base arm (lambda (fa fb sa sb) (relation
-carriage)))`. Solids that something outside the file holds apart are two
-bodies with such a relation, not one.
+`(single-solid (shape-of part) > 0)`.
+
+If an external fixture holds two parts apart, place them as separate
+instances. For example, if a carriage outside the model holds the arm
+and base, write `(relate base arm (lambda (fa fb sa sb) (relation carriage)))`
+in their assembly. This records an assumption. It does not prove that
+the carriage works. Check the required spacing separately with a clearance
+claim. If nothing supports a part, fix the design.
 
 #### Interference
 
@@ -1808,12 +2993,23 @@ has `planning_incomplete: true`, an empty `pairs` list and no summary counts.
 After planning, pairs left unchecked by the deadline are listed as unknown
 and included in `undecided_pairs`.
 
-`depth` is how far inside both solids the deepest point is, at `depth_at`
-(at `witness` where that is absent): half of how far one flat face is
-pushed into another. `parted_by` on a failing row is
+`depth` is how far inside both solids the deepest point found is, at
+`depth_at` (at `witness` where that is absent): half of how far one flat face
+is pushed into another. They overlap at least that much and maybe more, and
+over a motion maybe more at another moment: `depth_is` says "at least". Clear
+them by a proven gap (`--min-clearance`), not by cutting that much away. `parted_by` on a failing row is
 a straight move of one part proven to part the two (`move`, `by` mm,
 `along`), left out where none was found: a thread, a pin in a hole. It is
-not always the shortest, and only these two were checked. An unknown row with an `overlap` is no failed
+not always the shortest, and only these two were checked. Over a motion,
+`t`, `witness`, `depth` and `parted_by` of a failing row are those of its
+deepest moment of the ones looked at, and `first_clash` says when the two
+first clash (`t`, with its `depth` and `witness`): `proven_clear_until` is
+the moment up to which they are proven clear, null where they clash from the
+start or where that is not settled, and they may meet before `t` too. How many
+moments are looked at is counted and not timed, so the answer does not depend
+on how busy the machine is. Where they were too few, `first_clash.cut_short`
+says so and what is proven clear, and a clash not looked into at all has
+`first_clash.not_looked_for` alone. An unknown row with an `overlap` is no failed
 search: the parts overlap by about the accuracy asked, by `overlap.depth`.
 
 `--min-clearance MM` asks more: that every two parts keep that far apart,
@@ -1859,12 +3055,18 @@ these values, never over a motion.
 
 `auto_fastener_contact_pairs` counts pairs that hold only because their
 overlap falls inside an automatic contact zone for a catalog fastener.
+A catalog heat-set insert has one too, the ring its knurl bites in the hole
+its maker asks for; a hole over 0.1 mm smaller, or in metal, still clashes.
 Each such row has `auto_fastener_contact: true`, and `allowed_overlap`
 keeps what the allowance covers: a `witness` point inside both bare
 solids and its `depth`. A pair whose bare solids were too close to call
 (a nut whose thread just grazes its screw's) is allowed the same way,
-and has no `allowed_overlap`: none was found. Declared contacts do
-not count. Over a `--t-span`, a pair keeps its allowance only where both
+and has no `allowed_overlap`: none was found. A pair that a first short
+search does not tell is asked of its zone before the long one, and where
+everything the two share is proven to lie in it, holds by it, its
+`allowed_overlap` `{"status": "unknown"}`: whether they overlap there was
+not searched for. A row with no `auto_fastener_contact` holds by its own
+proof, or by the contact it names. Declared contacts do not count. Over a `--t-span`, a pair keeps its allowance only where both
 parts ride one rigid carrier: the same moving instances, or one an
 instance the other rests on directly or through others (a screw on a
 plate on a sliding block rides the block), or two that each name the same
@@ -1887,6 +3089,16 @@ and the accuracy you need, then run `ink require FILE --name fit`.
 (require fit (disjoint (shape-of root/plate) (shape-of root/screw)) (accuracy .005))
 ```
 
+`by_estimate` sums up in one line (`note`) the pairs that an estimate alone answers, as where
+a free wire hangs, each counted once: those that overlap by it, by name; that are apart by their
+boxes; that touch or meet by design; the nearest of those seen apart; and those whose distance
+was not measured. They stay open however often they are asked, and are not among
+`undecided_pairs`. The proof lists only the others.
+
+What is not laid of a wire is in no pair, though a cable's cores may be where only its jacket finds no
+place. `wires_not_laid` says so before any count, how many (`note`) and which (`wires`), and so does the
+first line of every sum over wires: `by_estimate`, the bill, `ink verify`.
+
 After the pairs, `loose` lists, as require's `placement.loose` does, the
 groups of parts nothing outside the group comes within 1 mm of and no
 relation joins, nor a turn or slide whose WHERE gives a frame made from
@@ -1896,7 +3108,9 @@ asked of a whole design (no `--target`, or one naming a top-level
 assembly nothing places, by name or with arguments), not of a part of
 one. Where the
 deadline comes first or it cannot be asked, `loose` is left out and
-`loose_note` says why; the pairs stand.
+`loose_note` says why; the pairs stand. `loose_open` lists the parts that are
+held, if at all, only by way of a place or shape that is an estimate or is
+refused, or of a pair not settled. The others are judged without them.
 
 `ink check` lists each body's and assembly's frames (origin and axes at
 the current params and t) and each instance's joint (kind, axis, drive as
@@ -2247,7 +3461,7 @@ Its other fields say what the answer rests on:
 | `res`; `res_given`, `res_given_by` | a claim searched on cells (not a value or a probe); where a res is given | the finest cells the search used, coarse where their bounds decided it before refining; the cell size asked, and by `require` (the claim's own) or `--res` |
 | `accuracy_given_by`, `tolerances` | the accuracy is not the default | `require` (its own), `--accuracy` (interfere's), or `tolerance`: its parts' (Claims) and each one's |
 | `of` | a metric asked of a part | the part, as `(of NAME)` names it; beside the form's name, under its head (`study`, `tunnel`) |
-| `band` | a metric measured with one | the interval the claim was decided on: `low`, `high` (widened by `grid_error` where one was measured), each part's half-width (`half_widths`, `grid` among them), the largest `dominant`, and `basis` |
+| `band` | a metric measured with one | the interval the claim was decided on: `low`, `high` (widened by `grid_error` where one was measured, and below by `grid_error_under` where that is less), each part's half-width (`half_widths`, `grid` among them), the largest `dominant`, and `basis` |
 | `samples` | reads a sampled field | each field's source, where, spacing, its error bound where one can be derived (`grid-bake`'s; none for `import-stl`, `redistance` or a package form's result) and the error measured at probe points (`measured_error`) |
 | `solved_inputs`, `unsettled` | reads a solved value | the solves it rests on; those short of their accuracy, and why |
 | `param_spans` | reads a ranged param | the params and their ranges; not a `(ranged)` no def names (`hidden`'s views) |
@@ -2264,7 +3478,15 @@ those; and no requirement of ratings leaving a part its model loads
 unrated, a stated load unapplied or the rest of a motion unread:
 `parts_not_rated`, `parts_with_no_limit_stated`, `loads_not_applied`,
 `motion_goes_on`: Facts and requirements), `all_proven` (and each proven, none an estimate or only as
-stated) and `counts` by verdict. A declared limit that a package could not check gets an
+stated) and `counts` by verdict. Where some have no answer, `open`
+asks for each thing nobody has said once: `says` (how many first), `faults`,
+`asked`, `no_answer`, `fault_unless` (each `answer` that is a fault unless
+something is otherwise, and `why`), `no_fault_found`, `waiting_for`
+(the most wanted first; in each `answers`, `figures`, `of`, the `part`
+where they are alike, the question `says`, `who` can answer it, the claims
+`waiting`, and in `asked_after` what a contact may carry, no question before the load on it is
+known) and `other_reasons`. A figure's own row has it in `lacks` either way.
+`--plain` begins with the same, twenty questions at most. A declared limit that a package could not check gets an
 `unknown` row and appears in `not_checked`, with the reason in
 `not_checked_note`. When ratings ask for a placement check, a clash or
 `placement.incomplete: true` makes `all_yes` false. An interrupted
@@ -2282,16 +3504,26 @@ counterexample. An open answer has no strength.
 The list covers the requested claims across all allowed cases. Any such
 limit, or a case the time limit prevented loading, makes both summary
 fields false and the exit status 3. An empty request gives null for both
-fields (`nothing_required`) and exits 0. All yes (including estimates)
-exits 0, one that is not exits 3, and an error exits 1 (`ok` false).
+fields (`nothing_required`), the verdict `nothing_to_check`, and exits 0.
+The exit code follows `verdict` (GUIDE.md): 0 for `passed` (wiring that is
+only not settled included) and for `passed_on_estimates`, where a yes is an
+estimate (`estimated_yes` names each), 3 for `failed` or `incomplete`, 1 for an error (`ok` false).
 `ink require FILE` asks what FILE itself requires, including every generated
 `effort-limits:root/...` for an actuator placed under its root. This includes
 placements without arguments and roots inherited from imports. Each uses the
 run's gravity, loads, motion and parameter cases. Unchecked limits under that
-root are reported as unknown. The claims its imports require are counted
-in `imported_not_run`, and asked too with `--imports`. `--name NAME` asks
+root are reported as unknown. It also asks what Ink claims by itself
+(`drive:`, `wiring:`, `relate:`, `limits:`) of each imported unit the design
+places, over this file's `(t-span)` where it states one, as `--imports` does. The
+other claims of its imports are counted in `imported_not_run`, and asked too
+with `--imports`. `--name NAME` asks
 one requirement; given again (`--name a --name b`), each named, the file
-loaded once.
+loaded once. A `*` in it matches any run of characters, `/` too:
+`--name 'wiring:*/laid/*'` asks of every wire laid. Quote it, or the shell may
+read it as files. A name that matches no requirement is an error, exit 1, that
+names the nearest: nothing was checked, so nothing was found right either.
+`--name` of `ink check` and `--target` everywhere take a `*` the same way; a
+target's names the highest placements whose paths it matches.
 
 The `sources` fingerprint identifies the model at the given inputs, as in
 `ink check`. When loading other cases reaches additional files, `case_sources`
@@ -2313,14 +3545,19 @@ asks, and `--min-bend-radius MM`); `--stage
 proof` runs the declared motion, requirements, loose-part and (with the
 verify plugin) screw checks, and lists in `not_checked` what it leaves to
 ask, with the command for each that one settles (adding `--readiness` runs offline attachment, sheet-bend and order
-preflight and reports scope in `coverage` and `coverage_line`).
+preflight and reports scope in `coverage` and `coverage_line`). `headline`,
+beside `verdict`, is the verdict in words with the motors not looked at.
 
 `ink inspect FILE` inspects named bodies, assemblies and instance paths
 (`--targets`, repeatable or comma-separated) at one pose (`--pose`,
 default 0): `--frames` includes local frames, `--world` adds world
-frames, and `--bounds` adds placed outer bounds in mm. Each instance
+frames, `--ports` says where each pin is and what it does (Ports), and
+`--bounds` adds placed outer bounds in mm. Each instance
 says its `material`, the `catalog` part it is and that it `moves`, where
-that is so.
+that is so. `--fingerprint` adds one number for all that this ink answers
+from about a placed part (its shape, its place, the values and density it
+reads, and the ink itself, `program`): two alike are the same part,
+whatever each is called.
 
 For interactive motion, `ink check --load --imports` also reports when
 an instance's placement follows a joint through `frame-of`. On the
@@ -2332,6 +3569,9 @@ assembly's motion. A null means no single local parent was resolved,
 as with a frame passed from outside the assembly, a choice of supports,
 or a move in outer coordinates after a moving frame. The placements
 and joint anchors are still in the containing assembly's coordinates.
+An assembly with wirings has `"rides"`: for each plug, crimp, tie and
+wire body they bring, `"loom/lead-plug": ["arm/servo"]`, the part it goes
+along with; two where a wire hangs between parts that may move apart.
 
 Each claim `ink check` lists has `cost_estimate`, what `ink require` will
 spend on it, said before it runs: `basis`, the work counted (cells, and
@@ -2355,12 +3595,14 @@ that computes its answer: an unchanged question is answered from the cache
 whatever else changed (`cached`), by any ink built from that code; a build
 that changes that code computes it again.
 It is kept to 8 GB, the least recently used out first; `INK_CACHE_MB=n`
-keeps it to n megabytes. `INK_NO_CACHE=1` disables it. A process that
-loads a file again (the viewer, the engine) starts the load from where the
-last load of that file left it after its last `import`, when the file up to
-there, its params and import directories, and every file read by then are
-as they were, byte for byte: what it makes is what a load from the start
-makes. `INK_NO_CACHE=1` turns that off too.
+keeps it to n megabytes. `INK_NO_CACHE=1` disables it. A file loaded again
+starts from where its last load stood after its last `import`, when the
+file up to there, its params and import directories, and every file read by
+then are as they were, byte for byte: what it makes is what a load from the
+start makes. A process keeps its own, and writes one that took over 0.1 s to
+the cache for others (some 40 bytes a node, 60 MB for a robot of 1.5 million;
+none for a load given params, or past 1/32 of the cache).
+`INK_NO_CACHE=1` turns that off too.
 
 **Time limits.** `--timeout S` (seconds, or a time such as `2min`) stops
 searches after `S` seconds so a long command (`ink interfere`, `ink
@@ -2370,6 +3612,9 @@ yeses stayed measured rather than upgraded to proven over ranged `t`).
 When `ink interfere` stops during planning, it also marks
 `planning_incomplete` and omits the pair summary counts.
 The same call with a larger `--timeout` goes on from the cache.
+`ink interfere` and `ink check --stage` say on stderr every 10 s how far they are, and
+Ctrl-C or SIGTERM makes them answer the same way, with what they have (`stopped_why` says
+which of the two it was). A second one ends them.
 
 **`ink mcp`.** The MCP server (MCP 2.0 `2026-07-28` via `server/discover` and
 per-request `_meta`, plus `initialize` for `2025-11-25` back to `2024-11-05`)
@@ -2508,6 +3753,19 @@ fake a proof or a witness (CORE.md).
   every `(tag name f)` names a construction. The name is a symbol, a
   string, or an expression giving a string (`(tag (concat "rim-" n) f)`).
   `(tag name f opaque)` hides the names inside it (a blend is one piece).
+- `(tag "estimated: feature post position" posts)` marks geometry whose
+  location or extent is uncertain. A fit that depends on it is an estimate.
+  Bound the feature with geometry the maker actually specifies. For example,
+  `(max cavity (tag "estimated: feature post position" posts))` allows
+  posts anywhere in the cavity. A clearance proof must hold with that
+  whole region full. To prove metal is present, the posts must be dispensable.
+  For a cut the two cases reverse. Min, max and negation carry these bounds.
+  A placement that depends on an estimate needs an ordinary
+  `(tag "estimated: post position" x)` on the uncertain coordinate too.
+  What a design measures of it (`bounds`, `profile-reach`, a frame) is an
+  estimate where it is read. A design that counts, chooses, or draws an
+  outline by such a number loads as if it were known, warns, and every
+  answer about it is an estimate.
 - std's blends are named: `fillet-union` and `fillet-intersect` name
   their rounded edge `fillet`, `chamfer-union` its bevel `chamfer`,
   `smooth-union` its blend `blend`.
@@ -2521,7 +3779,9 @@ fake a proof or a witness (CORE.md).
   that moves (reads t) is judged over the t-span: hidden is proven at
   every moment, and a name is seen if seen at any of up to 16 moments
   (the span halved again and again). Another body used in this one
-  (`shape-of`) counts as one construction.
+  (`shape-of`) counts as one construction. An `estimated: feature`
+  whose field is nowhere negative is not warned about: it draws nothing
+  that could be hidden, it only says where an unknown one may be.
 - `(shape-of path name)` gives a named construction inside a placed part
   (Assemblies).
 - `ink check` also warns about a body with no interior: proven empty, or
@@ -2562,7 +3822,9 @@ gives each command's options.
   begins, with `rounding`: how far from 0 the field may be along it. One
   starting inside material answers its origin (`starts_inside`),
   so start outside the material and inside the window (Where analysis
-  looks). `--points`, `--from`,
+  looks). `--accuracy MM` may pass over material a ray is in for less
+  than that (default 1e-9 of its length): a ray running along a face is
+  settled in far fewer steps. `--points`, `--from`,
   `--dir` and `--rays` also take `@file.json`, or `-` for stdin.
 - `ink distance FILE A B` (or `--a A --b B`): the minimum distance as a
   bracket, to `--accuracy` or else the model's, by the clearance search. `upper_witness` is the
@@ -2608,6 +3870,12 @@ gives each command's options.
   sums the targets.
   - The density is the bodies' `density` attribute (Bodies) unless
     `--density` names another attribute or gives a number.
+  - Integration bounds cover the model. For a part weighed by material
+    density, `mass_scope` identifies a separate published product weight.
+    Check `omits` for excluded leads. A density integral or weighted mean
+    that relies on such a model gives an estimate for the product. Strict
+    proof leaves it open. Verify the complete weight at the intended size
+    and include any attached cable before using it for a load limit.
   - A target with no density has null `mass` and `center_of_mass`, its
     volume measured; `total.without_mass` names such bodies, `total.no_mass`
     what would give them one.
@@ -2846,7 +4114,8 @@ answer may be.
 examples/machining-access.ink, mould-undercut.ink, print-checks.ink and
 sls-hollow.ink show each holding and failing.
 
-Can a part be made? `ink verify dfm FILE --process 3d-print` (or `cnc`,
+Can a part be made? `ink verify dfm FILE` asks it of each part by the
+process it states; `--process 3d-print` (or `cnc`,
 `sheet-metal`, `molded-plastic`) is the check, on the exact surface. A wall
 under one line of the nozzle fails. One under two lines warns: it prints as
 a single line, and is weak. A bridge past `--max-bridge` warns: it prints,
@@ -3082,7 +4351,10 @@ evaluates any command at one moment.
 `(t-span 0 1s)` in a file makes `ink require` and `ink interfere` check
 every claim and pair that reads t at every moment of the span;
 `--t-span 0:1` or `--t T` replaces every file's span. A claim takes its
-own import's span. In `ink check`, `import_t_spans` lists them by file;
+own import's span; what Ink claims by itself of an imported unit the design
+places takes the design's. What is bounded as a file loads holds over its own
+span and those of what it imports, and over the design's where that
+`(t-span)` is stated before the import. In `ink check`, `import_t_spans` lists them by file;
 a single copy with a span gives a pair of numbers, e.g. `[0, 1]`. Two or
 more copies with spans give an object keyed by namespace, e.g.
 `{"short":[0,1],"long":[0,10]}` (the empty key names a plain import). An
@@ -3578,7 +4850,7 @@ See examples/sheet-metal.ink.
 
 `ink check` reports `press_brake.parts` for bodies whose shape directly calls
 `sheet-folded` or `sheet-flat` on a named sheet. A folded part and flat sharing
-that value appear once, under the first body. Bend numbers start at 1 in
+that value appear once, under the first body that states a material. Bend numbers start at 1 in
 declaration order. Looking from `from` to `to` on the flat, bend the left side
 by `angle_deg` from flat. UP moves toward +Z. Read `steps` in sequence.
 For both punches, left/right names the relieved side looking along that same line.
@@ -3588,9 +4860,12 @@ finding fails it, and a part with no verified plan (an `Unverified:`
 issue, or fewer steps than bends) leaves it incomplete.
 `coverage.manufacturing` says the same.
 
-Use `--brake-profile oshcut-5052` for the recorded 0.063 inch 5052-H32
-stock (0.039 inch inside radius, K = 0.4). The standard profile asks for
-an inside radius of at least one thickness. Both use a nominal V opening
+Each part's `rules` names the limits that judged it. A sheet of
+`aluminum-5052` (or `aluminum-5052-h32-sheet`) that states OSH Cut's 0.063 inch stock (1.6002 mm, 0.9906 mm
+inside radius, K = 0.4) is judged by that shop's recorded tooling. Any other
+gets generic air bending, which asks for an inside radius of at least one
+thickness. `--brake-profile oshcut-5052` or `standard` asks for one by name.
+Both use a nominal V opening
 of eight thicknesses, a shop assumption. Pass `--die-opening 10` to test
 a specific 10 mm die. A smaller die may change the radius or forming force.
 The straight and gooseneck sections come from
@@ -3606,8 +4881,16 @@ loss of support are unknown. Ink checks both sides to half the opening,
 bend. Relief extends one thickness beyond the end and one thickness plus
 the radius past the bend zone. These are design checks, not vendor approval.
 
-For parallel full-width bends on a rectangular blank the planner sweeps a
-cross-section. On a polygon it splits the blank at straight bend zones.
+On a blank with edges along X and Y, the planner can follow rounded
+outside corners, inside notches and round-ended relief slots. It checks
+die support all the way to each end of the mark. For example, if the
+mark is 14 mm from a straight edge, a 3 mm corner leaves only 11 mm
+at the tip. For collision checks the planner may enclose a curve in a
+rectangle. A clash that depends on that extra material is unverified.
+
+For parallel full-width bends on a rectangular blank, including one with
+rounded corners, the planner can sweep a full-length cross-section.
+On a polygon it splits the blank at straight bend zones.
 Each zone joins two faces along their tangent edges. At each press step,
 Ink aligns that mark with the die and follows the face tree in both
 directions. Previously formed zones turn through their signed angles at
@@ -3707,9 +4990,10 @@ where it says (`ink std --section holes`, `moulded`, `frame`, `shafts`).
   a profile carried along a path (a belt, a chain, a hose), so a viewer
   may bend one mesh along the moving path and a dynamics package counts
   its moving material (Dynamics: Carried bodies).
-- **A belt, chain or cable drive** is `(drive NAME MEMBER STATION ...
+- **A belt, chain, cable or cable chain** is `(drive NAME MEMBER STATION ...
   OPTION ...)` in an assembly (Assemblies: Drives), MEMBER `(timing-belt
-  PROFILE WIDTH)`, `(chain STANDARD)` or `(cable DIAMETER ROPE)`: its
+  PROFILE WIDTH)`, `(chain STANDARD)`, `(cable DIAMETER ROPE)` or
+  `(cable-chain LINK COUNT)`: its
   body, its runs' couplings, its wheels' turns and its claims from the
   stations it lists. The forms below are what it is built from.
 - **Belts and chains**: `(belt-along b P width side shift)`, a
@@ -3743,7 +5027,16 @@ where it says (`ink std --section holes`, `moulded`, `frame`, `shafts`).
     axis its gear's z, a ring's pair with the ring's negative count
     (`(gear-mesh 12 -36 1)`, mesh-distance and mesh-turn alike; two
     rings, or a ring of no more teeth than its pinion, refused); the
-    efficiency is its coupling's, read by a dynamics package;
+    efficiency is its coupling's, read by a dynamics package.
+    `faces-meet` checks for positive overlap of the axial spans of
+    material in the two tooth bands at the pitch line parallel to the
+    first axis. A gap between tooth rings contributes nothing. The
+    widest single run overlap counts. Two separate 1 mm contacts give
+    1 mm. End planes that only touch fail. Uncertainty can leave this
+    open. For tilted axes, `centre-distance` checks the pitch surfaces
+    at the middle of that overlap. The tilt allowance still uses the
+    full extent across the rings. These checks establish neither full
+    face engagement nor the torque the teeth can transmit.
   - `(bevel-mesh za zb module face ...)`, `(rack-mesh z module ...)`. A
     rack's `faces-meet` reads its teeth from its shape (`rack-teeth`: its
     tooth spaces, with metal half a pitch either side, and the teeth
@@ -3766,17 +5059,32 @@ where it says (`ink std --section holes`, `moulded`, `frame`, `shafts`).
   rail along its x. `on-rail`: how far inside the rail's ends the
   carriage's own ends lie, along it, so a carriage run past an end fails
   over the motion that runs it there; `along-rail`: the sine of the
-  angle between their x axes. Both lengths are read from the shapes'
-  bounds, a box up to about a 256th of each part's size too big:
-  holding, the carriage is on the rail but for the rail's share of that
-  slack. The carriage's ends are its whole shape's (end seals, a grease
-  nipple); relate at a frame of its block where only the block must stay
-  on the rail. Nothing relates a carriage to its rail unless written.
+  angle between their x axes. The two shapes' x ends are bracketed
+  between air and material. Travel may be unsettled when a margin is
+  within the remaining uncertainty. A written guide includes the whole
+  carriage, seals and grease fitting included. At proof, a catalog carriage
+  seated on one matching rail inside the selected assembly also gets
+  these checks. Its recorded running block must stay on the rail. A fitting
+  may project beyond it. If only seals or end caps project, the running
+  length is unknown, several rails share the axis, the block is detached,
+  or only half the pair is selected, proof names the open question.
+  The initial placement identifies a pair. The travel check covers
+  longitudinal motion and axis direction, leaving lateral withdrawal and
+  rotation about the guide axis unchecked.
+- **A nut on a screw**: `(relate SCREW NUT (lead-screw lead))` includes
+  `on-thread`, the signed room in mm at the nearer end over the motion.
+  The origins of `screw-start` and `screw-end` mark the usable thread,
+  excluding journals. The origins of `nut-start` and `nut-end` mark the
+  ends of the nut. Travel remains open unless `member-frames` finds exactly
+  one body with both marks on each side. `nut-skew` checks that the nut's
+  ends are parallel to the thread (sideways displacement between ends
+  within 1e-6 mm). Lateral offset and thread fit remain unchecked.
 - **Fits**, two parts meant to share space, for `interfere` to allow just
   that much: `(relate INSERT PART (heat-set rx.spec [HOLE-D]))`, a heat-set
   insert by its catalog record in a hole of HOLE-D (mm; the record's if not
   given), claimed to suit the insert (`ink verify fastener-fit` measures
-  PART's own);
+  PART's own), which a catalog insert in the hole its record asks for does
+  not need;
   `(relate SCREW PART (self-tapped D HOLE-D [ENGAGED]))`, a screw of major
   diameter D cutting its own thread in a plain hole, which `ink verify
   fastener-fit` measures, with ENGAGED mm of thread in it (2 D if not
@@ -3906,8 +5214,9 @@ parts and on the others.
 ```
 
 A wire's make is its radius, tightest bend, weight and stiffness.
-`(fep-wire AWG)` runs from 14 to 30, `(pvc-wire AWG)` from 16 to 28 and
-`(silicone-wire AWG)` from 12 to 30. `stranded-wire` works one out from its
+`(fep-wire AWG)` takes even gauges 14 to 30, `(pvc-wire AWG)` even gauges 16 to 28 and
+`(silicone-wire AWG)` even gauges 12 to 30; `(h07v-k MM2)`, mains and cabinet wire, is 1.5,
+2.5, 4 or 6 mm2. `stranded-wire` works one out from its
 strands and jacket, and `(wire-make RADIUS BEND GRAMS-PER-METRE LEAST MOST)`
 takes measured numbers. Both take last the stock the wire is cut from, a text (`"H07V-K 1.5 mm2"`) or its AWG and a text
 (`24 "FEP"`), for `ink bom`'s cut list; the AWG makes say theirs. Weights come within 8% of one maker's sheet for PVC.
@@ -4016,7 +5325,7 @@ the wire turns. Between two holds say none: it is drawn tight, as a builder pull
 **Every wire has a place in a hold**, clear of the others by a fortieth of its size and 0.05 mm at least. `(rows ROW ...)` says it, from the
 face out: each row lists wires by name across the hold, along its x. A list within a row is a round bundle of up
 to seven, and a number keeps room that wide, for wires another cable brings. A bundle is turned to lead each wire on from
-where it comes, and keeps that turn in every hold. A row wider than the mount is refused with both widths; `(wide MM)` lets one hang over its edges. Without rows they lie side by side as they come to it and go on, so that none cross,
+where it comes, and keeps that turn in every hold. A row wider than the mount is refused with both widths; `(wide MM)` lets one hang over its edges. Without rows they lie side by side in one order over all the holds they share, by where they part before and after: none cross between two holds,
 with a new row when the mount is full. `(seat NAME X Y)` gives one its place by hand. For a `hold` of your own, `(on-face MM)`
 is how far off its origin the wires begin and `(wide MM)` how wide a row may be; without a face they lie about the origin, up
 to seven as one round bundle. `(cable-holds CABLE)` gives each hold's frame with `(vec X Y RADIUS NAME)` for every wire in it.
@@ -4038,9 +5347,6 @@ each mount and tie, drawn round the wires that lie in it. An attribute is put on
 and none may say again what is known of it: its length, section, make, terminals or stretch. So `ink bom` lists the wires
 with their lengths and counts the mounts and ties, `ink interfere` asks each wire of each part, and a claim can name one:
 `(require mains-apart (clearance (shape-of root/mains) (shape-of root/signals) 6))`.
-
-`ink pcb harness SPEC.json` makes a harness too, from a list of pins: it routes wires tidily, checks current and voltage,
-and knows no weight. Both are cut from one bill.
 
 #### Cables between ports that move
 

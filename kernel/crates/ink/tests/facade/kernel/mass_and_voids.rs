@@ -142,7 +142,7 @@ fn interior_seam_between_flush_boxes_does_not_shorten_wall_thickness() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to the void count"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to the void count")]
 fn cavities_are_counted_by_proof() {
     use ink::claims::{ClaimOptions, Status, run_asserts};
     let d = doc("(param wall 3 (tol 0 0.5))
@@ -220,7 +220,7 @@ fn a_void_count_forecast_past_its_budget_stops_early() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to the void count, its search or its budget"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to the void count, its search or its budget")]
 fn a_void_count_reads_its_forecast_past_an_eighth_of_its_budget() {
     let (mut v, f) = view_of(
         "(def inner (subtract (extrude-z (ring-2d 6.35 9.5) -3.97 3.97) (torus-z 10.3 2.1)))
@@ -282,7 +282,7 @@ fn a_void_deeper_than_the_accuracy_is_shown_about_a_point_up_its_field() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to the void count"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to the void count")]
 fn a_void_count_shows_the_air_along_a_converted_gears_faces_written_twice_is_one() {
     let gap = "(vec (vec 13.234471 -2.6325 0.094426) (vec 11.570888 -1.710949 0.015472) (vec 11.654552 -0.992069 0.094426) (vec 13.48531 -0.477196 0.008843) (vec 13.49375 0 0.094426) (vec 11.682346 0.579295 0.015472) (vec 11.624156 1.300683 0.094426) (vec 13.319289 2.162827 0.008843) (vec 13.234471 2.6325) (vec 15.071466 2.997901) (vec 15.071466 -2.997901))";
     let pag = "(vec (vec 13.234471 2.6325 -0.008843) (vec 13.319289 2.162827 -0.094426) (vec 11.624156 1.300683 -0.015472) (vec 11.682346 0.579295 -0.094426) (vec 13.49375 0 -0.008843) (vec 13.48531 -0.477196 -0.094426) (vec 11.654552 -0.992069 -0.015472) (vec 11.570888 -1.710949 -0.094426) (vec 13.234471 -2.6325) (vec 15.071466 -2.997901) (vec 15.071466 2.997901))";
@@ -355,7 +355,7 @@ fn a_void_count_decides_a_nm_film_open_on_both_sides_and_keeps_thin_walls_sealed
 }
 
 #[test]
-#[ignore = "slow: owed for a change to the void count"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to the void count")]
 fn a_void_count_decides_wheel_mount_a_in_train_frame_has_no_voids() {
     let (mut v, f) = view_of(
         "(def mount (subtract (place (extrude-z (max (subtract (polygon (vec (vec 28.6315 28.575) (vec 41.3315 28.575) (vec 41.3315 -28.575) (vec 28.6315 -28.575) (vec -4.574399 -7.060078 -0.543632) (vec -4.574399 7.060078))) (move (circle-2d 4.7879) 0 0 0) (polygon (vec (vec 37.5215 -10.792178 -0.594584) (vec 30.463414 -14.629177) (vec 13.806882 -3.836999 -0.543632) (vec 13.806882 3.836999) (vec 30.463414 14.629177 -0.594584) (vec 37.5215 10.792178)))) (move (subtract (polygon (vec (vec 41.3315 28.043637) (vec 41.3315 -28.043637) (vec 28.788595 -28.043637) (vec -4.285463 -6.614137 -0.543632) (vec -4.285463 6.614137) (vec 28.788595 28.043637)) (vec 0 45 45 45 45 45) -0.738637 0.531363) (move (circle-2d 4.7879) 0 0 0) (polygon (vec (vec 30.174478 15.075117 -0.144727) (vec 32.9495 15.895541 -0.414214) (vec 38.052863 10.792178) (vec 38.052863 -10.792178 -0.594584) (vec 30.174478 -15.075117) (vec 13.517946 -4.282939 -0.543632) (vec 13.517946 4.282939)) -45 -0.738637 0.531363)) 0 0 -7.198863) (move (subtract (polygon (vec (vec 41.3315 27.94) (vec 41.3315 -27.94) (vec 28.819235 -27.94) (vec -4.229109 -6.527161 -0.543632) (vec -4.229109 6.527161) (vec 28.819235 27.94)) (vec 0 -45 -45 -45 -45 -45) -0.635 0.635) (move (circle-2d 4.7879) 0 0 0) (polygon (vec (vec 32.9495 -15.999178 0.414214) (vec 38.1565 -10.792178) (vec 38.1565 10.792178 0.594584) (vec 30.118124 15.162094) (vec 13.461592 4.369915 0.543632) (vec 13.461592 -4.369915) (vec 30.118124 -15.162094 0.144727)) 45 -0.635 0.635)) 0 0 7.3025)) -9.1567 7.9375) (at (rot 0.57735 0.57735 0.57735 120)))
@@ -392,7 +392,7 @@ fn a_void_count_slides_each_terms_air_off_a_flush_face() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to the void count"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to the void count")]
 fn a_void_count_halves_one_way_out_through_thin_air() {
     let (mut v, f) = view_of(
         "(def slit (subtract (box 10 10 10) (box 6 6 6) (move (box 0.06 2 10) 0.25 0 5)))
@@ -404,7 +404,7 @@ fn a_void_count_halves_one_way_out_through_thin_air() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to the void count, its search or its budget"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to the void count, its search or its budget")]
 fn a_void_count_is_the_same_on_any_threads_and_says_its_budget_stopped_it() {
     let d = doc("(def flush (subtract (move (box 100 100 100) 0 0 50) (move (box 94 94 94) 0 0 50) (warp (extrude-z (circle-2d 5) 97 101) x y (- (+ z 0.1) 0.1))))");
     let ink::lang::Value::Field(f, _) = *d.def("flush").unwrap() else { panic!("a field") };

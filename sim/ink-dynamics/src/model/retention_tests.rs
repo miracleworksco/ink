@@ -298,7 +298,7 @@ fn reaction_peak_probes_call_serve_frame_once_per_moment() {
         let bump = if n > 1 { 100.0 } else { 0.0 };
         [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, base + bump, base + bump, 0.0]
     };
-    let serve = super::Serve { claim: 0, reaction: 0, frame: Some(&frame) };
+    let serve = super::Serve { claim: 0, reaction: 0, frame: Some(&frame), turns: &[] };
     let steps = model.steps_for((0.0, 1.0), &serve);
     let on_grid: HashSet<u64> = steps.ends.iter().copied().chain(steps.ends.windows(2).map(|w| ink_core::eval::span_mid((w[0], w[1])))).map(f64::to_bits).collect();
     let probe_calls: Vec<(f64, usize)> = calls
@@ -372,6 +372,77 @@ fn read_times(span: (f64, f64), steps: &ink_lang::Steps) -> Vec<f64> {
     ts
 }
 
+// Exercise a real hit even when the caller disabled caching or has no writable cache.
+fn run_with_step_cache() -> bool {
+    const CHILD: &str = "INK_TEST_STEP_CACHE";
+    if std::env::var_os(CHILD).is_some() {
+        return false;
+    }
+    let name = std::thread::current().name().unwrap().to_owned();
+    let dir = std::env::temp_dir().join(format!("ink-steps-{}-{}", std::process::id(), name.rsplit("::").next().unwrap()));
+    std::fs::create_dir(&dir).unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &name])
+        .env(CHILD, "1")
+        .env_remove("INK_NO_CACHE")
+        .env("INK_CACHE_DIR", &dir)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+    assert!(out.status.success(), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    true
+}
+
+#[test]
+fn motors_on_one_argument_keep_no_steps_without_a_file_span() {
+    if run_with_step_cache() {
+        return;
+    }
+    let src = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 1s)
+(body cart (shape (box 40 30 10)) (attr density 2.7g/cm3))
+(body arm (shape (move (box 100 10 6) 50 0 0)) (attr density 2.7g/cm3))
+(assembly (sys (s 0))
+  (instance cart cart (at) (slide x s) (effort-limits -100N 100N))
+  (instance arm arm (at (move 0 0 10) (frame-of cart)) (turn z (* 0.5 s)) (effort-limits -900N*mm 900N*mm)))
+(assembly root (instance sys (sys (* 20 (/ t 1s) (/ t 1s)))))"#;
+    let mut m = build_model(src, "shared.ink", &["root/sys/cart", "root/sys/arm"]);
+    assert!(!m.drives.is_empty(), "two motors read one argument");
+    let span = (0.0, 1.0);
+    assert!(m.step_key(span).is_some());
+    m.span = None;
+    assert!(m.step_key(span).is_none());
+}
+
+#[test]
+fn kinematic_steps_keep_the_same_bounds_and_readings() {
+    if run_with_step_cache() {
+        return;
+    }
+    let span = (0.0, 1.0);
+    let model = || riding(2, "(* 20 (/ t 1s) (/ t 1s))");
+    let fresh = model();
+    let steps = fresh.steps(span);
+    let first = model();
+    assert_steps_bit_identical(&steps, &first.kinematic_steps(span));
+    let mut again = model();
+    let choices = super::CHOSEN.get();
+    assert_steps_bit_identical(&steps, &again.kinematic_steps(span));
+    assert_eq!(super::CHOSEN.get(), choices, "a fresh model should reuse the choice");
+    for t in read_times(span, &steps) {
+        assert_moment_bit_identical(&fresh.over(span, t), &again.over(span, t), fresh.reactions.len());
+    }
+    let key = again.step_key(span).expect("cacheable model");
+    again.actuators[0].source = "moved.ink:42".into();
+    assert_eq!(Some(key), again.step_key(span));
+    assert_eq!(Some(key), first.step_key(span));
+    assert_ne!(Some(key), again.step_key((0., 0.5)));
+    assert_ne!(Some(key), riding(2, "(* 22 (/ t 1s) (/ t 1s))").step_key(span));
+    again.bodies[0].mass *= 2.;
+    assert_ne!(Some(key), again.step_key(span));
+    again.solves.push(0);
+    assert!(again.step_key(span).is_none());
+}
+
 // During step choice, superseded midpoints of split steps are dropped each round rather than held until
 // `choose` finishes, and both the chosen steps and every moment read on them match the unpruned run bit for bit.
 #[test]
@@ -379,7 +450,7 @@ fn superseded_split_midpoints_are_dropped_during_step_choice() {
     let span = (0.0, 1.0);
     // Sharp off-line bump in a reaction claim's frame: Phase A stops at START_STEPS, then Phase B splits
     // across many rounds.
-    let serve = super::Serve { claim: 0, reaction: 0, frame: Some(&bump_frame) };
+    let serve = super::Serve { claim: 0, reaction: 0, frame: Some(&bump_frame), turns: &[] };
 
     let pruned = riding(2, "(* 20 (/ t 1s) (/ t 1s))");
     let unpruned = riding(2, "(* 20 (/ t 1s) (/ t 1s))");
@@ -480,7 +551,7 @@ fn incremental_pruning_preserves_moments_of_earlier_choices() {
         })
         .collect();
 
-    let serve = super::Serve { claim: 0, reaction: 0, frame: Some(&bump_frame) };
+    let serve = super::Serve { claim: 0, reaction: 0, frame: Some(&bump_frame), turns: &[] };
     let refined = model.steps_for(span, &serve);
     assert!(refined.ends.len() > base_steps.ends.len(), "serve must split base steps further");
 

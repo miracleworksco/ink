@@ -97,7 +97,7 @@ impl Model {
             }
         };
         let probed: std::sync::Mutex<HashMap<u64, Arc<std::sync::OnceLock<Option<Arc<[f64]>>>>>> = Default::default();
-        let found: Vec<f64> = brackets
+        let found: Vec<(f64, f64)> = brackets
             .par_iter()
             .filter_map(|&(j, t0, t2, falling)| {
                 let h = 1e-6 * (t2 - t0);
@@ -106,17 +106,24 @@ impl Model {
                     let all = cell.get_or_init(|| self.probe_nominal(t, rest).map(|p| read_probe(t, &p))).clone();
                     all.map(|v| v[j])
                 };
-                // The two probes of a rate are apart, so found at once: each search is otherwise a chain of 120 moments one
-                // after another, and a few searches leave the other threads idle.
+                // The two probes of a rate are apart, so found at once: each search is otherwise a chain of moments one after
+                // another, and a few searches leave the other threads idle. They are `h` to each side, so where the rate
+                // turns is looked for no nearer than a thousandth of that.
                 let rate = |t: f64| match rayon::join(|| value((t + h).max(t.next_up()).min(b)), || value((t - h).min(t.next_down()).max(a))) {
                     (Some(p), Some(q)) => p - q,
                     _ => f64::NAN,
                 };
-                let t = crate::steps::turn_back(t0, t2, falling, rate);
-                (t > t0 && t < t2 && value(t).is_some()).then_some(t)
+                let t = crate::steps::turn_back_near(t0, t2, falling, rate);
+                (t > t0 && t < t2 && value(t).is_some()).then_some((t, crate::steps::NEAR * (t2 - t0)))
             })
             .collect();
-        for t in found {
+        // An effort and its margins to its limits turn back together: turns no further apart than each is told to are one.
+        let mut kept: Vec<f64> = Vec::new();
+        for (t, near) in found {
+            if kept.iter().any(|k| (k - t).abs() <= 2.0 * near) {
+                continue;
+            }
+            kept.push(t);
             let (lo, hi) = (t.next_down().max(a), t.next_up().min(b));
             let first = steps.partition_point(|s| s.1 <= lo);
             let last = steps.partition_point(|s| s.0 < hi);
@@ -135,7 +142,7 @@ impl Model {
         steps
     }
 
-    pub(super) fn round_enough(&self, steps: &[(f64, f64)], (a, b): (f64, f64), serve: Option<usize>) -> (Vec<bool>, Vec<String>) {
+    pub(super) fn round_enough(&self, steps: &[(f64, f64)], (a, b): (f64, f64), serve: Option<usize>, room: f64) -> (Vec<bool>, Vec<String>) {
         let n = self.groups.len();
         let per = self.bounds(steps, &vec![true; n]);
         let moments: Vec<(f64, usize)> = [(a, 0), (b, steps.len() - 1)].into_iter().chain(steps.iter().enumerate().map(|(j, &s)| (span_mid(s), j))).collect();
@@ -163,13 +170,29 @@ impl Model {
             true => found.iter().map(|&a| at.iter().fold(0.0f64, |p, m| p.max(SHARE * m.effort[a].abs()).max(m.noise[a]))).collect(),
         };
 
-        let series_move = |m: &Moment, base: &[f64], rf: Option<&[f64]>, s: usize| -> f64 {
+        // Group g's departure on what joint r carries, over step j.
+        let at_joint = |r: usize, g: usize, j: usize| match self.carries(r, g) && deps[g] != (0.0, 0.0, 0.0) {
+            false => Vec::new(),
+            true => {
+                let (gr, at) = (&self.groups[g], Ctx::new(span_mid(steps[j]), self.params.clone()));
+                let (f, mo, _) = gr.shakes(deps[g], &self.step_ctx(steps[j]), self.gravity);
+                vec![(f, mo, std::array::from_fn(|k| gr.turn.frame[9 + k].at(&at)))]
+            }
+        };
+        let series_move = |m: &Moment, base: &[f64], reach: Option<&crate::model::Reach>, s: usize, (g, j): (usize, usize)| -> f64 {
+            let rf = reach.map(|r| r.f.as_slice());
             match claimed {
                 false => base[s] + rf.and_then(|r| r.get(s).copied()).unwrap_or(0.0),
-                true => match rf {
-                    Some(rf) => m.pm[found[s]].iter().zip(base).zip(rf).map(|((p, &b), &r)| p.abs() * (b + r)).sum(),
-                    None => m.pm[found[s]].iter().zip(base).map(|(p, &b)| p.abs() * (b + 0.0)).sum(),
-                },
+                true => {
+                    let along: f64 = match rf {
+                        Some(rf) => m.pm[found[s]].iter().zip(base).zip(rf).map(|((p, &b), &r)| p.abs() * (b + r)).sum(),
+                        None => m.pm[found[s]].iter().zip(base).map(|(p, &b)| p.abs() * (b + 0.0)).sum(),
+                    };
+                    match m.joints[found[s]].is_empty() {
+                        true => along,
+                        false => along + self.shaken_joints(m, found[s], |r| at_joint(r, g, j), reach.map_or(&[], |r| r.r.as_slice())),
+                    }
+                }
             }
         };
 
@@ -197,11 +220,10 @@ impl Model {
                         let over = over.as_ref().unwrap();
                         self.spread(m, &[(g, self.groups[g].shakes(deps[g], over, self.gravity))])
                     });
-                    let rf = reach.as_ref().map(|r| r.f.as_slice());
                     let base = &per[j][g];
                     let row = &mut acc.most[g * ns..(g + 1) * ns];
                     for s in 0..ns {
-                        row[s] = worst(row[s], series_move(m, base, rf, s));
+                        row[s] = worst(row[s], series_move(m, base, reach.as_ref(), s, (g, j)));
                     }
                     if let Some(reach) = &reach {
                         let trow = &mut acc.most_t[g * lines..(g + 1) * lines];
@@ -236,24 +258,35 @@ impl Model {
         let most_t = |g: usize, l: usize| acc.most_t[g * lines + l];
         let mut used_t = vec![0.0; lines];
         let most = |g: usize, s: usize| acc.most[g * ns + s];
-        let share = |g: usize| (0..ns).map(|s| most(g, s) / allowed[s]).fold(0.0, worst);
-        // Steps keeping a rotation within 1% (|R''| <= w^2 + |alpha|) are at most
-        // sqrt(8 * 1% / (w^2 + |alpha|)) long; halving lands each between that and half of it.
-        let past = |g: usize| {
-            let need: f64 = steps
-                .iter()
-                .map(|&s| {
-                    let over = self.step_ctx(s);
-                    let (w, al) = (ink_core::interval::mag(self.groups[g].turn.rate.over(&over)), ink_core::interval::mag(self.groups[g].turn.acc.over(&over)));
-                    2.0 * (s.1 - s.0) * ((w * w + al) / (8.0 * SHARE)).sqrt()
-                })
-                .sum();
-            !(need <= MAX_STEPS as f64)
-        };
+        // (Of the efforts that are found: one in a belt loop of unknown pretension says nothing of how much a spin moves.)
+        let is_found: Vec<bool> = (0..ns).map(|s| !claimed || at.iter().any(|m| m.effort[found[s]].is_finite())).collect();
+        let share = |g: usize| (0..ns).filter(|&s| is_found[s]).map(|s| most(g, s) / allowed[s]).fold(0.0, worst);
         let mut order: Vec<usize> = (0..n).collect();
         order.sort_by(|&x, &y| share(x).total_cmp(&share(y)));
         let candidates: Vec<usize> = order.into_iter().filter(|&g| self.groups[g].effort && !self.groups[g].turn.solved()).collect();
-        let is_past: Vec<bool> = candidates.iter().map(|&g| past(g)).collect();
+        // Steps keeping a rotation within 1% (|R''| <= w^2 + |alpha|) are at most
+        // sqrt(8 * 1% / (w^2 + |alpha|)) long; halving lands each between that and half of it: how many each step is cut
+        // into for group g and for what has `taken` them already.
+        let cut = |g: usize, taken: &[f64]| -> Vec<f64> {
+            let turn = &self.groups[g].turn;
+            let of = |(&s, &taken): (&(f64, f64), &f64)| {
+                let over = self.step_ctx(s);
+                let [w, al] = [&turn.rate, &turn.acc].map(|n| ink_core::interval::mag(n.over(&over)));
+                worst(taken, 2.0 * (s.1 - s.0) * ((w * w + al) / (8.0 * SHARE)).sqrt())
+            };
+            steps.iter().zip(taken).map(of).collect()
+        };
+        let fits = |cut: &[f64]| cut.iter().sum::<f64>() <= room;
+        // The steps to be had go to the spins that move an effort most, and one they do not reach is past them.
+        let mut taken = vec![1.0; steps.len()];
+        let mut is_past = vec![false; candidates.len()];
+        for (&g, past) in candidates.iter().zip(&mut is_past).rev() {
+            let with = cut(g, &taken);
+            *past = !fits(&with);
+            if !*past {
+                taken = with;
+            }
+        }
         let need_sum = claimed && is_past.iter().any(|&p| p);
         let mut used: Vec<f64> = vec![0.0; ns];
         let mut sum: Vec<Vec<f64>> = if need_sum { vec![vec![0.0; at.len()]; ns] } else { Vec::new() };
@@ -264,9 +297,8 @@ impl Model {
                 .zip(&moments)
                 .map(|(m, &(_, j))| {
                     let reach = carried[g].then(|| self.spread(m, &[(g, self.groups[g].shakes(deps[g], &self.step_ctx(steps[j]), self.gravity))]));
-                    let rf = reach.as_ref().map(|r| r.f.as_slice());
                     let base = &per[j][g];
-                    (0..ns).map(|s| series_move(m, base, rf, s)).collect()
+                    (0..ns).map(|s| series_move(m, base, reach.as_ref(), s, (g, j))).collect()
                 })
                 .collect();
             (0..ns).map(|s| rows.iter().map(|r| r[s]).collect()).collect()
@@ -280,7 +312,8 @@ impl Model {
                 true
             } else if claimed && past_g {
                 let mv = group_moves(g);
-                let ok = (0..ns).all(|s| sum[s].iter().zip(&mv[s]).zip(&margin_abs[s]).all(|((&u, &x), &m)| u + x < m));
+                // One effort not found, as in a belt loop of unknown pretension, has no margin, and says nothing of the others.
+                let ok = (0..ns).all(|s| sum[s].iter().zip(&mv[s]).zip(&margin_abs[s]).all(|((&u, &x), &m)| u + x < if m.is_nan() { f64::INFINITY } else { m }));
                 moves_g = Some(mv);
                 ok
             } else {
@@ -345,7 +378,7 @@ impl Model {
             let mut held = Vec::new();
             for (g, (f, mo)) in carried {
                 let small = used.0 + f <= allowed.0 && used.1 + mo <= allowed.1;
-                resolved[g] = !(small || past(g));
+                resolved[g] = !small && fits(&cut(g, &vec![0.0; steps.len()]));
                 if !resolved[g] {
                     used = (used.0 + f, used.1 + mo);
                     held.push(format!("{} ({f:.4} N, {mo:.4} N mm)", self.groups[g].turn.link));

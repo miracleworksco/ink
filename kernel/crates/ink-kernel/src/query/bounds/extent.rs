@@ -1,4 +1,4 @@
-use super::exterior::{Undecided, certify_cover, certify_reads};
+use super::exterior::{Exterior, Undecided, certify_on, certify_reads};
 use super::*;
 use crate::query::proof::{worked, worked_len};
 use crate::query::rotation;
@@ -392,7 +392,8 @@ struct Covers {
     sectors: ExtentWalk<Sector>,
     boxes: ExtentWalk<CompactBox>,
     /// Each walk's proposal whose certification ran out of reads, read again with a larger budget's.
-    waiting: [Option<Extent>; 2],
+    /// Each walk's own: a proposal is its walk's one and only, so what is kept is of it.
+    waiting: [Option<(Extent, Option<Exterior>)>; 2],
 }
 
 impl Found {
@@ -417,19 +418,19 @@ impl Found {
         };
         // Try the cheap covers before asking a twist to bound its untwisted part.
         let (t, reads) = (&covers.tape, certify_reads(budget));
-        let certify = |e, waiting: &mut Option<Extent>| match certify_cover(t, ctx, e, limit, reads) {
+        let certify = |(e, mut kept), waiting: &mut Option<(Extent, Option<Exterior>)>| match certify_on(t, ctx, e, limit, reads, &mut kept) {
             Ok(e) => e,
             Err(Undecided) => {
-                *waiting = Some(e);
+                *waiting = Some((e, kept));
                 None
             }
         };
         let [sectors, boxes] = &mut covers.waiting;
         let e = sectors
             .take()
-            .or_else(|| extent_sectors(&mut covers.sectors, ctx, window, budget, limit))
+            .or_else(|| extent_sectors(&mut covers.sectors, ctx, window, budget, limit).map(|e| (e, None)))
             .and_then(|e| certify(e, sectors))
-            .or_else(|| boxes.take().or_else(|| extent_boxes(&mut covers.boxes, ctx, window, budget, limit)).and_then(|e| certify(e, boxes)))
+            .or_else(|| boxes.take().or_else(|| extent_boxes(&mut covers.boxes, ctx, window, budget, limit).map(|e| (e, None))).and_then(|e| certify(e, boxes)))
             .or_else(|| if first && !limit.reached() { rotation::extent(t, ctx, window, limit) } else { None });
         if e.is_some() {
             self.searches.remove(set);

@@ -11,6 +11,7 @@ import {
   parseDeltaAsync,
   readBundleAsync,
   readBundleOrDeltaAsync,
+  receiveBundle,
   type PendingBundle,
   type SceneBundle,
   type SceneDelta,
@@ -116,6 +117,8 @@ export interface ViewportOptions {
   maxDpr?: number;
   /** Bind default keyboard shortcuts (H/F home, S studio, Space play, M connect SpaceMouse). Default: true. */
   keyboard?: boolean;
+  /** Advance host animation before each frame, even while a previous step or capture is in progress. */
+  onFrame?: FrameRequestCallback;
   /** Called whenever a user clicks a part (or null on background). */
   onPick?: (hit: PickResult | null) => void;
   /** Called when studio preset changes (useful for syncing host theme). */
@@ -141,6 +144,8 @@ export interface ViewportOptions {
   onSpaceMouseInput?: (phase: 'move' | 'end' | 'action') => void;
   /** Called on uncaptured WebGPU validation errors or device loss. */
   onError?: (message: string) => void;
+  /** Called with the paths of the parts that could not be drawn whole in the view at rest, and with none once a view is whole. */
+  onUndrawn?: (paths: string[]) => void;
 }
 
 export interface SnapshotCaptureOptions {
@@ -177,6 +182,8 @@ export interface ViewportHandle {
    * URL's `base`, as the whole bundle.
    */
   load(source: string | ArrayBuffer | SceneBundle | PendingBundle | SceneDelta, options?: LoadBundleOptions): Promise<void>;
+  /** What a response's body sends, to be loaded (`receiveBundle`): `heard` is called as each piece of it comes. */
+  receive(body: ReadableStream<Uint8Array>, heard?: () => void): Promise<ArrayBuffer | PendingBundle>;
   /** The revision of the scene shown, if known: ask for `?base=<it>` to be sent a delta. */
   readonly bundleRevision: number | null;
   setStudio(preset: number | StudioPresetName): void;
@@ -235,6 +242,11 @@ function resolveStudio(preset?: number | StudioPresetName): number {
   return 0;
 }
 
+/** Makes the next viewport's device and shaders ahead (`WebGpuPlayer.prepare`). */
+export function prepareViewport(): Promise<void> {
+  return WebGpuPlayer.prepare();
+}
+
 export async function createViewport(
   canvas: HTMLCanvasElement,
   options: ViewportOptions = {},
@@ -254,7 +266,7 @@ export async function createViewport(
   };
   syncSize();
 
-  const player = await WebGpuPlayer.create(canvas, { onError: options.onError });
+  const player = await WebGpuPlayer.create(canvas, { onError: options.onError, onUndrawn: options.onUndrawn });
   try {
     if (options.studio !== undefined) player.setStudio(resolveStudio(options.studio));
     if (options.fitInsets) player.setFitInsets(options.fitInsets);
@@ -320,7 +332,9 @@ export async function createViewport(
     if (e.pointerId !== dragId) return;
     const dx = e.clientX - lastX;
     const dy = e.clientY - lastY;
-    if (Math.hypot(dx, dy) > 2) moved = true;
+    // (A click's hand shakes a little: that turns nothing.)
+    if (!moved && Math.hypot(dx, dy) <= 2) return;
+    moved = true;
     lastX = e.clientX;
     lastY = e.clientY;
     if (panning) player.pan(dx, dy);
@@ -415,10 +429,11 @@ export async function createViewport(
   let stepBusy = false;
   let prev = performance.now();
   let wasSpaceMouseMoving = false;
-  const loop = () => {
+  const loop = (timestamp: number) => {
     if (!alive) return;
     rafId = requestAnimationFrame(loop);
-    if (stepBusy) return;
+    options.onFrame?.(timestamp);
+    if (!alive || stepBusy) return;
     const now = performance.now();
     const dt = Math.min((now - prev) / 1000, 0.1);
     prev = now;
@@ -457,7 +472,9 @@ export async function createViewport(
           if (!resp.ok) throw new Error(`Failed to fetch ${url}: ${resp.status} ${resp.statusText}`);
           const rawRev = resp.headers.get('x-ink-bundle-revision');
           const parsedRev = rawRev !== null && rawRev.trim() !== '' ? Number(rawRev) : NaN;
-          return { read: await readBundleOrDeltaAsync(await resp.arrayBuffer()), revision: Number.isFinite(parsedRev) ? parsedRev : undefined };
+          const sent = resp.body ? await receiveBundle(resp.body) : await resp.arrayBuffer();
+          const read = sent instanceof ArrayBuffer ? await readBundleOrDeltaAsync(sent) : { kind: 'full' as const, bundle: sent };
+          return { read, revision: Number.isFinite(parsedRev) ? parsedRev : undefined };
         };
         let { read, revision } = await got(source);
         if (read.kind === 'delta') {
@@ -486,6 +503,7 @@ export async function createViewport(
       hasMotion = Boolean(read.bundle.manifest.time_span);
       await player.loadBundle(read.bundle, loadOptions);
     },
+    receive: receiveBundle,
     get bundleRevision() {
       return player.bundleRevision;
     },
@@ -590,7 +608,7 @@ export async function createViewport(
         snapshotOptions?.camera ||
         typeof snapshotOptions?.t === 'number',
       );
-      const savedBundle = hasBundleOverride ? player.getLoadedBundle() : null;
+      const savedBundle = hasBundleOverride ? await player.readLoadedBundle() : null;
       const savedCamera = hasCameraOverride ? player.getCameraState() : null;
       const savedSlice = hasSliceOverride || hasBundleOverride ? player.getSlicePlane() : undefined;
       const savedOverrides = hasVisibilityOverride || hasBundleOverride ? player.getPartOverridesSnapshot() : undefined;

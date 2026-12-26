@@ -51,8 +51,15 @@ fn cold_load_child() {
 }
 
 fn a_cold_load(path: &Path, cache: Option<&Path>) -> String {
+    cold_load_in(path, cache, None)
+}
+
+fn cold_load_in(path: &Path, cache: Option<&Path>, project: Option<&Path>) -> String {
     let mut c = Command::new(std::env::current_exe().unwrap());
     c.args(["load_fast_parity::cold_load_child", "--exact", "--nocapture", "--test-threads=1"]).env("INK_PARITY_LOAD", path).env_remove("INK_NO_CACHE");
+    if let Some(root) = project {
+        c.current_dir(root).env("INK_PROJECT_PREFETCH", "1");
+    }
     match cache {
         Some(dir) => c.env("XDG_CACHE_HOME", dir),
         None => c.env("INK_NO_CACHE", "1"),
@@ -61,6 +68,27 @@ fn a_cold_load(path: &Path, cache: Option<&Path>) -> String {
     let text = String::from_utf8_lossy(&out.stdout);
     let made = text.split_once("MADE<").and_then(|(_, r)| r.split_once(">MADE")).map(|(m, _)| m.to_string());
     made.unwrap_or_else(|| panic!("no load: {text}{}", String::from_utf8_lossy(&out.stderr)))
+}
+
+#[test]
+fn the_same_project_in_a_new_sandbox_keeps_one_unchanged_hint() {
+    let dir = scratch("project");
+    let cache = dir.join("cache");
+    let load = |name: &str| {
+        let root = dir.join(name);
+        std::fs::create_dir(&root).unwrap();
+        let file = root.join("main.ink");
+        std::fs::write(&file, "(import \"part.ink\" as p)\n(assembly root (instance a p.root))").unwrap();
+        std::fs::write(root.join("part.ink"), model(10.0)).unwrap();
+        let plain = a_cold_load(&file, None);
+        assert!(plain.starts_with("loaded"), "{plain}");
+        assert_eq!(cold_load_in(&file, Some(&cache), Some(&root)), plain);
+        let h = hints(&cache); // Also checks there is exactly one entry.
+        std::fs::remove_dir_all(root).unwrap();
+        h
+    };
+    assert_eq!(load("100000"), load("100001"));
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 fn scratch(name: &str) -> PathBuf {

@@ -14,21 +14,34 @@ fn a_peak_on_a_curve_its_cells_do_not_resolve_is_unknown_until_they_do() {
     for (name, c) in checks(bore) {
         assert!(c.status == Unknown && undecided(&c).contains("curved to a radius of 0.99") && undecided(&c).contains("refine (res r) to 0.17"), "{name}: {c:?}");
     }
-    // Peterson peak: 32.4 MPa.
+    // Peterson peak: 32.4 MPa. Settled as its undecided claims say: small cells about the hole's edge alone.
     let small = |res: &str| {
         format!(
             "(def part (max (box 16 8 2) (- 1 (len2 x y))))
 (study s (shape part) (elastic (E 200000MPa) (nu 0.3) (yield 250MPa))
- (fix wall (+ x 7.9)) (load pull (force 160N 0 0) (region (- 7.9 x))) (res {res}))
+ (fix wall (+ x 7.9)) (load pull (force 160N 0 0) (region (- 7.9 x))) {res})
 (require under (max-stress s < 60MPa (excluding support-margin)))
 (require over (max-stress s > 20MPa (excluding support-margin)))"
         )
     };
-    for (res, want) in [("1", Unknown), ("0.0625", Holds)] {
+    for (res, want) in [("(res 1)", Unknown), ("(res 0.0625) (refine (- (len2 (- (abs y) 1) x) 0.3) 0.03125)", Holds)] {
         for (name, c) in checks(&small(res)) {
             assert!(c.status == want && (want == Holds || undecided(&c).contains("refine (res r) to 0.17")), "{res}, {name}: {c:?}");
             let read = measured(&c).unwrap();
             assert!(want == Unknown || (read - 32.4).abs() < 0.02 * 32.4, "{res}, {name}: read {read} MPa");
+        }
+    }
+    // The same cells with none smaller at the edge read the peak as well, 32.15 MPa, and held both claims till 2026-12-10.
+    // Since then the coarsest of the claim's grids, 4 cells to the radius, reads 28.5 MPa where it read 30.2 (lower
+    // there, and steadier from one size to the next). The three show 11 MPa of grid error, not 6, and with the read's
+    // own 3 that is over the claim's margin of 12.
+    for (name, c) in checks(&small("(res 0.0625)")) {
+        let read = measured(&c).unwrap();
+        assert!((read - 32.4).abs() < 0.02 * 32.4, "{name}: read {read} MPa");
+        if name == "under" {
+            assert_eq!(c.status, Holds, "{name}: {c:?}");
+        } else {
+            assert!(c.status == Unknown && undecided(&c).contains("converging faster than their elements can"), "{name}: {c:?}");
         }
     }
     let bar = format!("{BAR}\n(require under (max-stress pull < 12MPa (excluding support-margin)))\n(require over (max-stress pull > 7.5MPa (excluding support-margin)))");

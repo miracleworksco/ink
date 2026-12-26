@@ -12,8 +12,9 @@ pub(crate) mod queries;
 pub(crate) mod require;
 pub(crate) mod session;
 pub(crate) mod shop;
-mod sliced;
 pub(crate) mod stage;
+pub(crate) mod watched;
+pub(crate) mod wired;
 
 pub(crate) use self::claims::*;
 pub(crate) use self::docs::*;

@@ -61,6 +61,8 @@ pub enum Evidence {
         undecided: Option<(String, String)>,
         estimate: Option<String>,
         grid_error: Option<(f64, &'static str)>,
+        /// How far under its value it may lie, where that is not `grid_error`.
+        grid_under: Option<f64>,
     },
     Value(f64),
     ValueSpan(ValueSpan),
@@ -193,7 +195,8 @@ impl Held {
     }
 
     pub fn near(depth: f64, at: Option<(V3, At)>) -> (f64, Option<(V3, At)>) {
-        let depth = (depth * 1e3).round().max(0.0) / 1e3;
+        // To 1e-6 mm and no more than was found; under half of 1e-3 mm it is none.
+        let depth = if depth < 5e-4 { 0.0 } else { (depth * 1e6).floor() / 1e6 };
         (depth, at.filter(|_| depth > 0.0))
     }
 }
@@ -265,21 +268,22 @@ pub struct ClaimOptions {
     pub accuracy: Option<f64>,
     pub beside: bool,
     pub in_pieces: bool,
-    /// When set (by `ink interfere` time-slice children), skip sampled-moment
-    /// stepping and run the ranged search directly over the slice.
-    pub ranged_only: bool,
     /// A moment the claim is already seen to be too close to call at: it cannot hold over the motion, and may still
     /// fail at another moment.
     pub level: Option<f64>,
     pub level_gap: LevelGap,
     /// A node every read of t passes through, to try as the drive before any found.
     pub through: Option<u32>,
+    /// It is asked on the way to a claim already shown not to jump, over the same motion: what holds here at every moment
+    /// makes that hold at each, so whether this may jump is not asked. A piece of a belt does, where the belt does not.
+    pub goes_on: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct AssertResult {
     pub name: String,
     pub claim: String,
+    pub setup: Option<String>,
     pub source: String,
     pub declared_at: Option<String>,
     pub res: Option<(f64, ResBy)>,

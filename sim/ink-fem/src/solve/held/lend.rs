@@ -12,20 +12,20 @@ use crate::solve::study::Study;
 use ink_core::{V3, eval, v3};
 use rayon::prelude::*;
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use super::{LIP_VOLUME, Lent, Reads, Slivers, axis, cell_box, clear_past, free_exit, halved, lip_end, parts_in, trace_axes, trace_mask};
+use super::{LIP_VOLUME, Lent, Reads, Slivers, Traction, axis, cell_box, clear_past, free_exit, halved, lip_end, parts_in, trace_axes, trace_mask};
 
 pub(super) fn lend(reads: &Reads, held_parts: &mut [HeldPart]) -> (Vec<Lent>, Vec<(usize, usize, hold::Trace)>) {
     let Reads { st, cells, tables, .. } = *reads;
-    let Study { s, ndof, ne, ref grid, ref distributing, .. } = *st;
+    let Study { s, ndof, ref grid, ref distributing, .. } = *st;
     let classified = &cells.classified;
     let classified_at = |idx: [i64; 3]| cells.classified_at(st, idx);
     let basis = element_basis(s.physics);
     let bar = barriers(st);
-    type TractionFn = Box<dyn Fn(V3, V3) -> Vec<f64> + Sync>;
     let parts_out: Vec<(Vec<Lent>, Vec<(usize, usize, hold::Trace)>)> = held_parts
         .par_iter_mut()
-        .map_init(HashMap::<(usize, usize), TractionFn>::new, |tractions, p| {
+        .map_init(HashMap::<(usize, usize), Arc<Traction>>::new, |tractions, p| {
             if p.traces.is_empty() {
                 return (Vec::new(), Vec::new());
             }
@@ -134,11 +134,10 @@ pub(super) fn lend(reads: &Reads, held_parts: &mut [HeldPart]) -> (Vec<Lent>, Ve
                 let tr = tractions.entry((k, mask)).or_insert_with(|| {
                     let b = &classified[k];
                     let lender_mat = reads.material_where(k, &reads.free_on(axes));
-                    traction(basis, reads.phys_of(b), &lender_mat, b.coef, sk, b.lam.as_deref())
+                    Arc::from(traction(basis, reads.phys_of(b), &lender_mat, b.coef, sk, b.lam.as_deref()))
                 });
-                let f = tr(std::array::from_fn(|a| (q[a] - kc[a]) * 2.0 / sk), t.n);
-                let pf = (0..ndof * ne).map(|r| (0..ndof).map(|d| t.p[r / ne][d] * f[d * ne + r % ne]).sum()).collect();
-                lent.push(Lent { from: p.cell, to: k, fix: p.fix, t: *t, w: t.w * (1.0 - keep), pf });
+                let at = std::array::from_fn(|a| (q[a] - kc[a]) * 2.0 / sk);
+                lent.push(Lent { from: p.cell, to: k, fix: p.fix, t: *t, w: t.w * (1.0 - keep), by: tr.clone(), at });
                 t.wt = t.w * keep;
                 *lender = k;
             }
@@ -168,7 +167,7 @@ pub(super) fn lend(reads: &Reads, held_parts: &mut [HeldPart]) -> (Vec<Lent>, Ve
             (lent, untraced)
         })
         .collect();
-    let mut lent: Vec<Lent> = Vec::new();
+    let mut lent: Vec<Lent> = Vec::with_capacity(parts_out.iter().map(|p| p.0.len()).sum());
     let mut untraced: Vec<(usize, usize, hold::Trace)> = Vec::new();
     for (l, u) in parts_out {
         lent.extend(l);

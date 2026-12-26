@@ -1,4 +1,5 @@
 use super::*;
+use ink_core::save::{Loader, Save, Saver};
 use std::any::Any;
 use std::sync::Arc;
 
@@ -15,6 +16,19 @@ pub struct ExtForm {
     pub col: u32,
 }
 
+impl Save for ExtForm {
+    fn save(&self, w: &mut Saver) {
+        let ExtForm { package, head, name, form, reads, file, scope, line, col } = self;
+        ink_core::saved!(to w; package, head, name, reads, file, scope, line, col);
+        Kept::save(form.as_ref() as &dyn Any, w);
+    }
+    fn load(r: &mut Loader) -> Option<ExtForm> {
+        let ((package, head, name, reads), (file, scope, line, col)) = Save::load(r)?;
+        let KeptAs::Form(form) = Kept::load(r)? else { return None };
+        Some(ExtForm { package, head, name, form, reads, file, scope, line, col })
+    }
+}
+
 impl ExtForm {
     pub(crate) fn downcast<T: Form>(&self) -> Option<&T> {
         (self.form.as_ref() as &dyn Any).downcast_ref::<T>()
@@ -25,12 +39,14 @@ impl ExtForm {
     }
 }
 
+ink_core::saved! {
 #[derive(Clone, Debug, Default)]
 pub struct Reads {
     pub fields: Vec<NodeId>,
     pub own_clock: Vec<NodeId>,
     pub worst: Vec<NodeId>,
     pub forms: Vec<usize>,
+}
 }
 
 impl Doc {
@@ -191,6 +207,7 @@ impl Doc {
             let heads = package.forms().join(" or ");
             return Err(self.err(form, format!("no {heads} named '{name}' (define it before the {user})")));
         };
+        self.load_reads.note_set(self.load_reads.forms.get(&e.name));
         let gives = e.form.metrics();
         if !gives.contains(&metric) {
             let about = package.metrics().iter().find(|m| m.0 == metric).map_or("", |m| m.1);

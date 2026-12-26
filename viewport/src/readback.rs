@@ -114,6 +114,8 @@ pub(crate) fn submit(device: &wgpu::Device, queue: &wgpu::Queue, enc: wgpu::Comm
     })
 }
 
+/// (One whose answer was dropped unsaid is there all the same, and its range refused where it is not: wgpu takes the answers
+/// of what is done as a surface is set up, and drops them where it then refuses to, `Gpu::configure`.)
 impl Pending {
     fn read(&self, ready: Result<Instant, wgpu::BufferAsyncError>) -> Result<(Vec<u8>, Instant), String> {
         let at = ready.map_err(|err| format!("GPU readback mapping failed: {err}"))?;
@@ -137,21 +139,33 @@ impl Pending {
             Ok(ready) => Some(self.read(ready)),
             Err(mpsc::TryRecvError::Empty) if self.submitted.elapsed() < TIMEOUT => None,
             Err(mpsc::TryRecvError::Empty) => Some(Err("GPU readback timed out".into())),
-            Err(mpsc::TryRecvError::Disconnected) => Some(Err("GPU readback disconnected".into())),
+            Err(mpsc::TryRecvError::Disconnected) => Some(self.read(Ok(Instant::now()))),
         }
     }
 
     pub(crate) fn wait(&self, device: &wgpu::Device) -> Result<(Vec<u8>, Instant), String> {
         let began = Instant::now();
         wait(device, Some(self.submission.clone())).map_err(|err| format!("GPU readback wait failed: {err}"))?;
-        let ready = self.ready.recv_timeout(TIMEOUT.saturating_sub(began.elapsed())).map_err(|err| format!("GPU readback did not complete: {err}"))?;
-        self.read(ready)
+        match self.ready.recv_timeout(TIMEOUT.saturating_sub(began.elapsed())) {
+            Ok(ready) => self.read(ready),
+            Err(mpsc::RecvTimeoutError::Disconnected) => self.read(Ok(Instant::now())),
+            Err(err) => Err(format!("GPU readback did not complete: {err}")),
+        }
     }
 }
 
 impl Drop for Pending {
     fn drop(&mut self) {
         self.unmap();
+    }
+}
+
+#[cfg(test)]
+impl Pending {
+    /// Its answer dropped unsaid.
+    pub(crate) fn unanswered(mut self) -> Pending {
+        self.ready = mpsc::channel().1;
+        self
     }
 }
 

@@ -1,12 +1,73 @@
 use super::*;
 
+fn joint_limit<'a>(name: &'a str, terms: &[(String, u32)]) -> Option<&'a str> {
+    // User-written requirements can have the same prefix but have no generated terms.
+    match terms.first()?.0.as_str() {
+        "drive" => name.strip_prefix("limits:"),
+        "rate" => name.strip_prefix("speed-limits:"),
+        _ => None,
+    }
+}
+
+/// A coupling can release a joint only when placed. Find all enclosing assemblies
+/// even when only one limit was requested, without applying their springs to other claims.
+fn released_limits<'a>(doc: &mut crate::Doc, springs: Option<&crate::SpringMotion>, limits: impl Iterator<Item = &'a str>) -> std::collections::HashMap<String, Vec<String>> {
+    use std::collections::{HashMap, HashSet};
+    let mut released = HashMap::<String, Vec<String>>::new();
+    if !doc.ext.iter().any(|e| e.head == "springs") {
+        return released;
+    }
+    let mut todo: Vec<_> = limits.filter_map(|p| p.rsplit_once('/').map(|(owner, _)| owner)).collect();
+    if todo.is_empty() {
+        return released;
+    }
+    let mut parents = HashMap::<&str, Vec<&str>>::new();
+    for a in &doc.assemblies {
+        for i in &a.instances {
+            parents.entry(&i.child).or_default().push(&a.name);
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut other = Vec::new();
+    let default = doc.default_target_name();
+    while let Some(owner) = todo.pop() {
+        if !seen.insert(owner) {
+            continue;
+        }
+        if let Some(above) = parents.get(owner) {
+            todo.extend(above.iter().copied());
+        } else if Some(owner) != default {
+            other.push(owner.to_owned());
+        }
+    }
+    let extra = if other.is_empty() { None } else { doc.spring_motion_for(other.iter().map(String::as_str)) };
+    for path in springs.into_iter().chain(extra.as_ref()).flat_map(|s| &s.joints) {
+        if let Some((parent, joint)) = path.rsplit_once('/')
+            && let Some(owner) = doc.target(parent)
+        {
+            let paths = released.entry(format!("{}/{joint}", owner.def)).or_default();
+            if !paths.contains(path) {
+                paths.push(path.clone());
+            }
+        }
+    }
+    released
+}
+
 pub fn run_asserts(v: &mut ModelView, only: Option<&str>, own: bool, opts: ClaimOptions) -> Result<AssertReport, InkError> {
     let only: Vec<String> = only.into_iter().map(String::from).collect();
     run_asserts_with(v, &only, own, opts, None, |_| None)
 }
 
+/// Whether a requirement is one of those asked for by name, or `only` names none. A `*` in a name stands for any run of characters.
 pub fn picked(only: &[String], name: &str) -> bool {
-    only.is_empty() || only.iter().any(|n| n == name)
+    only.is_empty() || only.iter().any(|n| crate::matches(n, name))
+}
+
+/// That none is called so is an error, and says that nothing was asked: it must not read as nothing found wrong.
+pub fn no_requirement<'a>(asked: &str, names: impl Iterator<Item = &'a str> + Clone) -> InkError {
+    let what = if asked.contains('*') { format!("no requirement's name matches '{asked}'") } else { format!("no requirement named '{asked}'") };
+    InkError { hint: Some(crate::nearest(asked, "its requirements", names)), ..InkError::msg(format!("{what}, so nothing was checked")) }
 }
 
 pub fn one_moment_note(asked: &[(String, f64)]) -> Option<String> {
@@ -29,45 +90,52 @@ pub fn run_asserts_with(
     case: Option<&serde_json::Value>,
     row: impl Fn(&AssertResult) -> Option<serde_json::Value>,
 ) -> Result<AssertReport, InkError> {
+    run_asserts_starting(v, only, own, opts, case, || {}, row)
+}
+
+/// Call `begin` at the first claim, after resolving the names and preparing any estimates.
+pub fn run_asserts_starting(
+    v: &mut ModelView,
+    only: &[String],
+    own: bool,
+    opts: ClaimOptions,
+    case: Option<&serde_json::Value>,
+    begin: impl FnOnce(),
+    row: impl Fn(&AssertResult) -> Option<serde_json::Value>,
+) -> Result<AssertReport, InkError> {
     v.scope_question()?;
     let mut not_checked = v.doc.unchecked_claims()?;
+    let (asks, span_of) = (v.doc.asked_of_file(), v.doc.claim_span());
     // Resolve requested names once at the given inputs. A conditional
     // declaration need not exist in every alternate case.
     if case.is_none() {
         for n in only {
-            let source = v
-                .doc
-                .asserts
-                .iter()
-                .find(|x| &x.name == n)
-                .map(|x| (&x.file, x.line, v.doc.is_own(x)))
-                .or_else(|| not_checked.iter().find(|x| &x.name == n).map(|x| (&x.file, x.line, true)));
-            match source {
-                None => {
-                    let names = v.doc.asserts.iter().map(|x| x.name.as_str()).chain(not_checked.iter().map(|x| x.name.as_str()));
-                    let hint = crate::choices(n, "Its requirements", names);
-                    return Err(InkError::msg(format!("no requirement named '{n}'. {hint}")));
+            let mut meant = v.doc.asserts.iter().filter(|x| crate::matches(n, &x.name)).peekable();
+            if let Some(first) = meant.peek().copied() {
+                if own && !meant.any(&asks) {
+                    let (name, at) = (&first.name, format!("{}:{}", first.file, first.line));
+                    return Err(InkError::msg(format!("requirement '{name}' is imported (from {at}): --imports asks its imports' too")));
                 }
-                Some((file, line, false)) if own => {
-                    return Err(InkError::msg(format!("requirement '{n}' is imported (from {file}:{line}): --imports asks its imports' too")));
-                }
-                Some(_) => {}
+            } else if !not_checked.iter().any(|x| crate::matches(n, &x.name)) {
+                return Err(no_requirement(n, v.doc.asserts.iter().map(|x| x.name.as_str()).chain(not_checked.iter().map(|x| x.name.as_str()))));
             }
         }
     }
     not_checked.retain(|x| picked(only, &x.name));
-    let imported_not_run = own.then(|| v.doc.asserts.iter().filter(|x| !v.doc.is_own(x)).count());
-    type Listed = (String, String, String, Claim, Option<u32>, (Option<f64>, Option<f64>, Option<crate::units::Quantity>), Vec<(String, u32)>, Vec<usize>, crate::Scope);
+    let imported_not_run = own.then(|| v.doc.asserts.iter().filter(|x| !asks(x)).count());
+    type Listed = (String, String, String, Claim, Option<u32>, (Option<f64>, Option<f64>, Option<crate::units::Quantity>), Vec<(String, u32)>, Vec<usize>, Option<(f64, f64)>);
     let list: Vec<Listed> = v
         .doc
         .asserts
         .iter()
-        .filter(|x| picked(only, &x.name) && (!own || v.doc.is_own(x)))
+        .filter(|x| picked(only, &x.name) && (!own || asks(x)))
         .map(|x| {
             let source = format!("{}:{}", x.file, x.line);
-            (x.name.clone(), x.text.clone(), source, x.claim.clone(), x.bound, (x.res, x.accuracy, x.quantity), x.terms.clone(), x.fixed.clone(), x.scope)
+            (x.name.clone(), x.text.clone(), source, x.claim.clone(), x.bound, (x.res, x.accuracy, x.quantity), x.terms.clone(), x.fixed.clone(), span_of(x))
         })
         .collect();
+    let springs = v.doc.spring_motion();
+    let released = released_limits(&mut v.doc, springs.as_ref(), list.iter().filter_map(|x| joint_limit(&x.0, &x.6)));
     let mut asserts: Vec<AssertResult> = Vec::new();
     let mut proofs = std::collections::HashMap::new();
     if case.is_none() {
@@ -97,8 +165,45 @@ pub fn run_asserts_with(
         }
         progress(done);
     };
-    for (name, claim, source, c, bound, (own_res, tol, quantity), terms, fixed, file) in list {
-        v.motion_of(file).map_err(|e| InkError { message: format!("requirement '{name}' ({source}): {}", e.message), ..e })?;
+    let unchecked = |name, claim, source, declared_at, evidence| AssertResult {
+        name,
+        claim,
+        setup: None,
+        source,
+        declared_at,
+        check: checked(Status::Unknown, evidence).estimate(),
+        ms: 0.0,
+        res: None,
+        terms: Vec::new(),
+        cached: false,
+        accuracy_by: None,
+        at_witness: Vec::new(),
+    };
+    if !list.is_empty() {
+        begin();
+    }
+    let mut motion_stopped = false;
+    for (name, claim, source, c, bound, (own_res, tol, quantity), terms, fixed, span) in list {
+        // Switching to an import's clock can time out checking contact zones.
+        // Name every remaining claim without using a half-prepared view.
+        let skipped = if motion_stopped {
+            Some(Evidence::Stopped)
+        } else if let Err(e) = v.motion_over(span) {
+            if e.open != Some(crate::Open::Stopped) {
+                return Err(InkError { message: format!("requirement '{name}' ({source}): {}", e.message), ..e });
+            }
+            motion_stopped = true;
+            Some(Evidence::Unsolved(e))
+        } else {
+            None
+        };
+        if let Some(reason) = skipped {
+            let declared_at = v.doc.claim_declarations.get(&name).cloned();
+            let result = unchecked(name, claim, source, declared_at, reason);
+            report_done(&result);
+            asserts.push(result);
+            continue;
+        }
         let c = v.doc.claim_at(&c, bound, &v.ctx);
         let roots: Vec<u32> = v.doc.claim_roots(&c).into_iter().chain(bound).collect();
         let mut running = serde_json::json!({"running": name});
@@ -118,6 +223,7 @@ pub fn run_asserts_with(
             (ink_kernel::cache::MISSES.load(Relaxed), ink_kernel::cache::HITS.load(Relaxed))
         };
         let before = count();
+        let released_joint = joint_limit(&name, &terms).and_then(|joint| released.get(joint));
         let key = match c {
             Claim::Value(f, Cmp::Ge, 0.0) if !terms.is_empty() && bound.is_none() && !own && only.is_empty() && !ink_kernel::stop::reached() => {
                 let fields: Vec<_> = std::iter::once(f).chain(terms.iter().map(|(_, n)| *n)).collect();
@@ -144,24 +250,54 @@ pub fn run_asserts_with(
             Claim::Print(p) => vec![p.shape],
             _ => Vec::new(),
         };
+        let metric = match &c {
+            Claim::Metric { metric, .. } if metric.shape.is_none() => Some(metric.clone()),
+            _ => None,
+        };
         let (check, terms) = if let Some(a) = previous {
             (a.check.clone(), a.terms.clone())
         } else {
             let answer = asserted(v, c, bound, res.map(|r| r.0), (tol, quantity), &fixed, &terms, opts)
                 .map_err(|e| InkError { message: format!("requirement '{name}' ({source}): {}", e.message), ..e })?;
-            if answer.0.accuracy.is_some()
+            // A spring caveat belongs to the joint, not the expression shared with another drive.
+            if released_joint.is_none()
+                && answer.0.accuracy.is_some()
                 && let Some(k) = key
             {
                 proofs.insert(k, asserts.len());
             }
             answer
         };
+        let check = if check.status == Status::Holds
+            && let Some(paths) = released_joint
+        {
+            let placed: Vec<_> = paths.iter().filter(|p| p.starts_with("root/")).map(String::as_str).collect();
+            let hint = if let Some(first) = placed.first() {
+                format!("Check the loaded motion of {} including spring deflection, e.g. (following-error {first}).", placed.join(", "))
+            } else {
+                format!("Check the loaded motion of {} including spring deflection.", paths.join(", "))
+            };
+            checked(Status::Unknown, Evidence::NotCovered(format!("Only the command is known to be within limits. {hint}")))
+        } else if check.status == Status::Holds
+            && let Some(s) = &springs
+            && let Some((paths, relative)) = v.doc.claim_placements.get(&name)
+            && !paths.iter().all(|p| s.fixed(p))
+            && !(*relative && paths.len() == 2 && !s.between(&paths[0], &paths[1]))
+        {
+            checked(Status::Unknown, Evidence::NotCovered(crate::ext::SPRING_WARNING.into()))
+        } else {
+            check
+        };
         let ms = start.elapsed().as_secs_f64() * 1e3;
         let after = count();
         let cached = reused || (after.0 == before.0 && after.1 > before.1 && !matches!(check.evidence, Evidence::Stopped));
         let declared_at = v.doc.claim_declarations.get(&name).cloned();
         let at_witness = bodies_at(v, &operands, &check);
-        let a = AssertResult { name, claim, source, declared_at, res, check, ms, cached, terms, accuracy_by, at_witness };
+        let setup = match &check.evidence {
+            Evidence::Metric { measured, .. } if measured.setup.is_some() => measured.setup.clone(),
+            _ => metric.and_then(|m| v.doc.ext_form(Some(m.package), &m.form)?.form.metric_setup(m.metric, None)),
+        };
+        let a = AssertResult { name, claim, setup, source, declared_at, res, check, ms, cached, terms, accuracy_by, at_witness };
         report_done(&a);
         let one_moment = a.check.one_moment.is_some();
         asserts.push(a);
@@ -170,19 +306,7 @@ pub fn run_asserts_with(
         }
     }
     for limit in not_checked {
-        let result = AssertResult {
-            name: limit.name,
-            claim: limit.claim.into(),
-            source: format!("{}:{}", limit.file, limit.line),
-            declared_at: limit.declared_at,
-            check: checked(Status::Unknown, Evidence::NotChecked(limit.reason)).estimate(),
-            ms: 0.0,
-            res: None,
-            terms: Vec::new(),
-            cached: false,
-            accuracy_by: None,
-            at_witness: Vec::new(),
-        };
+        let result = unchecked(limit.name, limit.claim.into(), format!("{}:{}", limit.file, limit.line), limit.declared_at, Evidence::NotChecked(limit.reason));
         report_done(&result);
         asserts.push(result);
     }
@@ -201,19 +325,42 @@ pub fn asserted(
     terms: &[(String, u32)],
     opts: ClaimOptions,
 ) -> Result<(Check, Vec<(String, f64)>), InkError> {
+    if let [(rate, speed), (_, _), (_, hi), (kind, percent)] = terms
+        && rate == "rate"
+        && kind == "speed spread (%)"
+    {
+        let g = &mut v.doc.g;
+        let (slow, fast) = crate::motor::Tolerance::Spread(g.constant_value(*percent).unwrap()).edges(g.constant_value(*hi).unwrap());
+        // Both checks cover the entire motion. A failure at the slow end
+        // can be a rejection only if even the fastest unit fails.
+        let mut at = |limit: f64| {
+            let g = &mut v.doc.g;
+            let (lo, hi) = (g.constant(-limit), g.constant(limit));
+            let (a, b) = (g.sub(*speed, lo), g.sub(hi, *speed));
+            let claim = Claim::Value(g.min(a, b), Cmp::Ge, 0.);
+            asserted(v, claim, bound, res, (tol, quantity), fixed, &[(rate.clone(), *speed), ("lo".into(), lo), ("hi".into(), hi)], opts)
+        };
+        let slow_answer = at(slow)?;
+        if slow_answer.0.status != Status::Fails {
+            return Ok(slow_answer);
+        }
+        let (mut check, terms) = at(fast)?;
+        if check.status == Status::Holds {
+            check.status = Status::Unknown;
+            check.note = Some("The slowest motor fails and the fastest passes. Check the actual free speed.");
+            check.held = None;
+        }
+        return Ok((check, terms));
+    }
     let roots = v.doc.claim_motion_inputs(&c, bound);
     let wanted = v.doc.wanted.clone();
-    let refused = v.want(&roots).err();
-    let unsolved = refused.or_else(|| v.refusal(&roots)).filter(|_| !v.ctx.p_spans.is_empty() || !v.motion.is_some_and(|span| moves(v, &roots, span)));
     let fixed: Vec<usize> = fixed.iter().copied().filter(|&k| v.ctx.p_spans.get(k as u32).is_some()).collect();
-    let unsolved = unsolved.or_else(|| {
-        (!fixed.is_empty()).then(|| InkError {
-            hint: Some(v.doc.at_one_value(&fixed, &v.ctx.p_spans)),
-            ..InkError::msg(format!(
-                "it reads ranged {} as one number on loading (its relation's kind reads its parts' shapes). No proof covers the range",
-                fixed.iter().map(|&k| v.doc.params[k].name.as_str()).collect::<Vec<_>>().join(", ")
-            ))
-        })
+    let unsolved = (!fixed.is_empty()).then(|| InkError {
+        hint: Some(v.doc.at_one_value(&fixed, &v.ctx.p_spans)),
+        ..InkError::msg(format!(
+            "it reads ranged {} as one number on loading (its relation's kind reads its parts' shapes). No proof covers the range",
+            fixed.iter().map(|&k| v.doc.params[k].name.as_str()).collect::<Vec<_>>().join(", ")
+        ))
     });
     let mut note = None;
     let mut beside = bound;
@@ -279,7 +426,24 @@ pub fn asserted(
         }
         _ => None,
     };
-    let terms = at.map(|c| terms_at(v, terms, c)).unwrap_or_default();
+    match (terms.last().map(|(k, _)| k.as_str()), check.status) {
+        (Some("typical rpm"), _) => check = check.estimate(),
+        (Some("minimum rpm"), Status::Fails) | (Some("maximum rpm"), Status::Holds) => {
+            check.status = Status::Unknown;
+            check.held = None;
+            check.note = Some("The maker gives only one end of the speed range.");
+        }
+        _ => {}
+    }
+    let terms = match at {
+        Some(c) => terms_at(v, terms, c),
+        // An open span has no single witness pose. The catalog dimensions
+        // explaining a possible seal overhang are independent of the pose.
+        None if check.status == Status::Unknown && terms.last().is_some_and(|(k, _)| k == "sealed-length") => {
+            terms.iter().rev().take(2).filter_map(|(k, x)| Some((k.clone(), v.doc.g.constant_value(*x)?))).collect()
+        }
+        None => vec![],
+    };
     v.doc.wanted = wanted;
     Ok((check, terms))
 }

@@ -4,15 +4,19 @@ use ink_lang::sexp::Sexp;
 use ink_lang::{Doc, Form, Reader, Value, Xf};
 use std::sync::Arc;
 
+ink_core::saved! {
 pub struct Load {
     pub name: String,
     pub path: String,
     pub force: [NodeId; 3],
     pub torque: [NodeId; 3],
     pub at: Option<Xf>,
+    /// Its point stays where it is as the part leans (`clause::stays`).
+    pub stays: bool,
     pub run: bool,
     places: Vec<String>,
     pub(super) form: Sexp,
+}
 }
 
 pub struct NotApplied {
@@ -92,7 +96,7 @@ pub(super) fn read_load(r: &mut Reader, form: &Sexp, args: &[Sexp]) -> R<Arc<dyn
         ));
     }
     let zero = r.graph().constant(0.0);
-    let (mut force, mut torque, mut at) = (None, None, None);
+    let (mut force, mut torque, mut at, mut stays) = (None, None, None, false);
     for c in rest {
         let l = c.list().unwrap_or(&[]);
         match (l.first().and_then(|h| h.sym()), l.get(1..).unwrap_or(&[])) {
@@ -103,13 +107,17 @@ pub(super) fn read_load(r: &mut Reader, form: &Sexp, args: &[Sexp]) -> R<Arc<dyn
                     return Err(r.err(c, format!("one ({k} ...) per load")));
                 }
             }
-            (Some("at"), [f, ..]) => match (l.len() == 2).then(|| r.value(f)).and_then(Result::ok) {
-                Some(Value::Frame(x, _)) => at = Some(x),
-                _ => match r.value(c)? {
-                    Value::Frame(x, _) => at = Some(x),
-                    other => return Err(r.err_hint(f, format!("a load's (at FRAME) takes a frame, not a {}", other.kind()), Some(LOAD_USAGE.into()))),
-                },
-            },
+            (Some("at"), _) if at.is_some() => return Err(r.err(c, "one (at FRAME) per load")),
+            (Some("at"), [f, ..]) => {
+                stays = clause::stays(c);
+                match (l.len() == 2).then(|| r.value(f)).and_then(Result::ok) {
+                    Some(Value::Frame(x, _)) => at = Some(x),
+                    _ => match r.value(c)? {
+                        Value::Frame(x, _) => at = Some(x),
+                        other => return Err(r.err_hint(f, format!("a load's (at FRAME) takes a frame, not a {}", other.kind()), Some(LOAD_USAGE.into()))),
+                    },
+                }
+            }
             _ => return Err(r.err_hint(c, "bad load clause", Some(LOAD_USAGE.into()))),
         }
     }
@@ -121,5 +129,5 @@ pub(super) fn read_load(r: &mut Reader, form: &Sexp, args: &[Sexp]) -> R<Arc<dyn
     } else {
         r.items(&written).map(|items| items.iter().filter_map(|it| it.instance.as_ref().map(|(body, _)| body.clone())).collect()).unwrap_or_default()
     };
-    Ok(Arc::new(Load { name, path, force: force.unwrap_or([zero; 3]), torque: torque.unwrap_or([zero; 3]), at, run, places, form: form.clone() }))
+    Ok(Arc::new(Load { name, path, force: force.unwrap_or([zero; 3]), torque: torque.unwrap_or([zero; 3]), at, stays, run, places, form: form.clone() }))
 }

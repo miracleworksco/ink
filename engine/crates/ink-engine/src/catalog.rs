@@ -38,20 +38,30 @@ fn readme_title(path: &Path) -> Option<String> {
     std::fs::read_to_string(path).ok().and_then(|r| r.lines().next().and_then(|l| l.strip_prefix("# ")).map(|t| t.trim().to_string())).filter(|t| !t.is_empty())
 }
 
-fn folder_entries<'a>(dir: &'a Path, folder: &'a str) -> impl Iterator<Item = PathBuf> + 'a {
-    ["demo", folder, "main"].into_iter().chain(folder.split('-')).map(|n| dir.join(format!("{n}.ink")))
+/// Every run of a name's `-` parts, the longest first: `desktop-cnc` is one of `desktop-cnc-router`.
+fn name_runs(name: &str) -> Vec<String> {
+    let parts: Vec<&str> = name.split('-').collect();
+    (1..=parts.len()).rev().flat_map(|n| parts.windows(n).map(|run| run.join("-"))).collect()
+}
+
+/// The stems of a folder's entry files, the first there the one it opens on: a demo, its own name, main, then
+/// part of its name or of its README's title, which a copy keeps whatever its folder is called.
+fn entry_stems(folder: &str, title: Option<&str>) -> Vec<String> {
+    let title = title.unwrap_or_default().to_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-");
+    ["demo", folder, "main"].map(String::from).into_iter().chain(name_runs(folder)).chain(name_runs(&title)).filter(|n| !n.is_empty()).collect()
+}
+
+fn folder_entries<'a>(dir: &'a Path, folder: &str) -> impl Iterator<Item = PathBuf> + 'a {
+    entry_stems(folder, None).into_iter().map(|n| dir.join(format!("{n}.ink")))
 }
 
 fn canonical_or_self(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn is_primary_stem(stem: &str, folder_name: Option<&str>) -> bool {
-    if matches!(stem, "demo" | "main" | "robot" | "assembly") {
-        return true;
-    }
-    let Some(folder) = folder_name else { return false };
-    stem == folder || folder.split('-').any(|part| !part.is_empty() && part == stem)
+/// A file's place in its folder's list: the entry files in their order, a robot or an assembly, the rest (`None`).
+fn stem_rank(stem: &str, entries: &[String]) -> Option<usize> {
+    entries.iter().map(String::as_str).chain(["robot", "assembly"]).position(|n| n == stem)
 }
 
 fn file_looks_like_assembly(path: &Path) -> bool {
@@ -111,26 +121,33 @@ pub fn try_list_project_models(project_dir: &Path) -> std::io::Result<Vec<Catalo
     let mut subdirs = Vec::new();
     for entry in std::fs::read_dir(&root)? {
         let entry = entry?;
-        let path = project_dir.join(entry.file_name());
-        let Some(name) = path.file_name().and_then(OsStr::to_str) else { continue };
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else { continue };
         if is_ignored_dir(name) {
             continue;
         }
+        let is_ink = Path::new(name).extension().and_then(OsStr::to_str) == Some("ink");
+        // Regular non-.ink files cannot be designs or subdirectories (README.md is resolved
+        // directly by `title`), so skip them before calling `canonicalize`. Directories,
+        // symlinks, and unknown entry types still go through `resolve`.
+        if !is_ink && entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
         let Some(target) = resolve(&entry.path()) else { continue };
-        if path.extension().and_then(OsStr::to_str) == Some("ink") && target.is_file() {
-            top_files.push((path, target));
+        if is_ink && target.is_file() {
+            top_files.push((project_dir.join(&file_name), target));
         } else if target.is_dir() {
-            subdirs.push((path, target));
+            subdirs.push((project_dir.join(&file_name), target));
         }
     }
 
-    let project_folder = project_dir.file_name().and_then(OsStr::to_str);
+    let project_title = title(&root);
+    let entries = entry_stems(project_dir.file_name().and_then(OsStr::to_str).unwrap_or_default(), project_title.as_deref());
     top_files.sort_by(|(a, _), (b, _)| {
         let sa = a.file_stem().and_then(OsStr::to_str).unwrap_or_default();
         let sb = b.file_stem().and_then(OsStr::to_str).unwrap_or_default();
-        let pa = !is_primary_stem(sa, project_folder);
-        let pb = !is_primary_stem(sb, project_folder);
-        pa.cmp(&pb).then_with(|| sa.cmp(sb))
+        let rank = |stem| stem_rank(stem, &entries).unwrap_or(usize::MAX);
+        rank(sa).cmp(&rank(sb)).then_with(|| sa.cmp(sb))
     });
     subdirs.sort();
 
@@ -145,7 +162,7 @@ pub fn try_list_project_models(project_dir: &Path) -> std::io::Result<Vec<Catalo
     let only_file = top_files.len() == 1;
     for (idx, (file, target)) in top_files.into_iter().enumerate() {
         let stem = file.file_stem().and_then(OsStr::to_str).unwrap_or("model");
-        let name = if idx == 0 && (only_file || is_primary_stem(stem, project_folder)) { title(&root) } else { None };
+        let name = if idx == 0 && (only_file || stem_rank(stem, &entries).is_some()) { project_title.clone() } else { None };
         push_unique(name.unwrap_or_else(|| stem.to_string()), file, target);
     }
 
@@ -330,6 +347,71 @@ mod tests {
         assert_eq!(rels, vec![PathBuf::from("robot.ink"), PathBuf::from("intake.ink"), PathBuf::from("climber/climber.ink"), PathBuf::from("subsystems/shooter.ink"),]);
         assert_eq!(models[2].name, "Climber Mechanism");
         assert_eq!(models[3].name, "subsystems/shooter");
+
+        // The demo of a gantry before the gantry, as the app's own list has them (projectsHome.ts).
+        let gantry = root.join("gantry-2");
+        std::fs::create_dir_all(&gantry).unwrap();
+        for file in ["access.ink", "demo.ink", "gantry.ink", "main.ink"] {
+            std::fs::write(gantry.join(file), "").unwrap();
+        }
+        let names: Vec<_> = list_project_models(&gantry).into_iter().map(|m| m.name).collect();
+        assert_eq!(names, ["demo", "main", "gantry", "access"]);
+
+        // A copy whose folder is not named after its design: its README's title still is.
+        let copy = root.join("my-copy");
+        std::fs::create_dir_all(&copy).unwrap();
+        std::fs::write(copy.join("README.md"), "# Desktop CNC router\n").unwrap();
+        for file in ["cabinet.ink", "carriages.ink", "desktop-cnc.ink"] {
+            std::fs::write(copy.join(file), "").unwrap();
+        }
+        assert_eq!(list_project_models(&copy)[0].path, copy.join("desktop-cnc.ink"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn project_models_skip_unrelated_files_without_missing_titles_or_dirs() {
+        let root = std::env::temp_dir().join(format!("ink-app-project-fast-skip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        let outside = root.join("outside");
+        let write = |base: &Path, rel: &str, text: &str| {
+            let p = base.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        write(&proj, "README.md", "# Primary Bot\n");
+        write(&proj, "main.ink", "(assembly main)");
+        write(&proj, "notes.txt", "unrelated");
+        write(&proj, "UPPER.INK", "(assembly upper)");
+        write(&proj, "kit.ink/main.ink", "(assembly kit)");
+        write(&proj, "dir.txt/demo.ink", "(assembly dir_txt)");
+        write(&proj, ".hidden/main.ink", "(assembly hidden)");
+        write(&outside, "demo.ink", "(assembly outside)");
+
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::fs::symlink;
+            std::fs::write(proj.join(OsStr::from_bytes(b"bad\xff.txt")), "").unwrap();
+            symlink(".hidden", proj.join("alias.txt")).unwrap();
+            symlink(&outside, proj.join("escape.txt")).unwrap();
+        }
+
+        let models = list_project_models(&proj);
+        let entries: Vec<_> = models.iter().map(|m| (m.name.as_str(), m.path.strip_prefix(&proj).unwrap())).collect();
+        #[cfg(unix)]
+        assert_eq!(
+            entries,
+            [
+                ("Primary Bot", Path::new("main.ink")),
+                ("alias.txt", Path::new("alias.txt/main.ink")),
+                ("dir.txt", Path::new("dir.txt/demo.ink")),
+                ("kit.ink", Path::new("kit.ink/main.ink")),
+            ]
+        );
+        #[cfg(not(unix))]
+        assert_eq!(entries, [("Primary Bot", Path::new("main.ink")), ("dir.txt", Path::new("dir.txt/demo.ink")), ("kit.ink", Path::new("kit.ink/main.ink"))]);
         std::fs::remove_dir_all(root).unwrap();
     }
 

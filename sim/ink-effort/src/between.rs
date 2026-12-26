@@ -30,7 +30,7 @@ fn step_speeds(bound: &SpeedBound, ctx: &Ctx, s: (f64, f64)) -> Option<(f64, f64
     let (first, last) = (bound.at(ctx, s.0), bound.at(ctx, s.1));
     let mut read = (first.min(last), first.max(last));
     let piece = |span: (f64, f64), depth: usize, jumps: bool| Piece { span, depth, jumps, bound: if jumps { None } else { bound.rate(ctx, span) } };
-    let mut pieces = vec![piece(s, 0, bound.jumps(ctx, s))];
+    let mut pieces = vec![piece(s, 0, bound.may_jump(ctx, s)?)];
     let past = |p: &Piece, read: (f64, f64)| p.bound.map_or(f64::INFINITY, |b| (read.0 - b.0).max(b.1 - read.1));
     for _ in 0..PIECES {
         let (i, most) = pieces.iter().enumerate().map(|(i, p)| (i, past(p, read))).fold((0, f64::NEG_INFINITY), |a, b| if b.1 > a.1 { b } else { a });
@@ -45,7 +45,9 @@ fn step_speeds(bound: &SpeedBound, ctx: &Ctx, s: (f64, f64)) -> Option<(f64, f64
         let x = bound.at(ctx, mid);
         read = (read.0.min(x), read.1.max(x));
         pieces.swap_remove(i);
-        pieces.extend([(span.0, mid), (mid, span.1)].map(|half| piece(half, depth + 1, jumps && bound.jumps(ctx, half))));
+        for half in [(span.0, mid), (mid, span.1)] {
+            pieces.push(piece(half, depth + 1, jumps && bound.may_jump(ctx, half)?));
+        }
     }
     pieces.iter().try_fold(read, |r, p| p.bound.map(|b| (r.0.min(b.0), r.1.max(b.1))))
 }

@@ -1,12 +1,19 @@
 //! Drawing a frame: the picture (whole, or the first band of a resting one), then what is shown
 //! over it (arrows, simulation overlays, the corner's readout).
 
-use super::pace::{BESIDE_MS, LEAST, LOOK_EVERY, MOST_MS, SPARE, at_this_place, measured_step, no_look, resting_samples, resting_share, share_within, stepped};
-use super::{Drawn, Frame, Look, Owner, PendingFrame, Picture, Placed, RestingFrame, Show, Viewer};
+use super::pace::{
+    ALL_GHOSTS, BESIDE_MS, LEAST, LOOK_EVERY, MOST_MS, SPARE, at_this_place, measured_step, no_look, resting_samples, resting_share, share_within, stepped, traced, with_ghosts,
+};
+use super::{Drawn, Frame, Look, Owner, PendingFrame, Picture, Placed, RestingFrame, SHEETS, Show, Viewer};
 use crate::viewer::draw::{Drew, Model, Shift, jitter};
 use crate::viewer::nav::{Lens, Pose};
 use crate::viewer::shade::{Axes, Keep, Shade, over};
 use std::time::Instant;
+
+/// What an error says first, each file by its name alone: a line of the window's is short (readout.rs `MOST`).
+fn in_a_line(why: &str) -> String {
+    why.lines().next().unwrap_or("").split(' ').map(|word| word.rsplit(['/', '\\']).next().unwrap_or(word)).collect::<Vec<_>>().join(" ")
+}
 
 const BACKGROUND: wgpu::LoadOp<wgpu::Color> = wgpu::LoadOp::Clear(wgpu::Color { r: 0.3, g: 0.33, b: 0.38, a: 1.0 });
 
@@ -40,8 +47,11 @@ impl Viewer {
             Some((share, ms, look)) if share == self.step => {
                 // Playback bakes the floor before the timed passes. If the queue missed the
                 // deadline, leave headroom without changing the costs compared by the ceiling.
-                let budget = if self.playing && self.moving_missed && ms < budget { budget * SPARE } else { budget };
-                measured_step(self.step, at_this_place(ms, look, look_ms), budget, &mut self.ceiling)
+                let budget = if self.runs() && self.moving_missed && ms < budget { budget * SPARE } else { budget };
+                let ms = at_this_place(ms, look, look_ms);
+                let to = measured_step(self.step, ms, budget, &mut self.ceiling);
+                // (Else it would be tried for good, one picture of every so many several times as long.)
+                if self.filling && share == ALL_GHOSTS.0 && to > share && ms * ALL_GHOSTS.1 > budget { share } else { to }
             }
             _ => stepped(self.step, full_ms, budget),
         };
@@ -55,9 +65,11 @@ impl Viewer {
     }
 
     pub(super) fn remember_timing(&mut self, f: &Frame, sized_by: Option<f64>, missed: bool) {
-        self.full_ms = Some(f.ms() / (f.share * f.share));
+        // (By the pixels its ghosts were traced for, where those are nearly all of it.)
+        let share = if f.film > 0 { f64::from(f.w) / f64::from(self.full().0) / f64::from(1 << f.film) } else { f.share };
+        self.full_ms = Some(f.ms() / (share * share));
         if let Some(look) = f.look_ms.or(sized_by) {
-            self.per_look = Some(f.ms() / (f.share * f.share) / look.max(1e-3));
+            self.per_look = Some(f.ms() / (share * share) / look.max(1e-3));
             if f.moving {
                 self.moving_was = Some((f.share, f.ms(), look));
                 self.moving_missed = missed;
@@ -114,9 +126,13 @@ impl Viewer {
             let look = self.look(moving);
             // (Its trial too: a moving picture's cost is that of its own passes.)
             model.passes.set_moving(moving && look != Look::Plain);
+            model.passes.set_coarse(0, (0, 0));
+            let strung = model.rods_moved();
             let moment = model.at_time(&gpu, self.time, moving);
-            let parts_moved = moment.is_some_and(|m| m.2);
-            let again = self.samples > 0
+            let parts_moved = strung || moment.is_some_and(|m| m.2);
+            // (A sample of a film is not one of the picture without it.)
+            let again = !model.passes.settle_film()
+                && self.samples > 0
                 && self.samples < self.rest_samples
                 && !moving
                 && !self.leapt
@@ -134,12 +150,12 @@ impl Viewer {
             let can_pipeline = defer && reusable;
             // During playback the last complete GPU frame already tells us to shrink
             // after an overrun. A second sizing draw would only delay the frame.
-            let steady = reusable && self.moving_was.is_some_and(|(_, ms, _)| self.playing || (model.has_fitted_geometry() && ms <= self.moving_ms));
+            let steady = reusable && self.moving_was.is_some_and(|(_, ms, _)| self.runs() || (model.has_fitted_geometry() && ms <= self.moving_ms));
             let reuse = self.look_was.filter(|_| {
                 moving
                     && !self.leapt
                     && !self.sought
-                    && (!parts_moved || (self.playing && reusable))
+                    && (!parts_moved || (self.runs() && reusable))
                     && (steady || no_look(self.moving_was, self.moving_ms, self.since_look, LOOK_EVERY))
                     && self.drawn.is_some_and(|d| d.moving && d.look == look)
             });
@@ -176,6 +192,9 @@ impl Viewer {
                 look_ms = reuse.is_none().then_some(ms);
             }
             (self.leapt, self.sought) = (false, false);
+            if leapt || sought || self.in_snapshot || self.drawn.is_none_or(|d| d.look != look) {
+                model.run_all_rounds();
+            }
             if !moving {
                 self.step = 1.0;
                 let prev_share = if preview && !new_view { self.drawn.filter(|d| !d.moving).map(|d| d.share) } else { None };
@@ -185,7 +204,20 @@ impl Viewer {
                 share = share.min(self.moving_share_most);
             }
             self.samples = if again { self.samples + 1 } else { u32::from(!moving && share == 1.0) };
-            let (w, h) = size(share);
+            let queue_only = (can_pipeline && self.clock.set().is_some() && look_ms.is_none()) || (self.snapshot_nowait && moving);
+            // Ghosts are most of what such a picture costs, and a faint film: traced coarser than the solid parts are drawn. In one
+            // submission alone, as what is filled in is of the whole picture.
+            let dear = self.last.is_some_and(|f| f.passes[SHEETS] > if self.filling { 0.25 } else { 0.5 } * f.passes.iter().sum::<f64>());
+            let unfilled = std::mem::take(&mut self.unfilled);
+            let fills = !unfilled && moving && look != Look::Plain && !self.in_snapshot && dear && model.ghosts_alone_clear() && model.passes.fill_ready();
+            self.filling = fills;
+            let (solid, film) = Some(with_ghosts(share))
+                .filter(|&(solid, _)| {
+                    let (w, h) = size(solid);
+                    fills && w.min(h) >= 64 && (queue_only || !self.overlay) && model.single_round(w, h, look, self.work).is_some()
+                })
+                .unwrap_or((share, 0));
+            let (w, h) = size(solid);
             let coarse = moving && look != Look::Plain && (w < fw || h < fh);
             let shift = if coarse {
                 self.coarse += 1;
@@ -193,6 +225,7 @@ impl Viewer {
             } else {
                 Shift { sample: self.samples, jitter: jitter(self.samples), ao: self.ao }
             };
+            model.passes.set_coarse(film, traced(film, self.coarse));
             let window_pixels = self.size.0 as u64 * self.size.1 as u64;
             // Parts moved since the picture kept: each pixel is carried back by its body's motion.
             let placed = model.placements();
@@ -224,6 +257,7 @@ impl Viewer {
                 w,
                 h,
                 share,
+                film,
                 look,
                 moving,
                 sample: self.samples,
@@ -233,7 +267,6 @@ impl Viewer {
                 prep: model.passes.preparing().map(|(_, n, of)| (n, of)),
                 ..Default::default()
             };
-            let queue_only = (can_pipeline && self.clock.set().is_some() && look_ms.is_none()) || (self.snapshot_nowait && moving);
             if moving
                 && (queue_only || !self.overlay)
                 && let Some(ladder) = model.single_round(w, h, look, self.work)
@@ -263,6 +296,7 @@ impl Viewer {
                 let (bytes, at) = pending.read.wait(&gpu.device)?;
                 gpu.check_alive()?;
                 let (mut finished, counts) = self.single_frame(&pending, &bytes, at)?;
+                finished.unfinished += u32::from(model.cut_short(counts));
                 model.note_single_round(w, h, counts);
                 model.note_band_time(w.saturating_mul(h), finished.ms());
                 if finished.unfinished == 0 && finished.unsure == [0, 0] {
@@ -273,6 +307,11 @@ impl Viewer {
                 }
                 if keep != Keep::Nothing {
                     self.shade.discard_last();
+                }
+                if film > 0 {
+                    // (In as many rounds as it takes, its ghosts traced for each pixel: of the size that is worth.)
+                    self.unfilled = true;
+                    return self.render_picture(Some(model), target, defer, preview);
                 }
             }
             let next = Picture { frame: f, show: shown, drawn, began, again, progressive: false };
@@ -426,8 +465,14 @@ impl Viewer {
                 self.draw_corner(&mut pass, &f, ms);
             }
         } else if self.overlay {
-            let loading = if self.loading { format!("loading {}", self.name) } else { String::new() };
-            self.readout.draw(&self.gpu.queue, &mut pass, &loading, (2.0 * self.dpi).round() as u32);
+            let dot = (2.0 * self.dpi).round() as u32;
+            match &self.stale {
+                Some(why) if !self.loading => {
+                    self.readout.draw(&self.gpu.queue, &mut pass, &format!("{} would not open", self.name), dot);
+                    self.pick_readout.draw(&self.gpu.queue, &mut pass, &in_a_line(why), dot);
+                }
+                _ => self.readout.draw(&self.gpu.queue, &mut pass, &if self.loading { format!("loading {}", self.name) } else { String::new() }, dot),
+            }
         }
     }
 
@@ -453,8 +498,14 @@ impl Viewer {
         self.submit(enc)
     }
 
-    fn said_guess(&self) -> &'static str {
-        if self.guessed { "  loose wires a guess until they settle" } else { "" }
+    /// Where there is no model to show, why.
+    fn said_unread(&self) -> Option<String> {
+        self.stale.as_ref().map(|why| format!("{} would not open: {}", self.name, why.lines().next().unwrap_or("")))
+    }
+
+    fn said_guess(&self) -> String {
+        let why = self.provisional.or(self.estimated.map(|of_before| if of_before { "strands estimated, settling" } else { "strands estimated" }));
+        why.map_or_else(String::new, |why| format!("  {why}"))
     }
 
     fn say(&self, f: &Frame, ms: f64) -> String {
@@ -491,6 +542,7 @@ impl Viewer {
                 let picked = self.picked.as_ref().map_or(String::new(), |p| format!("  picked {}", p.say()));
                 format!("ink: {}{}  {}  {} on {}{picked}{stale}", self.name, self.said_guess(), self.say(f, f.ms()), f.look.name(), self.gpu.name())
             }
+            _ if !self.loading && self.stale.is_some() => format!("ink: {}", self.said_unread().unwrap_or_default()),
             _ => format!("ink: loading {}  ({} shaders made)", self.name, crate::lit::SHADERS_MADE.load(std::sync::atomic::Ordering::Relaxed).wrapping_sub(self.shaders_before)),
         }
     }

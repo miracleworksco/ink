@@ -31,6 +31,15 @@ impl Graph {
         self.keeping_inputs(value, &[value, root])
     }
 
+    /// `root` as it folds outside `strict`: a negative root 0, and 0 times what may have no result.
+    pub fn refolded(&mut self, root: NodeId) -> NodeId {
+        let strict = std::mem::replace(&mut self.strict, false);
+        let t = self.var(Var::T);
+        let value = self.replace(root, &std::collections::HashMap::from([(t, t)]));
+        self.strict = strict;
+        value
+    }
+
     pub fn replace_equal(&mut self, root: NodeId, map: &std::collections::HashMap<NodeId, NodeId>) -> NodeId {
         let value = self.rebuild_as(root, map, false, None, true);
         self.keeping_inputs(value, &[value, root])
@@ -114,7 +123,8 @@ impl Graph {
                 // operands became constants (`un_real`): x - y along x = y is 0.
                 Node::Un(op, a) => {
                     let a = memo[a as usize];
-                    if !self.fixed_scalar(id) && self.fixed_scalar(a) { self.un_real(op, a) } else { self.un(op, a) }
+                    let real = !self.fixed_scalar(id) && self.fixed_scalar(a);
+                    self.as_was(id, |g| if real { g.un_real(op, a) } else { g.un(op, a) })
                 }
                 Node::Bin(..) if let Some(groups) = emax.and_then(|m| m.get(&id)) => {
                     breaks.insert(id);
@@ -123,7 +133,8 @@ impl Graph {
                 }
                 Node::Bin(op, a, b) => {
                     let (a, b) = (memo[a as usize], memo[b as usize]);
-                    if !self.fixed_scalar(id) && self.fixed_scalar(a) && self.fixed_scalar(b) { self.bin_real(op, a, b) } else { self.bin(op, a, b) }
+                    let real = !self.fixed_scalar(id) && self.fixed_scalar(a) && self.fixed_scalar(b);
+                    self.as_was(id, |g| if real { g.bin_real(op, a, b) } else { g.bin(op, a, b) })
                 }
                 Node::Real(a) => {
                     let a = memo[a as usize];

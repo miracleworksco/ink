@@ -9,7 +9,7 @@ mod sweep;
 mod tree;
 
 use crate::{Body, Ctx, Graph, Value};
-pub use rules::{CutClearance, CutKind, Rules};
+pub use rules::{CutClearance, CutKind, Rules, shop_alloy};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 
@@ -88,6 +88,8 @@ impl std::fmt::Display for Step {
 
 #[derive(Clone, Debug, Serialize, Default)]
 pub struct Report {
+    /// Whose limits judged it (`Rules::name`).
+    pub rules: &'static str,
     pub thickness_mm: f64,
     pub opening_mm: f64,
     pub bends: Vec<Bend>,
@@ -128,6 +130,8 @@ struct Fold {
 struct Strip {
     thickness: f64,
     length: f64,
+    /// Lost at either end on the shortest section, for die support.
+    corner: f64,
     bends: Vec<Fold>,
     opening: f64,
     /// The rules name the shop's tooling radius (`Rules::inside_radius`): what its punch forms is said, not read
@@ -146,6 +150,13 @@ struct Hit {
     stock: bool,
 }
 
+fn stated_material(body: &Body) -> Option<&str> {
+    body.attrs.iter().find_map(|(k, v)| match v {
+        Value::Str(m) if k == "material" => Some(m.as_str()),
+        _ => None,
+    })
+}
+
 /// Returns None for a body without native bend data, including unbent stock.
 pub fn plan(g: &Graph, ctx: &Ctx, body: &Body, rules: &Rules) -> Option<Report> {
     let sheet = body.sheet.as_ref()?;
@@ -153,38 +164,51 @@ pub fn plan(g: &Graph, ctx: &Ctx, body: &Body, rules: &Rules) -> Option<Report> 
     if rows.is_empty() {
         return None;
     }
-    let mut report = Report::default();
+    let mut report = Report { rules: rules.name, ..Report::default() };
     let (Some(thickness), Some(bends)) = (section::number(g, ctx, sheet.get(2)?), section::bends(g, ctx, rows)) else {
         report.issues.push("Unverified: bend geometry and stock must be fixed at load time".into());
         return Some(report);
     };
     report.bends = bends;
     report.thickness_mm = thickness;
+    let shop = if rules.by_stock { Rules::for_stock(stated_material(body), &report) } else { None };
+    let rules = &shop.map_or_else(|| rules.clone(), |shop| Rules { opening_mm: rules.opening_mm, ..shop });
+    report.rules = rules.name;
     report.opening_mm = rules.opening_mm.unwrap_or(thickness * rules.opening_ratio);
     if !report.opening_mm.is_finite() || report.opening_mm <= 0. {
         report.issues.push("Invalid V-die opening".into());
         return Some(report);
     }
-    (report.issues, report.cut_clearances) = rules::check(g, ctx, sheet, rules, &report);
+    let outline = tree::Outline::new(g, ctx, sheet, body.sheet_outline.as_ref());
+    (report.issues, report.cut_clearances) = rules::check(g, ctx, sheet, rules, &report, &outline);
+    // Told only the generic least radius, a designer would bend away from the one this sheet's shop forms.
+    if rules.by_stock
+        && let Some(shop) = Rules::for_gauge(stated_material(body), thickness)
+        && let Some(r) = shop.inside_radius
+    {
+        for issue in report.issues.iter_mut().filter(|i| i.contains(" has inside radius ")) {
+            issue.push_str(&format!("; {} tooling forms {r:.4} mm", shop.name));
+        }
+    }
     if report.bends.iter().any(|b| b.angle_deg >= 180. || b.inside_radius_mm <= 0.) {
         report.issues.push("Unverified: hems and closed bends need a separate forming operation".into());
     } else if report.bends.len() > 63 {
         report.issues.push("Unverified: more than 63 bends".into());
-    } else if let Some(strip) = section::strip(g, ctx, sheet, &report) {
+    } else if let Some(strip) = section::strip(g, ctx, sheet, &report, &outline) {
         Blank::Strip(Strip { named_radius: rules.inside_radius.is_some(), ..strip }).sequence(&mut report);
     } else {
         // Axis-aligned profiles retain their exact half-plane fields.
         // Oblique native polygons retain their pre-lowering vertices.
-        let tree = match body.sheet_outline.as_deref() {
-            Some(points) if report.bends.iter().all(|b| !b.tab) => {
+        let tree = match body.sheet_outline.as_ref() {
+            Some(crate::model::SheetOutline::Oblique(points)) if report.bends.iter().all(|b| !b.tab) => {
                 let mut marks = report.bends.clone();
                 polygon::split(g, ctx, sheet, points, &mut marks).inspect(|_| report.bends = marks)
             }
-            _ => tree::build(g, ctx, sheet, &report),
+            _ => tree::build(g, ctx, sheet, &report, outline),
         };
         match tree {
             Ok(tree) => {
-                let filled = matches!(sheet.get(1),Some(Value::Vec(holes)) if !holes.is_empty());
+                let filled = !tree.rounds.is_empty() || matches!(sheet.get(1),Some(Value::Vec(holes)) if !holes.is_empty());
                 Blank::Panels(tree, filled, rules.inside_radius.is_some()).sequence(&mut report)
             }
             Err(issue) => report.issues.push(issue),
@@ -290,7 +314,7 @@ impl Search<'_> {
                     .or_insert_with(|| match self.blank {
                         Blank::Strip(strip) => sweep::sweep(strip, done, i, tool).map(|()| false),
                         Blank::Panels(tree, filled, named) => sweep::spatial::sweep(tree, self.report, done, i, tool, *named).map_err(|mut hit| {
-                            // Interior holes are filled in the collision envelope.
+                            // Interior holes and partial cells at rounds are filled in the collision envelope.
                             // A hit can therefore be inconclusive.
                             hit.uncertain |= *filled && !hit.stock;
                             hit
@@ -342,16 +366,20 @@ impl Search<'_> {
 }
 
 /// Report a sheet once even when the document has both a flat and a fold.
-/// Only the shared native value identifies them, never equality of shape.
+/// Only the shared native value identifies them, never equality of shape. The material can pick the rules,
+/// so two bodies whose materials pick differently are both reported, and one that states no material leaves
+/// the sheet to one that does.
 pub fn plans<'a>(doc: &'a crate::Doc, ctx: &Ctx, rules: &Rules, imports: bool) -> std::collections::BTreeMap<&'a str, Report> {
     use rayon::prelude::*;
     let mut seen = HashSet::new();
+    let sheet = |b: &Body| b.sheet.as_ref().map(std::sync::Arc::as_ptr);
     let excluded = if imports { Vec::new() } else { doc.imported_files() };
-    let bodies: Vec<&'a Body> = doc
-        .bodies
-        .iter()
-        .filter(|b| !excluded.contains(&b.file.as_ref()))
-        .filter(|body| body.sheet.as_ref().is_some_and(|sheet| seen.insert(std::sync::Arc::as_ptr(sheet))))
+    let own: Vec<&'a Body> = doc.bodies.iter().filter(|b| b.sheet.is_some() && !excluded.contains(&b.file.as_ref())).collect();
+    let stated: HashSet<_> = own.iter().filter(|b| stated_material(b).is_some()).map(|b| sheet(b)).collect();
+    let bodies: Vec<&'a Body> = own
+        .into_iter()
+        .filter(|b| stated_material(b).is_some() || !stated.contains(&sheet(b)))
+        .filter(|b| seen.insert((sheet(b), stated_material(b).is_some_and(shop_alloy))))
         .collect();
     let g = &doc.g;
     bodies.into_par_iter().filter_map(|body| Some((body.name.as_str(), plan(g, ctx, body, rules)?))).collect()

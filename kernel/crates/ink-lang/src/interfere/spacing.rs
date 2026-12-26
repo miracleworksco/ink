@@ -21,6 +21,8 @@ use std::time::Instant;
 pub struct Spacing {
     /// Pairs farther apart than the gap by their proven boxes.
     pub apart: usize,
+    /// The gap holds by boxes only on the commanded path.
+    pub spring_unchecked: usize,
     /// The rest, each with its answer.
     pub near: Vec<Near>,
     /// Pairs apart only by boxes that rest on an estimate: neither proven nor asked.
@@ -31,6 +33,7 @@ pub struct Spacing {
 
 pub struct Near {
     pub items: [usize; 2],
+    pub spring_motion: bool,
     /// None where the time limit came first.
     pub check: Option<Check>,
     /// Milliseconds its answer took, beside others or alone.
@@ -61,7 +64,13 @@ pub fn keep_apart(v: &mut ModelView, items: &[Item], gap: f64, asked: &dyn Fn(us
     let half = 0.5 * gap;
     let grown = |(lo, hi): (V3, V3)| (lo.map(|x| -add_up(-x, half)), hi.map(|x| add_up(x, half)));
     let (mut bounds, mut whole, mut over, mut held) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for (b, w, pieces) in motion::item_boxes(v, items) {
+    let mut exact = Vec::with_capacity(items.len());
+    for (item, nominal) in items.iter().zip(motion::item_boxes(v, items)) {
+        let reads = v.doc.placed_reads(std::slice::from_ref(item));
+        let certain = v.refusal(&reads).is_none() && !v.inexact(&reads, &certified).any();
+        let outer = if certain { None } else { claims::features::outer(v, item).and_then(|outer| motion::item_boxes(v, &[outer]).pop().filter(|b| b.1)) };
+        exact.push(certain || outer.is_some());
+        let (b, w, pieces) = outer.unwrap_or(nominal);
         held.push(Arc::new(match b {
             Some((lo, hi, _)) if w && pieces.is_empty() => vec![((f64::NEG_INFINITY, f64::INFINITY), (lo, hi))],
             _ => pieces.clone(),
@@ -73,24 +82,28 @@ pub fn keep_apart(v: &mut ModelView, items: &[Item], gap: f64, asked: &dyn Fn(us
         whole.push(w);
         over.push(pieces.into_iter().map(|(span, b)| (span, grown(b))).collect::<Vec<_>>());
     }
-    let exact: Vec<bool> = items
-        .iter()
-        .map(|it| {
-            let reads = v.doc.placed_reads(std::slice::from_ref(it));
-            v.refusal(&reads).is_none() && !v.inexact(&reads, &certified).any()
-        })
-        .collect();
     let incomplete = || Ok(Spacing { incomplete: true, ..Default::default() });
     if reached() {
         return incomplete();
     }
     let Some((near, _, _)) = candidate_pairs(&bounds, &whole, &over, &[]) else { return incomplete() };
+    let springs = v.doc.spring_motion_for(items.iter().map(|i| i.label.as_str()));
+    let spring = |i: usize, j: usize| springs.as_ref().is_some_and(|s| s.between(&items[i].label, &items[j].label));
+    let open = || claims::checked(Status::Unknown, claims::Evidence::NotCovered(crate::ext::SPRING_WARNING.into()));
     let mut out = Spacing::default();
     let near: Vec<(usize, usize)> = near.into_iter().filter(|&(i, j)| asked(i, j) != Ask::Nowhere).collect();
     let close: std::collections::HashSet<(usize, usize)> = near.iter().copied().collect();
     for i in 0..items.len() {
         for j in i + 1..items.len() {
             if asked(i, j) != Ask::Nowhere && !close.contains(&(i, j)) {
+                if spring(i, j) {
+                    if items.len() == 2 || items[i].instance.is_none() || items[j].instance.is_none() {
+                        out.near.push(Near { items: [i, j], spring_motion: true, check: Some(open()), ms: None });
+                    } else {
+                        out.spring_unchecked += 1;
+                    }
+                    continue;
+                }
                 *(if exact[i] && exact[j] { &mut out.apart } else { &mut out.estimated }) += 1;
             }
         }
@@ -98,7 +111,13 @@ pub fn keep_apart(v: &mut ModelView, items: &[Item], gap: f64, asked: &dyn Fn(us
     v.known = looks::known(v, items, &held);
     let found = settle(v, items, gap, &near, asked, ClaimOptions { res, accuracy, level_gap: LevelGap::Stop, ..Default::default() });
     v.known.clear();
-    out.near = found?;
+    for mut n in found? {
+        n.spring_motion = spring(n.items[0], n.items[1]);
+        if n.spring_motion && n.check.as_ref().is_some_and(|c| c.status == Status::Holds) {
+            n.check = Some(open());
+        }
+        out.near.push(n);
+    }
     Ok(out)
 }
 
@@ -106,7 +125,7 @@ pub fn keep_apart(v: &mut ModelView, items: &[Item], gap: f64, asked: &dyn Fn(us
 fn settle(v: &mut ModelView, items: &[Item], gap: f64, near: &[(usize, usize)], asked: &dyn Fn(usize, usize) -> Ask, opts: ClaimOptions) -> Result<Vec<Near>, InkError> {
     use rayon::prelude::*;
     let span = v.motion.unwrap_or((v.ctx.t, v.ctx.t));
-    let mut out: Vec<Near> = near.iter().map(|&(i, j)| Near { items: [i, j], check: None, ms: None }).collect();
+    let mut out: Vec<Near> = near.iter().map(|&(i, j)| Near { items: [i, j], spring_motion: false, check: None, ms: None }).collect();
     let moves: Vec<motion::FieldMotion> = items.iter().map(|it| motion::FieldMotion::of_item(v, it)).collect();
     let groups = planning::carriers(v, items, &moves);
     // Before any context is made: each has a place for it.

@@ -365,13 +365,14 @@ impl Model<'_> {
                     let nodes = sys.cells[final_of[l.to] as usize].nodes;
                     let scale = self.lent_scale(sys, l);
                     let sw_abs = mul_dir(scale.abs(), l.w.abs(), true);
+                    let pf = l.pf(3, ne);
                     for (m, mo) in fx.free.iter().enumerate() {
                         let gm = off + m;
                         let ph = mo.at(at_xi(ctr, size, l.t.xi));
                         for col in 0..ne {
                             let dof = nodes[col / 3] as usize * 3 + col % 3;
-                            let inner: f64 = (0..3).map(|a| l.pf[a * ne + col] * ph[a]).sum();
-                            let inner_abs = (0..3).fold(0.0_f64, |acc, a| add_dir(acc, mul_dir(l.pf[a * ne + col].abs(), ph[a].abs(), true), true));
+                            let inner: f64 = (0..3).map(|a| pf[a * ne + col] * ph[a]).sum();
+                            let inner_abs = (0..3).fold(0.0_f64, |acc, a| add_dir(acc, mul_dir(pf[a * ne + col].abs(), ph[a].abs(), true), true));
                             let term = scale * l.w * inner;
                             b[gm][dof] -= term;
                             let ta = max_nonfinite(mul_dir(sw_abs, max_nonfinite(inner_abs, inner.abs()), true), term.abs());

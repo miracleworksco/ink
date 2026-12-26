@@ -540,6 +540,15 @@ fn captures_polygons_with_bulges_rounds_cutouts_and_draft() {
 }
 
 #[test]
+fn captures_lettering_as_its_glyphs_outlines() {
+    // Counters (B, 8), a dot apart (i), a glyph drawn twice and a space: engraved in a plate, and round a rim.
+    for text in ["(lettering-2d (lettering \"Bi8 i\" (font \"sans\" (wght 600)) 9))", "(lettering-around-2d (lettering \"R8\" (font \"serif\") 5) 20 90 true)"] {
+        let plate = check_src_matches_field(&format!("(body p (shape (subtract (extrude-z (circle-2d 30) -3 0) (extrude-z {text} -0.4 1))))"), 1e-6);
+        assert!(!plate.contains_opaque(), "{text}: {plate:?}");
+    }
+}
+
+#[test]
 fn captures_revolve_loft_sweep_tube_and_pipe() {
     // 14. Flanged bushing: revolve-z wrapped in place
     let bushing = check_src_matches_field(

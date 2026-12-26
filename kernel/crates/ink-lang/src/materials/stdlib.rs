@@ -155,34 +155,100 @@ pub struct Strength {
     pub name: &'static str,
     /// Is it a specification's minimum, and not a typical value?
     pub minimum: bool,
+    /// A reference metal was selected without an explicit grade or temper.
+    pub assumed: bool,
 }
 
-/// The least tensile strength of the materials a description names (its yield, less, where the tensile is not known), each the weakest entry
-/// that fits what is said of it. `None` where one that bears load has none here.
+/// Tensile strength, or yield where tensile is unavailable. A grade or condition
+/// must match in full. The words in supplier prose only identify a family.
+/// A short library alias can supply a reference stock, never a proof of its grade.
 pub fn strength(description: &str) -> Option<Strength> {
-    // Stainless steel is no plain steel.
-    let lower = description.to_ascii_lowercase().replace("aluminium", "aluminum").replace("stainless steel", "stainless");
-    let said: Vec<_> = lower.split(|c: char| !c.is_ascii_alphanumeric()).collect();
-    let bears = |s: &Stock| matches!(s.class, "metal" | "plastic" | "elastomer" | "composite");
-    let of = |stock: &Stock| {
-        let family = stock.name.split('-').next()?;
-        // The parts of an entry's name that were said, past its family.
-        let fits = |name: &str| name.split('-').skip(1).filter(|w| said.contains(w)).count();
-        // The nylons are entered as PA6, PA12 and PA66.
-        let nylon = |first: &str| matches!(family, "nylon" | "pa") && first.strip_prefix("pa").is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()));
-        let family = || library().entries.iter().filter(|(n, _)| n.split('-').next().is_some_and(|first| first == family || nylon(first)));
-        let most = family().map(|(n, _)| fits(n)).max()?;
-        let read = |(name, data): &'static (String, serde_json::Value)| {
-            let (key, mpa) = ["tensile", "yield"].iter().find_map(|k| Some((k, data[k].as_f64()?)))?;
-            Some(Strength { mpa, name, minimum: data["strength-kind"].as_str()?.contains(&format!("{key}: specification minimum")) })
-        };
-        family().filter(|(n, _)| fits(n) == most).filter_map(read).min_by(|a, b| a.mpa.total_cmp(&b.mpa))
+    let key = description.trim().to_ascii_lowercase().replace([' ', '_'], "-").replace("aluminium", "aluminum");
+    let key = ["anodized-", "zinc-plated-", "nickel-plated-", "copper-plated-"].iter().find_map(|p| key.strip_prefix(p)).unwrap_or(&key);
+    // A fire rating gives no mechanical property.
+    let key = key.strip_suffix("-(ul-94v-0)").unwrap_or(key);
+    let key = match key {
+        "nylon" | "polyamide" | "pa" => "pa12",
+        "nylon-6/6" | "polyamide-66" | "polyamide-pa66" => "pa66",
+        "carbon-steel" | "mild-steel" => "steel",
+        "stainless-steel" => "stainless-304",
+        _ => key,
     };
-    let all: Option<Vec<Strength>> = stocks(&lower).iter().filter(|s| bears(s)).map(of).collect();
-    all?.into_iter().min_by(|a, b| a.mpa.total_cmp(&b.mpa))
+    // An exact designation can omit the library's family prefix or product form.
+    // A different form (6061-T6 sheet vs extrusion) must not match.
+    let entries = &library().entries;
+    let matches = |name: &str| {
+        if name == key {
+            return true;
+        }
+        let Some(("aluminum" | "brass" | "stainless", rest)) = name.split_once('-') else { return false };
+        let Some((grade, "extrusion" | "sheet" | "rod" | "bar")) = rest.rsplit_once('-') else { return false };
+        grade.contains('-') && (key == rest || key == grade || name.rsplit_once('-').is_some_and(|(stock, _)| key == stock))
+    };
+    let ((name, data), assumed) = if let Some(entry) = entries.iter().find(|(n, _)| matches(n)) {
+        (entry, false)
+    } else {
+        let canonical = stock(spelled(key)?)?.name;
+        let entry = entries.iter().find(|(n, _)| n == canonical)?;
+        let grade = matches!(key, "a36" | "astm-a36" | "steel-a36" | "adc12" | "aluminum-adc12" | "a383" | "aluminum-a383" | "c93200" | "sae-660");
+        (entry, !grade && entry.1["class"] == "metal")
+    };
+    if !matches!(data["class"].as_str(), Some("metal" | "plastic" | "elastomer" | "composite")) {
+        return None;
+    }
+    let (key, mpa) = ["tensile", "yield"].into_iter().find_map(|k| Some((k, data[k].as_f64()?)))?;
+    Some(Strength { mpa, name, minimum: data["strength-kind"].as_str()?.contains(&format!("{key}: specification minimum")), assumed })
+}
+
+/// Compare screw lengths on a reference stock when only the family is known.
+/// Include tensile-only records too. The least value here is not a lower bound on an unspecified grade.
+pub fn family_reference(family: &str) -> Option<Strength> {
+    library()
+        .entries
+        .iter()
+        .filter(|(name, _)| name.split('-').next().is_some_and(|head| head == family || (family == "nylon" && matches!(head, "pa6" | "pa12" | "pa66"))))
+        .filter_map(|(name, _)| strength(name))
+        .min_by(|a, b| a.mpa.total_cmp(&b.mpa))
+        .map(|s| Strength { assumed: true, ..s })
+}
+
+/// The library's name for the material `name` is a spelling of: in any case, with a space or a `_` for a `-`, and a
+/// grade alone (`6061`, `316L`) for its metal's.
+pub fn spelled(name: &str) -> Option<&'static str> {
+    let key = name.trim().to_ascii_lowercase().replace(['_', ' '], "-").replace("aluminium", "aluminum");
+    instead(&key).or_else(|| ["aluminum", "stainless"].iter().find_map(|metal| instead(&format!("{metal}-{key}"))))
+}
+
+/// Normalize spelling only when the library name keeps the stated grade and temper.
+/// An alias can give 5052 H32 its properties without renaming the stock to aluminum-5052.
+pub(crate) fn own_name(name: &str) -> Option<&'static str> {
+    if written(name).is_some() {
+        return None;
+    }
+    let to = spelled(name)?;
+    if let Some(Stock { name: full, class: "metal" }) = stock(to) {
+        let stated = |w: &str| name.split(['-', '_', ' ']).any(|word| word.eq_ignore_ascii_case(w));
+        if full.split('-').any(|w| stated(w) && !to.split('-').any(|t| t == w)) {
+            return None;
+        }
+    }
+    Some(to)
 }
 
 pub fn lookup(name: &str) -> Option<serde_json::Value> {
+    if let Some(v) = written(name) {
+        return Some(v);
+    }
+    let mut v = written(spelled(name)?)?;
+    // Preserve the stated grade and temper on (material ...) as on a string attribute.
+    if own_name(name).is_none() {
+        v["name"] = serde_json::json!(name);
+    }
+    Some(v)
+}
+
+/// The material the library has under this very name.
+pub(super) fn written(name: &str) -> Option<serde_json::Value> {
     let lib = library();
     let canonical = lib.aliases.iter().find(|(n, _)| n == name).map_or(name, |(_, to)| to);
     lib.entries.iter().find(|(n, _)| n == canonical).map(|(n, v)| {
@@ -198,11 +264,4 @@ pub fn instead(name: &str) -> Option<&'static str> {
     let lib = library();
     let own = lib.entries.iter().map(|(n, _)| (n, n));
     own.chain(lib.aliases.iter().map(|(n, _)| (n, n))).chain(lib.instead.iter().map(|(n, to)| (n, to))).find(|(n, _)| **n == key).map(|(_, to)| to.as_str())
-}
-
-pub fn refused(name: &str) -> (String, String) {
-    match instead(name) {
-        Some(to) => (format!("material '{name}' is spelled '{to}'"), format!("write {to}: see canonical grades and compatibility aliases in std/materials.ink")),
-        None => (format!("unknown material '{name}'"), which(name)),
-    }
 }

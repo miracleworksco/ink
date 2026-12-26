@@ -4,6 +4,7 @@ use crate::readback;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::time::{Duration, Instant};
 
 pub const PIPELINE_CACHE_MOST: u64 = 256 << 20;
 
@@ -21,25 +22,47 @@ pub fn pipeline_cache_file(info: &wgpu::AdapterInfo) -> Option<std::path::PathBu
 struct CacheSave {
     send: Option<mpsc::SyncSender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// How many saves were asked for, and how many of those are done.
+    asked: Arc<AtomicU32>,
+    done: Arc<AtomicU32>,
 }
 
 impl CacheSave {
     fn new(mut save: impl FnMut() + Send + 'static) -> Option<Self> {
         let (send, receive) = mpsc::sync_channel(1);
+        let (asked, done) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+        let (was_asked, is_done) = (asked.clone(), done.clone());
         let thread = std::thread::Builder::new()
             .name("ink pipeline cache".into())
             .spawn(move || {
                 while receive.recv().is_ok() {
+                    let asked = was_asked.load(Ordering::SeqCst);
                     save();
+                    is_done.store(asked, Ordering::SeqCst);
                 }
             })
             .ok()?;
-        Some(Self { send: Some(send), thread: Some(thread) })
+        Some(Self { send: Some(send), thread: Some(thread), asked, done })
     }
 
     fn request(&self) {
         if let Some(send) = &self.send {
+            self.asked.fetch_add(1, Ordering::SeqCst);
             let _ = send.try_send(());
+        }
+    }
+
+    /// Waits for the saves asked for, no longer than `most`: whether they are done.
+    fn finish(&self, most: Duration) -> bool {
+        let by = Instant::now() + most;
+        loop {
+            if self.done.load(Ordering::SeqCst) == self.asked.load(Ordering::SeqCst) {
+                return true;
+            }
+            if Instant::now() >= by {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 }
@@ -101,6 +124,8 @@ pub struct Gpu {
     pub(crate) keeper: crate::frame::Keeper,
     lost: Arc<OnceLock<String>>,
     notices: Mutex<Vec<String>>,
+    /// Make shaders beside the pictures: joined as a viewport on it closes, as the device must outlive them.
+    pub(crate) workers: Mutex<crate::lit::Workers>,
 }
 
 pub struct SharedGpu {
@@ -173,12 +198,19 @@ impl Gpu {
             keeper,
             lost,
             notices: Mutex::default(),
+            workers: Mutex::default(),
         })
     }
 
     pub fn device_descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'static> {
         let features = adapter.features() & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::PIPELINE_CACHE);
-        wgpu::DeviceDescriptor { label: Some("ink-viewport"), required_features: features, required_limits: adapter.limits(), ..Default::default() }
+        // Vulkan's default allocator keeps at least 128 MiB of device memory and 64 MiB
+        // of host memory even after unload. The viewer reuses its large buffers across frames.
+        let memory_hints = match adapter.get_info().backend {
+            wgpu::Backend::Vulkan => wgpu::MemoryHints::MemoryUsage,
+            _ => wgpu::MemoryHints::default(),
+        };
+        wgpu::DeviceDescriptor { label: Some("ink-viewport"), required_features: features, required_limits: adapter.limits(), memory_hints, ..Default::default() }
     }
 
     pub fn needed_limits() -> wgpu::Limits {
@@ -226,6 +258,7 @@ impl Gpu {
             keeper,
             lost: Arc::default(),
             notices: Mutex::default(),
+            workers: Mutex::default(),
         }
     }
 
@@ -243,9 +276,41 @@ impl Gpu {
         !self.render_pass_timestamps()
     }
 
+    /// Whether this program's shaders may be new to the driver: none are kept for it, or none since the program was made.
+    /// (Metal keeps its own and says nothing of them: always. A driver changed since is taken for the one before, for one open.)
+    pub(crate) fn new_to_shaders(&self) -> bool {
+        let written = |p: std::path::PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        let kept = self.info.as_ref().and_then(pipeline_cache_file).and_then(written);
+        kept.is_none_or(|kept| std::env::current_exe().ok().and_then(written).is_some_and(|made| kept < made))
+    }
+
+    /// Sets `surface` up to be drawn on, as `config` has it. wgpu waits for the GPU to have nothing to do first, and refuses
+    /// where another thread gave it something meanwhile (a model being opened, shaders being made), as an error nobody
+    /// catches, which ends the program: so tried again, for a tenth of a second. Failed still, the surface is as it was: try
+    /// again before the next picture.
+    pub fn configure(&self, surface: &wgpu::Surface, config: &wgpu::SurfaceConfiguration) -> Result<(), String> {
+        let began = Instant::now();
+        loop {
+            let set = readback::gpu_errors(&self.device, || {
+                surface.configure(&self.device, config);
+                Ok(())
+            });
+            if set.is_ok() || self.check_alive().is_err() || began.elapsed() > Duration::from_millis(100) {
+                return set;
+            }
+        }
+    }
+
     pub fn save_pipelines(&self) {
         if let Some(send) = &self.cache_save {
             send.request();
+        }
+    }
+
+    /// Waits for the shaders being saved to be, no longer than `most`: for a program about to end where it stands.
+    pub fn finish_saves(&self, most: Duration) {
+        if let Some(save) = &self.cache_save {
+            save.finish(most);
         }
     }
 
@@ -265,7 +330,8 @@ impl Gpu {
         self.check_alive()
     }
 
-    pub(crate) fn loss(&self) -> Option<&str> {
+    /// Why the device was lost, where it was: nothing is drawn with it again.
+    pub fn loss(&self) -> Option<&str> {
         self.lost.get().map(String::as_str)
     }
 
@@ -314,8 +380,6 @@ mod tests {
 
     #[test]
     fn cache_save_requests_return_and_coalesce_while_the_writer_is_busy() {
-        use std::time::Duration;
-
         let (started, starts) = mpsc::channel();
         let (resume, paused) = mpsc::channel();
         let (finished, finishes) = mpsc::channel();
@@ -331,12 +395,14 @@ mod tests {
         let limit = Duration::from_secs(5);
         save.request();
         starts.recv_timeout(limit).unwrap();
+        assert!(!save.finish(Duration::from_millis(5)), "the save asked for is not done");
         let (requested, requests) = mpsc::channel();
         let requester = std::thread::spawn(move || {
             for _ in 0..16 {
                 save.request();
             }
             requested.send(()).unwrap();
+            assert!(save.finish(limit), "the last save asked for is waited for");
         });
         let while_paused = requests.recv_timeout(limit);
         if while_paused.is_err() {

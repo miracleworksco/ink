@@ -416,7 +416,7 @@ fn p16_corexy_braking_loses_at_its_gantry() {
     };
     let given = 1e-6 * carried * acc * speed;
     assert!(given < 0.0, "braking: the gantry gives the belts {given} N mm/s");
-    near(power(&lossy) - power(&ideal), -(1.0 / 0.95 - 1.0) * given, 1e-9 * power(&ideal).abs(), "P16's motors' power, less the gantry's loss");
+    near(power(&lossy) - power(&ideal), -(1.0 - 0.95) * given, 1e-9 * power(&ideal).abs(), "P16's motors' power, less the gantry's loss");
 }
 
 #[test]
@@ -507,4 +507,35 @@ fn p18_climb() {
         near(at.reactions[0].local().0[2], -tau * 1551.6814 / 1000.0, 5e-5 * 1.552 + 1e-6 * 777.9, &format!("P18 the bar's load at {t} s"));
     }
     near(m.at(0.0).effort[0], -434.8328, 5e-5, "P18 holding");
+}
+
+/// Integrating the three circular flanks of a GT2 tooth gives 0.727542 mm²
+/// above the 0.63 mm backing. With 0.37 mm phase the last 0.531 mm has just
+/// 0.001638 mm² of tooth. On the short cut a fractional whole tooth is 4% off.
+#[test]
+fn the_mass_of_a_cut_timing_belt_includes_its_last_part_of_a_tooth() {
+    let belt = |length: f64, density: &str| {
+        model(&format!(
+            r#"(import "std") (gravity 0 0 -9.81m/s2)
+        (def L {length})
+        (fn route (e) (path (vec (path-line (vec e 0 0) (vec (+ e L) 0 0))) (vec 0 0 1)))
+        (body (band (e 0)) (shape (belt-along gt2-2mm (route e) 6 1 0.37))
+          (attr carried (belt-carried gt2-2mm (route e) 6 1 0.37)) (attr density {density}))
+        (body block (shape (box 10 10 10)) (attr mass 1g))
+        (assembly (rig (e 0)) (instance b (band e)) (instance c block (at) (slide x e) (effort-limits -100N 100N)))
+        (assembly root (instance r (rig (* t 10mm/s))))"#,
+        ))
+    };
+    let pitch = 2. * 0.63 + 0.727542;
+    let tail = 0.531 * 0.63 + 0.001638;
+    for (length, density, area) in
+        [(1744.531, "1.31g/cm3", 872. * pitch + tail), (4.531, "1.31g/cm3", 2. * pitch + tail), (4.531, "(select (- x 2) 1.31g/cm3 2.62g/cm3)", 3. * pitch + 2. * tail)]
+    {
+        let m = belt(length, density);
+        let (lam, err, len) = m.strip("root/r/b");
+        let want = area * 6. * 0.00131;
+        assert!(m.unsettled.is_empty(), "{:?}", m.unsettled);
+        near(lam * len, want, err * len, "the cut belt's mass band");
+        near(lam * len, want, 0.01 * want, "the cut belt's mass");
+    }
 }

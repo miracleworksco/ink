@@ -12,7 +12,7 @@ use super::motion::Swept;
 use crate::train::{At, Seg, Train, Trains};
 use ink::eval::{Ctx, eval_times_many};
 use ink::graph::{BinOp, Graph, NodeId, UnOp, Var};
-use ink::lang::{Doc, Item, Xf};
+use ink::lang::{Doc, Item, Value, Xf};
 use ink::tape::Tape;
 use ink_carried::{PathPiece, RigidPieces};
 use std::collections::HashMap;
@@ -38,7 +38,7 @@ pub(super) struct Frame {
 
 #[derive(Default)]
 pub(super) struct Pieces {
-    /// For each item now, the item drawn first of the same belt, if it is not that one.
+    /// For each item now that is a piece of a belt, the item that stands for it: its first piece, or the whole kept.
     pub(super) of: Vec<Option<usize>>,
     pub(super) frames: Vec<Frame>,
     /// Their members are items.
@@ -53,8 +53,8 @@ struct Belt {
     frames: Vec<Frame>,
 }
 
-/// Each item whose shape reads t and says its pieces becomes those.
-pub(super) fn expand(doc: &mut Doc, items: &mut Vec<Item>, products: &mut Vec<Option<Product>>, sweep: Option<&Swept>, ctx: &Ctx, times: &[f64]) -> Pieces {
+/// Each item whose shape reads t and says its pieces becomes those, or (`keep`) is followed by them.
+pub(super) fn expand(doc: &mut Doc, items: &mut Vec<Item>, products: &mut Vec<Option<Product>>, sweep: Option<&Swept>, ctx: &Ctx, times: &[f64], keep: bool) -> Pieces {
     let mut out = Pieces::default();
     let (mut all, mut all_products) = (Vec::with_capacity(items.len()), Vec::with_capacity(items.len()));
     for (it, product) in std::mem::take(items).into_iter().zip(std::mem::take(products)) {
@@ -68,13 +68,18 @@ pub(super) fn expand(doc: &mut Doc, items: &mut Vec<Item>, products: &mut Vec<Op
         let (zero, one) = (doc.g.constant(0.0), doc.g.constant(1.0));
         let still = Xf { r: [[one, zero, zero], [zero, one, zero], [zero, zero, one]], t: [zero; 3] };
         let first = all.len();
+        if keep {
+            all.push(it.clone());
+            all_products.push(None);
+            out.of.push(None);
+        }
         let mut train = belt.train;
         train.first = out.frames.len();
-        for (k, (shape, at)) in belt.members.into_iter().enumerate() {
+        for (shape, at) in belt.members {
             train.members.push((all.len(), at));
             all.push(Item { shape: belt.shapes[shape], instance: Some((format!("{name}{PIECE}{shape}"), still)), ..it.clone() });
             all_products.push(None);
-            out.of.push((k > 0).then_some(first));
+            out.of.push(Some(first));
         }
         all_products[first] = product;
         out.frames.extend(belt.frames);
@@ -83,6 +88,48 @@ pub(super) fn expand(doc: &mut Doc, items: &mut Vec<Item>, products: &mut Vec<Op
     out.trains.frames = out.frames.len();
     (*items, *products) = (all, all_products);
     out
+}
+
+/// `s` as its rods (strands.rs): each a still rod along x, `ROD` long and in radius, the first standing for them all. `stood`: the body they are drawn in place of, whose
+/// look, material and product are theirs, but for paint that is not the same all over it.
+pub(super) fn rods(
+    doc: &mut Doc,
+    s: &crate::strands::Strand,
+    stood: Option<(Item, Option<Product>)>,
+    items: &mut Vec<Item>,
+    products: &mut Vec<Option<Product>>,
+    of: &mut Vec<Option<usize>>,
+) {
+    let g = &mut doc.g;
+    let [x, y, z] = [Var::X, Var::Y, Var::Z].map(|v| g.var(v));
+    let (yy, zz) = (g.un(UnOp::Square, y), g.un(UnOp::Square, z));
+    let (sum, one, half) = (g.add(yy, zz), g.constant(1.0), g.constant(0.5 * crate::strands::ROD));
+    let radius = g.constant(crate::strands::ROD);
+    let (far, long) = (g.un(UnOp::Sqrt, sum), g.un(UnOp::Abs, x));
+    let (side, end) = (g.sub(far, radius), g.sub(long, half));
+    let shape = g.bin(BinOp::Max, side, end);
+    let zero = g.constant(0.0);
+    let still = Xf { r: [[one, zero, zero], [zero, one, zero], [zero, zero, one]], t: [zero; 3] };
+    let color = s.color.map(|c| Value::Field(g.constant(f64::from(c.clamp(0.0, 1.0))), None));
+    let roughness = g.constant(f64::from(s.roughness.clamp(0.0, 1.0)));
+    let own = [("color".to_string(), Value::list(color.to_vec())), ("roughness".to_string(), Value::Field(roughness, None))];
+    let even = |v: &Value| match v {
+        Value::Field(f, _) => g.as_const(*f).is_some(),
+        Value::Vec(c) => c.iter().all(|c| matches!(c, Value::Field(f, _) if g.as_const(*f).is_some())),
+        _ => true,
+    };
+    let (stood, mut product) = stood.map_or((None, None), |(it, p)| (Some(it), p));
+    let mut attrs: Vec<(String, Value)> = stood.iter().flat_map(|it| it.attrs.iter()).filter(|(k, v)| k != "grain" && k != "rigid-pieces" && even(v)).cloned().collect();
+    // (Its own colour is for a strand that stands for no body, or a painted one.)
+    let bare = stood.is_none();
+    attrs.extend(own.into_iter().filter(|(k, _)| bare || k == "color").filter(|(k, _)| attrs.iter().all(|(had, _)| had != k)).collect::<Vec<_>>());
+    let (attrs, links) = (std::sync::Arc::new(attrs), stood.map(|it| it.links).unwrap_or_default());
+    let first = items.len();
+    for _ in 0..crate::strands::PIECES {
+        items.push(Item { label: s.path.clone(), shape, attrs: attrs.clone(), instance: Some((format!("{}{PIECE}rod", s.path), still)), links: links.clone() });
+        products.push(product.take());
+        of.push(Some(first));
+    }
 }
 
 /// Numbers of a path, each at every moment asked.
@@ -377,12 +424,13 @@ mod tests {
         let mut products = vec![None; items.len()];
         let ctx = doc.ctx(&[], 0.0).unwrap();
         let times: Vec<f64> = (0..=64).map(|k| k as f64 / 32.0).collect();
-        let made = expand(&mut doc, &mut items, &mut products, None, &ctx, &times);
+        let made = expand(&mut doc, &mut items, &mut products, None, &ctx, &times, false);
         let [train] = &made.trains.trains[..] else { panic!("{} trains: {asm}", made.trains.trains.len()) };
         let shapes: HashMap<NodeId, Tape> = train.members.iter().map(|&(i, _)| (items[i].shape, Tape::new(&doc.g, items[i].shape))).collect();
         assert!(shapes.len() <= bodies, "{} bodies fitted for {} pieces", shapes.len(), train.members.len());
         // One of them stands for the belt.
-        assert_eq!(made.of.iter().flatten().count(), train.members.len() - 1);
+        let first = train.members[0].0;
+        assert!(made.of.iter().enumerate().all(|(i, of)| *of == (items[i].label == "root/belt").then_some(first)));
         assert!(train.members.iter().all(|&(i, _)| items[i].label == "root/belt" && whole_name(&items[i].instance.as_ref().unwrap().0) == "root/belt"));
         let body = Tape::new(&doc.g, whole.shape);
         let at = whole.instance.as_ref().unwrap().1;
@@ -479,7 +527,7 @@ mod tests {
         let mut items = doc.items("root").unwrap();
         let (n, mut products) = (items.len(), vec![None; items.len()]);
         let ctx = doc.ctx(&[], 0.0).unwrap();
-        let made = expand(&mut doc, &mut items, &mut products, None, &ctx, &[0.0, 1.0, 2.0]);
+        let made = expand(&mut doc, &mut items, &mut products, None, &ctx, &[0.0, 1.0, 2.0], false);
         assert!(items.len() == n && made.trains.trains.is_empty());
     }
 }

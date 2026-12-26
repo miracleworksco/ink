@@ -133,7 +133,7 @@ pub(crate) fn report(s: &mut ModelView, target: &str, run: &Read) -> Value {
     for (a, drive) in model.actuators.iter().enumerate() {
         let path = &drive.path;
         let moving = run.at.iter().any(|(_, m)| m.rate[a].is_finite() && m.rate[a] != 0.0);
-        let inertia = run.at.iter().any(|(_, m)| m.reflected[a].is_finite() && m.reflected[a] > 0.0);
+        let inertia = run.at.iter().any(|(_, m)| m.reflected[a].is_finite() && m.reflected[a] > 0.0) || model.carries_mass(a);
         let rated = !run.at.is_empty() && run.at.iter().all(|(_, m)| m.lo[a].is_finite() && m.hi[a].is_finite() && m.lo[a] <= m.hi[a]);
         if !matches!(run.sprung[a], Ok(false)) || !model.simulated.is_empty() {
             reasons.push(format!("{path}: simulated or spring-driven effort cannot be verified by prescribed motion."));
@@ -144,10 +144,15 @@ pub(crate) fn report(s: &mut ModelView, target: &str, run: &Read) -> Value {
         if !inertia {
             reasons.push(format!("{path}: no positive reflected inertia. Connect the payload and supply its mass."));
         }
-        if !rated {
+        // Limits that cross hold no effort: the motion is faster than the drive's own torque is known to go, said below.
+        if run.at.iter().any(|(_, m)| m.lo[a] > m.hi[a]) {
+            failed = true;
+        } else if !rated {
             reasons.push(format!("{path}: provide finite force or torque limits with effort-limits or (actuator LO HI)."));
         }
-        if let Some(why) = run.at.iter().find_map(|(_, m)| model.refused(a, m)) {
+        if drive.unverified_load.is_none()
+            && let Some(why) = run.at.iter().find_map(|(_, m)| model.refused(a, m))
+        {
             reasons.push(format!("{path}: {}", why.why));
         }
         let carried = model.reactions.iter().find(|r| r.path == *path).map(|r| &r.carries);
@@ -161,13 +166,16 @@ pub(crate) fn report(s: &mut ModelView, target: &str, run: &Read) -> Value {
     {
         for (a, drive) in model.actuators.iter().enumerate() {
             let path = &drive.path;
+            if drive.unverified_load.is_some() {
+                continue;
+            }
             let tol = drive.accuracy.unwrap_or_default();
             // A fixed rating has no interval proof, but one definite violation refutes it.
             if drive.held()
-                && let Some((t, _)) = run.at.iter().find(|(_, m)| model.effort_within(a, m, tol) == Some(false))
+                && let Some((_, m)) = run.at.iter().find(|(_, m)| model.effort_within(a, m, tol) == Some(false))
             {
                 failed = true;
-                reasons.push(format!("{path} exceeds its effort limits at t = {t}."));
+                reasons.push(format!("{path} exceeds its effort limits at t = {}.", m.t));
                 continue;
             }
             let plan = match model.bounded(a) {
@@ -199,6 +207,14 @@ pub(crate) fn report(s: &mut ModelView, target: &str, run: &Read) -> Value {
             }
         }
     }
+    // An unverified load on one axis cannot erase a failure on an independent axis.
+    for drive in &model.actuators {
+        if let Some(why) = &drive.unverified_load {
+            reasons.push(format!("{}: {why}", drive.path));
+        }
+    }
+    // Keep any observed overload. An estimated input cannot justify a verified motion.
+    reasons.extend(model.estimated_inputs.iter().map(|why| format!("This motion uses an estimate ({why}).")));
     let status = if failed {
         "failed"
     } else if reasons.is_empty() {

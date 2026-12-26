@@ -1,12 +1,14 @@
 use crate::graph::{Graph, NodeId};
 use crate::sexp::Sexp;
 use crate::{InkError, OwnedClause, Quantity, R, Xf, family, units};
+use ink_core::save::{Loader, Save, Saver};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::{FxMap, Zone};
 
+ink_core::saved! {
 #[derive(Clone, Debug)]
 pub struct BridgeRegion {
     pub dirs: Vec<[NodeId; 2]>,
@@ -14,7 +16,9 @@ pub struct BridgeRegion {
     pub step: NodeId,
     pub fail_on_unbridged: bool,
 }
+}
 
+ink_core::saved! {
 #[derive(Clone, Debug)]
 pub struct PrintRegion {
     pub shape: NodeId,
@@ -24,6 +28,7 @@ pub struct PrintRegion {
     pub slope: NodeId,
     pub height: NodeId,
     pub bridge: Option<BridgeRegion>,
+}
 }
 
 impl PrintRegion {
@@ -79,6 +84,7 @@ impl PrintRegion {
     }
 }
 
+ink_core::saved! {
 #[derive(Clone, Debug)]
 pub enum Value {
     Field(NodeId, Option<Arc<units::Said>>),
@@ -94,13 +100,16 @@ pub enum Value {
     Frame(Xf, Arc<[(usize, String)]>),
     Relation(Arc<RelationValue>),
 }
+}
 
+ink_core::saved! {
 /// An instance that a placement or joint rests on, relative to the assembly that holds it:
 /// `up` steps up to an enclosing assembly (0 for the assembly itself), then `path` downward.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Rest {
     pub up: usize,
     pub path: String,
+}
 }
 
 /// The empty path denotes the surrounding coordinates. Keep this alongside a
@@ -132,13 +141,15 @@ pub(crate) fn value_carries_depth(v: &Value) -> bool {
     }
 }
 
+ink_core::saved! {
 #[derive(Debug)]
 pub struct RelationValue {
     pub kind: String,
     pub zone: Option<(String, Zone)>,
-    pub claims: Vec<(String, NodeId, NodeId, NodeId, Option<f64>)>,
+    pub claims: Vec<(String, NodeId, NodeId, NodeId, (Option<f64>, bool))>,
     pub data: Vec<(String, Value)>,
     pub clauses: Vec<OwnedClause>,
+}
 }
 
 impl RelationValue {
@@ -149,13 +160,16 @@ impl RelationValue {
     }
 }
 
+ink_core::saved! {
 #[derive(Clone, Debug)]
 pub enum Callable {
     Builtin(String),
     User(String, Arc<FnDef>),
     Closure(Arc<Closure>),
 }
+}
 
+ink_core::saved! {
 #[derive(Debug)]
 pub struct Closure {
     pub params: Vec<String>,
@@ -166,29 +180,36 @@ pub struct Closure {
     pub scope: Scope,
     pub(crate) assembly: Option<Arc<str>>,
 }
+}
 
+ink_core::saved! {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Scope {
     pub file: u32,
+}
 }
 
 impl Scope {
     pub const STD: Scope = Scope { file: 0 };
 }
 
+ink_core::saved! {
 #[derive(Clone)]
 pub(crate) struct Binding {
     pub(crate) file: u32,
     pub(crate) line: u32,
     pub(crate) value: BoundName,
 }
+}
 
+ink_core::saved! {
 #[derive(Clone)]
 pub(crate) enum BoundName {
     Param(usize),
     Def(usize),
     Text { param: usize, def: usize },
     Function(Arc<FnDef>),
+}
 }
 
 impl Binding {
@@ -200,9 +221,12 @@ impl Binding {
     }
 }
 
+ink_core::saved! {
 #[derive(Clone, Default)]
 pub(crate) struct SourceFile {
     pub(crate) span: Option<(f64, f64)>,
+    /// The least span holding those of what it imports, and of what they do.
+    pub(crate) imported_span: Option<(f64, f64)>,
     pub(crate) name: Arc<str>,
     pub(crate) path: PathBuf,
     pub(crate) ns: Option<String>,
@@ -219,6 +243,7 @@ pub(crate) struct SourceFile {
     pub(crate) stem: Option<String>,
     pub(crate) members_read: bool,
 }
+}
 
 impl SourceFile {
     pub(crate) fn new(name: Arc<str>, path: PathBuf, ns: Option<String>, dir: PathBuf) -> SourceFile {
@@ -228,12 +253,16 @@ impl SourceFile {
     }
 }
 
+ink_core::saved! {
 #[derive(Clone)]
 pub(crate) struct TolEnd {
     pub(crate) value: f64,
+    /// It as written, where a fraction carries it.
+    pub(crate) exact: Option<ink_core::exact::Ratio>,
     pub(crate) said: Option<Arc<units::Said>>,
     pub(crate) line: u32,
     pub(crate) col: u32,
+}
 }
 
 impl TolEnd {
@@ -242,10 +271,13 @@ impl TolEnd {
     }
 }
 
+ink_core::saved! {
 #[derive(Clone)]
 pub(crate) struct ImportValue {
     pub(crate) name: String,
     pub(crate) value: f64,
+    /// It as written, where a fraction carries it.
+    pub(crate) exact: Option<ink_core::exact::Ratio>,
     pub(crate) text: Option<Arc<str>>,
     pub(crate) said: Option<Arc<units::Said>>,
     pub(crate) tol: Option<(f64, f64)>,
@@ -254,6 +286,9 @@ pub(crate) struct ImportValue {
     pub(crate) col: u32,
     pub(crate) ends: Vec<TolEnd>,
     pub(crate) requirement: Option<units::UnitRequirement>,
+    /// The params it was worked out from (`load_reads`).
+    pub(crate) reads: crate::load_reads::ReadSet,
+}
 }
 
 impl ImportValue {
@@ -290,19 +325,69 @@ enum DataRepr {
 
 type LazyIndex = crate::FxMap<Box<str>, (usize, usize, usize)>;
 
-type Places = Arc<std::sync::Mutex<crate::FxMap<usize, std::sync::Weak<LazyJson>>>>;
+/// Made where it is first asked for.
+type Index = Arc<std::sync::OnceLock<Option<LazyIndex>>>;
+
+/// A place while anything holds it, and its index as long as the file is held: what a thousand parts each look one
+/// record up in is read through once.
+type Places = Arc<std::sync::Mutex<crate::FxMap<usize, (std::sync::Weak<LazyJson>, Index)>>>;
 
 struct LazyJson {
     bytes: Arc<[u8]>,
     start: usize,
     end: usize,
     /// Immediate keys of this JSON object (None if unindexable, e.g. escaped key, which falls back to `parsed`).
-    index: std::sync::OnceLock<Option<LazyIndex>>,
+    index: Index,
     /// Materialized `serde_json::Value` if `value()` is ever requested for this slice.
     parsed: std::sync::OnceLock<serde_json::Value>,
-    /// The places asked for in this file, by where they start, while anything holds them: each indexed and read
-    /// once, however often it is asked for, so what they take is bounded by the file.
+    /// The places asked for in this file, by where they start: each indexed and read once, however often it is asked
+    /// for, so what they take is bounded by the file.
     places: Places,
+}
+
+/// A record as JSON, written once however many hold a place in it.
+impl Save for Data {
+    fn save(&self, w: &mut Saver) {
+        match &self.0 {
+            DataRepr::Eager { root, at } => {
+                false.save(w);
+                w.share(root, |v, w| w.bytes(&serde_json::to_vec(v).expect("JSON")));
+                at.save(w);
+            }
+            DataRepr::Lazy(lazy) => {
+                true.save(w);
+                let child = lazy.places.lock().unwrap_or_else(|e| e.into_inner()).get(&lazy.start).is_some_and(|p| p.0.as_ptr() == Arc::as_ptr(lazy));
+                child.save(w);
+                w.share(lazy, |l, w| {
+                    let LazyJson { bytes, start, end, index: _, parsed: _, places } = l;
+                    w.share(bytes, |_, w| {
+                        w.blobs.len().save(w);
+                        w.blobs.push(bytes.clone());
+                    });
+                    ink_core::saved!(to w; start, end);
+                    w.share(places, |_, _| {});
+                });
+            }
+        }
+    }
+    fn load(r: &mut Loader) -> Option<Data> {
+        if !bool::load(r)? {
+            let root = r.share(|r| serde_json::from_slice(r.bytes()?).ok().map(Arc::new))?;
+            return Some(Data(DataRepr::Eager { root, at: Save::load(r)? }));
+        }
+        let child = bool::load(r)?;
+        let lazy = r.share(|r| {
+            let bytes: Arc<[u8]> = r.share(|r| usize::load(r).and_then(|i| r.blob(i)))?;
+            let (start, end) = <(usize, usize)>::load(r)?;
+            let places = r.share(|_| Some(Places::default()))?;
+            bytes.get(start..end)?;
+            Some(Arc::new(LazyJson { bytes, start, end, index: Default::default(), parsed: Default::default(), places }))
+        })?;
+        if child {
+            lazy.places.lock().unwrap_or_else(|e| e.into_inner()).insert(lazy.start, (Arc::downgrade(&lazy), lazy.index.clone()));
+        }
+        Some(Data(DataRepr::Lazy(lazy)))
+    }
 }
 
 impl std::fmt::Debug for Data {
@@ -333,7 +418,7 @@ impl Data {
         if bytes.len() >= LAZY_JSON_MIN_BYTES
             && let Some((start, end, index)) = validate_and_index_root(&bytes)
         {
-            let lock = std::sync::OnceLock::new();
+            let lock = Index::default();
             let _ = lock.set(Some(index));
             return Ok(Data(DataRepr::Lazy(Arc::new(LazyJson { bytes, start, end, index: lock, parsed: std::sync::OnceLock::new(), places: Places::default() }))));
         }
@@ -351,6 +436,13 @@ impl Data {
     #[cfg(test)]
     pub(crate) fn same_place(&self, other: &Self) -> bool {
         matches!((&self.0, &other.0), (DataRepr::Lazy(a), DataRepr::Lazy(b)) if Arc::ptr_eq(a, b))
+    }
+
+    /// Where its index stands, made if it was not.
+    #[cfg(test)]
+    pub(crate) fn index_at(&self) -> Option<usize> {
+        let DataRepr::Lazy(l) = &self.0 else { return None };
+        l.index().map(|i| std::ptr::from_ref(i) as usize)
     }
 
     #[cfg(test)]
@@ -376,6 +468,11 @@ impl Data {
         }
     }
 
+    /// Whether it is a record with this entry.
+    pub fn has(&self, key: &str) -> bool {
+        self.get(key).is_some()
+    }
+
     pub(crate) fn get(&self, key: &str) -> Option<Data> {
         match &self.0 {
             DataRepr::Eager { root, at } => {
@@ -390,18 +487,13 @@ impl Data {
                 let &(_, vs, ve) = index.get(key)?;
                 if ve - vs >= LAZY_CHILD_MIN_BYTES && lazy.bytes.get(vs) == Some(&b'{') {
                     let mut places = lazy.places.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(place) = places.get(&vs).and_then(std::sync::Weak::upgrade) {
+                    if let Some(place) = places.get(&vs).and_then(|p| p.0.upgrade()) {
                         return Some(Data(DataRepr::Lazy(place)));
                     }
-                    let place = Arc::new(LazyJson {
-                        bytes: lazy.bytes.clone(),
-                        start: vs,
-                        end: ve,
-                        index: std::sync::OnceLock::new(),
-                        parsed: std::sync::OnceLock::new(),
-                        places: lazy.places.clone(),
-                    });
-                    places.insert(vs, Arc::downgrade(&place));
+                    let index = places.get(&vs).map(|p| p.1.clone()).unwrap_or_default();
+                    let place =
+                        Arc::new(LazyJson { bytes: lazy.bytes.clone(), start: vs, end: ve, index: index.clone(), parsed: std::sync::OnceLock::new(), places: lazy.places.clone() });
+                    places.insert(vs, (Arc::downgrade(&place), index));
                     return Some(Data(DataRepr::Lazy(place)));
                 }
                 let v: serde_json::Value = serde_json::from_slice(&lazy.bytes[vs..ve]).expect("validated JSON slice");
@@ -783,6 +875,7 @@ impl Value {
     }
 }
 
+ink_core::saved! {
 #[derive(Debug)]
 pub struct FnDef {
     pub params: Vec<String>,
@@ -791,11 +884,13 @@ pub struct FnDef {
     pub file: Arc<str>,
     pub scope: Scope,
 }
+}
 
 pub fn unnamed_range(name: &str) -> bool {
     name.contains(' ')
 }
 
+ink_core::saved! {
 #[derive(Clone, Debug)]
 pub struct TextParam {
     pub name: String,
@@ -804,6 +899,7 @@ pub struct TextParam {
     pub chars: Option<String>,
     pub len: Option<(usize, usize)>,
     pub set_at: Option<String>,
+}
 }
 
 impl TextParam {
@@ -824,10 +920,12 @@ impl TextParam {
     }
 }
 
+ink_core::saved! {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Refusal {
     Length { n: usize, lo: usize, hi: usize },
     Char { at: usize, c: char },
+}
 }
 
 impl Refusal {
@@ -846,11 +944,13 @@ impl Refusal {
     }
 }
 
+ink_core::saved! {
 #[derive(Clone)]
 pub struct Param {
     pub name: String,
     pub default: f64,
     pub tol: Option<(f64, f64)>,
+}
 }
 
 impl Param {

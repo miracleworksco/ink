@@ -1,37 +1,63 @@
 use crate::units::{self, Quantity, Unit};
+use ink_core::exact::{Exact, Fraction, Ratio};
 use std::fmt;
+use std::sync::Arc;
 
+ink_core::saved! {
+#[derive(Clone, Debug)]
+pub struct Literal {
+    pub exact: Exact,
+    pub digits: Option<Arc<str>>,
+    pub decimal: Option<Arc<Fraction>>,
+}
+}
+
+ink_core::saved! {
 #[derive(Clone, Debug)]
 pub enum SK {
-    Num(f64, Option<Written>, Option<ink_core::exact::Exact>),
+    Num(f64, Option<Written>, Option<Literal>),
     Sym(String),
     Str(String),
     List(std::sync::Arc<[Sexp]>),
     BuiltIn(String),
     For(std::sync::Arc<[LoopBinding]>),
 }
+}
 
+ink_core::saved! {
 #[derive(Clone, Debug)]
 pub struct LoopBinding {
     pub(super) name: String,
     pub(super) value: Sexp,
     pub(super) text: String,
 }
+}
 
+ink_core::saved! {
 #[derive(Clone, Debug)]
 pub enum Written {
     Here(&'static Unit, f64),
     From(Box<units::Said>),
 }
+}
 
+ink_core::saved! {
 #[derive(Clone, Debug)]
 pub struct Sexp {
     pub k: SK,
     pub line: u32,
     pub col: u32,
+    /// Of a form a loop or a let made: the params read at load to make it (`load_reads`).
+    pub(crate) reads: crate::load_reads::ReadSet,
+}
 }
 
 impl Sexp {
+    /// A form written by the kernel or a package, at `line` and `col`.
+    pub fn new(k: SK, line: u32, col: u32) -> Sexp {
+        Sexp { k, line, col, reads: None }
+    }
+
     pub fn sym(&self) -> Option<&str> {
         match &self.k {
             SK::Sym(s) => Some(s),
@@ -71,6 +97,8 @@ impl Sexp {
 impl fmt::Display for Sexp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.k {
+            SK::Num(_, None, Some(Literal { digits: Some(d), .. })) => f.write_str(d),
+            SK::Num(_, Some(Written::Here(u, _)), Some(Literal { digits: Some(d), .. })) => write!(f, "{d}{}", u.name),
             SK::Num(v, None, _) => write!(f, "{v}"),
             SK::Num(_, Some(Written::Here(u, w)), _) => write!(f, "{w}{}", u.name),
             SK::Num(v, Some(Written::From(s)), _) => write!(f, "{}{}", units::to(*v, s.unit), s.unit.name),
@@ -194,7 +222,7 @@ impl<'a> Reader<'a> {
                             self.i += 1;
                             self.col += 1;
                             self.depth -= 1;
-                            return Ok(Sexp { k: SK::List(items.into()), line, col });
+                            return Ok(Sexp::new(SK::List(items.into()), line, col));
                         }
                         Some(b) => items.push(self.expr(b)?),
                     }
@@ -229,7 +257,7 @@ impl<'a> Reader<'a> {
                     let s = self.src[start..scan].to_string();
                     self.i = scan + 1;
                     self.col += 1;
-                    return Ok(Sexp { k: SK::Str(s), line, col });
+                    return Ok(Sexp::new(SK::Str(s), line, col));
                 }
                 // Fallback when string has escape sequences or is unterminated.
                 let mut s = String::from(&self.src[start..scan]);
@@ -248,7 +276,7 @@ impl<'a> Reader<'a> {
                         Some(c) => s.push(c),
                     }
                 }
-                Ok(Sexp { k: SK::Str(s), line, col })
+                Ok(Sexp::new(SK::Str(s), line, col))
             }
             _ => {
                 let start = self.i;
@@ -274,25 +302,29 @@ impl<'a> Reader<'a> {
                 let k = if looks_numeric(s) {
                     let (v, u) = number(s).map_err(|m| self.err(m, line, col))?;
                     let digits = &s[..s.len() - u.map_or(0, |u| u.name.len())];
-                    let exact = Some(
-                        match ink_core::exact::Ratio::of_decimal(digits).and_then(|r| match u {
-                            None => Some(r),
-                            Some(u) => units::exact(r, u),
-                        }) {
-                            Some(r) => ink_core::exact::Exact::of(r),
-                            None => {
-                                ink_core::exact::Exact { ratio: None, band: ink_core::interval::I::new(v.next_down().next_down().next_down(), v.next_up().next_up().next_up()) }
-                            }
-                        },
-                    );
-                    SK::Num(v, u.map(|u| Written::Here(u, digits.parse().unwrap_or(v))), exact)
+                    let exact = match number_written(s).map(|w| w.1) {
+                        Some(r) => ink_core::exact::Exact::of(r),
+                        None => ink_core::exact::Exact { ratio: None, band: ink_core::interval::I::new(v.next_down().next_down().next_down(), v.next_up().next_up().next_up()) },
+                    };
+                    // Preserve digits the displayed float would lose, including limits longer than Ratio carries.
+                    let written = u.map(|u| Written::Here(u, digits.parse().unwrap_or(v)));
+                    let decimal = if exact.ratio.is_none() { decimal(s, u) } else { None };
+                    let lost = decimal.is_some() || (digits.len() > f64::DIGITS as usize && digits.parse::<f64>().is_ok_and(|x| Ratio::shown(x) != Ratio::of_decimal(digits)));
+                    SK::Num(v, written, Some(Literal { exact, digits: lost.then(|| Arc::from(digits)), decimal }))
                 } else {
                     SK::Sym(s.to_string())
                 };
-                Ok(Sexp { k, line, col })
+                Ok(Sexp::new(k, line, col))
             }
         }
     }
+}
+
+pub(crate) fn decimal(s: &str, unit: Option<&Unit>) -> Option<Arc<Fraction>> {
+    let one = Ratio { n: 1, d: 1 };
+    let scale = unit.map_or(Some(one), |u| units::exact(one, u))?;
+    let digits = &s[..s.len() - unit.map_or(0, |u| u.name.len())];
+    Fraction::decimal(digits, scale).map(Arc::new)
 }
 
 pub fn number(s: &str) -> Result<(f64, Option<&'static Unit>), String> {
@@ -368,6 +400,13 @@ fn number_as(s: &str, q: Option<Quantity>) -> Result<(f64, Option<&'static Unit>
         return Err(format!("number '{s}' is outside the range of a double"));
     }
     Ok((v, u))
+}
+
+/// `s`'s float and what it writes, its digits times its unit, where a fraction carries that.
+pub(crate) fn number_written(s: &str) -> Option<(f64, ink_core::exact::Ratio)> {
+    let (v, u) = number(s).ok()?;
+    let r = ink_core::exact::Ratio::of_decimal(&s[..s.len() - u.map_or(0, |u| u.name.len())])?;
+    Some((v, u.map_or(Some(r), |u| units::exact(r, u))?))
 }
 
 pub fn number_of(s: &str, q: Quantity, what: &str) -> Result<f64, String> {

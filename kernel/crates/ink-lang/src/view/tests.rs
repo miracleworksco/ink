@@ -33,6 +33,17 @@ fn a_stopped_reach_found_ahead_is_not_reused() {
 }
 
 #[test]
+fn a_pair_leaves_no_compiled_intersection_behind() {
+    let mut v = view("(import \"std\") (body a (shape (box 4 4 4))) (body b (shape (move (box 2 2 2) 1 0 0)))");
+    let a = v.doc.body("a").unwrap().shape;
+    let b = v.doc.body("b").unwrap().shape;
+    let both = v.doc.g.max(a, b);
+    let result = crate::claims::check(&mut v, Claim::Disjoint(a, b), None, Default::default()).unwrap();
+    assert_eq!(result.status, crate::claims::Status::Fails);
+    assert!(!v.answers.tapes.keys().any(|k| k.0 == both));
+}
+
+#[test]
 fn a_subset_searches_no_reach_of_its_own_field() {
     let src = "(import \"std\")\n(t-span 0 1s)\n(body pin (shape (box 1 1 1)))\n(body ring (shape (cylinder-z 10 2)))\n\
                (assembly root (instance p pin (at (move 5 0 1) (rot-z (* 360 (/ t 1s))))) (instance r ring (at)))\n\
@@ -45,6 +56,40 @@ fn a_subset_searches_no_reach_of_its_own_field() {
     let f = crate::claims::subset_field(&mut v.doc.g, a, b);
     assert!(v.answers.tapes.keys().any(|k| k.0 == a), "a's own field is clipped to its reach");
     assert!(!v.answers.tapes.keys().any(|k| k.0 == f), "the subset's field was clipped to a reach of its own");
+}
+
+#[test]
+fn a_clearance_from_a_whole_machine_is_not_asked_how_far_the_machine_goes() {
+    use crate::claims::Status::{Fails, Holds};
+    let posts: String = (0..1600).map(|i| format!("(move (cylinder-z 1 {}) {} {} 0)", 9 + i, 6 * (i % 4), 6 * (i / 4))).collect::<Vec<_>>().join(" ");
+    // (A post's side is 1 mm from its axis, at x 6, and the pin's is half a mm from its own.)
+    for (at, gap, status) in [("7.6 0 0", 0.09, Holds), ("7.6 0 0", 0.11, Fails), ("7.4 0 0", 0.01, Fails), ("60 0 0", 1.0, Holds), ("9 3 0", 1.7, Holds)] {
+        for swapped in [false, true] {
+            let (pin, all) = (format!("(move (cylinder-z 0.5 4) {at})"), format!("(min {posts})"));
+            let (a, b) = if swapped { (&all, &pin) } else { (&pin, &all) };
+            let mut v = view(&format!("(import \"std\") (require clear (clearance {a} {b} {gap}))"));
+            let claim = v.doc.asserts[0].claim.clone();
+            let Claim::Clearance(a, b, _) = claim else { panic!("a clearance") };
+            assert_eq!(crate::claims::check(&mut v, claim, None, Default::default()).unwrap().status, status, "{at}, {gap}, {swapped}");
+            let all = if swapped { a } else { b };
+            assert!(!v.answers.reaches.keys().any(|k| k.0 == all), "it was asked how far all of it goes");
+        }
+    }
+}
+
+#[test]
+fn how_far_a_moving_part_shares_a_still_one_is_not_asked_of_the_moving_part() {
+    let doc = "(import \"std\") (t-span 0 1s) (require apart (disjoint (min (move (box 2 2 2) (* 10 (/ t 1s)) 0 0) (box 2 (+ 2 (/ t 1s)) 2)) (move (box 2 2 2) 6 3 0)))";
+    let mut v = view(doc);
+    v.ctx.t_span = Some((0.0, 1.0));
+    let Claim::Disjoint(arm, guard) = v.doc.asserts[0].claim else { panic!("a disjoint") };
+    let far = v.reach(guard);
+    for (a, b) in [(arm, guard), (guard, arm)] {
+        let shared = v.doc.g.max(a, b);
+        v.answers.reaches.clear();
+        assert_eq!(v.validity_reach(shared, true), (far, true));
+        assert!(!v.answers.reaches.keys().any(|k| v.doc.g.depends_on_t(k.0)), "it was asked how far the moving parts go");
+    }
 }
 
 #[test]
@@ -153,4 +198,47 @@ fn placement_entries_follow_the_view_and_share_one_rotation() {
     v.ctx.params[k] = 23.;
     v.set_moment(0.).unwrap();
     assert_eq!(v.local(&items[0]).unwrap().at, initial);
+}
+
+#[test]
+fn claims_asked_side_by_side_are_told_as_one_after_another_and_in_order() {
+    let bodies: String = (0..19).map(|k| format!("(body b{k} (shape (move (box {}mm 2 2) {k} 0 0)))\n", k + 1)).collect();
+    let mut v = view(&format!("(import \"std\")\n(t-span 0 1s)\n{bodies}"));
+    let ask = |v: &mut ModelView, k: &usize| {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let shape = v.doc.body(&format!("b{k}")).unwrap().shape;
+        let (lo, hi, _) = v.bounds(shape).unwrap();
+        ((*k, lo, hi), std::thread::current().id())
+    };
+    let asks: Vec<usize> = (0..19).cycle().take(40).collect();
+    let told = v.side_by_side(&asks, ask);
+    assert_eq!(told.len(), asks.len());
+    for (k, t) in asks.iter().zip(&told) {
+        assert_eq!(t.0, ask(&mut v, k).0);
+    }
+    let by = |told: &[(_, std::thread::ThreadId)]| told.iter().map(|t| t.1).collect::<std::collections::HashSet<_>>().len();
+    assert!(by(&told) > 1 || rayon::current_num_threads() < 2, "every one was asked by the first");
+    // Questions over a motion share out the time left, one limit for all of them: never two at once.
+    v.set_motion(v.doc.t_span).unwrap();
+    assert_eq!(by(&v.side_by_side(&asks, ask)), 1);
+}
+
+#[test]
+fn stated_print_turn_keeps_a_mirrored_instance_mirrored() {
+    let mut v = view(
+        r#"(import "std")
+        (body tab (shape (move (box 1 2 3) 4 5 6)) (attr orient "rot-x 90"))
+        (assembly root
+            (instance left tab (at (mirror-y) (rot-z 38)))
+            (instance right tab (at (mirror-x) (mirror-y) (rot-z 38))))"#,
+    );
+    for (name, x) in [("root/left", -4.), ("root/right", 4.)] {
+        let mut item = v.doc.items(name).unwrap().remove(0);
+        let plan = crate::print_plan::PrintPlan::read(&v.doc, &item).unwrap();
+        plan.place(&mut v, &mut item).unwrap();
+        let node = v.doc.placed_field(&item);
+        let tape = ink_core::tape::Tape::new(&v.doc.g, node);
+        let at = |x| ink_core::eval::eval_point(&tape, &v.ctx, [x, -6., 5.]);
+        assert!(at(x) < 0. && at(-x) > 0., "{name}");
+    }
 }

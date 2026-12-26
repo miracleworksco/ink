@@ -1,13 +1,15 @@
 use super::bounds::{shared_couplings, times, times_up};
-use super::losses::pulls_of;
 use super::validate::CouplingGeom;
 use super::{Friction, Reach, Site, along_joint, attach_component_error, push_joint_error, read_wrench};
 use crate::couple::{Balance, Blocks, Closure, Line as CoupleLine, MovePlan, Moved};
 use crate::model::inverse::size_of;
-use crate::model::{Model, V3, Wrench, moves::Push};
+use crate::model::{Model, ROUNDING, V3, Wrench, moves::Push};
 use ink_core::eval::Ctx;
 use ink_core::interval::add_up;
 use ink_core::v3::cross;
+
+/// Most times a train's losses are shared among its wheels before one given more than it can take is refused.
+const SHARINGS: usize = 16;
 
 /// Snapshot of pre-couple mutable outputs for atomic rollback when every line-bearing component is refused.
 struct CoupleSnapshot {
@@ -96,7 +98,10 @@ impl Model {
         dead_point: &mut Option<String>,
         closure: &mut Closure,
         invalid_motion: &mut Option<String>,
+        unplaced: &mut Vec<(usize, String)>,
+        unsplit: &mut Vec<(usize, String)>,
         nominal_only: bool,
+        creep: &[f64],
     ) -> (Vec<f64>, Option<String>, Vec<usize>, Vec<Site>) {
         if self.couplings.is_empty() {
             return (Vec::new(), None, Vec::new(), Vec::new());
@@ -255,31 +260,54 @@ impl Model {
         };
         let lossless_mass_t = mass_t.clone();
 
-        let mut discovery = match self.discover_loss_sites(ctx, &geom, &owner, &tensions, &modes, idle) {
+        let mut discovery = match self.discover_loss_sites(ctx, &geom, &owner, &tensions, &modes, idle, creep) {
             Ok(d) => d,
             Err((why, lossless, sites)) => return (tensions, Some(why), lossless, sites),
         };
-        let units_info = self.build_friction_units(ctx, &geom, &eqs, &tensions, &discovery);
         let written = std::mem::take(&mut discovery.written);
-        let settled = match self.solve_losses_fixed_point(
-            &basis,
-            &read,
-            &eqs,
-            &name,
-            &components_of_coupling,
-            &mut refused_component,
-            joint_errors,
-            &mut discovery.sites,
-            &discovery.reads,
-            written,
-            &units_info,
-            f,
-            scale,
-            nominal_only,
-        ) {
-            Ok(s) => s,
-            Err(why) => return (tensions, Some(why), discovery.lossless, discovery.sites),
+        // What a wheel's lines pass rests on the losses given to it: one given more than it can take passes the rest to
+        // others with room, by what each passes with the losses in them.
+        let (as_found, mut lossy, mut before, mut left, mut both_sides) = ((discovery.sites.clone(), f.to_vec(), scale.to_vec()), None, None, SHARINGS, false);
+        let (units_info, settled) = loop {
+            let units_info = self.build_friction_units(ctx, &geom, &eqs, &tensions, &discovery, lossy.as_ref(), both_sides);
+            let settled = match self.solve_losses_fixed_point(
+                &basis,
+                &read,
+                &eqs,
+                &name,
+                &components_of_coupling,
+                &mut refused_component,
+                joint_errors,
+                &mut discovery.sites,
+                &discovery.reads,
+                &discovery.acts,
+                written.clone(),
+                &units_info,
+                f,
+                scale,
+                nominal_only,
+            ) {
+                Ok(s) => Some(s),
+                Err(_) if lossy.is_some() || !both_sides => None,
+                Err(why) => return (tensions, Some(why), discovery.lossless, discovery.sites),
+            };
+            left -= 1;
+            match settled {
+                Some(s) if left == 0 || s.lossy.is_none() => break (units_info, s),
+                Some(s) => before = std::mem::replace(&mut lossy, s.lossy),
+                // Which span takes a lift can turn on the sharing: where it does by the tighter side's pull, by both sides'.
+                None if lossy.is_none() => both_sides = true,
+                // Shared again so they do not settle: as shared before, which did.
+                None => (lossy, left) = (before.take(), 1),
+            }
+            discovery.sites.clone_from(&as_found.0);
+            f.copy_from_slice(&as_found.1);
+            scale.copy_from_slice(&as_found.2);
         };
+        unplaced.clone_from(&settled.unplaced);
+        *unsplit = std::mem::take(&mut discovery.unsplit);
+        let rounding: Vec<f64> = tension_noise.iter().zip(tension_scale.iter()).map(|(n, s)| n + ROUNDING * s).collect();
+        unsplit.extend(self.not_split(&discovery, &units_info, &settled, &eqs, &rounding));
 
         for j in (0..discovery.acts.len()).filter(|&j| settled.x[j] != 0.0) {
             let scaled = |v: V3| v.map(|c| settled.x[j] * c);
@@ -297,7 +325,6 @@ impl Model {
                 }
             }
         }
-        let pulls: Vec<Vec<f64>> = (0..discovery.acts.len()).map(|j| pulls_of(&discovery.acts, &tensions, j)).collect();
         let (lossless_t, lossless_noise) = (tensions.clone(), tension_noise.clone());
         let mut rounding: Vec<f64> = eqs.iter().map(|q| q.noise).collect();
         let needs: Vec<f64> = eqs.iter().map(|q| q.need).collect();
@@ -377,7 +404,6 @@ impl Model {
             &discovery,
             &units_info,
             &settled,
-            &pulls,
             line_wrenches,
             changes,
             rounded,

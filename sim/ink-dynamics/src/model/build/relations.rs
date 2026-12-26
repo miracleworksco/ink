@@ -2,11 +2,11 @@ use super::super::bodies::weigh;
 use super::super::couplings::belt_pieces;
 use super::super::kinematics::{nums, partials, xf_entries};
 use super::super::sampling::Tracker;
-use super::super::{Applied, Balancing, Coupled, End, Input, Model, Num, Rides, Sets, V3};
+use super::super::{Applied, Balancing, Coupled, End, Input, Meets, Model, Num, Rides, Sets, V3};
 use super::AlongCache;
 use super::bodies::CompiledBodies;
 use super::paths::{carried, end_outside_joint, left_out, path_frame, path_placement, rides_in};
-use ink_core::graph::{NodeId, Var};
+use ink_core::graph::{BinOp, NodeId, UnOp, Var};
 use ink_core::v3::norm;
 use ink_lang::InkError;
 use ink_lang::view::ModelView;
@@ -21,14 +21,11 @@ pub(super) fn compile_loads(
     carried_paths: &[HashSet<String>],
     env: &AlongCache,
     tracker: &mut Tracker,
-    read: &mut Vec<NodeId>,
+    read: &mut super::Inputs,
     model: &mut Model,
 ) -> Result<Vec<String>, InkError> {
     let mut load_paths = Vec::new();
-    let mut loads: Vec<(String, [NodeId; 3], [NodeId; 3], Option<ink_lang::Xf>)> =
-        v.doc.forms::<crate::Load>().filter(|l| l.run).map(|l| (l.path.clone(), l.force, l.torque, l.at)).collect();
-    loads.extend(crate::clause::loads_under(&mut v.doc, target).into_iter().map(|l| (l.path, l.force, l.torque, l.at)));
-    for (path, force, torque, at) in loads {
+    for (path, [force, torque], at, stays, within) in crate::clause::pushes(&mut v.doc, target) {
         if !path.starts_with(&format!("{target}/")) {
             continue;
         }
@@ -53,10 +50,11 @@ pub(super) fn compile_loads(
         for &r in &of {
             model.reactions[r].coords.extend(&along);
         }
-        read.extend(force.iter().chain(&torque).chain(&frame[9..]).chain(&on));
+        read.add(&along, force.iter().chain(&torque).chain(&frame[9..]).chain(&on).copied());
         let d = &mut v.doc;
         tracker.add(d, &force, None, None, &[]);
         tracker.add(d, &torque, None, None, &[]);
+        tracker.arm(d, &on[9..], &[frame[9], frame[10], frame[11]], None);
         let dq = partials(d, &on, &along, &env.eps);
         let g = &d.g;
         let rest = model.bodies.iter().find(|b| b.label == path).and_then(|b| b.rest.as_ref()).map(|r| r.0.clone());
@@ -71,10 +69,38 @@ pub(super) fn compile_loads(
             path: path.clone(),
             released: Vec::new(),
             rest,
+            stays,
+            within,
+            leans: Vec::new(),
         });
         load_paths.push(path);
     }
     Ok(load_paths)
+}
+
+/// Where line `l` meets its end `e`, and that point's partials along each coordinate that moves it.
+fn meets(d: &mut ink_lang::Doc, l: &crate::coupling::CoupleLine, length: NodeId, e: usize, eps: &[u32]) -> Meets {
+    let g = &mut d.g;
+    // The line runs from its point on B toward A.
+    let point: [NodeId; 3] = match e {
+        1 => l.at,
+        _ => {
+            let square = l.dir.map(|u| g.bin_real(BinOp::Mul, u, u));
+            let sum = square.into_iter().reduce(|a, b| g.bin_real(BinOp::Add, a, b)).expect("three");
+            let size = g.un_real(UnOp::Sqrt, sum);
+            std::array::from_fn(|k| {
+                let u = g.bin_real(BinOp::Div, l.dir[k], size);
+                let along = g.bin_real(BinOp::Mul, u, length);
+                g.bin_real(BinOp::Add, l.at[k], along)
+            })
+        }
+    };
+    let mut partials = |of: [NodeId; 3]| -> Vec<[NodeId; 3]> { eps.iter().map(|&p| of.map(|n| d.derivative(n, Var::Param(p)))).collect() };
+    let (moves, near) = (partials(point), partials(l.at));
+    let still = |n: &[NodeId; 3]| n.iter().all(|&n| d.g.constant_value(n) == Some(0.0));
+    let along = moves.iter().zip(&near).enumerate().filter(|(_, (m, n))| !(still(m) && still(n)));
+    let along = along.map(|(k, (m, n))| (k, nums(&d.g, m), nums(&d.g, n))).collect();
+    Meets { at: nums(&d.g, &point), along }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -92,6 +118,7 @@ pub(super) fn compile_couplings(
     strip_ends: &[Vec<[[NodeId; 3]; 2]>],
     env: &AlongCache,
     coupling: &mut Sets,
+    tracker: &mut Tracker,
     read: &mut Vec<NodeId>,
     model: &mut Model,
 ) -> Result<(), InkError> {
@@ -201,8 +228,10 @@ pub(super) fn compile_couplings(
                 .collect();
             Input { joint: jp.to_string(), frame: nums(&d.g, &frame), axis, turn, rate: Num::of(&d.g, rate), partial_t: Num::of(&d.g, partial_t), along }
         };
+        let mut placed: Vec<[NodeId; 12]> = Vec::new();
         for path in [&r.a, &r.b] {
             let on = xf_entries(&path_placement(v, items, path).expect("a relation's end placed under the target"));
+            placed.push(on);
             let (own, outward) = rides_in(link_of, path, target);
             let input = own.as_ref().map(|(jp, drive)| joint_input(v, jp, *drive));
             let outside = own.as_ref().and_then(|(jp, _)| end_outside_joint(v, items, path, jp)).map(|(base, below)| {
@@ -222,7 +251,24 @@ pub(super) fn compile_couplings(
             let dt2: Option<Vec<NodeId>> = c.link().then(|| dt.iter().map(|&e| d.derivative(e, Var::T)).collect());
             let along = env.along_all(d, &on);
             let dq = partials(d, &on, &along, &env.eps);
-            ends.push(End { path: path.clone(), on: nums(&d.g, &on), dt: nums(&d.g, &dt), dt2: dt2.map(|n| nums(&d.g, &n)), dq, input, outside, carriers });
+            ends.push(End { path: path.clone(), on: nums(&d.g, &on), dt: nums(&d.g, &dt), dt2: dt2.map(|n| nums(&d.g, &n)), dq, input, outside, carriers, meets: None });
+        }
+        let d = &mut v.doc;
+        // Its lines' tensions turn on all of this, not only on what its parts' motion asks of them.
+        for l in &c.lines {
+            for on in &placed {
+                tracker.arm(d, &on[9..], &l.at, Some(&l.dir));
+            }
+            tracker.add(d, &l.dir, Some(1.0), None, &[]);
+            tracker.add(d, &[l.pitch], None, None, &[]);
+            tracker.add(d, l.length.as_slice(), None, None, &[]);
+        }
+        for n in c.pretension.into_iter().chain(c.share).chain(c.efficiency.iter().flat_map(|e| [e.0, e.1])) {
+            tracker.add(d, &[n], None, None, &[]);
+        }
+        for (e, end) in ends.iter_mut().enumerate() {
+            let lines = c.lines.iter().map(|l| Some(meets(&mut v.doc, l, l.length?, e, &env.eps)));
+            end.meets = lines.collect::<Option<_>>();
         }
         let ends: [End; 2] = ends.try_into().unwrap_or_else(|_| unreachable!("a relation's two ends"));
         let g = &v.doc.g;
@@ -290,6 +336,7 @@ pub(super) fn finalize_reactions(
     carried_paths: &[HashSet<String>],
     partly: &[Vec<String>],
     along_coords: &[(String, Vec<usize>)],
+    adrift: &[(String, Vec<usize>)],
     bodies: &CompiledBodies,
     load_paths: &[String],
     shaped: Vec<(usize, Vec<u32>)>,
@@ -309,10 +356,11 @@ pub(super) fn finalize_reactions(
         })
         .collect();
     let mut accounted: HashSet<String> = HashSet::new();
-    if !model.couplings.is_empty() {
+    if !model.couplings.is_empty() || !model.drives.is_empty() {
         let driven: Vec<String> = model.actuators.iter().map(|a| a.path.clone()).collect();
         accounted.extend(carried(items, &driven).0.into_iter().flatten());
         accounted.extend(model.balances.iter().flat_map(|b| carried_paths[b.reaction].iter().cloned()));
+        accounted.retain(|l| !adrift.iter().any(|(a, _)| a == l));
     }
     let mut separated: Vec<String> = model.strips.iter().filter(|s| !s.on.is_empty()).map(|s| s.label.clone()).collect();
     // A part a drive places on its own member as a piece of it (a chain's connecting link: the solved drive's
@@ -371,15 +419,18 @@ pub(super) fn finalize_reactions(
     for a in &mut model.actuators {
         let sets: Vec<usize> = a.coupled.iter().map(|&k| coupling.find(k)).collect();
         a.coupled = (0..env.eps.len()).filter(|&k| sets.contains(&coupling.find(k))).collect();
+        if let Some((label, _)) = bodies.unverified.iter().find(|(_, reads)| reads.iter().any(|k| a.coupled.contains(k))) {
+            a.unverified_load =
+                Some(format!("The published mass of {label} is unverified at this size. Supply the weight for this size or declare the reference dimensions with mass-params."));
+        }
         a.leaves_out =
             bodies.deforming.iter().filter(|(_, reads, mass)| reads.iter().any(|k| a.coupled.contains(k)) && *mass != Some(0.0)).map(|(l, _, mass)| left_out(l, *mass)).collect();
     }
     for (a, sizes) in shaped {
         let follows: Vec<&ink_lang::Item> = items.iter().filter(|it| env.deps.reads_any(&v.doc.g, it.shape, |k| sizes.contains(&k))).collect();
         for it in follows {
-            let attrs = v.doc.body(&it.instance.as_ref().map_or(String::new(), |i| i.0.clone())).map(|b| b.attrs.clone()).unwrap_or_default();
             let who = v.doc.named(it);
-            let mass = match ink_lang::materials::mass_density(&mut v.doc, &who, &attrs, None)? {
+            let mass = match ink_lang::materials::mass_density(&mut v.doc, &who, &it.attrs, None)? {
                 Some((rho, _)) => {
                     v.want(&[rho])?;
                     weigh(v, it.shape, Some(rho), false).map_err(|_| InkError::time_limit(format!("measuring the mass of {who}")))?.map(|m| m.sums[0])

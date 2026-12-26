@@ -7,6 +7,13 @@
 //!                  "from": "gearbox table" } }
 //! ```
 //!
+//! `reject-above` replaces `ordered` for a reference figure that can reject an overload but cannot
+//! justify working at or below it. Older readers require `ordered` and therefore stop on this form.
+//! A named `working-limit` on the same demand can settle that question. Both forms take a read
+//! and an upper limit, optionally preceded by a numeric lower limit. A working limit must be a
+//! number (literal or record). A reference can also be a limit the part derives under a guard.
+//! A `factored` order is demand <= demand times min-safety-factor <= capacity. The part
+//! derives the middle term for older readers. We compute the product from the inputs ourselves.
 //! Each `ordered` term is at most the next. A term is a number with its unit (or `{"record": [KEY, ...]}`
 //! into the body's `spec`), a fact to read (`on` a frame), or a table read at a fact:
 //! `{ "table": { "x": "rpm", "y": "N*m", "points": [[x, y], ...] }, "at": { "read": "speed", "on": "shaft" } }`
@@ -16,12 +23,17 @@
 
 mod asserts;
 mod derived;
+mod gear;
+mod motor;
+pub use motor::Limits;
 pub mod duty;
+mod unasked;
 pub use asserts::fact;
 pub use derived::Derived;
+pub use unasked::unasked;
 
 use ink_claims::{About, Design, Fact, Rule, Says, Term, Unavailable, Verdict, about};
-use ink_formula::{Formula, Formulas, Table};
+use ink_formula::{Formula, Table};
 use ink_lang::view::ModelView;
 use ink_lang::{Doc, InkError, Value, command, units};
 use serde_json::Value as Json;
@@ -35,14 +47,29 @@ pub fn load(registry: &'static ink_lang::Registry, args: &command::Args) -> Resu
     Ok(view)
 }
 
-pub fn design(view: &mut ModelView) -> Result<(Design, Formulas), String> {
+pub fn design(view: &mut ModelView) -> Result<(Design, Limits), String> {
+    let mut unreadable = vec![];
+    let checked = for_proof(view, &mut unreadable)?;
+    match unreadable.into_iter().next() {
+        Some((_, why)) => Err(why),
+        None => Ok(checked),
+    }
+}
+
+/// Keep bad entries separate. They cannot supply or shadow facts read by a valid rule.
+pub fn for_proof(view: &mut ModelView, unreadable: &mut Vec<(About, String)>) -> Result<(Design, Limits), String> {
     let (mut facts, mut rules, mut formulas, mut worked, mut least) = (vec![], vec![], vec![], vec![], vec![]);
+    let mut motors = vec![];
+    let mut engagement = std::collections::HashMap::new();
     let mut tops: Vec<String> = vec![];
     for require in view.doc.requires.clone() {
         let Some(within) = &require.within else { continue };
         let says = if require.excluding.is_empty() { Says::Within(within.clone()) } else { Says::WithinBut(within.clone(), require.excluding.clone()) };
         rules.push(Rule { about: about(&require.name, ""), says, from: format!("{}:{}", require.file, require.line) });
-        ratings(&view.doc.items(within)?, &mut rules, &mut formulas, &mut worked, &mut least)?;
+        let items = view.doc.items(within)?;
+        let first = rules.len();
+        ratings(&items, &mut rules, &mut formulas, &mut worked, &mut least, &mut motors, unreadable)?;
+        gear::guard(view, &items, &mut rules[first..], &mut engagement);
         let top = within.split('/').next().unwrap().to_string();
         if !tops.contains(&top) {
             stated(view, &top, &top, &mut facts);
@@ -73,7 +100,7 @@ pub fn design(view: &mut ModelView) -> Result<(Design, Formulas), String> {
         return Err(format!("{}: a rating and a fact stated there have this one name; the rating would not be checked. Rename one", rule.about));
     }
     for rule in &rules {
-        let Says::Ordered(terms) = &rule.says else { continue };
+        let (Says::Ordered(terms) | Says::Factored(terms) | Says::WorkingLimit(terms) | Says::RejectAbove(terms)) = &rule.says else { continue };
         let read: Vec<&About> = terms.iter().filter_map(|t| if let Term::Read(a) | Term::Size(a) = t { Some(a) } else { None }).collect();
         let numbers = terms.iter().filter_map(|t| if let Term::Number(_, unit) = t { Some(unit.clone()) } else { None });
         let units: Vec<String> = numbers.chain(facts.iter().filter(|f| read.contains(&&f.about)).map(|f| f.unit.clone())).collect();
@@ -95,7 +122,7 @@ pub fn design(view: &mut ModelView) -> Result<(Design, Formulas), String> {
             }
         }
     }
-    Ok((Design { facts, rules }, Formulas(formulas)))
+    Ok((Design { facts, rules }, Limits::new(formulas, motors, engagement)))
 }
 
 pub fn design_states(doc: &mut Doc, target: &str) -> Vec<(About, String)> {
@@ -103,7 +130,7 @@ pub fn design_states(doc: &mut Doc, target: &str) -> Vec<(About, String)> {
     for item in doc.items(target).unwrap_or_default() {
         let Some((_, Value::Data(data))) = item.attrs.iter().find(|(name, _)| name == "ratings") else { continue };
         for rating in data.value().as_object().into_iter().flat_map(|by_name| by_name.values()) {
-            for term in rating["ordered"].as_array().into_iter().flatten() {
+            for term in FORMS.iter().find_map(|key| rating[*key].as_array()).into_iter().flatten() {
                 if let (Some(what), Some(_), Some(unit)) = (term["read"].as_str(), term.get("least"), term["unit"].as_str()) {
                     let on = term["on"].as_str().map_or(item.label.clone(), |frame| format!("{} {frame}", item.label));
                     out.push((about(what, &on), unit.to_string()));
@@ -115,12 +142,16 @@ pub fn design_states(doc: &mut Doc, target: &str) -> Vec<(About, String)> {
 }
 
 pub fn takes(doc: &mut Doc, target: &str) -> Result<Vec<About>, String> {
+    reads(doc, target, &mut vec![])
+}
+
+fn reads(doc: &mut Doc, target: &str, unreadable: &mut Vec<(About, String)>) -> Result<Vec<About>, String> {
     let (mut rules, mut formulas, mut worked) = (vec![], vec![], vec![]);
     let items = doc.items(target)?;
-    ratings(&items, &mut rules, &mut formulas, &mut worked, &mut vec![])?;
+    ratings(&items, &mut rules, &mut formulas, &mut worked, &mut vec![], &mut vec![], unreadable)?;
     let mut read = vec![];
     for rule in rules {
-        let Says::Ordered(terms) = rule.says else { continue };
+        let (Says::Ordered(terms) | Says::Factored(terms) | Says::WorkingLimit(terms) | Says::RejectAbove(terms)) = rule.says else { continue };
         read.extend(terms.into_iter().filter_map(|t| if let Term::Read(a) | Term::Size(a) = t { Some(a) } else { None }));
     }
     let mut known: std::collections::HashSet<_> = worked.into_iter().collect();
@@ -148,11 +179,77 @@ pub fn stated_and_taken(view: &mut ModelView) -> Result<(Design, Vec<About>), St
         None => own.iter().filter(|a| !placed(&a.name)).map(|a| a.name.clone()).collect(),
     };
     let (mut facts, mut taken) = (vec![], vec![]);
+    let mut unreadable = vec![];
     for top in &tops {
         stated(view, top, top, &mut facts);
-        taken.extend(takes(&mut view.doc, top)?);
+        taken.extend(reads(&mut view.doc, top, &mut unreadable)?);
+    }
+    if let Some((_, why)) = unreadable.into_iter().next() {
+        return Err(why);
     }
     Ok((Design { facts, rules: vec![] }, taken))
+}
+
+pub struct Unheard {
+    pub unread: Vec<(String, String)>,
+    pub left_out: Vec<(String, String)>,
+    pub unreadable: Vec<String>,
+}
+
+/// Written facts no requested rating reads, deliberate exclusions, and ratings we could not read.
+pub fn unheard(view: &mut ModelView, targets: &[String]) -> Result<Unheard, String> {
+    let (mut facts, mut asked, mut could) = (vec![], vec![], vec![]);
+    let mut unreadable = vec![];
+    for within in view.doc.requires.iter().filter_map(|r| r.within.clone()).collect::<Vec<_>>() {
+        asked.extend(takes(&mut view.doc, &within)?);
+    }
+    for target in targets {
+        stated(view, target, target, &mut facts);
+        could.extend(reads(&mut view.doc, target, &mut unreadable)?);
+    }
+    // Left out only where no requirement asks it: one may leave a part out and another ask it.
+    let under = |on: &str, part: &str| on == part || on.strip_prefix(part).is_some_and(|rest| rest.starts_with(['/', ' ']));
+    let over = |f: &Fact| {
+        view.doc
+            .requires
+            .iter()
+            .filter(|r| r.within.as_ref().is_some_and(|w| under(&f.about.on, w)))
+            .map(|r| r.excluding.iter().any(|part| under(&f.about.on, part)))
+            .collect::<Vec<_>>()
+    };
+    let on_left = |f: &Fact| {
+        let out = over(f);
+        !out.is_empty() && !out.contains(&false)
+    };
+    let (chosen, facts): (Vec<Fact>, Vec<Fact>) = facts.into_iter().partition(on_left);
+    let design = Design { facts, rules: vec![] };
+    let mut out: Vec<(String, String)> =
+        unread(&design, &could).into_iter().filter(|(f, _)| !asked.contains(&f.about)).map(|(f, takes)| (f.about.on.clone(), unread_said(f, &takes))).collect();
+    // Those a rating there would read: one sentence a place.
+    for (on, facts) in by_place(design.facts.iter().filter(|f| could.contains(&f.about) && !asked.contains(&f.about))) {
+        let top = on.split(['/', ' ']).next().unwrap_or_default();
+        out.push((
+            on.to_string(),
+            format!("{} stated on {on} ({}): its ratings read them and no requirement asks: (require ratings (within-ratings {top}))", names(&facts), facts[0].from),
+        ));
+    }
+    let left_out = by_place(chosen.iter()).into_iter().map(|(on, facts)| (on.to_string(), names(&facts))).collect();
+    Ok(Unheard { unread: out, left_out, unreadable: unreadable.into_iter().map(|(_, why)| why).collect() })
+}
+
+fn by_place<'a>(facts: impl Iterator<Item = &'a Fact>) -> Vec<(&'a str, Vec<&'a Fact>)> {
+    let mut out: Vec<(&str, Vec<&Fact>)> = vec![];
+    for fact in facts {
+        match out.iter_mut().find(|(on, _)| *on == fact.about.on) {
+            Some((_, facts)) => facts.push(fact),
+            None => out.push((&fact.about.on, vec![fact])),
+        }
+    }
+    out
+}
+
+fn names(facts: &[&Fact]) -> String {
+    facts.iter().map(|f| format!("'{}'", f.about.what)).collect::<Vec<_>>().join(", ")
 }
 
 pub fn unread_said(fact: &Fact, names: &[String]) -> String {
@@ -195,13 +292,20 @@ fn stated(view: &ModelView, assembly: &str, path: &str, facts: &mut Vec<Fact>) {
                     .to_string()
             });
             let from = format!("{}:{}", fact.file, fact.line);
+            let guess = estimated(&view.inexact(&[fact.value], &view.certified()));
+            let strength = guess.is_some().then_some(ink_claims::Strength::Estimated);
             facts.push(match view.stated(fact) {
-                Ok((value, band)) => Fact { band, notes: no_unit.into_iter().collect(), ..Fact::stated(about, value, fact.unit.unwrap_or(""), &from) },
+                Ok((value, band)) => Fact { band, strength, notes: no_unit.into_iter().chain(guess).collect(), ..Fact::stated(about, value, fact.unit.unwrap_or(""), &from) },
                 Err(why) => Fact { about, from, held: Some(Verdict::NotAvailable(Unavailable::Outside)), notes: vec![format!("its value is no number: {why}")], ..Fact::default() },
             });
         }
         stated(view, &instance.child, &path, facts);
     }
+}
+
+/// What an answer that reads an estimate says of it.
+pub fn estimated(read: &ink_lang::Inexact) -> Option<String> {
+    (!read.estimated.is_empty()).then(|| format!("it is an estimate: {}", read.estimated.join("; ")))
 }
 
 fn frame_place(doc: &Doc, child: &str, path: &str, frame: &str) -> String {
@@ -226,21 +330,33 @@ fn base(x: f64, unit: &str) -> Result<(f64, &'static str), String> {
     Ok((value, known.quantity.unit()))
 }
 
-fn ratings(items: &[ink_lang::Item], rules: &mut Vec<Rule>, formulas: &mut Vec<Formula>, works: &mut Vec<About>, least: &mut Vec<(About, f64, String)>) -> Result<(), String> {
+const FORMS: [&str; 3] = ["ordered", "reject-above", "working-limit"];
+
+fn ratings(
+    items: &[ink_lang::Item],
+    rules: &mut Vec<Rule>,
+    formulas: &mut Vec<Formula>,
+    works: &mut Vec<About>,
+    least: &mut Vec<(About, f64, String)>,
+    motors: &mut Vec<motor::Limit>,
+    unreadable: &mut Vec<(About, String)>,
+) -> Result<(), String> {
     for item in items {
         let worked = item.attrs.iter().find(|(name, _)| name == "derives").map(|(_, derives)| Value::strings_first(derives)).unwrap_or_default();
         works.extend(worked.iter().map(|name| about(name, &item.label)));
         let Some((_, carried)) = item.attrs.iter().find(|(name, _)| name == "ratings") else { continue };
-        let Value::Data(data) = carried else { return Err(format!("{}: its ratings are not data", item.label)) };
-        let Some(by_name) = data.value().as_object() else { return Err(format!("{}: its ratings are not an object by name", item.label)) };
-        if let Some(name) = by_name.keys().find(|name| worked.contains(name)) {
-            return Err(format!("{}: '{name}' is a rating and a fact the part works out (its derives). Rename one", item.label));
-        }
+        let Value::Data(data) = carried else {
+            unreadable.push((about("ratings", &item.label), format!("{}: its ratings are not data", item.label)));
+            continue;
+        };
+        let Some(by_name) = data.value().as_object() else {
+            unreadable.push((about("ratings", &item.label), format!("{}: its ratings are not an object by name", item.label)));
+            continue;
+        };
         let record = item.attrs.iter().find(|(name, _)| name == "spec").and_then(|(_, spec)| if let Value::Data(spec) = spec { Some(spec.value()) } else { None });
-        for (name, rating) in by_name {
-            let rule = about(name, &item.label);
-            if rules.iter().any(|r| r.about == rule) {
-                continue;
+        let read = |name: &str, rating: &Json, formulas: &mut Vec<Formula>, least: &mut Vec<(About, f64, String)>| {
+            if worked.iter().any(|w| w == name) {
+                return Err(format!("{}: '{name}' is a rating and a fact the part works out (its derives). Rename one", item.label));
             }
             let bad = |what: &str| format!("{}: rating '{name}': {what}", item.label);
             let from = rating["from"].as_str().ok_or_else(|| bad("no `from`"))?;
@@ -260,7 +376,12 @@ fn ratings(items: &[ink_lang::Item], rules: &mut Vec<Rule>, formulas: &mut Vec<F
                 found.ok_or_else(|| bad(&format!("its record has no {}", said())))
             };
             let (mut terms, mut tables) = (vec![], 0);
-            for term in rating["ordered"].as_array().ok_or_else(|| bad("no `ordered`"))? {
+            let mut forms = FORMS.into_iter().filter_map(|k| rating.get(k).map(|v| (k, v)));
+            let Some((kind, form)) = forms.next() else { return Err(bad("no `ordered`, `reject-above` or `working-limit`")) };
+            if forms.next().is_some() {
+                return Err(bad("give only one of `ordered`, `reject-above` and `working-limit`"));
+            }
+            for term in form.as_array().ok_or_else(|| bad("expected a list of terms"))? {
                 if let (Some(_), Some(low)) = (term.get("read"), term.get("least")) {
                     let (Some(low), Some(unit)) = (low.as_f64(), term["unit"].as_str()) else { return Err(bad("`least` is a number, with its `unit`")) };
                     let (low, unit) = base(low, unit).map_err(|why| bad(&why))?;
@@ -301,7 +422,69 @@ fn ratings(items: &[ink_lang::Item], rules: &mut Vec<Rule>, formulas: &mut Vec<F
                     Term::Read(place(term)?)
                 });
             }
-            rules.push(Rule { about: rule, says: Says::Ordered(terms), from: from.into() });
+            let says = if rating["factored"] == true {
+                if kind != "ordered" || !matches!(&terms[..], [Term::Read(_), Term::Read(a), Term::Read(_)] if a.on == item.label && worked.contains(&a.what)) {
+                    return Err(bad("a factored order needs a load, its derived factored load and a capacity"));
+                }
+                terms.remove(1);
+                terms.push(Term::Read(about("min-safety-factor", &item.label)));
+                Says::Factored(terms)
+            } else if kind == "ordered" {
+                Says::Ordered(terms)
+            } else {
+                let limit = match terms.as_slice() {
+                    [Term::Read(_) | Term::Size(_), limit] | [Term::Number(..), Term::Read(_) | Term::Size(_), limit] if tables == 0 => limit,
+                    _ => return Err(bad(&format!("`{kind}` needs a demand and a limit, optionally preceded by a lower bound"))),
+                };
+                let derived = matches!(limit, Term::Read(a) | Term::Size(a) if a.on == item.label && worked.contains(&a.what));
+                if !(matches!(limit, Term::Number(..)) || kind == "reject-above" && derived) {
+                    return Err(bad(&format!("`{kind}` needs a limit from the part, not a design input")));
+                }
+                if from.trim().is_empty() {
+                    return Err(bad("name the source of the limit in `from`"));
+                }
+                if kind == "working-limit" { Says::WorkingLimit(terms) } else { Says::RejectAbove(terms) }
+            };
+            let mut rule = Rule { about: about(name, &item.label), says, from: from.into() };
+            let limit = record.and_then(|spec| motor::limit(&mut rule, spec, form));
+            Ok((rule, limit))
+        };
+        let (mut stalls, mut sustained) = (vec![], vec![]);
+        for (name, rating) in by_name {
+            let about = about(name, &item.label);
+            if rules.iter().any(|r| r.about == about) || unreadable.iter().any(|(a, _)| *a == about) {
+                continue;
+            }
+            let (tables, bounds) = (formulas.len(), least.len());
+            match read(name, rating, formulas, least) {
+                Ok((rule, limit)) => {
+                    if let Some(limit) = limit {
+                        works.push(limit.about.clone());
+                        motors.push(limit);
+                    }
+                    match FORMS.iter().find_map(|k| rating.get(*k)).and_then(|form| motor::torque(form, &item.label)) {
+                        Some(motor::Torque::Stall(asked)) => stalls.push((rules.len(), asked)),
+                        Some(motor::Torque::Sustained(kept_up)) => sustained.push(kept_up),
+                        None => {}
+                    }
+                    rules.push(rule);
+                }
+                Err(why) => {
+                    // A bad term can follow a table or a lower bound. Neither may affect another rating.
+                    formulas.truncate(tables);
+                    least.truncate(bounds);
+                    unreadable.push((about, why));
+                }
+            }
+        }
+        // Under its stall torque a motor may still overheat. That is a yes only beside a check, of the same shaft, against a
+        // torque its maker says it can keep up. What its record holds and nothing here checks does not count.
+        for (at, asked) in stalls {
+            if !sustained.iter().any(|kept_up| motor::covers(kept_up, &asked))
+                && let Says::Ordered(terms) | Says::WorkingLimit(terms) = &mut rules[at].says
+            {
+                rules[at].says = Says::RejectAbove(std::mem::take(terms));
+            }
         }
     }
     Ok(())

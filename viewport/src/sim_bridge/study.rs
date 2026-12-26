@@ -5,6 +5,9 @@ use crate::overlay::{Colormap, ScalarVolume, SimOverlay, VectorOverlay, WitnessS
 
 /// Convert a solved `ink_sim::SolvedStudy` directly into a `SimOverlay`.
 pub fn solved_study_to_overlay(study_name: &str, solved: &ink::sim::SolvedStudy) -> Result<SimOverlay, String> {
+    if let Some(why) = &solved.unloaded {
+        return Err(why.clone());
+    }
     let sol = &solved.sol;
     let gf = sol.grid_fields();
     let h = gf.h as f32;
@@ -49,6 +52,15 @@ pub fn solved_study_to_overlay(study_name: &str, solved: &ink::sim::SolvedStudy)
             Ok(SimOverlay { witnesses, ..volume_overlay(id, "Temperature", "°C", (min_t, max_t, None), Colormap::Inferno, vol, false) })
         }
         ink::sim::StudyPhysics::Elastic { .. } => {
+            if let Some((hz, _)) = sol.report.modes.first() {
+                // The solver scales the first mode to unit peak for display. It has no physical amplitude.
+                let dims = gf.dims.map(|d| (d + 1) as u32);
+                let origin_mm = gf.origin.map(|o| o as f32 - 0.5 * h);
+                let values = gf.node_values.chunks_exact(3).map(|v| v[0].hypot(v[1]).hypot(v[2])).collect();
+                let vol = ScalarVolume { origin_mm, step_mm: [h, h, h], dims, values };
+                let title = format!("Mode 1 · {hz:.2} Hz · relative motion only");
+                return Ok(volume_overlay(format!("sim:{study_name}:mode"), &title, "", (0., 1., None), Colormap::Viridis, vol, false));
+            }
             // Cell-centered von Mises stress field (MPa).
             let dims = gf.dims.map(|d| d as u32);
             let origin_mm = gf.origin.map(|o| o as f32);
@@ -142,4 +154,36 @@ fn build_fem_force_vectors(report: &ink::sim::Report, vol: &ScalarVolume, model_
             VectorOverlay { origin_mm: [(tip[0] - vec[0]) as f32, (tip[1] - vec[1]) as f32, (tip[2] - vec[2]) as f32], vector_mm: vec.map(|v| v as f32), color }
         })
         .collect()
+}
+
+#[test]
+fn an_unloaded_bar_has_no_safety_factor_overlay() {
+    let src = r#"(import "std")
+        (study press (shape (box 12 4 4)) (elastic (material aluminum-7075))
+          (fix wall (+ x 5)) (res 1))"#;
+    let mut doc = ink::load_str(src, "bar.ink", std::path::Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let ctx = doc.ctx(&[], 0.).unwrap();
+    let solved = ink::sim::SolvedStudy::run(&mut doc, &ctx, "press", &Default::default()).unwrap();
+    assert_eq!(solved_study_to_overlay("press", &solved).err().as_deref(), Some("study press has no load"));
+}
+
+#[test]
+fn a_mode_shape_needs_no_load_and_gives_no_safety_factor() {
+    for load in ["", "(load tip (force 0 0 -1N) (region (- 5 x)))"] {
+        let src = format!(
+            r#"(import "std")
+        (body bar (shape (box 12 4 4)) (attr material "aluminum-7075"))
+        (study press (shape (shape-of bar)) (elastic (material aluminum-7075))
+          (fix wall (+ x 5)) {load} (modes 2) (res 1))
+        (require safe (min-frequency press > 1Hz))"#
+        );
+        let mut doc = ink::load_str(&src, "bar.ink", std::path::Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let ctx = doc.ctx(&[], 0.).unwrap();
+        let solved = ink::sim::SolvedStudy::run(&mut doc, &ctx, "press", &Default::default()).unwrap();
+        let overlay = solved_study_to_overlay("press", &solved).unwrap();
+        assert!(overlay.scalar.is_some());
+        assert!(overlay.title.contains("Hz") && overlay.title.contains("relative motion"));
+        assert!(overlay.scalar.unwrap().units.is_empty() && overlay.vectors.is_empty());
+        assert!(overlay.witnesses.iter().all(|w| !w.detail.contains("SF ")));
+    }
 }

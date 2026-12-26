@@ -143,8 +143,7 @@ fn undecided_hint(tol: f64, ended: Ended, holds: &str, ranged: bool) -> String {
              where its formula switches branch (min, max, abs, clamp): there the bounds span every rate between the branches', at any size{params}"
         ),
         (_, Ended::Limit) => format!(
-            "the proof stopped at the search's limit of {} boxes, or would have passed four times that at its rate, or twice it an eighth of the way there (surfaces within the accuracy of each other over a large area){holds}. A larger (accuracy x) decides it sooner{params}",
-            ink_kernel::query::BOXES
+            "the proof reached its box limit or was on course to exceed it{holds}. This can happen where surfaces stay close over a large area, even at a coarser accuracy. Try checking a smaller region or a shorter span of motion{params}"
         ),
         (_, Ended::Stopped) => STOPPED.into(),
     }
@@ -202,7 +201,9 @@ pub fn check_json(c: &Check, all: &[String]) -> J {
         Evidence::Empty(p) => {
             proof_fields(&mut r, p, names, c.attained());
             if let Verdict::Disproven { value, .. } = &p.verdict {
+                // The deepest point found, by a walk from the witness: there may be a deeper one.
                 r["depth"] = n(-p.deepest.map_or(*value, |d| d.1));
+                r["depth_is"] = json!("at least");
                 if let Some((at, _)) = p.deepest {
                     r["depth_at"] = v3(at);
                 }
@@ -236,8 +237,7 @@ pub fn check_json(c: &Check, all: &[String]) -> J {
                     let finest = up((*cell).map_or(*res, |[lo, hi]| (0..3).map(|k| hi[k] - lo[k]).fold(f64::INFINITY, f64::min)));
                     r["hint"] = json!(match ended {
                         Ended::Limit => format!(
-                            "The proof stopped at the search's limit of {} boxes, or would have passed four times that at its rate, or twice it an eighth of the way there. On the cells it reached, {near}{holds}. {smaller}{}",
-                            ink_kernel::query::BOXES,
+                            "The proof stopped at the search's limit of boxes, or would have passed four times that at its rate, or twice it an eighth of the way there. On the cells it reached, {near}{holds}. {smaller}{}",
                             narrower(!names.read.is_empty())
                         ),
                         Ended::Stopped => STOPPED.into(),
@@ -272,10 +272,10 @@ pub fn check_json(c: &Check, all: &[String]) -> J {
             sampled_fields(&mut r, sampled.as_ref(), names);
             r["res"] = n(*res);
         }
-        Evidence::Metric { measured: v, head, form, of, undecided, estimate, grid_error, .. } => {
+        Evidence::Metric { measured: v, head, form, of, undecided, estimate, grid_error, grid_under, .. } => {
             match &v.value {
                 Ok(x) if *x == f64::INFINITY => {
-                    r["value"] = json!(v.band.as_ref().filter(|b| b.low.is_finite()).map_or("none".to_string(), |b| format!("at least {}", crate::claims::sig(b.low))))
+                    r["value"] = json!(v.band.as_ref().filter(|b| b.low.is_finite()).map_or("none".to_string(), |b| format!("at least {}", crate::claims::sig_down(b.low))))
                 }
                 Ok(x) => r["value"] = n(*x),
                 Err(why) => {
@@ -295,7 +295,13 @@ pub fn check_json(c: &Check, all: &[String]) -> J {
                         None => parts.push(("grid".to_string(), e)),
                     }
                 }
-                let widened = crate::Band { low: b.low - e.unwrap_or(0.0), high: b.high + e.unwrap_or(0.0), parts, basis: b.basis.clone(), narrows: b.narrows.clone() };
+                let widened = crate::Band {
+                    low: b.low - grid_under.or(e).filter(|_| e.is_some()).unwrap_or(0.0),
+                    high: b.high + e.unwrap_or(0.0),
+                    parts,
+                    basis: b.basis.clone(),
+                    narrows: b.narrows.clone(),
+                };
                 let basis = match e {
                     Some(_) => format!("{} This claim's low and high, as it was decided: widened on each side by its grid error (grid_error, its grid part).", widened.basis),
                     None => widened.basis.clone(),
@@ -317,6 +323,9 @@ pub fn check_json(c: &Check, all: &[String]) -> J {
             }
             if let Some((e, _)) = grid_error {
                 r["grid_error"] = n(*e);
+                if let Some(under) = grid_under {
+                    r["grid_error_under"] = n(*under);
+                }
             }
             let excludes: Vec<J> = v
                 .excluded

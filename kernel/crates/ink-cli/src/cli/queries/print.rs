@@ -8,10 +8,15 @@ use ink::hash::MixHash;
 use ink::mesh::find;
 use ink::mesh::printability::{Bridge, FloatingRing, OverhangCluster, PrintCheckOpts, PrintReport, check, is_overhang_face};
 use ink::v3::{cross, dot, norm, normal, scale, sub};
+use std::borrow::Cow;
 
 pub(crate) fn cmd_print_check(s: &mut Session, a: &Args) -> Result<J, InkError> {
     let opts = print_opts(a)?;
-    let items = s.items(a)?;
+    let mut items = s.items(a)?;
+    if let [it] = items.as_mut_slice() {
+        let plan = ink::lang::print_plan::PrintPlan::read(&s.doc, it).map_err(InkError::msg)?;
+        plan.place(s, it)?;
+    }
     let (meshed, _) = mesh_items(s, a, &items, MeshHow::PRINT)?;
     let mut warnings = mesh_warnings(&meshed);
     let folds = meshed
@@ -29,10 +34,17 @@ pub(crate) fn cmd_print_check(s: &mut Session, a: &Args) -> Result<J, InkError> 
 /// What `ink verify dfm --process 3d-print` finds with the printer `opts` describe, or why it could not say. None in an
 /// `ink` without it.
 pub(super) fn made(s: &mut Session, items: &[Item], opts: PrintCheckOpts) -> Option<Result<J, String>> {
-    let how = Making { process: "3d-print", max_overhang: Some(opts.max_angle_deg), max_bridge: Some(opts.max_bridge), bead_width: Some(opts.nozzle_w), ..Default::default() };
+    let how = Making {
+        process: "3d-print",
+        max_overhang: Some(opts.max_angle_deg),
+        max_bridge: Some(opts.max_bridge),
+        bead_width: Some(opts.nozzle_w),
+        as_placed: true,
+        ..Default::default()
+    };
     Some(match making(s, items, how)? {
         Ok(Evidence::Passed(v) | Evidence::Failed(v) | Evidence::Incomplete(v)) => Ok(v),
-        Ok(Evidence::NotApplicable) => return None,
+        Ok(Evidence::NotApplicable(_)) => return None,
         Err(e) => Err(e),
     })
 }
@@ -76,7 +88,7 @@ pub(super) fn advice(
     let o = counted(opts);
     let mut targets: Vec<J> = Vec::with_capacity(meshed.len());
     for (m, &fold) in meshed.iter().zip(folds) {
-        let world = format.map_or_else(|| m.world(), |f| f.mesh(m));
+        let world = format.map_or_else(|| Cow::Owned(m.world()), |f| f.mesh(m));
         let mut report = check(&world, &o);
         if report.unread.is_none()
             && let Some(it) = items.iter().find(|it| it.label == m.label)
@@ -101,7 +113,20 @@ pub(super) fn advice(
         if let Some(issue) = report.shells.and_then(|s| s.warning()) {
             warnings.push(format!("{}: {issue}", m.label));
         }
-        let (issues, warned) = found(&m.label, &report, fold, made);
+        let (mut issues, warned) = found(&m.label, &report, fold, made);
+        if let Some(it) = items.iter().find(|it| it.label == m.label) {
+            match ink::lang::print_plan::PrintPlan::read(&s.doc, it) {
+                Err(reason) => issues.push(reason),
+                Ok(plan) => {
+                    if items.len() > 1 && plan.orient.is_some_and(|o| o != ink::lang::print_plan::Orientation::AsPlaced) {
+                        issues.push(format!("The assembly stays together. Check the stated print rotation separately with --target {}.", m.label));
+                    }
+                    if plan.supports == Some(true) {
+                        issues.push(format!("Support contact is unverified. Run ink print slice FILE --target {} --verify --json.", m.label));
+                    }
+                }
+            }
+        }
         let mut j = json!({"target": m.label, "res": n(m.quality.res)});
         if format.is_some() {
             if matches!(format, Some(PrintFormat::Stl)) && meshed.len() > 1 && report.unread.is_none() {
@@ -150,7 +175,8 @@ pub(super) fn advice(
     }
     let mut r = json!({});
     if format.is_none() {
-        r["printable"] = json!(targets.iter().all(|t| t["printable"] == true));
+        let all = targets.iter().all(|t| t["printable"] == true);
+        r["printable"] = if all && !s.refused.is_empty() { J::Null } else { json!(all) };
     }
     if made.is_some() {
         r["judged_by"] = json!("ink verify dfm --process 3d-print");

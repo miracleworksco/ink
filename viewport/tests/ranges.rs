@@ -293,10 +293,18 @@ fn model_formulas(most: usize) -> Vec<(String, Changing, f64, Vec<ink_viewport::
 }
 
 fn holds(lo: f64, hi: f64, v: f64, slack: f64) -> bool {
-    if !v.is_finite() {
-        return lo <= -BIG || hi >= BIG;
-    }
     (lo <= -BIG || lo <= v + slack) && (hi >= BIG || hi >= v - slack)
+}
+
+#[test]
+fn an_unknown_end_does_not_relax_the_opposite_bound() {
+    assert!(!holds(-BIG, 5.0, f64::INFINITY, 0.0));
+    assert!(!holds(5.0, BIG, f64::NEG_INFINITY, 0.0));
+    assert!(holds(-BIG, 5.0, f64::NEG_INFINITY, 0.0));
+    assert!(holds(5.0, BIG, f64::INFINITY, 0.0));
+    assert!(!holds(-BIG, 5.0, f64::NAN, 0.0));
+    assert!(!holds(5.0, BIG, f64::NAN, 0.0));
+    assert!(holds(-BIG, BIG, f64::NAN, 0.0));
 }
 
 #[test]

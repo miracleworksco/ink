@@ -1,17 +1,18 @@
-//! `(drive NAME MEMBER STATION ... OPTION ...)`: one belt, chain or cable drive from one declaration (std.ink, drives).
+//! `(drive NAME MEMBER STATION ... OPTION ...)`: one belt, chain, cable or cable chain from one declaration (std.ink, drives).
 //!
 //! The stations are instances already placed, so their frames give the path. From it come the member's body
 //! (a belt's shape and carried profile, a chain's links, a cable's swept section), a coupling a run, each free
 //! wheel's turn and the claims that it closes and meshes. The geometry is std's (belt-route, sync-belt-around,
 //! roller-chain-around, cable-route); this places it and wires it up. A belt and a chain run in one plane, here;
-//! a cable runs from wheel to wheel in space (cable.rs).
+//! a cable runs from wheel to wheel in space (cable.rs); a cable chain is its links between two clamps (cable_chain.rs).
 use super::*;
 use ink_core::v3::{cross, dot};
 
 mod cable;
+mod cable_chain;
 
 const USAGE: &str = "usage: (drive NAME MEMBER STATION ... OPTION ...), its stations instances placed above, in the order the member meets them. \
-                     MEMBER (timing-belt PROFILE WIDTH), (chain STANDARD) or (cable DIAMETER ROPE). `ink spec --section Drives`";
+                     MEMBER (timing-belt PROFILE WIDTH), (chain STANDARD), (cable DIAMETER ROPE) or (cable-chain LINK COUNT). `ink spec --section Drives`";
 const USAGE_BELT: &str = "usage: (drive NAME (timing-belt PROFILE WIDTH) STATION ... OPTION ...): STATION (pulley PATH TEETH), (idler PATH RADIUS) or \
                      (clamp PATH POINT), instances placed above, in the order the belt meets them, a wheel with (pulley PATH TEETH FRAME) at a frame of its \
                      part, and cw or ccw last where it says which way the belt runs round its z; OPTION (teeth N) for a loop, (length MM) for an \
@@ -162,6 +163,13 @@ struct Plane {
 }
 
 impl Plane {
+    /// A positive turn about a local axis, seen in the drive plane. A mirror can reverse
+    /// x towards y without reversing z. Heights and the stated cw/ccw still go by z.
+    fn turn_sign(&self, doc: &Doc, xf: &Xf, axis: usize) -> f64 {
+        let column = |i: usize| xf.r.map(|row| doc.load_eval(row[i % 3]));
+        dot(cross(column(axis + 1), column(axis + 2)), self.n).signum()
+    }
+
     /// The plane square to `n`, its x and y the assembly's own axes where `n` is one of them.
     fn square_to(n: [f64; 3]) -> Plane {
         let axis = |k: usize, s: f64| std::array::from_fn(|i| if i == k { s } else { 0.0 });
@@ -195,13 +203,19 @@ impl Doc {
         let mut ctx = self.load_ctx_for(&[f]);
         if reads(Var::T) {
             ctx.t_span = Some((-1e12, 1e12));
+            // How two parts that go the same way stand to each other: what they go by is in it twice, and cancels.
+            if let Some(&[v]) = ink_kernel::rigid::simplified(&mut self.g, &[f], &ctx).as_deref()
+                && !self.g.depends_on_t(v)
+            {
+                return v;
+            }
         }
         let at = eval::eval_interval(&Tape::new(&self.g, f), &ctx, [ink_core::interval::I::point(0.0); 3], None);
         if at.lo == at.hi && at.lo.is_finite() { self.g.constant(at.lo) } else { f }
     }
 
     /// A record's number at `key`, where it is a record that has one.
-    fn record_number(&self, rec: &Value, key: &str) -> Option<f64> {
+    pub(crate) fn record_number(&self, rec: &Value, key: &str) -> Option<f64> {
         match rec {
             Value::Data(d) => d.get(key).and_then(|v| v.value().as_f64()),
             _ => None,
@@ -250,10 +264,11 @@ impl Doc {
         Value::list(p.map(|f| Value::Field(f, None)).to_vec())
     }
 
-    fn drive_claim(&mut self, c: &Sexp, name: String, text: String, value: NodeId, terms: Vec<(String, NodeId)>) -> R<()> {
+    pub(super) fn drive_claim(&mut self, c: &Sexp, name: String, text: String, value: NodeId, terms: Vec<(String, NodeId)>) -> R<()> {
         if self.asserts.iter().any(|x| x.name == name) {
-            return Err(self.err(c, format!("a drive already claims '{name}'")));
+            return Err(self.err(c, format!("'{name}' is claimed already")));
         }
+        let value = self.drive_marked(value);
         let (file, line, scope) = self.claim_site(c);
         self.asserts.push(AssertDef {
             name,
@@ -284,44 +299,112 @@ impl Doc {
         self.drive_shape_claim(c, name, claim, text)
     }
 
-    fn drive_shape_claim(&mut self, c: &Sexp, name: String, claim: Claim, text: String) -> R<()> {
+    pub(super) fn drive_shape_claim(&mut self, c: &Sexp, name: String, claim: Claim, text: String) -> R<()> {
         if self.asserts.iter().any(|x| x.name == name) {
-            return Err(self.err(c, format!("a drive already claims '{name}'")));
+            return Err(self.err(c, format!("'{name}' is claimed already")));
         }
+        let claim = match claim {
+            Claim::Touches(a, b) => Claim::Touches(self.drive_marked(a), b),
+            Claim::Disjoint(a, b) => Claim::Disjoint(self.drive_marked(a), b),
+            Claim::Empty(f) => Claim::Empty(self.drive_marked(f)),
+            other => other,
+        };
         let (file, line, scope) = self.claim_site(c);
         self.asserts.push(AssertDef { name, claim, text, bound: None, res: None, accuracy: None, quantity: None, file, scope, line, terms: Vec::new(), fixed: Vec::new() });
         Ok(())
     }
 
+    /// An allowance `fields` read, through solves too. What is made of their one value as the model loads holds at no other.
+    fn drive_allowance(&self, fields: &[NodeId]) -> Option<usize> {
+        use crate::load_reads::Read;
+        if self.allowances.is_empty() {
+            return None;
+        }
+        let reads = self.reads_behind(self.params_read(fields).into_iter().map(Read::Param));
+        self.allowances.iter().find_map(|&(k, w)| (w != 0. && reads.contains(&Read::Param(k))).then_some(k))
+    }
+
+    /// A drive draws its member in one plane and one way round its wheels, and turns its wheels from one angle, all as the
+    /// model loads. Where an allowance may change those (`fields`, by what each is), nothing the drive makes or claims is settled.
+    /// (What moves the whole of its assembly is not read here.)
+    fn drive_unsettled(&mut self, c: &Sexp, name: &str, fields: impl IntoIterator<Item = (String, Vec<NodeId>)>) -> R<()> {
+        let Some((k, what)) = fields.into_iter().find_map(|(what, f)| self.drive_allowance(&f).map(|k| (k, what))) else { return Ok(()) };
+        let zero = self.g.constant(0.);
+        let why = format!("the drive '{name}' was worked out only at the nominal value of '{}', an allowance on {what}. Use numbers that do not read it", self.params[k].name);
+        let mark = crate::estimate::marker(self, c, zero, why)?;
+        self.building.as_mut().unwrap().unsettled = Some(mark);
+        Ok(())
+    }
+
+    /// Whether the design moves what these place: each is no one number, for more than an allowance, which moves nothing.
+    fn drive_moves(&self, fields: &[NodeId]) -> bool {
+        fields.iter().any(|&f| {
+            let read = self.params_read(&[f]);
+            self.g.constant_value(f).is_none() && (self.g.depends_on_t(f) || read.is_empty() || read.iter().any(|k| !self.allowances.iter().any(|a| a.0 == *k)))
+        })
+    }
+
+    /// `f`, left open where the drive being made is (`drive_unsettled`).
+    fn drive_marked(&mut self, f: NodeId) -> NodeId {
+        match self.building.as_ref().and_then(|b| b.unsettled) {
+            Some(mark) => self.g.select(mark, f, f),
+            None => f,
+        }
+    }
+
     /// The least and most `f` (a number of t) takes over the file's motion: an interval bound on each of 256
-    /// equal pieces of its span, which it then holds over as a box found at load does (a moment asked beyond it is
+    /// equal pieces of its span, and where one of those is the least or the most of all, on its halves, until that is as
+    /// good as reached. It then holds over the span as a box found at load does (a moment asked beyond it is
     /// refused). None where one is not finite, `f` reads t and the file states no motion, or it reads a param
-    /// ranged or toleranced, whose every value it does not bound.
+    /// ranged or toleranced, or an allowance, whose every value it does not bound.
     fn over_motion(&mut self, f: NodeId) -> Option<(f64, f64)> {
-        if self.params_read(&[f]).iter().any(|&k| self.ranged.iter().any(|r| r.0 == k) || self.params[k].tol.is_some()) {
+        if self.drive_allowance(&[f]).is_some() || self.params_read(&[f]).iter().any(|&k| self.ranged.iter().any(|r| r.0 == k) || self.params[k].tol.is_some()) {
             return None;
         }
         let at = self.load_eval(f);
         if !self.g.depends_on_t(f) {
             return at.is_finite().then_some((at, at));
         }
-        let file = crate::Scope { file: self.running.last().copied().unwrap_or(self.scope.file) };
-        let (a, b) = self.span_of(file)?;
+        let (a, b) = self.span_here()?;
         let (t0, t1) = (a.min(0.0), b.max(0.0));
         self.load_t.push(((t0, t1), self.form_at.clone()));
         let tape = Tape::new(&self.g, f);
         let base = self.load_ctx_for(&[f]);
         const PIECES: usize = 256;
-        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-        for k in 0..PIECES {
-            let mut ctx = base.clone();
-            ctx.t_span = Some((t0 + (t1 - t0) * k as f64 / PIECES as f64, t0 + (t1 - t0) * (k + 1) as f64 / PIECES as f64));
-            let i = eval::eval_interval(&tape, &ctx, [ink_core::interval::I::point(0.0); 3], None);
-            if !(i.lo.is_finite() && i.hi.is_finite()) {
-                return None;
-            }
-            (lo, hi) = (lo.min(i.lo), hi.max(i.hi));
+        /// How often a piece is halved at most, and how near what is reached a bound is good, of all that `f` goes through.
+        const HALVED: usize = 4096;
+        const NEAR: f64 = 1e-3;
+        let over = |(a, b): (f64, f64)| {
+            let ctx = eval::Ctx { t: 0.5 * (a + b), t_span: (a < b).then_some((a, b)), ..base.clone() };
+            eval::eval_interval(&tape, &ctx, [ink_core::interval::I::point(0.0); 3], None)
+        };
+        let at = |k: usize| t0 + (t1 - t0) * k as f64 / PIECES as f64;
+        let pieces: Vec<((f64, f64), ink_core::interval::I)> = (0..PIECES).map(|k| (at(k), at(k + 1))).map(|p| (p, over(p))).collect();
+        if pieces.iter().any(|(_, i)| !(i.lo.is_finite() && i.hi.is_finite())) {
+            return None;
         }
+        let reached: Vec<_> = pieces.iter().map(|((a, b), _)| over((0.5 * (a + b), 0.5 * (a + b)))).collect();
+        let most = |s: f64| reached.iter().map(|i| if s > 0.0 { i.lo } else { -i.hi }).fold(f64::NEG_INFINITY, f64::max);
+        let near = NEAR * (most(1.0) + most(-1.0)).max(0.0);
+        // The most of it, or of it the other way round.
+        let end = |s: f64| {
+            let (mut met, mut left) = (most(s), pieces.iter().map(|(p, i)| (if s > 0.0 { i.hi } else { -i.lo }, *p)).collect::<Vec<_>>());
+            for _ in 0..HALVED {
+                let k = (0..left.len()).max_by(|&i, &j| left[i].0.total_cmp(&left[j].0)).expect("there are pieces");
+                let (high, (a, b)) = left[k];
+                let mid = 0.5 * (a + b);
+                if high <= met + near || !(a < mid && mid < b) {
+                    break;
+                }
+                let of = |i: ink_core::interval::I| if s > 0.0 { (i.lo, i.hi) } else { (-i.hi, -i.lo) };
+                met = met.max(of(over((mid, mid))).0);
+                // (What holds over all of a piece holds over its half.)
+                left[k] = (of(over((a, mid))).1.min(high), (a, mid));
+                left.push((of(over((mid, b))).1.min(high), (mid, b)));
+            }
+            left.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max)
+        };
+        let (lo, hi) = (-end(-1.0), end(1.0));
         Some((lo, hi))
     }
 
@@ -334,8 +417,7 @@ impl Doc {
         if !centres.iter().any(|&f| self.g.depends_on_t(f)) {
             return None;
         }
-        let file = crate::Scope { file: self.running.last().copied().unwrap_or(self.scope.file) };
-        let (a, b) = self.span_of(file)?;
+        let (a, b) = self.span_here()?;
         let ctx = self.load_ctx_for(&centres);
         let times: Vec<f64> = (0..256).map(|k| a + (b - a) * k as f64 / 255.0).collect();
         let mut at = Vec::new();
@@ -502,7 +584,7 @@ impl Doc {
     /// part's own coordinates.
     fn station_point(&mut self, path: &str, path_at: &Sexp, xf: &Xf, size: &Sexp, what: &str, usage: &str) -> R<[NodeId; 3]> {
         let child = self.end_child(path).map_err(|m| self.err(path_at, m))?;
-        let named = size.sym().filter(|n| self.frames_of(&child).iter().any(|(m, _)| m == n) && self.arg_env().iter().all(|(k, _)| k != n) && self.def(n).is_none());
+        let named = size.sym().filter(|n| self.arg_env().iter().all(|(k, _)| k != n) && self.def(n).is_none() && self.has_frame(&child, n));
         Ok(match named {
             Some(n) => self.frame_of(path, Some(n)).map_err(|m| self.err(size, m))?.0.t,
             None => {
@@ -591,15 +673,23 @@ impl Doc {
         Ok(w)
     }
 
-    /// Where on the wheel at `path` a station's FRAME is: a frame its part names, or one in the part's coordinates.
+    /// Where on the wheel at `path` a station's FRAME is.
     fn groove_at(&mut self, path: &str, e: &Sexp) -> R<Xf> {
+        self.frame_on(
+            path,
+            e,
+            "a wheel's FRAME is where its teeth, drum or groove are on its part, their middle and their axis its z: a frame the part names, or (at ...) in its coordinates",
+        )
+    }
+
+    /// A frame its part names, or one in the part's coordinates.
+    fn frame_on(&mut self, path: &str, e: &Sexp, hint: &str) -> R<Xf> {
         let child = self.end_child(path).map_err(|m| self.err(e, m))?;
         if let Some(n) = e.sym()
-            && let Some((_, xf)) = self.frames_of(&child).iter().find(|(m, _)| m == n)
+            && let Ok(xf) = self.named_frame(&child, n)
         {
-            return Ok(*xf);
+            return Ok(xf);
         }
-        let hint = "a wheel's FRAME is where its teeth, drum or groove are on its part, their middle and their axis its z: a frame the part names, or (at ...) in its coordinates";
         match self.eval(e, &mut self.arg_env()) {
             Ok(Value::Frame(xf, _)) => Ok(xf),
             Ok(_) => Err(self.err_hint(e, format!("no frame of '{path}' and no frame"), Some(hint.into()))),
@@ -608,24 +698,31 @@ impl Doc {
         }
     }
 
-    /// The turn (degrees) of the joint that carries the instance `name` of the assembly being built, where it is
-    /// placed on something a turning joint carries (a pulley on a motor's shaft): the design turns it.
-    fn rides_a_turn(&self, name: &str, depth: usize) -> Option<NodeId> {
-        let asm = &self.building.as_ref().unwrap().asm;
-        let inst = asm.instances.iter().find(|i| i.name == name).filter(|_| depth < 32)?;
-        inst.on.iter().filter(|r| r.up == 0).find_map(|r| {
-            let mut segs = r.path.split('/');
-            let first = segs.next().unwrap_or_default();
-            let top = asm.instances.iter().find(|i| i.name == first)?;
-            let turn = |i: &Instance| i.joint.as_ref().filter(|j| j.turn).map(|j| j.drive);
-            let (mut found, mut child) = (turn(top), top.child.clone());
-            for seg in segs {
-                let Some(i) = self.assembly(&child).and_then(|a| a.instances.iter().find(|i| i.name == seg)) else { break };
-                found = found.or(turn(i));
-                child = i.child.clone();
+    /// The joint turning this wheel and its enclosing placements, innermost first.
+    /// A reflection after the joint changes the tooth datum but not the joint's turn.
+    fn rides_a_turn(&self, path: &str) -> Option<(&Joint, Vec<Xf>)> {
+        fn find<'a>(doc: &'a Doc, asm: &'a Assembly, path: &str, depth: usize) -> Option<(&'a Joint, Vec<Xf>)> {
+            let (name, rest) = path.split_once('/').map_or((path, None), |(p, q)| (p, Some(q)));
+            let inst = asm.instances.iter().find(|i| i.name == name)?;
+            // Follow the spindle before any local indexing turn on the mounted wheel.
+            if depth < 32
+                && let Some(carrier) = inst.on.iter().filter(|r| r.up == 0).find_map(|r| find(doc, asm, &r.path, depth + 1))
+            {
+                return Some(carrier);
             }
-            found.or_else(|| (first != name).then(|| self.rides_a_turn(first, depth + 1)).flatten())
-        })
+            if let Some(turn) = inst.joint.as_ref().filter(|j| j.turn) {
+                return Some((turn, Vec::new()));
+            }
+            if let Some(rest) = rest
+                && let Some(child) = doc.assembly(&inst.child)
+                && let Some((joint, mut parents)) = find(doc, child, rest, depth)
+            {
+                parents.push(inst.at);
+                return Some((joint, parents));
+            }
+            None
+        }
+        find(self, &self.building.as_ref().unwrap().asm, path, 0)
     }
 
     /// A body the kernel makes, from its clauses, which read what it is given by name.
@@ -637,7 +734,7 @@ impl Doc {
         built
     }
 
-    pub(super) fn made_kept(&mut self, built: Body) {
+    pub(crate) fn made_kept(&mut self, built: Body) {
         self.body_index.insert(built.name.clone(), self.bodies.len());
         self.bodies.push(built);
     }
@@ -645,9 +742,37 @@ impl Doc {
     /// An instance the kernel makes, placed on no part: a drive's member, whose material's push is on what its runs
     /// and wraps lie on, or a harness.
     pub(super) fn made_instance(&mut self, name: &str, child: &str, at: Xf) {
-        let b = self.building.as_mut().unwrap();
-        b.later.retain(|l| l != name);
-        b.asm.instances.push(Instance::of(name.to_string(), child.to_string(), at));
+        self.building.as_mut().unwrap().push_instance(Instance::of(name.to_string(), child.to_string(), at));
+    }
+
+    /// An assembly the kernel makes, placed as the instance `name`: a harness's parts, a cable chain's links.
+    pub(super) fn made_assembly(&mut self, name: &str, instances: Vec<Instance>, at: Xf, chain: Option<Arc<crate::model::CableChain>>) {
+        let asm = format!("{}/{name}", self.building.as_ref().unwrap().asm.name);
+        let (file, scope) = (self.file.clone(), self.scope);
+        self.assembly_index.insert(asm.clone(), self.assemblies.len());
+        self.assemblies.push(Assembly {
+            name: asm.clone(),
+            params: Vec::new(),
+            of: None,
+            instances,
+            coordinate_inputs: Vec::new(),
+            frames: Vec::new(),
+            ports: Default::default(),
+            wirings: Vec::new(),
+            free_wires: Vec::new(),
+            unlaid: false,
+            frame_on: Vec::new(),
+            mixed_frames: Vec::new(),
+            mixed_placements: HashSet::new(),
+            variable_bodies: HashSet::new(),
+            relations: Vec::new(),
+            clauses: Vec::new(),
+            file,
+            mass: None,
+            scope,
+            chain,
+        });
+        self.made_instance(name, &asm, at);
     }
 
     /// Refuses to turn a wheel that another instance is already placed on.
@@ -662,6 +787,7 @@ impl Doc {
 
     /// Turns the wheel at instance `k` about its own z by `deg` degrees, the drive `name` its joint.
     fn drive_turns(&mut self, k: usize, name: &str, deg: NodeId, c: &Sexp) -> R<()> {
+        let deg = self.drive_marked(deg);
         let (zero, one) = (self.g.constant(0.0), self.g.constant(1.0));
         let motion = self.rotation([zero, zero, one], deg, c)?;
         // As an instance's own (turn z ...) is: its rate read from the same sine and cosine.
@@ -682,13 +808,14 @@ impl Doc {
             return Err(self.err_hint(c, "bad drive", Some(USAGE.into())));
         }
         let name = self.name_of(&parts[1])?;
-        if name.contains('/') || self.building.as_ref().unwrap().asm.instances.iter().any(|i| i.name == name) {
+        if name.contains('/') || self.building.as_ref().unwrap().instance(&name).is_some() {
             return Err(self.err(&parts[1], format!("a drive's NAME is its member's instance: '{name}' is invalid or duplicated")));
         }
         let asm = self.building.as_ref().unwrap().asm.name.clone();
         // The member's head is the drive's own word: (chain ...), (cable ...) and (tendon ...) are read here.
         let (flex, b, width) = match parts[2].head_args() {
             Some(("cable" | "tendon", args)) => return self.drive_cable(c, parts, name, args),
+            Some(("cable-chain", args)) => return self.drive_cable_chain(c, parts, name, args),
             Some(("chain", args)) => {
                 let hint = "a chain is (chain STANDARD), STANDARD a chain standard: ANSI-25, ANSI-35, ANSI-40, ANSI-50, ANSI-60, ISO-04B to ISO-10B, or a catalog's";
                 let [standard] = args else { return Err(self.err_hint(&parts[2], hint, Some(USAGE_CHAIN.into()))) };
@@ -712,7 +839,7 @@ impl Doc {
                 (Flex::Chain, rec, Value::Field(self.g.constant(width), None))
             }
             other => {
-                let msg = "a drive's member is (timing-belt PROFILE WIDTH), PROFILE a belt profile (gt2-2mm, htd-5m, a catalog's), (chain STANDARD) or (cable DIAMETER ROPE)";
+                let msg = "a drive's member is (timing-belt PROFILE WIDTH), PROFILE a belt profile (gt2-2mm, htd-5m, a catalog's), (chain STANDARD), (cable DIAMETER ROPE) or (cable-chain LINK COUNT)";
                 // A head nothing can call (roller-chain, v-belt) is no member: said as that, not as an unknown function with a
                 // nearby name. What the evaluator would call, or refuse in words of its own, is left to it.
                 let unknown = |me: &Self, h: &str| {
@@ -874,6 +1001,10 @@ impl Doc {
             }
         }
 
+        let read = stations.iter().map(|s| (format!("where '{}' is", s.path), s.xf.entries().into_iter().chain(s.o).chain(s.groove.iter().flat_map(Xf::entries)).collect()));
+        let read: Vec<_> = read.chain([("its advance or phase".to_string(), advance.into_iter().chain(phase).collect())]).collect();
+        self.drive_unsettled(c, &name, read)?;
+
         // The plane: square to the first wheel's axis, through its origin. Every wheel turns square to it.
         // A wheel on a motor's shaft turns about its own axis, which then reads the motor's angle and is no
         // constant: its axis is read where the model loads (params as given, t = 0).
@@ -885,7 +1016,7 @@ impl Doc {
             Some(k) => std::array::from_fn(|i| if i == k { n0[k].signum() } else { 0.0 }),
             None => n0,
         };
-        let mut signs = vec![1.0; stations.len()];
+        let mut z_signs = vec![1.0; stations.len()];
         for &i in &wheels {
             let z = axis(self, &stations[i]);
             let along = dot(z, n0);
@@ -899,11 +1030,11 @@ impl Doc {
                 );
                 return Err(self.err_hint(&s.at, msg, Some(hint.into())));
             }
-            signs[i] = along.signum();
+            z_signs[i] = along.signum();
             // The route uses this fixed plane and axis sense throughout motion.
             let station = &stations[i];
             let axis = std::array::from_fn(|j| self.still(station.xf.r[j][2]));
-            let alignment = self.along(axis, n0.map(|v| v * signs[i]));
+            let alignment = self.along(axis, n0.map(|v| v * z_signs[i]));
             if self.g.as_const(alignment).is_none() {
                 let min = self.g.constant(MIN_ALIGNMENT);
                 let margin = self.g.sub(alignment, min);
@@ -960,7 +1091,7 @@ impl Doc {
             }
         }
         let round = |sense: f64| runs_round(&turns.iter().map(|w| Turn { way: sense * w.way, ..*w }).collect::<Vec<_>>(), !open);
-        let told: Vec<(usize, f64)> = wheels.iter().filter_map(|&i| Some((i, stations[i].said? * signs[i] * stations[i].face()))).collect();
+        let told: Vec<(usize, f64)> = wheels.iter().filter_map(|&i| Some((i, stations[i].said? * z_signs[i] * stations[i].face()))).collect();
         let by_order = if area < -1e-9 { -1.0 } else { 1.0 };
         let (mut sense, other) = match told[..] {
             [(i, sense), ref rest @ ..] => {
@@ -992,7 +1123,7 @@ impl Doc {
         };
         if !open && sense < 0.0 {
             plane = Plane::square_to(n0.map(|v| -v));
-            signs.iter_mut().for_each(|s| *s = -*s);
+            z_signs.iter_mut().for_each(|s| *s = -*s);
             sense = 1.0;
         }
         // The plane is where a clamp holds the belt; with no clamp, through the first pulley's origin (a wheel
@@ -1087,6 +1218,10 @@ impl Doc {
         };
         // The same route on the line a chain's material passes at its own speed.
         let mean_route = if held.is_some() { route_circles.clone() } else { Value::list(mean.clone()) };
+        let mut angle_signs = vec![1.0; stations.len()];
+        for &i in &wheels {
+            angle_signs[i] = plane.turn_sign(self, &stations[i].xf, 2);
+        }
         let turn_of = |me: &mut Self, w: usize, shift: NodeId, datum: f64| -> R<NodeId> {
             let (i, s) = (num(me, w as f64), fld(shift));
             let at = match (chain, open) {
@@ -1097,16 +1232,15 @@ impl Doc {
             if datum == 0.0 {
                 return Ok(at);
             }
-            // The rim's datum must point at the requested phase. Its local angle is
-            // reversed when the wheel faces away from the plane normal.
-            let local = me.g.constant(signs[wheels[w]] * datum);
+            // The rim's datum must point at the requested phase.
+            let local = me.g.constant(angle_signs[wheels[w]] * datum);
             Ok(me.g.sub(at, local))
         };
         // Where the wheel's own +x points in the plane, and whether the design turns it.
         let heading = |me: &mut Self, s: &Station| -> ([NodeId; 2], bool) {
             let x = [s.xf.r[0][0], s.xf.r[1][0], s.xf.r[2][0]];
             let e = [me.along(x, plane.x), me.along(x, plane.y)];
-            (e, x.iter().any(|&f| me.g.constant_value(f).is_none()))
+            (e, me.drive_moves(&x))
         };
 
         // Each pulley's rim, read where the belt runs: where its lands are from its +x (on it for std's pulleys,
@@ -1140,15 +1274,15 @@ impl Doc {
                 true => 0.5 * pitch / (std::f64::consts::PI / teeth_n).sin(),
                 false => pitch * teeth_n / std::f64::consts::TAU - pld - 0.25 * reach,
             };
-            let z = (self.load_eval(d) - dot(at_load[i], plane.n)) * signs[i];
+            let z = (self.load_eval(d) - dot(at_load[i], plane.n)) * z_signs[i];
             let step = std::f64::consts::TAU / teeth_n;
             let (tape, ctx) = (Tape::new(&self.g, shape), self.load_ctx_for(&[shape]));
-            // One tooth's pitch round the rim: where its land (metal) starts and ends. Read at +x on the belt's
-            // centre plane, else at other teeth and off the centre: a set screw's hole may cross the rim there.
+            // One tooth's pitch round the rim: where its land (metal) starts and ends. Read from +x on the belt's
+            // centre plane, then at other teeth and off the centre, until two agree: a set screw's hole may cross
+            // the rim there, and a land it has cut into reads off its middle.
             const SAMPLES: usize = 64;
             let mut found = String::new();
-            let mut land = None;
-            let mut seat = f64::INFINITY;
+            let (mut land, mut read) = (None, Vec::new());
             'rim: for off in [0.0, 0.5, -0.5] {
                 for tooth in (0..8).map(|k| (k as f64 * teeth_n / 8.0).floor()) {
                     let metal = |a: f64| {
@@ -1179,14 +1313,23 @@ impl Doc {
                     // The land runs from where metal starts to where it ends, across +x where it is solid there.
                     let (rise, fall) = if solid[(e0 + 1) % SAMPLES] { (edge(e0), edge(e1)) } else { (edge(e1) - step, edge(e0)) };
                     // The gap's chord on the pitch circle: what a roller seated there has to fit.
-                    seat = 2.0 * r * (0.5 * (step - (fall - rise))).sin();
+                    let wide = 2.0 * r * (0.5 * (step - (fall - rise))).sin();
                     // A sprocket's datum is its gap, half a tooth round from the land.
                     let datum = 0.5 * (rise + fall) + if chain { 0.5 * step } else { 0.0 };
-                    land = Some(datum.to_degrees().rem_euclid(360.0 / teeth_n));
-                    break 'rim;
+                    let whole = 360.0 / teeth_n;
+                    let datum = datum.to_degrees().rem_euclid(whole);
+                    let agree = |&(other, _): &(f64, f64)| {
+                        let off = (datum - other).abs();
+                        off.min(whole - off) < 1e-6 * whole
+                    };
+                    if read.iter().any(agree) {
+                        land = Some((datum, wide));
+                        break 'rim;
+                    }
+                    read.push((datum, wide));
                 }
             }
-            let Some(land) = land else {
+            let Some((land, seat)) = land.or(read.first().copied()) else {
                 // No rim where the member runs because the wheel is not there: off its plane, said as that.
                 if z.abs() > half_width && half_width > 0.0 {
                     let (member, width, wheel, datum) = match chain {
@@ -1259,9 +1402,14 @@ impl Doc {
                     }
                     _ => self.g.add(r[3], r[0]),
                 };
-                let driver = wheels.iter().find_map(|&i| Some((i, self.rides_a_turn(&stations[i].path, 0).filter(|_| stations[i].kind == Kind::Pulley)?)));
-                let since = driver.map_or(0.0, |(i, turn)| {
-                    signs[i] * stations[i].face() * self.load_eval(turn).to_radians() * pitch * self.g.as_const(stations[i].size).unwrap() / std::f64::consts::TAU
+                let driver = wheels.iter().filter(|&&i| stations[i].kind == Kind::Pulley).find_map(|&i| {
+                    let (joint, parents) = self.rides_a_turn(&stations[i].path)?;
+                    Some((i, joint.drive, joint.axis, joint.anchor, parents))
+                });
+                let since = driver.map_or(0.0, |(i, turn, axis, anchor, parents)| {
+                    let frame = parents.iter().fold(anchor, |xf, parent| self.compose(&xf, parent));
+                    let sign = plane.turn_sign(self, &frame, axis);
+                    sign * stations[i].face() * self.load_eval(turn).to_radians() * pitch * self.g.as_const(stations[i].size).unwrap() / std::f64::consts::TAU
                 });
                 // (A chain's inner and pin links come round every other pitch.)
                 let turn = if chain { 2.0 * pitch } else { pitch };
@@ -1280,7 +1428,7 @@ impl Doc {
         let free_of = |me: &mut Self, s: &Station| -> Option<usize> {
             let asm_now = &me.building.as_ref().unwrap().asm;
             let own = asm_now.instances.iter().position(|x| x.name == s.path).filter(|&k| asm_now.instances[k].joint.is_none())?;
-            (me.rides_a_turn(&s.path, 0).is_none() && !heading(me, s).1).then_some(own)
+            (me.rides_a_turn(&s.path).is_none() && !heading(me, s).1).then_some(own)
         };
         // (An open chain's pins are where its clamps hold them.)
         if phase.is_none() && !(chain && open) {
@@ -1375,8 +1523,20 @@ impl Doc {
             std::sync::Arc::make_mut(v)[2] = fld(nominal);
         }
         let body = format!("{asm}/{name}");
-        let sym = |k: &str| Sexp { k: SK::Sym(k.to_string()), line: c.line, col: c.col };
-        let list = |items: Vec<Sexp>| Sexp { k: SK::List(items.into()), line: c.line, col: c.col };
+        if !chain && let Some(rec) = &mut self.construction {
+            // Keep the very arguments that built the shape. The shift includes the
+            // pulley's tooth datum, even for a wheel inside another assembly.
+            let args = if open {
+                vec![Value::Str("route".into()), start.clone(), route_circles.clone(), end.clone()]
+            } else if run.is_some() {
+                vec![Value::Str("held".into()), circles.clone()]
+            } else {
+                vec![Value::Str("loop".into()), circles.clone(), fld(teeth.unwrap())]
+            };
+            rec.belts.insert(body.clone(), Value::list(vec![Value::list(args), width.clone(), fld(shift), b.clone()]));
+        }
+        let sym = |k: &str| Sexp::new(SK::Sym(k.to_string()), c.line, c.col);
+        let list = |items: Vec<Sexp>| Sexp::new(SK::List(items.into()), c.line, c.col);
         let mut clauses = vec![list(vec![sym("shape"), sym("drive.shape")]), list(vec![sym("attr"), sym("carried"), sym("drive.carried")])];
         if chain {
             // What the chain is bought as, unless the design says: its standard's mass a metre, and a length of
@@ -1409,9 +1569,12 @@ impl Doc {
                 let standard = standard.unwrap_or_else(|| format!("{pitch} mm pitch"));
                 let and = if open { "" } else { " and a connecting link" };
                 let description = format!("{standard} roller chain, {stock} links{and} ({links} pitches, {:.1} mm)", pitch * links);
-                clauses.push(list(vec![sym("attr"), sym("description"), Sexp { k: SK::Str(description), line: c.line, col: c.col }]));
+                clauses.push(list(vec![sym("attr"), sym("description"), Sexp::new(SK::Str(description), c.line, c.col)]));
             }
-            clauses.extend(crate::sexp::parse(&ours.join("\n")).expect("the chain's attributes parse"));
+            // Written of what the drive has come to.
+            let reads = self.load_reads.so_far();
+            let ours = crate::sexp::parse(&ours.join("\n")).expect("the chain's attributes parse");
+            clauses.extend(ours.into_iter().map(|c| Sexp { reads: reads.clone(), ..c }));
         }
         clauses.extend(attrs);
         let mut built = self.made_body(&body, vec![("drive.shape".into(), shape), ("drive.carried".into(), carried)], &clauses, c)?;
@@ -1421,7 +1584,7 @@ impl Doc {
         let place = {
             let cst = |me: &mut Self, v: f64| me.g.constant(v);
             let r: [[NodeId; 3]; 3] = std::array::from_fn(|i| [cst(self, plane.x[i]), cst(self, plane.y[i]), cst(self, plane.n[i])]);
-            let t = std::array::from_fn(|i| self.along([zero, zero, d], [plane.x[i], plane.y[i], plane.n[i]]));
+            let t = std::array::from_fn(|i| self.along([zero, zero, d], [plane.x[i], plane.y[i], plane.n[i]])).map(|f| self.drive_marked(f));
             Xf { r, t }
         };
 
@@ -1470,7 +1633,7 @@ impl Doc {
             let want = turn_of(self, w, shift, datum[i])?;
             let s = &stations[i];
             let (e, moves) = heading(self, s);
-            let (toothed, path, at, size, sign) = (s.kind == Kind::Pulley, s.path.clone(), s.at.clone(), s.size, signs[i]);
+            let (toothed, path, at, size, sign) = (s.kind == Kind::Pulley, s.path.clone(), s.at.clone(), s.size, z_signs[i]);
             let own = free_of(self, &stations[i]);
             let free = own.is_some();
             if let Some(k) = own {
@@ -1488,7 +1651,9 @@ impl Doc {
                     let r = self.g.constant(rest);
                     deg = self.g.sub(deg, r);
                 }
-                if sign < 0.0 {
+                // The joint turns the instance, even when the groove frame itself is mirrored.
+                let mount = &self.building.as_ref().unwrap().asm.instances[k].at;
+                if plane.turn_sign(self, mount, 2) < 0.0 {
                     deg = self.g.neg(deg);
                 }
                 self.drive_turns(k, &name, deg, c)?;
@@ -1634,7 +1799,7 @@ impl Doc {
                                 let (before, entry, exit) = (lift(self, p0), lift(self, q0), lift(self, p1));
                                 let along = sense * stations[i].face();
                                 let wrap = self.load_eval(deg).to_radians();
-                                self.loaded_arc(&xf, before, entry, exit, along * sign > 0.0, wrap)
+                                self.loaded_arc(&xf, before, entry, exit, along * angle_signs[i] > 0.0, wrap)
                             }
                             _ => None,
                         };
@@ -1673,10 +1838,13 @@ impl Doc {
                 let kind = crate::model::Kind {
                     name: "drive-mesh".into(),
                     skipped: Some(format!("the {member}'s teeth entering and leaving the wheel (how they seat in it is {seats})")),
+                    mend: None,
                     claims: vec![seats.clone()],
                     data: Vec::new(),
                     clauses: Vec::new(),
                     site: format!("{}:{}", self.file, c.line),
+                    unasked: false,
+                    wiring: false,
                 };
                 self.building.as_mut().unwrap().asm.relations.push(Relation {
                     a: path.clone(),
@@ -1696,6 +1864,7 @@ impl Doc {
                 "kind": if !toothed { "idler" } else if chain { "sprocket" } else { "pulley" }, "part": s.path,
                 (if toothed { "teeth" } else { "radius" }): self.g.as_const(s.size),
                 "turned_by": if free { "drive" } else if moves { "design" } else { "none" },
+                "mirrored": angle_signs[i] != sign,
                 "wrap_deg": wrap, "wraps": if sense * s.face() * sign > 0.0 { "ccw" } else { "cw" },
             });
             if toothed {
@@ -1748,7 +1917,7 @@ impl Doc {
             Some(l) => {
                 let closes = |path: f64| (self.load_eval(lo)..=self.load_eval(hi)).contains(&(path - self.load_eval(nominal)));
                 let first = wheels[0];
-                let say = if sense * stations[first].face() * signs[first] > 0.0 { "cw" } else { "ccw" };
+                let say = if sense * stations[first].face() * z_signs[first] > 0.0 { "cw" } else { "ccw" };
                 let it = match (closes(self.load_eval(path_length)), closes(l)) {
                     (false, true) => format!("the other way closes: say {say} at '{}'", stations[first].path),
                     (true, false) => "only the way it runs closes".to_string(),
@@ -1836,6 +2005,7 @@ impl Doc {
         all.push(("rigid-pieces".into(), pieces));
         built.attrs = Attrs::new(all);
         let drawn = built.shape;
+        built.shape = self.drive_marked(drawn);
         self.made_kept(built);
         if let Some(part) = connecting {
             // The link that closes the loop: the part given, riding the chain as its first pin link, which it is.

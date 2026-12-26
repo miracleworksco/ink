@@ -7,8 +7,7 @@ use ink_core::hash::MixHash;
 use rayon::prelude::*;
 use std::collections::HashMap;
 
-/// A scene's words may grow by patches to this share of them before it is built again whole (the
-/// bodies a patch built again are kept too: words no box reads).
+/// Limit one edit. The engine also rebuilds after a quarter of the original scene has accumulated.
 const MOST_PATCHED: f64 = 0.25;
 
 /// Bodies (each built from its store, in its box) as words to append at word `tail` of `s`'s words
@@ -186,6 +185,13 @@ impl Scene {
     /// ink_open `BodyKeys`): those bodies built again and their words appended after all the
     /// scene's words, the instances and bounds `d`'s. Err, the scene as it was, where they do not fit.
     pub fn patch(&mut self, d: &Dump, stores: &[Option<&Dump>], changed: &[usize], anchor: Anchor) -> Result<GeoPatch, String> {
+        // The player can append while the geometry fits in one buffer. A device that binds
+        // less refuses the delta and takes the whole scene (web/src/player/load.ts).
+        self.patch_within(d, stores, changed, anchor, (MOST_PATCHED, crate::frame::GEO_BANK0_MAX_WORDS as usize))
+    }
+
+    /// `patch`, its words at most `share` of those the scene has, and `most` with them.
+    pub fn patch_within(&mut self, d: &Dump, stores: &[Option<&Dump>], changed: &[usize], anchor: Anchor, (share, most): (f64, usize)) -> Result<GeoPatch, String> {
         if stores.len() != d.bodies.len() || d.bodies.len() != self.shown.len() {
             return Err(format!("{} bodies, the scene's {}", d.bodies.len(), self.shown.len()));
         }
@@ -224,7 +230,7 @@ impl Scene {
         let bodies: Vec<_> = built.iter().zip(&uniq).map(|(b, &(k, body))| (b, stores[k].unwrap(), body)).collect();
         let (patch, placings) = patch_words(&bodies, self, tail)?;
         let grown = tail + patch.words.len();
-        if !patch.words.is_empty() && (grown >= (crate::frame::GEO_BANK0_MAX_WORDS as usize).min(1 << 28) || patch.words.len() as f64 > MOST_PATCHED * tail as f64) {
+        if !patch.words.is_empty() && (grown >= most || patch.words.len() as f64 > share * tail as f64) {
             return Err(format!("{} words patched onto {tail}", patch.words.len()));
         }
         // Boxes no body before reads any more are no longer the scene's.
@@ -313,9 +319,15 @@ impl Scene {
                         programs: vec![Program::zeroed(); which.len()],
                         ..Dump::default()
                     };
-                    BuiltBody::get(self.gpu_dir.as_deref(), &d, &d.bodies[0], anchor, p.windows.len() <= 1, None).map_err(|e| format!("{}: {e}", p.name))
+                    let mut b = BuiltBody::get(self.gpu_dir.as_deref(), &d, &d.bodies[0], anchor, p.windows.len() <= 1, None).map_err(|e| format!("{}: {e}", p.name))?;
+                    // All of it that is drawn then, where the part's own bounds are proven over the whole motion, far past it for one that turns.
+                    if !boxes.is_empty() {
+                        let none = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+                        b.placing.bounds = boxes.iter().fold(none, |(l, h), (lo, hi, ..)| (std::array::from_fn(|k| l[k].min(lo[k])), std::array::from_fn(|k| h[k].max(hi[k]))));
+                    }
+                    Ok(b)
                 })
-                .collect::<Result<_, _>>()?;
+                .collect::<Result<_, String>>()?;
             let mut steps: HashMap<(u32, u32), usize, MixHash> = HashMap::default();
             for mut b in built {
                 let base_word = self.meta.len() as u32;
@@ -442,17 +454,12 @@ impl Scene {
         self.meta.extend(m.tail(at, self.interp.is_ok().then_some(table_at)));
         (self.moment_at, self.fence_at, self.grids_at) = (tail.moments, tail.fence, tail.grids);
         let t0 = m.t0;
-        for p in &m.parts {
-            if let Some(&b) = p.bodies.first() {
-                self.shown[p.body as usize] = b;
-            }
-        }
         for body in m.deforming() {
             self.placing[body as usize].deforming = true;
         }
         self.moving = Some(std::sync::Arc::new(m));
+        self.turn_to(t0);
         self.place_current();
-        self.set_time(t0);
         Ok(())
     }
 
@@ -463,32 +470,30 @@ impl Scene {
         }
     }
 
+    /// The bodies as they are at `t`, where they were last placed: whether any is drawn from other boxes for it.
     pub fn set_time(&mut self, t: f64) -> bool {
+        let changed = self.turn_to(t);
+        if changed {
+            self.place_current();
+        }
+        changed
+    }
+
+    /// `set_time`, its caller to place the bodies: each window of a body's boxes has bounds of its own.
+    pub(super) fn turn_to(&mut self, t: f64) -> bool {
         let Some(m) = &self.moving else {
             return false;
         };
         let t = t.clamp(m.t0, m.t1);
         self.time = t;
         let mut changed = false;
-        for (k, p) in m.parts.iter().enumerate() {
-            if p.bodies.is_empty() {
-                continue;
-            }
-            let w = p.bodies[m.window(k, t)];
-            if self.shown[p.body as usize] != w {
-                self.shown[p.body as usize] = w;
-                changed = true;
-            }
+        for (body, w) in m.shown(t) {
+            changed |= std::mem::replace(&mut self.shown[body as usize], w) != w;
         }
         self.moment = m.moment(t);
         let at = self.moment_at as usize;
         if self.meta.len() >= at + self.moment.len() {
             self.meta[at..at + self.moment.len()].copy_from_slice(&self.moment);
-        }
-        if changed {
-            for (g, &body) in self.inst.iter_mut().zip(&self.inst_body) {
-                g.root = self.placing[self.shown[body as usize] as usize].root;
-            }
         }
         changed
     }

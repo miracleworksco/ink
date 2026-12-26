@@ -85,6 +85,43 @@ fn every_pass_of_every_program_translates() {
             translates(&format!("formula pass, march {march:?} stage {stage}"), &ink_viewport::frame::lit_formula_march(false, &text, march, stage));
         }
     }
+    // (The browser's alone, web/src/shaders.ts: which boxes of a part in windows hold any of it, and the walks that pass the rest.)
+    let windowed = Moving { parts: parts.parts.iter().map(|p| MovingPart { bodies: vec![p.body; 2], ..p.clone() }).collect(), ..parts.clone() };
+    assert!(parts.wgsl_ranges().is_none(), "a part always in the same boxes");
+    let ranges = windowed.wgsl_ranges().unwrap();
+    // (Each part's whole formula, 0 and 2, as one text: they are of one shape, and read other moments.)
+    assert!(ranges.contains("fn changing0_ranged(") && !ranges.contains("fn changing1_ranged(") && ranges.contains("ranged_moment(at + "), "{ranges}");
+    assert!(ranges.contains("array<u32, ") && ranges.contains(">(0u, 0u, 6u, 2u, 0u, "), "{ranges}");
+    // (Two hundred parts of a shape: one text, and a table past what WGSL promises an array, in as many as that takes.)
+    let many = Moving { parts: (0..200).map(|k| MovingPart { bodies: vec![k; 2], own: vec![], paint: None, ..part(k, k) }).collect(), ..parts.clone() };
+    let many = many.wgsl_ranges().unwrap();
+    assert!(!many.contains("fn changing1_ranged("));
+    let tables: Vec<usize> = many.lines().filter(|l| l.starts_with("const RANGED")).map(|l| l.rsplit_once('(').unwrap().1.split(", ").count()).collect();
+    assert!(tables.len() > 1 && tables.iter().all(|&n| n <= 2047), "{tables:?}");
+    assert!(!ranges.contains("fn changing_value") && !ranges.contains("_drange("));
+    let (before, rounds) = ranges.split_once("fn iv_round(").unwrap();
+    let ranges = before.to_owned() + rounds.split_once("\n}\n").unwrap().1;
+    let (before, rounds) = many.split_once("fn iv_round(").unwrap();
+    let many = before.to_owned() + rounds.split_once("\n}\n").unwrap().1;
+    let of = |own: &str| ink_viewport::frame::cut(own, &["//LIVE:"]);
+    for (name, ranges) in [("a few parts", &ranges), ("two hundred", &many)] {
+        let asks = [
+            first_hit(&Switches::default()).as_str(),
+            include_str!("../src/lit/common.wgsl"),
+            include_str!("../src/lit/formula_walk.wgsl"),
+            include_str!("../src/lit/formula_live.wgsl"),
+            ranges,
+            "fn ranged_mine(k: u32) -> bool {\n  return true;\n}\n",
+        ]
+        .concat();
+        translates(&format!("which boxes hold any of a part now, {name}"), &of(&asks));
+    }
+    for (name, own) in [("eye", eye.as_str()), ("lamp", include_str!("../src/lit/lamp.wgsl"))] {
+        let walk = ink_viewport::frame::lit_parked(false, own);
+        let passes = of(&walk);
+        assert!(passes.contains("  var live = f_live(") && !walk.lines().any(|l| l.contains("f_live(") && !l.starts_with("//LIVE:")));
+        translates(&format!("formula pass, {name}, past the boxes that hold none of the part"), &passes);
+    }
     let s = Switches { entry: true, changing: true, ..Default::default() };
     for last in [false, true] {
         let k = format!("const K_GROUP: u32 = 1u;\nconst K_LAST: bool = {last};\n");

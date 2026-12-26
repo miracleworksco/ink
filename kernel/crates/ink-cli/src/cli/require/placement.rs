@@ -1,14 +1,18 @@
 use super::*;
+use ink::lang::interfere::{Answer, Pair};
 
 /// A small machine's clash check takes 1–2 s; 800 parts take minutes, left to `ink interfere`.
 /// Loose parts are found at any size.
 pub(super) const PLACEMENT_PARTS: usize = 60;
 
-pub(super) fn placement(view: &mut Session) -> Result<Placed, String> {
+pub(super) fn placement(view: &mut Session, target: Option<&str>) -> Result<Placed, String> {
     if view.motion.or(view.doc.t_span).is_none() {
         return Err("the file states no motion, (t-span A B): it is read as parts asked as stated, not as a machine assembled".into());
     }
-    let items = ink::lang::interfere::default_items(view).map_err(|e| e.message)?;
+    let items = match target {
+        Some(target) => view.doc.items(target)?,
+        None => ink::lang::interfere::default_items(view).map_err(|e| e.message)?,
+    };
     let many = (items.len() > PLACEMENT_PARTS).then(|| format!("it places {} parts, over the {PLACEMENT_PARTS} whose clashes are checked unasked", items.len()));
     let start = view.motion.or(view.doc.t_span).map_or(view.ctx.t, |(a, _)| a);
     let check = |view: &mut Session| -> Result<Placed, InkError> {
@@ -18,8 +22,8 @@ pub(super) fn placement(view: &mut Session) -> Result<Placed, String> {
         if ink::stop::reached() {
             return Err(stopped());
         }
-        let target = view.doc.target("root");
-        let relations: Vec<(String, String)> = target.as_ref().map_or_else(Vec::new, |t| view.doc.relations_of(t)).into_iter().map(|r| (r.a, r.b)).collect();
+        let target = view.doc.target(target.unwrap_or("root"));
+        let relations: Vec<ink::lang::loose::Tied> = target.as_ref().map_or_else(Vec::new, |t| view.doc.relations_of(t)).iter().map(Into::into).collect();
         let Some(loose) = ink::lang::loose::loose(view, &items, &relations, ink::lang::loose::GAP)? else { return Err(stopped()) };
         if ink::stop::reached() {
             return Err(stopped());
@@ -31,14 +35,25 @@ pub(super) fn placement(view: &mut Session) -> Result<Placed, String> {
         if plan.planning_incomplete || ink::stop::reached() {
             return Err(stopped());
         }
-        let (skipped, accuracy) = (!plan.unsolved_items.is_empty(), plan.accuracy);
-        let mut pairs = plan.run(view, None, &|_| None)?;
+        let (skipped, accuracy) = (plan.spring_unchecked > 0 || !plan.unsolved_items.is_empty(), plan.accuracy);
+        let mut allowed = Vec::new();
+        // Each pair not told yet is asked before it is searched for long, and every one once more at the end.
+        let mut excuse = |view: &mut Session, rows: &mut [Option<Pair>], all: bool| {
+            let asked: Vec<usize> = (0..rows.len()).filter(|&k| rows[k].as_ref().is_some_and(|p| all || matches!(p.answer, Answer::Open { .. }))).collect();
+            let mut pairs: Vec<Pair> = asked.iter().map(|&k| rows[k].take().expect("answered")).collect();
+            let found = crate::cli::fastener::exempt(view, &items, &mut pairs, accuracy);
+            allowed.extend(found.into_iter().map(|f| crate::cli::fastener::Allowed { pair: asked[f.pair], ..f }));
+            asked.into_iter().zip(pairs).for_each(|(k, p)| rows[k] = Some(p));
+        };
+        let pairs = plan.run_watched(view, None, &|_| None, &mut |view, rows, _| excuse(view, rows, false))?;
         if ink::stop::reached() {
             return Err(stopped());
         }
         // A clash here is one `ink interfere` would report: a catalog fastener's overlap proven inside its own
         // zone is contact, by the same proof. A proof the time limit cut short allows nothing.
-        let allowed = crate::cli::fastener::exempt(view, &items, &mut pairs, accuracy);
+        let mut pairs: Vec<Option<Pair>> = pairs.into_iter().map(Some).collect();
+        excuse(view, &mut pairs, true);
+        let pairs: Vec<Pair> = pairs.into_iter().flatten().collect();
         if ink::stop::reached() {
             return Err(stopped());
         }
@@ -66,7 +81,7 @@ pub(super) struct Placed {
     pub(super) clashes: Result<Vec<String>, String>,
     /// The overlapping pairs that are no clash: each a catalog fastener's contact, with the overlap allowed.
     pub(super) contacts: Vec<J>,
-    pub(super) loose: Vec<Vec<String>>,
+    pub(super) loose: ink::lang::loose::Found,
     pub(super) incomplete: bool,
 }
 
@@ -79,7 +94,8 @@ impl Placed {
         }
     }
 
+    /// What nothing holds, and what is left open, in words.
     pub(super) fn loose(&self) -> String {
-        ink::lang::loose::for_placement(&self.loose)
+        self.loose.for_placement()
     }
 }

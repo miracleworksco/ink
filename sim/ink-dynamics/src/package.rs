@@ -1,21 +1,24 @@
 use crate::effort::{Effort, RMS_USAGE, Rmsing};
 use crate::loads::{LOAD_USAGE, Load, loads_not_applied, read_load};
+use crate::model::Tracked;
 use crate::providers::Shared;
 use crate::reactions::{Reacting, compiled, divided};
 use crate::simulation::{COMMAND_USAGE, Command, FOLLOWING_USAGE, Following, SIMULATE_USAGE, SPRINGS_USAGE, Simulated, Springs, run_of, springs_said, taylor};
 use crate::supports::{Support, carries, load_frame};
 use crate::tension::Tensing;
 use crate::{Dynamics, R, clause, command, coupling, joint, split};
-use ink_core::graph::{NodeId, Var};
+use ink_core::graph::{Graph, NodeId, Var};
 use ink_lang::sexp::Sexp;
 use ink_lang::view::ModelView;
-use ink_lang::{AssertDef, Claim, Cmp, Doc, Form, InkError, Package, ParamProvider, Quantity, Reader, Refused, Value, Xf};
+use ink_lang::{AssertDef, Claim, Cmp, Doc, Form, InkError, Joint, Kept, Package, ParamProvider, Quantity, Reader, Refused, Scope, Value, Xf};
 use std::sync::{Arc, OnceLock};
 
+ink_core::saved! {
 pub struct Gravity {
     pub g: [f64; 3],
     pub run: bool,
     at: Sexp,
+}
 }
 
 impl Form for Gravity {
@@ -47,8 +50,10 @@ const SUPPORTS_USAGE: &str = "(supports PATH S ...): the parts S (instance paths
     support; a support touches what it holds. At the top \
     level, paths from root ((supports root/h/motor/rotor root/h/ba root/h/bb)); in an assembly, its own instances' ((supports motor/rotor ba bb))";
 
+ink_core::saved! {
 struct Supports {
     path: String,
+}
 }
 
 impl Form for Supports {
@@ -57,24 +62,28 @@ impl Form for Supports {
     }
 }
 
+ink_core::saved! {
 struct AssemblySupports {
     path: String,
     by: Vec<String>,
 }
-
-fn listed(at: &Sexp, head: &str, items: &[Sexp]) -> Sexp {
-    let sym = Sexp { k: ink_lang::sexp::SK::Sym(head.into()), line: at.line, col: at.col };
-    Sexp { k: ink_lang::sexp::SK::List(std::iter::once(sym).chain(items.iter().cloned()).collect::<Vec<_>>().into()), line: at.line, col: at.col }
 }
 
-struct Want {
-    path: String,
+fn listed(at: &Sexp, head: &str, items: &[Sexp]) -> Sexp {
+    let sym = Sexp::new(ink_lang::sexp::SK::Sym(head.into()), at.line, at.col);
+    Sexp::new(ink_lang::sexp::SK::List(std::iter::once(sym).chain(items.iter().cloned()).collect::<Vec<_>>().into()), at.line, at.col)
+}
+
+ink_core::saved! {
+pub(crate) struct Want {
+    pub(crate) path: String,
     frame: Option<Xf>,
     by: Vec<(String, Option<Xf>)>,
     owns: Vec<usize>,
     run: bool,
     at: Sexp,
     named: bool,
+}
 }
 
 impl Form for Want {
@@ -89,12 +98,14 @@ const REACTION_USAGE: &str = "(reaction PATH [FRAME]): what the rest of the mode
     (reaction PATH (by S ...)): its share each support S carries (a placed part whose record's load-ratings say what it carries, a bearing, a \
     carriage, at the frame its model declares, load), (vec W ...), each W in S's load frame about its origin, or in F where S is written (S F)";
 
+ink_core::saved! {
 struct Pull {
     a: String,
     b: String,
     owns: Vec<usize>,
     run: bool,
     at: Sexp,
+}
 }
 
 impl Form for Pull {
@@ -104,15 +115,17 @@ impl Form for Pull {
 }
 
 const TENSION_USAGE: &str = "(tension A B): the tension of each line of the coupling relating the instance paths A and B, N, at each moment, \
-    (vec T ...) in its lines' order (a belt's two spans, a gear's two flanks, a screw's push and pull; a shaft coupling's torque each way, N mm; a loop's links' forces, of either sign): \
+    (vec T ...) in its lines' order, of a belt written run by run the runs from A to B first, then those back (a belt's two spans, a gear's two flanks, a screw's push and pull; a shaft coupling's torque each way, N mm; a loop's links' forces, of either sign): \
     their relation's (couple ...), as std's belt-drive, chain-drive, belt-span, gear-mesh, bevel-mesh, rack-mesh, lead-screw and shaft-coupling give one; its root \
     assembly placed above";
 
-struct Rms {
-    path: String,
-    owns: usize,
-    run: bool,
+ink_core::saved! {
+pub(crate) struct Rms {
+    pub(crate) path: String,
+    pub(crate) owns: usize,
+    pub(crate) run: bool,
     at: Sexp,
+}
 }
 
 impl Form for Rms {
@@ -191,6 +204,26 @@ fn unplaced(doc: &Doc) -> Vec<(String, String, String)> {
     out
 }
 
+/// That a joint's effort, the solved param `k`, lies within its limits.
+pub(crate) fn effort_claim(gr: &mut Graph, path: &str, j: &Joint, lim: joint::EffortLimits, k: usize, rate: NodeId, scope: Scope) -> AssertDef {
+    let e = gr.var(Var::Param(k as u32));
+    let (lo, hi) = (gr.sub(e, lim.lo), gr.sub(lim.hi, e));
+    AssertDef {
+        name: format!("effort-limits:{path}"),
+        claim: Claim::Value(gr.min(lo, hi), Cmp::Ge, 0.0),
+        text: EFFORT_CLAIM.into(),
+        bound: None,
+        res: None,
+        accuracy: lim.accuracy,
+        quantity: Some(if j.turn { Quantity::Torque } else { Quantity::Force }),
+        file: lim.file,
+        scope,
+        line: lim.line,
+        terms: vec![("effort".into(), e), ("rate".into(), rate), ("lo".into(), lim.lo), ("hi".into(), lim.hi)],
+        fixed: Vec::new(),
+    }
+}
+
 impl Package for Dynamics {
     fn name(&self) -> &'static str {
         "dynamics"
@@ -204,8 +237,29 @@ impl Package for Dynamics {
         Some(crate::code())
     }
 
+    fn down(&self, doc: &Doc) -> Option<[f64; 3]> {
+        gravity(doc)
+    }
+
     fn commands(&self) -> &'static [ink_lang::command::Command] {
         &command::COMMANDS
+    }
+
+    fn kept(&self) -> &'static [Kept] {
+        const KEPT: &[Kept] = &[
+            Kept::form::<Gravity>(),
+            Kept::form::<Supports>(),
+            Kept::form::<Want>(),
+            Kept::form::<Pull>(),
+            Kept::form::<Rms>(),
+            Kept::form::<Load>(),
+            Kept::clause::<AssemblySupports>(),
+            Kept::clause::<clause::AssemblyLoad>(),
+            Kept::clause::<coupling::Couple>(),
+            Kept::clause::<joint::Stiffness>(),
+            Kept::clause::<joint::KeptEffort>(),
+        ];
+        KEPT
     }
 
     fn clauses(&self) -> &'static [&'static str] {
@@ -235,6 +289,18 @@ impl Package for Dynamics {
             }
             _ => clause::read(r, c, args),
         }
+    }
+
+    fn motors(&self, s: &mut ModelView, target: &str) -> Vec<serde_json::Value> {
+        crate::motors::motors(s, target)
+    }
+
+    fn unstated(&self, s: &mut ModelView, target: &str) -> Vec<serde_json::Value> {
+        crate::unstated::unstated(s, target)
+    }
+
+    fn motor_claims(&self, s: &mut ModelView, target: &str) -> Vec<AssertDef> {
+        crate::motors::claims(s, target)
     }
 
     fn check(&self, s: &mut ModelView) -> serde_json::Map<String, serde_json::Value> {
@@ -273,6 +339,10 @@ impl Package for Dynamics {
         out.insert("loads".into(), json!(loads));
         out.insert("supports".into(), json!(supports));
         out
+    }
+
+    fn spring_motion(&self, doc: &mut Doc, target: &str) -> Option<ink_lang::SpringMotion> {
+        crate::model::springs::spring_motion(doc, target)
     }
 
     fn unchecked_claims(&self, doc: &mut Doc) -> R<Vec<ink_lang::UncheckedClaim>> {
@@ -378,22 +448,24 @@ impl Package for Dynamics {
             let [a, b] = args else { return Err(r.err_hint(e, "bad tension", Some(TENSION_USAGE.into()))) };
             let (a, b) = (r.path(a)?, r.path(b)?);
             let related = r.relations_under("root").map_err(|m| r.err(e, m))?;
-            let Some((lines, torque)) = related
-                .iter()
-                .filter_map(|x| Some((x, coupling::Couple::of(x.kind.as_deref()?)?)))
-                .find(|(x, _)| (x.a == a && x.b == b) || (x.a == b && x.b == a))
-                .map(|(_, c)| (c.lines.len(), c.torque()))
-            else {
-                return Err(InkError { hint: Some(TENSION_USAGE.into()), ..r.err(e, format!("no coupling relates {a} and {b}")) });
+            // Of a belt written run by run, every run between the two: those from A to B first (`Model::couplings_between`).
+            let run = |a: &str, b: &str| -> Vec<bool> {
+                let couples = related.iter().filter(|x| x.a == a && x.b == b).filter_map(|x| coupling::Couple::of(x.kind.as_deref()?));
+                couples.flat_map(|c| vec![c.torque(); c.lines.len()]).collect()
             };
+            let torques = [run(&a, &b), run(&b, &a)].concat();
+            if torques.is_empty() {
+                return Err(InkError { hint: Some(TENSION_USAGE.into()), ..r.err(e, format!("no coupling relates {a} and {b}")) });
+            }
             let again = nth(r.forms::<Pull>().into_iter().filter(|p| p.a == a && p.b == b).count());
-            let owns: Vec<usize> = (1..=lines).map(|i| r.derived(&format!("tension:{a}~{b}{again}.{i}"))).collect();
+            let owns: Vec<usize> = (1..=torques.len()).map(|i| r.derived(&format!("tension:{a}~{b}{again}.{i}"))).collect();
             owns.iter().for_each(|&k| r.solved(k));
             let run = r.in_file_run();
             r.keep("dynamics", "tension", e, Arc::new(Pull { a, b, owns: owns.clone(), run, at: e.clone() }))?;
             let lines: Vec<Value> = owns
                 .iter()
-                .map(|&k| {
+                .zip(torques)
+                .map(|(&k, torque)| {
                     let f = r.graph().var(Var::Param(k as u32));
                     r.worked(f, if torque { Quantity::Torque } else { Quantity::Force }, e)
                 })
@@ -521,8 +593,8 @@ impl Package for Dynamics {
             let placed = r.clauses_under("root", "dynamics").unwrap_or_default();
             for p in placed {
                 let Some(named) = p.clause.kept.downcast_ref::<AssemblySupports>() else { continue };
-                let at = Sexp { k: ink_lang::sexp::SK::List(Vec::new().into()), line: p.clause.line, col: 1 };
-                let sym = |path: &str| Sexp { k: ink_lang::sexp::SK::Sym(format!("{}/{path}", p.path)), line: at.line, col: 1 };
+                let at = Sexp::new(ink_lang::sexp::SK::List(Vec::new().into()), p.clause.line, 1);
+                let sym = |path: &str| Sexp::new(ink_lang::sexp::SK::Sym(format!("{}/{path}", p.path)), at.line, 1);
                 let by: Vec<Sexp> = named.by.iter().map(|s| sym(s)).collect();
                 self.value(r, &at, "supports", &[sym(&named.path), listed(&at, "by", &by)])?;
             }
@@ -683,30 +755,10 @@ impl Package for Dynamics {
                 continue;
             }
             let rate = r.derivative(j.drive, Var::T);
-            let gr = r.graph();
-            let e = gr.var(Var::Param(k as u32));
-            let (lo, hi) = (gr.sub(e, lim.lo), gr.sub(lim.hi, e));
-            let claim = Claim::Value(gr.min(lo, hi), Cmp::Ge, 0.0);
-            let quantity = Some(if j.turn { Quantity::Torque } else { Quantity::Force });
-            let terms = vec![("effort".into(), e), ("rate".into(), rate), ("lo".into(), lim.lo), ("hi".into(), lim.hi)];
-            r.assert_from(
-                &at,
-                AssertDef {
-                    name: format!("effort-limits:{path}"),
-                    claim,
-                    text: EFFORT_CLAIM.into(),
-                    bound: None,
-                    res: None,
-                    accuracy: lim.accuracy,
-                    quantity,
-                    file: lim.file,
-                    scope: r.scope(),
-                    line: lim.line,
-                    terms,
-                    fixed: Vec::new(),
-                },
-                Some(lim.declared_at),
-            )?;
+            let scope = r.scope();
+            let declared_at = lim.declared_at.clone();
+            let claim = effort_claim(r.graph(), path, j, lim, k, rate, scope);
+            r.assert_from(&at, claim, Some(declared_at))?;
         }
         let names = r.param_names();
         let mut paths: Vec<String> = Vec::new();
@@ -732,6 +784,7 @@ impl Package for Dynamics {
         }
         for (claim, (path, frame, owns, at, by, named)) in wants.into_iter().enumerate() {
             let n = shared.names.len();
+            let mut turns: Vec<Tracked> = frame.iter().flat_map(|x| Tracked::frame(r, x)).collect();
             let frame = frame.map(|x| compiled(r, &x, n));
             let mut supports = Vec::new();
             let own =
@@ -752,6 +805,9 @@ impl Package for Dynamics {
             for (s, given) in by {
                 let (carries, pulls, rating) = carries(r, &items, &s, &at)?;
                 let load = load_frame(r, &items, &s, &at)?;
+                for x in std::iter::once(&load).chain(&given) {
+                    turns.extend(Tracked::frame(r, x));
+                }
                 supports.push(Support { path: s, carries, pulls, rating, load: compiled(r, &load, n), given: given.map(|x| compiled(r, &x, n)) });
             }
             let drive = (!supports.is_empty())
@@ -759,7 +815,7 @@ impl Package for Dynamics {
                 .flatten()
                 .map(|j| split::Drive { turn: j.turn, axis: j.axis });
             let index = paths.iter().position(|p| *p == path).unwrap();
-            r.keep("dynamics", "reaction", &at, Arc::new(Reacting { shared: shared.clone(), index, claim, frame, owns, supports, drive, named }))?;
+            r.keep("dynamics", "reaction", &at, Arc::new(Reacting { shared: shared.clone(), index, claim, frame, turns: turns.into(), owns, supports, drive, named }))?;
         }
         for (a, b, owns, at) in pulls {
             r.keep("dynamics", "tension", &at, Arc::new(Tensing { shared: shared.clone(), a, b, owns }))?;

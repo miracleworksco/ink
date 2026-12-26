@@ -5,9 +5,10 @@
 import { FAR_RADII, NO_TREE, SceneState, getLensScale, poseAxes, towardPose, zoomAbout, type Framing, type V3 } from '../nav';
 import { STUDIO_PRESETS } from '../studio';
 import { type ArrowView } from '../arrows';
-import { MOVING_OVERFLOW_HOLD, type FrameEncoder } from '../frame';
-import { FORMULA_ROUNDS, FORMULA_USED, LEFT_UNFINISHED, packRound } from '../layout';
+import { MOVING_OVERFLOW_HOLD, type FrameEncoder, moreRounds } from '../frame';
+import { FORMULA_ROUNDS, FORMULA_USED, LEFT_UNFINISHED, MOST_FORMULA_ROUNDS, packRound } from '../layout';
 import { QUALITY, fitMovingScale, type ResolvedQualityTier } from '../quality';
+import type { VeilFill } from '../shader_plan';
 import { RendererResources } from './resources';
 import type { Frame } from './types';
 
@@ -67,7 +68,7 @@ export abstract class RendererPasses extends RendererResources {
       selectedCount: this.selectedCount,
       cam: { eye: camPose.eye, r, u, f0, scale: lensScale, aspect },
       prev: this.prevCam,
-      floorZ: this.state?.bundle.manifest.lo[2] ?? 0,
+      floorZ: this.floorZ,
       sceneEps: 2e-5 * this.radius,
       jx,
       jy,
@@ -88,12 +89,11 @@ export abstract class RendererPasses extends RendererResources {
     d.shownTex = d.dispTex;
   }
   /**
-   * A moving frame's eye counts, copied to `movingStatRead` (`bands` null: `left`'s unfinished count
-   * alone; else each band's [eyeUnfin, lampUnfin, eyeUsed, lampUsed]), read once the GPU is done and
-   * never awaited by a frame. None is copied in again till this one is read (`movingStatBusy`).
+   * A moving frame's counts, copied to `movingStatRead` (each band's [eyeUnfin, lampUnfin, eyeUsed, lampUsed];
+   * `bands` null: a frame in one submission, both counts of unfinished pixels in the first), read once the GPU is done and never awaited by a frame, which `ran` so many rounds. None is copied in again till this one is read (`movingStatBusy`).
    */
-  protected readMovingStats(bands: number | null, gen: number): void {
-    const bytes = bands === null ? 4 : bands * 16;
+  protected readMovingStats(bands: number | null, gen: number, ran: { eyeRounds: number; lampRounds: number }): void {
+    const bytes = (bands ?? 1) * 16;
     const buf = this.movingStatRead;
     this.movingStatBusy = true;
     this.mapWords(buf, bytes)
@@ -108,6 +108,15 @@ export abstract class RendererPasses extends RendererResources {
             unfinished += v[4 * b] ?? 0;
             overflowed ||= ((v[4 * b + 2] ?? 0) & 0x80000000) !== 0;
           }
+        }
+        // (The first round is its groups' whatever the last picture had: formulas may come into view.)
+        const used = (at: number) => v.reduce((most, x, i) => (i % 4 === at ? Math.max(most, x & 0xff) : most), 1);
+        this.eyeBusy = used(2);
+        this.lampBusy = used(3);
+        if (this.unasked) {
+          // (More only for rays still on their way: what a refused march or a box with no room left, no round finishes.)
+          const next = (took: number, rounds: number) => (took > rounds ? moreRounds(rounds) : Math.min(MOST_FORMULA_ROUNDS, took + 1));
+          this.unasked = { eye: next(used(2), ran.eyeRounds), lamp: ran.lampRounds > 0 ? next(used(3), ran.lampRounds) : 0 };
         }
         this.noteMovingStats(unfinished, overflowed);
       })
@@ -134,22 +143,25 @@ export abstract class RendererPasses extends RendererResources {
    * sub-pixel jitter hits an extra formula round or overflows `fbox`, bumps rounds / caps band rows
    * and restarts the settle cleanly (`shade.wgsl` never adds unfinished pixels into `sum`).
    */
-  protected readRestStats(slot: number, gen: number, startEpoch: number, eyeShort: boolean, lampShort: boolean, rows: number): void {
+  protected readRestStats(slot: number, gen: number, startEpoch: number, eyeRounds: number, lampRounds: number, rows: number): void {
+    const eyeShort = eyeRounds < MOST_FORMULA_ROUNDS;
+    const lampShort = lampRounds < MOST_FORMULA_ROUNDS;
     const buf = this.restStatRead[slot];
     this.restStatBusy[slot] = true;
     const job = this.mapWords(buf, 4)
       .then((v) => {
         if (this.stale(gen)) return;
         const unfinished = v[0] ?? 0;
-        if (unfinished === 0) return;
-        const nextEyeFloor = eyeShort ? FORMULA_ROUNDS : this.restEyeFloor;
-        const nextLampFloor = lampShort ? FORMULA_ROUNDS : this.restLampFloor;
+        // (Pixels the first sample gave up on: this one has no more to say of them.)
+        if (unfinished === 0 || this.restStuck) return;
+        const nextEyeFloor = eyeShort ? moreRounds(eyeRounds) : this.restEyeFloor;
+        const nextLampFloor = lampShort ? moreRounds(lampRounds) : this.restLampFloor;
         const nextOverflowRows =
           !eyeShort && !lampShort && rows >= 16 && this.dirtyEpoch === startEpoch
             ? Math.min(this.overflowBandRows || rows, (rows + 1) >> 1)
             : this.overflowBandRows;
-        if (eyeShort) this.eyeRounds = FORMULA_ROUNDS;
-        if (lampShort) this.lampRounds = FORMULA_ROUNDS;
+        if (eyeShort) this.eyeRounds = nextEyeFloor;
+        if (lampShort) this.lampRounds = nextLampFloor;
         if (this.dirtyEpoch === startEpoch) {
           this.markDirty(false);
           this.restEyeFloor = nextEyeFloor;
@@ -189,7 +201,8 @@ export abstract class RendererPasses extends RendererResources {
   /**
    * A moving frame took `frameMs` at `renderedScale`, drawn at quality `tier`: the next moving
    * frame's scale (quality.ts `fitMovingScale`), and (`judge`, `auto`) its say in the quality.
-   * `isGpuTime`: `frameMs` comes from hardware `timestamp-query`.
+   * `isGpuTime`: `frameMs` comes from hardware `timestamp-query`. `ghostLog`: the blocks its ghosts were traced in (null: no
+   * say in them), `ghostPart` their part of its time: not measured (no `timestamp-query`), they stay as they are, a pixel each.
    */
   protected adaptMovingScale(
     frameMs: number,
@@ -197,6 +210,8 @@ export abstract class RendererPasses extends RendererResources {
     tier: ResolvedQualityTier = this.resolvedQuality,
     judge = true,
     isGpuTime = false,
+    ghostLog: number | null = null,
+    ghostPart: number | null = null,
   ): void {
     const current = tier === this.resolvedQuality;
     const at = { scale: this.movingScale, smoothMs: this.smoothMs, spikeHeld: this.spikeHeld };
@@ -205,8 +220,15 @@ export abstract class RendererPasses extends RendererResources {
     this.smoothMs = fit.smoothMs;
     this.spikeHeld = fit.spikeHeld;
     if (fit.judged && judge && this.quality === 'auto' && current) {
-      const to = this.auto.judge(this.resolvedQuality, this.movingScale, this.smoothMs);
-      if (to) this.resolveQuality(to);
+      const to = this.auto.judge(this.resolvedQuality, this.movingScale, this.smoothMs, Boolean(ghostLog));
+      if (to) {
+        this.resolveQuality(to);
+        return;
+      }
+    }
+    if (fit.judged && judge && current && ghostPart !== null && ghostLog === this.grain.log) {
+      const s = this.grain.judge(QUALITY[tier], this.movingScale, this.smoothMs, ghostPart);
+      if (s !== null) this.movingScale = Math.max(QUALITY[tier].floor, Math.floor(s * 20 + 1e-6) / 20);
     }
   }
 
@@ -271,6 +293,7 @@ export abstract class RendererPasses extends RendererResources {
   protected syncScene(state: SceneState): void {
     // Only the timeline may advance without changing the stationary floor hits.
     if (this.groundDirty || this.overridesDirty || this.dirtyOverrideInsts.size) this.ground.forgetHits();
+    if (this.timeMotionDirty) this.liveDirty = true;
     if (this.pendingMoments) {
       const moments = this.pendingMoments;
       this.pendingMoments = null;
@@ -311,6 +334,7 @@ export abstract class RendererPasses extends RendererResources {
         { binding: 1, resource: { buffer: this.seedCamBuf } },
         { binding: 2, resource: { buffer: this.gbuf! } },
         { binding: 3, resource: this.seedTex!.view },
+        { binding: 4, resource: { buffer: this.imageBuf! } },
       ],
     });
     const cp = f.fe.begin(enc, 'seed');
@@ -327,19 +351,24 @@ export abstract class RendererPasses extends RendererResources {
     if (this.passes.formula) enc.copyBufferToBuffer(this.fatomBuf!, FORMULA_USED * 4, this.statBuf, at + 8, 4);
   }
 
-  /** One band's `rows` traced: the eye, the clear walls, the lamp (`stat`: its 16-byte slot for the counts, or none). */
-  protected traceBand(f: Frame, enc: GPUCommandEncoder, rows: number, stat: number | null): void {
+  /** One band's `rows` traced: the eye, the clear walls, the lamp (`stat`: its 16-byte slot for the counts, or none; `told`: the eye's rounds used alone, for `readMovingStats`). */
+  protected traceBand(f: Frame, enc: GPUCommandEncoder, rows: number, stat: number | null, told = false): void {
     const { fe } = f;
     const p = this.passes;
     const gy = Math.ceil(rows / 8);
     if (f.seed) this.encodeSeed(f, enc);
     fe.clear(enc, p, 'frame', this.leftBuf!, this.fatomBuf);
+    this.encodeLive(fe, enc);
     // Pass 1: Eye
     fe.pass(enc, f.movingEye ? p.eyeFast! : p.eye!, f.w8, gy, 'eye');
-    if (f.eyeRounds > 0) fe.formulaRounds(enc, p, false, f.eyeRounds, f.movingEye);
+    if (f.eyeRounds > 0) fe.formulaRounds(enc, p, false, f.eyeRounds, f.movingEye, f.moving ? this.eyeBusy : f.eyeRounds);
     if (stat !== null) this.copyStat(f, enc, stat * 16);
+    if (told) {
+      fe.end();
+      enc.copyBufferToBuffer(this.fatomBuf!, FORMULA_USED * 4, this.movingStatRead, 8, 4);
+    }
     // Pass 2: Sheets (clear / glass walls, every pixel of the tiles the eye listed; in singles while moving)
-    this.encodeSheets(fe, enc, f.moving);
+    this.encodeSheets(fe, enc, f.moving, f.ghostLog ? p.veilFill : null);
     // Pass 3: Lamp (shadows; `studio` keeps full-res per-pixel shadows while moving, `standard` uses
     // 2x2 coherent quad shadows with parked formula boxes; without shadows, shade.wgsl lights each
     // surface by its normal alone)
@@ -347,25 +376,26 @@ export abstract class RendererPasses extends RendererResources {
       const parkedQuads = p.formula !== null && f.lampRounds > 0;
       if (parkedQuads) fe.clear(enc, p, 'fatom', this.leftBuf!, this.fatomBuf);
       fe.pass(enc, p.lampFast, Math.ceil(Math.ceil(f.w / 2) / 8), Math.ceil(Math.ceil(rows / 2) / 8), 'lamp');
-      if (parkedQuads) fe.formulaRounds(enc, p, true, f.lampRounds, f.moving);
+      if (parkedQuads) fe.formulaRounds(enc, p, true, f.lampRounds, f.moving, this.lampBusy);
     } else if (f.shadows) {
       if (p.formula) fe.clear(enc, p, 'fatom', this.leftBuf!, this.fatomBuf);
       fe.pass(enc, p.lamp!, f.w8, gy, 'lamp');
-      if (f.lampRounds > 0) fe.formulaRounds(enc, p, true, f.lampRounds, f.moving);
+      if (f.lampRounds > 0) fe.formulaRounds(enc, p, true, f.lampRounds, f.moving, f.moving ? this.lampBusy : f.lampRounds);
     }
     if (stat !== null) this.copyStat(f, enc, stat * 16 + 4);
   }
 
-  /** The clear walls' pass, where there are any: overrides' looks, else the moving or resting sheets. */
-  protected encodeSheets(fe: FrameEncoder, enc: GPUCommandEncoder, moving: boolean): void {
+  /** The clear walls' pass, where there are any: overrides' looks (`blocks`: a pixel a block of those traced), else the moving or resting sheets. */
+  protected encodeSheets(fe: FrameEncoder, enc: GPUCommandEncoder, moving: boolean, blocks: VeilFill | null = null): void {
     const p = this.passes;
     if (this.roots[1] === NO_TREE) return;
     if (this.state!.hasAppearanceOverrides() && p.sheetsOverride !== null) {
-      fe.sheets(enc, p, p.sheetsOverride, null);
+      const fast = moving && p.sheetsOverrideFast !== null;
+      fe.sheets(enc, p.planSheets, fast ? p.sheetsOverrideFast! : p.sheetsOverride, p.planOverrideLeft, fast ? p.sheetsOverrideLeftFast : p.sheetsOverrideLeft, blocks);
     } else if (moving && p.sheetsFast) {
-      fe.sheets(enc, p, p.sheetsFast, p.sheetsFastPaint);
+      fe.sheets(enc, p.planSheets, p.sheetsFast, p.planPaint, p.sheetsFastPaint);
     } else if (p.sheets) {
-      fe.sheets(enc, p, p.sheets, p.sheetsPaint);
+      fe.sheets(enc, p.planSheets, p.sheets, p.planPaint, p.sheetsPaint);
     }
   }
 

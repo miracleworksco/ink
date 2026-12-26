@@ -30,20 +30,24 @@ fn a_solve_that_glued_a_gap_shut_decides_no_claim_either_way() {
     }
 }
 
-/// A slit the claim's cells glue shut says the res that parts it, from its width: a claim's coarsest grid,
-/// four of its cells, at the cells that part it (`ink_fem::parting_cell`: under (1 + √3) / 4 of the width,
-/// less what the width's read leaves open), not the res of the width itself, whose coarsest cells glue it.
+/// A slit under the claim's finest cells names its width and the res that settles it (`ink_fem::settling_res`:
+/// two of its cells' eighths across it), whether those cells glue it or part it thinner than they read.
 #[test]
-fn a_claim_on_a_glued_gap_says_the_res_that_parts_it() {
+fn a_claim_on_a_gap_too_thin_for_its_cells_says_its_width_and_the_res_that_settles_it() {
     let sc = Scratch::new("st-glued-res");
-    let m = sc.model(
-        "slit.ink",
-        "(import \"std\")\n(def part (subtract (move (box 20 8 8) 10 0 0) (move (box 0.05 40 4) 10 0 2)))\n(study s (shape part) (elastic (material steel))\n \
-         (fix root (- x 1))\n (load tip (force 0 0 -1N) (region (- 19 x))) (res 1))\n(require stiff (max-displacement s > 0.1))\n",
-    );
-    let d = sc.ink(["require", &m]).any();
-    let a = &d["requirements"][0];
-    assert!(a["status"] == "unknown" && has(&a["undecided"], "a gap about 0.05 mm wide") && has(&a["undecided"], "refine to (res 0.01668) or finer"), "{}", pretty(a));
+    for (width, res) in [(0.05, 0.198), (0.02, 0.078)] {
+        let m = sc.model(
+            "slit.ink",
+            &format!(
+                "(import \"std\")\n(def part (subtract (move (box 20 8 8) 10 0 0) (move (box {width} 40 4) 10 0 2)))\n(study s (shape part) (elastic (material steel))\n \
+                 (fix root (- x 1))\n (load tip (force 0 0 -1N) (region (- 19 x))) (res 1))\n(require stiff (max-displacement s > 0.1))\n"
+            ),
+        );
+        let d = sc.ink(["require", &m]).any();
+        let a = &d["requirements"][0];
+        let (gap, to) = (format!("a gap about {width} mm wide"), format!("refine to (res {res}) or finer"));
+        assert!(a["status"] == "unknown" && has(&a["undecided"], &gap) && has(&a["undecided"], &to), "{}", pretty(a));
+    }
 }
 
 #[test]
@@ -381,4 +385,31 @@ fn a_bore_written_as_the_cube_of_a_distance_is_the_same_part() {
     assert!(cube.0 == distance.0 && (cube.1 / distance.1 - 1.0).abs() < 1e-3, "cube {cube:?}, distance {distance:?}");
     let skewed = ink(["solve", &fixture("stress-reads/bore-skewed.ink")]);
     assert!(skewed["grid"]["glued"].is_null() && !skewed.to_string().contains("glue shut"), "{}", pretty(&skewed["warnings"]));
+}
+
+#[test]
+fn the_stress_picture_follows_the_bar_to_the_moment_solved() {
+    let sc = Scratch::new("moving-stress");
+    let bar = sc.model(
+        "bar.ink",
+        r#"(import "std")
+(gravity 0 0 0)
+(t-span 0 1s)
+(def s (* 100 (/ t 1s) (/ t 1s) (/ t 1s)))
+(body bar (shape (box 20 10 10)) (attr density 2.7g/cm3))
+(assembly root (instance a bar (at) (slide x s)))
+(study hold (shape (shape-of root/a)) (elastic (material aluminum-6061))
+  (fix wall (- x (+ s -9)))
+  (load push (force (nth (reaction root/a) 0) 0N 0N) (region (- (+ s 9) x)))
+  (res 1))"#,
+    );
+    let (worst, end) = (sc.path("worst.png"), sc.path("end.png"));
+    let d = sc.ink(["solve", &bar, "--render", &worst, "--size", "128"]).ok();
+    assert_eq!(d["solved_at_t_s"], 1.0);
+    assert_eq!(d["bodies"]["solved"], json!(["root/a"]));
+    let setup = sc.ink(["solve", &bar, "--setup"]).ok();
+    assert_eq!(setup["bodies"], d["bodies"]);
+    let e = sc.ink(["solve", &bar, "--t", "1", "--render", &end, "--size", "128"]).ok();
+    assert_eq!(d["render"]["range"], e["render"]["range"]);
+    assert!(std::fs::read(worst).unwrap() == std::fs::read(end).unwrap(), "same stress field drawn at different positions");
 }

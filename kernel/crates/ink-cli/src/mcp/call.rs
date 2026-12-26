@@ -345,7 +345,7 @@ pub fn call(args: &J, write: Option<bool>, structured: bool, id: &str, running: 
             worker::exited(code)
         }
     };
-    let ok = status.success() || (status.code() == Some(crate::NOT_ALL_YES) && plugged.is_none());
+    let ok = status.success() || (status.code() == Some(crate::NOT_PASSED) && plugged.is_none());
     if let Some(how) = crash_reason(status, &err).filter(|_| plugged.is_none() || status.code().is_none()) {
         cleanup();
         let e = err.trim();
@@ -357,7 +357,7 @@ pub fn call(args: &J, write: Option<bool>, structured: bool, id: &str, running: 
         text = if plugged.is_some() { format!("ink {cmd} {line} failed: {err}") } else { format!("ink {line} failed: {err}") };
     }
     let mut answer: J = serde_json::from_str(&text).unwrap_or(J::Null);
-    // The verify plugin exits 1 for a failed check, 3 for one it could not settle.
+    // The verify plugin exits 3 for a check that failed or that it could not settle (1 for a failed one, before 0.3.11).
     // Only a delivered report has a boolean passed field.
     let ok = ok || (cmd == "verify" && matches!(status.code(), Some(1 | 3)) && answer["passed"] == false && answer["error"].is_null());
     if !ok && !answer.is_object() {
@@ -436,6 +436,9 @@ pub fn call(args: &J, write: Option<bool>, structured: bool, id: &str, running: 
                 content.push(link);
             }
         }
+    }
+    if let Some(line) = plugged.and_then(|(p, c)| plugin::update_notice(p, c)) {
+        content.push(json!({"type": "text", "text": line}));
     }
     let mut res = tool_result(content, answer, ok, structured);
     if ok
@@ -544,7 +547,7 @@ mod tests {
         let reason = |raw| crash_reason(std::process::ExitStatus::from_raw(raw), "");
         assert_eq!(reason(0xC0000005).as_deref(), Some("exit code 0xC0000005"));
         assert_eq!(reason(101).as_deref(), Some("panicked"));
-        for code in [0, 1, crate::NOT_ALL_YES as u32] {
+        for code in [0, 1, crate::NOT_PASSED as u32] {
             assert_eq!(reason(code), None);
         }
     }

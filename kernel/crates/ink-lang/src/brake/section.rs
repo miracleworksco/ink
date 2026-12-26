@@ -32,18 +32,22 @@ pub(super) fn bends(g: &Graph, ctx: &Ctx, rows: &[Value]) -> Option<Vec<Bend>> {
         .collect()
 }
 
-pub(super) fn strip(g: &Graph, ctx: &Ctx, sheet: &[Value], report: &Report) -> Option<Strip> {
-    let Value::Field(outline, _) = sheet.first()? else { return None };
-    let bounds = crate::axis_box::<2>(g, ctx, *outline)?;
+pub(super) fn strip(g: &Graph, ctx: &Ctx, sheet: &[Value], report: &Report, outline: &tree::Outline) -> Option<Strip> {
+    let (bounds, corner) = outline.strip?;
     let first = report.bends.first()?;
     let axis = usize::from(first.from[0] != first.to[0]);
     let [start, end] = bounds[axis];
     let [lo, hi] = bounds[1 - axis];
+    // A round recovers the original extent by adding its radius back.
+    let snap = if corner > 0. { tree::SNAP } else { 0. };
     // Full-width tooling sees a solid strip envelope. A positive overlap
     // of those envelopes is a real collision only if there is a common
     // section of material from end to end. Prove one using Ink intervals.
     let Value::Vec(holes) = sheet.get(1)? else { return None };
-    let mut stations = [lo.next_up(), (lo + hi) / 2., hi.next_down()].map(Some);
+    let mut stations = [(lo + corner).next_up(), (lo + hi) / 2., (hi - corner).next_down()].map(Some);
+    if hi - lo <= 2. * corner {
+        return None;
+    }
     for hole in holes.iter() {
         use ink_core::interval::I;
         let Value::Field(id, _) = hole else { return None };
@@ -64,7 +68,7 @@ pub(super) fn strip(g: &Graph, ctx: &Ctx, sheet: &[Value], report: &Report) -> O
     let mut bends = Vec::new();
     for b in &report.bends {
         let (a, z) = (b.from[1 - axis], b.to[1 - axis]);
-        if b.from[axis] != b.to[axis] || a.min(z) > lo || a.max(z) < hi || b.tab {
+        if b.from[axis] != b.to[axis] || a.min(z) > lo + snap || a.max(z) < hi - snap || b.tab {
             return None;
         }
         let angle = if b.direction == "UP" { b.angle_deg } else { -b.angle_deg };
@@ -72,12 +76,12 @@ pub(super) fn strip(g: &Graph, ctx: &Ctx, sheet: &[Value], report: &Report) -> O
     }
     bends.sort_by(|a, b| a.x.total_cmp(&b.x));
     let length = end - start;
-    let mut edge = 0.;
+    let mut edge = corner;
     for b in &bends {
-        if b.x - b.allowance / 2. < edge || b.x + b.allowance / 2. > length || b.allowance <= 0. {
+        if b.x - b.allowance / 2. < edge || b.x + b.allowance / 2. > length - corner || b.allowance <= 0. {
             return None;
         }
         edge = b.x + b.allowance / 2.;
     }
-    Some(Strip { thickness: report.thickness_mm, opening: report.opening_mm, length, bends, named_radius: false })
+    Some(Strip { thickness: report.thickness_mm, opening: report.opening_mm, length, corner, bends, named_radius: false })
 }

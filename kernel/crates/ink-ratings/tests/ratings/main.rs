@@ -120,7 +120,7 @@ fn a_design_that_asks_nothing_runs_nothing() {
     for (left, right) in [("", ""), (LEFT, RIGHT)] {
         let mut view = load(&opener(left, right, "")).unwrap();
         let (design, formulas) = design(&mut view).unwrap();
-        assert_eq!((design.facts.len(), design.rules.len(), formulas.0.len()), (0, 0, 0));
+        assert_eq!((design.facts.len(), design.rules.len(), formulas.tables.0.len()), (0, 0, 0));
         let tools: &[&dyn Tool] = &[&Never];
         let mut claims = Claims::new(&design, tools);
         assert_eq!(view.doc.requires.iter().map(|r| claims.answer(&about(&r.name, ""))).count(), 0);
@@ -391,7 +391,7 @@ fn two_tables_in_one_rating_are_two_limits() {
     assert_eq!([held("7N"), held("4N"), held("11N")], [Verdict::Yes, Verdict::No, Verdict::No]);
     let mut view = load(&case("between", "", "")).unwrap();
     let (_, formulas) = design(&mut view).unwrap();
-    assert_eq!(formulas.0.iter().map(|f| f.about.to_string()).collect::<Vec<_>>(), ["r's limit on a/p /1", "r's limit on a/p /2"]);
+    assert_eq!(formulas.tables.0.iter().map(|f| f.about.to_string()).collect::<Vec<_>>(), ["r's limit on a/p /1", "r's limit on a/p /2"]);
 }
 
 #[test]
@@ -472,7 +472,11 @@ fn data_that_is_not_a_rating_is_an_error_not_a_rating_skipped() {
     assert_eq!(bad("7"), "a/p: its ratings are not data");
     assert_eq!(bad(r#"(data (r (from "x")))"#), "a/p: its ratings are not an object by name");
     for (key, says) in [
-        ("no-ordered", "no `ordered`"),
+        ("no-ordered", "no `ordered`, `reject-above` or `working-limit`"),
+        ("two-rules", "give only one of `ordered`, `reject-above` and `working-limit`"),
+        ("no-demand", "`reject-above` needs a demand and a limit, optionally preceded by a lower bound"),
+        ("preload", "`working-limit` needs a limit from the part, not a design input"),
+        ("unsourced", "name the source of the limit in `from`"),
         ("no-from", "no `from`"),
         ("no-unit", "a term is a number with its unit, a read, or a table at a read"),
         ("bad-unit", "'N.m' is no unit of ink's"),

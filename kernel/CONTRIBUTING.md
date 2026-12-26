@@ -56,6 +56,8 @@ Each layer is its own crate, none depending on a layer above it
 - **ink-mma**: a gradient optimizer, for packages (sim's topology).
 - **ink-claims**, **ink-formula** and **ink-ratings**: the facts, ratings
   and requirements core (docs/CLAIMS.md).
+- **ink-wiring**: faults in a machine's wiring as a circuit, from its solved
+  wiring alone: no geometry. It never says that a wiring is safe.
 - **ink** bundles them as a library, with one package of its own (the
   printing and machining checks: thinnest wall, enclosed voids); **ink-cli** is the `ink` command and
   its MCP server.
@@ -100,11 +102,19 @@ Answers are cached in ~/.cache/ink, keyed by the question and the code of
 the crates that computed it, so the first run after a change to those
 crates recomputes them.
 
-The slow set (`benchmarks/run.sh`) is what is too slow for every change:
-the slow benchmarks, the guide's answers, the heavy models (`SLOW` in
-models.rs) and each test marked `#[ignore = "slow: owed for CHANGE"]`,
-which names the change that owes it a run. Run it for such a change, and
-before a release.
+Run `benchmarks/run.sh` before a release and for changes named by a slow
+test. It enables the `slow` feature to run ordinary and slow integration
+tests together (including benchmarks and the guide's answers), then checks
+the heavy models (`SLOW` in models.rs). Mark a slow test with
+`#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for CHANGE")]`.
+
+A test that reproduces a known wrong answer keeps a plain `#[ignore = "..."]`
+with its reason, so both runs report it as ignored. To run one by name,
+use its full test name from the output.
+
+```sh
+cargo test -p ink-cli --test cli -- --ignored --exact MODULE::TEST_NAME
+```
 
 ## A good change
 

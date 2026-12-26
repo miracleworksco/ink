@@ -1,4 +1,6 @@
-use super::compile::{Marches, PROOF_OVER_BUDGET, Pass, formula_bins, formula_march, formula_normal, formula_stages, interp_only, prep_threads, ranged, sheets_pass, walk_passes};
+use super::compile::{
+    LazyPass, Marches, PROOF_OVER_BUDGET, Pass, formula_bins, formula_march, formula_normal, formula_stages, interp_only, prep_threads, ranged, sheets_pass, walk_passes,
+};
 use super::{Passes, Prepared};
 use crate::frame;
 use crate::shapes::{self, Cross};
@@ -52,7 +54,7 @@ pub(super) struct Speed {
 
 /// Joined on drop: a thread left inside the driver's `create_compute_pipeline` as the device went away crashed the program (RTX 3080).
 #[derive(Default)]
-pub(super) struct Workers {
+pub(crate) struct Workers {
     pub(super) stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(super) handles: Vec<std::thread::JoinHandle<()>>,
 }
@@ -120,6 +122,75 @@ impl Drop for Compiling {
 }
 
 impl Passes {
+    /// A moving picture's own passes, made by `workers`: made as the first moving picture was drawn, they
+    /// held it, and whatever the model was turned by, for as long as the driver took (1.3 s of a
+    /// printer's, and again as each of its scenes came while it was fitted). Till they are there it is
+    /// drawn by a resting one's (`moving_ready`).
+    pub(crate) fn make_moving(&self, workers: &mut Workers) {
+        workers.reap();
+        let in_turn = frame::compiles_in_turn(&self.device);
+        // (Any part may be made a ghost.)
+        let split = self.split.iter().flat_map(|s| match self.split_now() {
+            Some(_) => s.all(self.marches_left()).collect::<Vec<_>>(),
+            None => s.first().collect(),
+        });
+        for pass in split.chain(self.moving_passes()).chain(self.for_ghosts()).filter(|p| !p.there(&self.device, self.checked)) {
+            let (make, keeping) = (pass.later(&self.device, self.checked), frame::keeping_here());
+            workers.spawn("moving shaders", move |stop| {
+                let _within = keeping.enter();
+                let _turn = turn(in_turn);
+                if let Some(_place) = compiling(stop) {
+                    make();
+                }
+            });
+        }
+    }
+
+    /// (Not the clear walls' in two: `SplitSheets::moving_ready`.)
+    fn moving_passes(&self) -> impl Iterator<Item = &LazyPass> {
+        let sheets = self.sheets_fast.as_ref().filter(|_| !self.sheet_formulas.get() && self.clear);
+        [&self.walk[0].1.moving_eye, &self.lamp_fast].into_iter().chain(sheets)
+    }
+
+    /// What a moving picture's ghosts want besides. (Not waited for by the rest: `fill_ready`, and till one with nothing clear has its
+    /// own, a resting picture's draws them.)
+    fn for_ghosts(&self) -> impl Iterator<Item = &LazyPass> {
+        let sheets = self.sheets_fast.as_ref().filter(|_| !self.sheet_formulas.get() && !self.clear);
+        self.fill.iter().chain(sheets).filter(|_| self.ghosts.get())
+    }
+
+    /// The clear walls are drawn in two, and the first may leave some pixels to the second.
+    pub(super) fn marches_left(&self) -> bool {
+        self.split_now().is_some() && (self.sheet_formulas.get() || self.sheet_texts.as_ref().is_some_and(|t| t.paints()))
+    }
+
+    /// A picture begun now would have a film for what is drawn from formulas, as what marches it at rest is on its way.
+    pub(crate) fn films(&self) -> bool {
+        self.marches_left() && self.split_now().is_some_and(|s| s.left[0].awaited())
+    }
+
+    /// The picture drawn last had a film where one begun now would not.
+    pub(crate) fn film_over(&self) -> bool {
+        self.film.get() && !self.films()
+    }
+
+    /// Whether the pictures from here on have it (`films`). True: they have not, and the last had: none of its samples is of use.
+    pub(crate) fn settle_film(&self) -> bool {
+        let films = self.films();
+        self.film.replace(films) && !films
+    }
+
+    /// Waits till they would not.
+    pub(crate) fn make_march(&self) {
+        if let Some(s) = self.split_now().filter(|_| self.marches_left()) {
+            self.ensure_lazy(&s.left[0]);
+        }
+    }
+
+    pub(super) fn moving_ready(&self) -> bool {
+        !self.moving_passes().any(LazyPass::awaited)
+    }
+
     pub fn set_march(&mut self, device: &wgpu::Device, march: shapes::March) -> bool {
         if !self.has_formulas || self.prep_failed == Some(march) {
             return false;
@@ -163,6 +234,8 @@ impl Passes {
         let mut out: Vec<Cross> =
             [march.first(), march.later()].into_iter().filter(|&c| !t.same(c, at_first) && !self.sheets.iter().any(|(k, _)| *k == c && t.same(c, *k))).collect();
         out.dedup();
+        // (Those sampled are drawn in two: `split_now`.)
+        out.retain(|&c| c != Cross::Sampling || self.split.is_none());
         out
     }
 

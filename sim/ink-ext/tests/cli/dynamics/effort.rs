@@ -12,6 +12,197 @@ fn pendulum(f: &str) -> (impl Fn(f64) -> f64, impl Fn(f64) -> f64, f64) {
 }
 
 #[test]
+fn a_load_can_need_an_impulse_even_when_its_formula_folds_to_steady_drag() {
+    let w = Scratch::new("effort-impulse");
+    let src = r#"(import "std") (gravity 0 0 -10m/s2) (t-span 0 6s)
+        (def q (clamp (/ (- t 2s) 1s) 0 2))
+        (def cable (* 100mm q))
+        (body cart (shape (box 50 50 50)) (attr mass 1kg))
+        (assembly (axis (d 0mm))
+          (instance cart cart (at) (slide x d) (effort-limits -2N 2N))
+          (load leads cart (force (+ 1N (* -100g (diff (diff cable t) t))) 0N 0N)))
+        (assembly root (instance j (axis (* t 10mm/s))))"#;
+    let file = w.model("cable.ink", src);
+    let d = w.ink(["effort", &file, "--series", "11"]).any();
+    let a = &d["actuators"][0];
+    assert_eq!(d["loaded_motion"]["status"], "unknown", "{d}");
+    assert!(a["refused"].to_string().contains("jump") && a["margin"].is_null() && a["rms"].is_null(), "{a}");
+    assert!(d["extremes"][0]["effort"]["proven"].is_null() && d["extremes"][0]["rate"]["proven"].is_array(), "{d}");
+    assert!(by(&d["reactions"], "path", "root/j/cart")["refused"].to_string().contains("jump"), "{d}");
+    let at = w.ink(["effort", &file, "--t", "2"]).any();
+    assert!(at["actuators"][0]["effort"].is_null(), "{at}");
+    let steady = w.ink(["effort", &file, "--t-span", "2.5:3"]).ok();
+    assert_eq!(steady["loaded_motion"]["status"], "verified", "{steady}");
+
+    let claim_file = w.model("reserve.ink", &format!("{src}\n(require reserve (value (effort-rms root/j/cart) < 2N))"));
+    let rms = w.ink(["require", &claim_file, "--name", "reserve", "--t", "2.5"]).any();
+    assert_eq!(claim(&rms, "reserve")["status"], "unknown", "{rms}");
+
+    // Pass the cable as a moving argument. The local state polynomial
+    // substituted during simulation has no trace of the speed jump.
+    let placed = src
+        .replace("(axis (d 0mm))", "(axis (d 0mm) (lead 0mm))")
+        .replace("(axis (* t 10mm/s))", "(axis (* t 10mm/s) cable)")
+        .replace("(diff cable t)", "(diff lead t)")
+        .replace("-2N 2N)", "-2N 2N) (stiffness 1N/mm)");
+    let spring = w.model("spring.ink", &format!("{placed}\n(springs)"));
+    let after = w.ink(["effort", &spring, "--t-span", "2.5:3"]).any();
+    assert!(after["actuators"][0]["margin"].is_null() && after["simulated"]["stopped"]["why"].to_string().contains("jump"), "{after}");
+    let run = |t| w.ink(["require", &spring, "--name", "effort-limits:root/j/cart", "--t", t]).any();
+    assert_eq!(run("0.5")["requirements"][0]["status"], "holds");
+    assert_eq!(run("2.5")["requirements"][0]["status"], "unknown");
+
+    // At a remote time origin adjacent t values are 1/128 s apart.
+    // The finite acceleration between them must not hide a 100 mm/s step.
+    let shifted = src
+        .replace("0 6s", "35184372088832s 35184372088838s")
+        .replace("(clamp (/ (- t 2s) 1s) 0 2)", "(/ (- t 35184372088835s) 1s)")
+        .replace("(* 100mm q)", "(+ (* 100mm (max 0 q)) (* 8192mm q q))")
+        .replace("(* t 10mm/s)", "(* (- t 35184372088832s) 10mm/s)");
+    let file = w.model("shifted.ink", &shifted);
+    let d = w.ink(["effort", &file]).any();
+    assert!(d["actuators"][0]["refused"].to_string().contains("jump"), "{d}");
+
+    // min(0, abs(x)) is identically zero. Differentiating its square
+    // across both branches at once can invent a huge acceleration.
+    let masked = src
+        .replace("(clamp (/ (- t 2s) 1s) 0 2)", "(/ (- t 3s) 1s)")
+        .replace("(def cable (* 100mm q))", "(def r (min 0 (abs q))) (def cable (+ (* 100mm (max 0 q)) (* 1e18mm r r)))");
+    let file = w.model("masked.ink", &masked);
+    let d = w.ink(["effort", &file]).any();
+    assert!(d["actuators"][0]["refused"].to_string().contains("jump"), "{d}");
+
+    let other = src.replace("(load leads", "(instance other cart (at (move 100 0 0)) (slide x d) (effort-limits -2N 2N)) (load leads");
+    let file = w.model("shared.ink", &format!("{other}\n(load side root/j/other (force 4N 0N 0N))"));
+    let shared = w.ink(["effort", &file]).any();
+    assert_eq!(shared["loaded_motion"]["status"], "failed", "{shared}");
+    assert!(shared["coordinates"][0]["refused"].to_string().contains("jump"), "{shared}");
+    assert!(close(n(&by(&shared["actuators"], "path", "root/j/other")["rms"]), 4.0, 1e-6), "{shared}");
+
+    let file = w.model("smooth.ink", &src.replace("100mm q", "50mm (- 1 (cos (* 3.141592653589793 q)))"));
+    let d = w.ink(["effort", &file, "--series", "11"]).ok();
+    let peak = 1.0 + 0.1 * 0.05 * PI * PI;
+    assert!(close(n(&d["actuators"][0]["peak"]["effort"]).abs(), peak, 1e-5), "{d}");
+    assert!(d["extremes"][0]["effort"]["proven"].is_null() && d["loaded_motion"]["status"] == "unknown", "{d}");
+}
+
+#[test]
+fn damping_reads_the_integrated_speed_until_an_external_load_jumps() {
+    let w = Scratch::new("damped-load");
+    let file = w.model(
+        "block.ink",
+        r#"(import "std")
+        (t-span 0 1s)
+        (gravity 0 0 -9.81m/s2)
+        (body block (shape (box 50 50 50)) (attr mass 1000g))
+        (def u (simulate 1))
+        (def cable (* 100mm (max 0 (- (/ t 1s) 0.5))))
+        (assembly (axis (s 0)) (instance c block (at) (slide x s)))
+        (assembly root (instance a (axis u)))
+        (load spring root/a/c (force (+ (* 1N (- (* -0.1 u) (* 0.01 (diff u t)))) (* 100g (diff (diff cable t) t))) 0 0))
+        (require motion (value u < 3))"#,
+    );
+    for (t, status) in [("0.25", "holds"), ("0.75", "unknown")] {
+        let r = w.ink(["require", &file, "--name", "motion", "--t", t]).any();
+        let q = claim(&r, "motion");
+        assert_eq!(q["status"], status, "{q}");
+        if status == "unknown" {
+            assert!(q["unavailable"].to_string().contains("jump"), "{q}");
+        }
+    }
+}
+
+#[test]
+fn effort_names_its_estimated_inputs_and_keeps_overloads() {
+    let w = Scratch::new("estimated-effort");
+    let slide = r#"(import "std") (gravity 0 0 -10m/s2) (t-span 0 1s)
+        (body cart (shape (box 50 50 50)) (attr density 8g/cm3))
+        (assembly (axis (d 0)) (instance cart cart (at) (slide x d) (effort-limits -20N 20N)))
+        (assembly root (instance j (axis (* t 10mm/s))))
+        (load drag root/j/cart (force -10N 0 0))"#;
+    for (input, replacement, status) in [
+        ("", "", "verified"),
+        ("8g/cm3", "8g/cm3", "unknown"),
+        ("-10m/s2", "-10m/s2", "unknown"),
+        ("(box 50 50 50)", "(box 50 50 50)", "unknown"),
+        ("-10N", "-10N", "unknown"),
+        ("-10N", "-30N", "failed"),
+        ("10mm/s", "10mm/s", "unknown"),
+    ] {
+        let src = if input.is_empty() { slide.to_string() } else { slide.replace(input, &format!("(tag \"estimated: test input\" {replacement})")) };
+        let file = w.model("slide.ink", &src);
+        let d = w.ink(["effort", &file, "--series", "11"]).any();
+        let limits = &d["extremes"][0];
+        let motion = &d["loaded_motion"];
+        assert_eq!(motion["status"], status, "{motion}");
+        assert_eq!(motion["reasons"].to_string().contains("test input"), status != "verified", "{motion}");
+        for quantity in ["effort", "power_w"] {
+            assert_eq!(limits[quantity]["proven"].is_null(), status != "verified", "{limits}");
+            assert!(limits[quantity]["estimated"].is_array(), "{limits}");
+        }
+        assert_eq!(limits["rate"]["proven"].is_null(), matches!(input, "10mm/s" | "-10m/s2"), "{limits}");
+    }
+}
+
+#[test]
+fn a_products_unverified_mass_cannot_supply_a_motor_margin() {
+    let w = Scratch::new("effort-product-mass");
+    w.model("weight.json", r#"{"mpn":"TEST","mass-g":1000,"source-fields":{"mass-g":{"source":"drawing"}}}"#);
+    let slide = r#"(import "std") (gravity 0 0 -10m/s2) (t-span 0 1s)
+        (param height 50) (def spec (read-json "weight.json"))
+        (body cart (shape (box 50 50 height)) (attr mass (* 1g (get spec "mass-g"))))
+        (assembly (axis (d 0)) (instance cart cart (at) (slide z d) (effort-limits -20N 20N)))
+        (body other (shape (box 50 50 50)) (attr density 8g/cm3))
+        (assembly (side (dx 0)) (instance c other (at) (slide x dx) (effort-limits -20N 20N)))
+        (assembly root (instance j (axis (* t 10mm/s))) (instance s (side (* t 5mm/s)) (at (move 200 0 0))))
+        (load push root/s/c (force 10N 0 0))"#;
+    let file = w.model("slide.ink", slide);
+    let base = w.ink(["effort", &file]).ok();
+    assert_eq!(base["loaded_motion"]["status"], "verified", "{base}");
+    let changed = w.ink(["effort", &file, "--param", "height=150"]).any();
+    let a = &changed["actuators"][0];
+    assert!(a["refused"]["why"].as_str().is_some_and(|s| s.contains("root/j/cart") && s.contains("mass-params")), "{a}");
+    assert!(a["margin"].is_null() && a["rms"].is_null() && a["peak_incomplete"]["effort"].is_number(), "{a}");
+    assert_eq!(changed["loaded_motion"]["status"], "unknown", "{changed}");
+
+    let file = w.model("split.ink", &slide.replace("(box 50 50 height)", r#"(tag "estimated: size" (box 50 50 height))"#));
+    let split = w.ink(["effort", &file, "--series", "11"]).any();
+    assert_eq!(split["loaded_motion"]["status"], "unknown", "{split}");
+    assert!(split["extremes"][0]["effort"]["proven"].is_null() && split["extremes"][1]["effort"]["proven"].is_array(), "{split}");
+
+    let file = w.model("hold.ink", &slide.replace("(slide x dx) (effort-limits -20N", "(slide x dx) (effort-limits 20N"));
+    let held = w.ink(["effort", &file, "--param", "height=150"]).any();
+    assert_eq!(held["loaded_motion"]["status"], "failed", "{held}");
+    assert!(held["loaded_motion"]["reasons"].to_string().contains("root/s/c exceeds"), "{held}");
+}
+
+#[test]
+fn spring_effort_never_inherits_rigid_bounds_or_supplies_missing_weight() {
+    let w = Scratch::new("spring-effort-evidence");
+    w.model("weight.json", r#"{"mpn":"CART","mass-g":1500,"source-fields":{"mass-g":{"source":"drawing"}}}"#);
+    let src = r#"(import "std") (gravity 0 0 -10m/s2) (t-span 0 1s)
+        (param h 30) (def spec (read-json "weight.json"))
+        (body cart (shape (box 100 30 h)) (attr mass (* 1g (get spec "mass-g"))))
+        (assembly (axis (s 0)) (instance c cart (at) (slide x s) (effort-limits -1N 1N) (stiffness 100N/mm)))
+        (assembly root (instance a (axis (* 100 (/ t 1s) (/ t 1s))))) (springs)"#;
+    let file = w.model("sprung.ink", src);
+    let base = w.ink(["effort", &file, "--series", "11"]).ok();
+    let ex = &base["extremes"][0];
+    // 1.5 kg at 0.2 m/s² takes 0.3 N rigidly. The undamped spring reaches twice that.
+    assert!(close(n(&base["actuators"][0]["peak"]["effort"]), 0.6, 1e-3), "{base}");
+    assert!(n(&ex["effort"]["estimated"][1]) > 0.5 && ex["rate"]["proven"].is_array(), "{ex}");
+    assert!(ex["effort"]["proven"].is_null() && ex["power_w"]["proven"].is_null(), "{ex}");
+    let changed = w.ink(["effort", &file, "--param", "h=90"]).any();
+    let a = &changed["actuators"][0];
+    assert!(a["refused"].to_string().contains("mass-params") && a["margin"].is_null() && a["rms"].is_null(), "{a}");
+
+    let file = w.model("no-span.ink", &src.replace("(t-span 0 1s)", ""));
+    let refused = w.ink(["effort", &file, "--t-span", "0:1", "--series", "11"]).any();
+    assert_eq!(refused["loaded_motion"]["status"], "unknown", "{refused}");
+    assert!(refused["actuators"][0]["refused"].to_string().contains("t-span") && !refused["series"]["actuators"][0]["effort"].is_array(), "{refused}");
+}
+
+#[test]
 fn an_actuators_effort_at_a_moment_is_its_bodys_inertia_and_weight_about_the_joint() {
     let w = Scratch::new("dyn-effort-moment");
     let f = w.model("effort.ink", EFFORT);
@@ -281,6 +472,108 @@ fn a_moving_body_without_mass_takes_its_own_effort_and_leaves_its_claim_unknown(
     assert!(verdict(&a) == "unknown" && s(&a["unavailable"]).contains("no mass") && a["motion"]["steps"] == 0, "{}", pretty(&a));
 }
 
+/// A number beside a refusal is read as the answer: an effort that is not found is empty, what was found of it named for what it is.
+#[test]
+fn a_refused_effort_is_no_number_and_one_past_its_limits_is() {
+    let w = Scratch::new("dyn-effort-refused");
+    let lift = |cord: &str, limits: &str| {
+        format!(
+            "(import \"std\")\n(gravity 0 0 -10m/s2)\n(t-span 0 1s)\n(body wheel (shape (cylinder-z 10 5)) (attr mass 1g))\n(body weight (shape (box 60 60 60)) (attr mass 1kg))\n\
+             (assembly (lift (up 0mm)) (instance drum wheel (at (rot-y 90)) (turn z (* (/ up -10mm) 1rad)) {limits})\n\
+             (instance weight weight (at (move 0 -10 -130)) (slide z up))\n\
+             (relate drum weight (cable-span (vec (vec 0 -10 0) (vec 0 -10 (- up 100mm))) 0N {cord})))\n\
+             (assembly root (instance l (lift (* 20mm (/ t 1s)))))\n"
+        )
+    };
+    let read = |name: &str, cord: &str, limits: &str| {
+        let f = w.model(name, &lift(cord, limits));
+        let d = w.ink(["effort", &f, "--series", "3"]).ok();
+        (w.ink(["effort", &f, "--t", "0.8"]).ok()["actuators"][0].clone(), d["actuators"][0].clone(), d["series"]["actuators"][0].clone(), d["extremes"][0].clone())
+    };
+    // 10 N on 10 mm.
+    let wide = "(effort-limits -1000N*mm 1000N*mm)";
+    let (now, over, ..) = read("known.ink", "1", wide);
+    assert!(close(n(&now["effort"]).abs(), 100.0, 1e-6) && close(n(&over["peak"]["effort"]).abs(), 100.0, 1e-6), "{}", pretty(&now));
+    assert!(now.get("effort_incomplete").is_none() && over.get("peak_incomplete").is_none(), "{} {}", pretty(&now), pretty(&over));
+    // The cord does not say what it loses.
+    let (now, over, series, extremes) = read("unknown.ink", "", wide);
+    assert!(now["effort"].is_null() && s(&now["refused"]).contains("loss is unknown") && close(n(&now["effort_incomplete"]).abs(), 100.0, 1e-6), "{}", pretty(&now));
+    assert!(over.get("peak").is_none() && over["rms"].is_null() && close(n(&over["peak_incomplete"]["effort"]).abs(), 100.0, 1e-6), "{}", pretty(&over));
+    assert!(series.get("effort").is_none() && extremes.get("effort").is_none() && series.get("rate").is_some(), "{} {}", pretty(&series), pretty(&extremes));
+    // Its limits cross at 0.5 s, and it needs 100 N mm all the same.
+    let (now, over, series, _) = read("crossed.ink", "1", "(effort-limits -1000N*mm (* 1000N*mm (- -0.5 (/ t 1s))))");
+    assert!(s(&now["refused"]).contains("cross") && now["margin"].is_null() && close(n(&now["effort"]).abs(), 100.0, 1e-6), "{}", pretty(&now));
+    assert!(close(n(&over["peak"]["effort"]).abs(), 100.0, 1e-6) && series["effort"].as_array().unwrap().iter().all(|e| close(n(e).abs(), 100.0, 1e-6)), "{}", pretty(&over));
+}
+
+/// Limits that cross leave no effort only where they say one: they split a load two motors share, not one each carries.
+#[test]
+fn crossed_limits_leave_no_effort_only_where_they_split_a_load() {
+    let w = Scratch::new("dyn-effort-crossed");
+    let arms = |root: &str| {
+        format!(
+            "(import \"std\")\n(gravity 0 0 -10m/s2)\n(t-span 0 1s)\n(body arm (shape (move (box 100 30 30) 50 0 0)) (attr mass 1kg))\n(body rotor (shape (cylinder-z 10 5)) (attr mass 1g))\n\
+             (def wide 1000N*mm) (def ends (* 10000N*mm (- 0.5 (/ t 1s))))\n{root}\n"
+        )
+    };
+    let read = |f: &str| (w.ink(["effort", f, "--t", "0.8"]).ok()["actuators"].clone(), w.ink(["effort", f, "--series", "3"]).ok());
+    // Two motors on one shaft: past 0.6 s nothing says what either gives.
+    for other in ["(effort-limits (neg wide) wide)", "(effort-limits 100N*mm 100N*mm)"] {
+        let f = w.model(
+            "shared.ink",
+            &arms(&format!(
+                "(assembly (s (a 0deg)) (instance m1 arm (at (rot-x 90)) (turn z a) (effort-limits (neg wide) ends)) (instance m2 rotor (at (rot-x 90) (move 0 20 0)) (turn z a) {other}) (relate m1 m2 (shaft-coupling)))
+                 (assembly root (instance s (s (* 20deg (/ t 1s)))))"
+            )),
+        );
+        let (now, over) = read(&f);
+        for k in 0..2 {
+            assert!(now[k]["effort"].is_null() && now[k]["refused"].is_string() && now[k].get("effort_incomplete").is_some_and(|e| e.is_number()), "{}", pretty(&now));
+            assert!(over["actuators"][k].get("peak").is_none() && over["actuators"][k]["peak_incomplete"].is_object(), "{}", pretty(&over["actuators"]));
+            let series = &over["series"]["actuators"][k];
+            assert!(series["effort"][0].is_number() && series["effort"][2].is_null() && series["power_w"][2].is_null(), "{}", pretty(series));
+        }
+    }
+    // Two motors that each turn by both coordinates, as a CoreXY's: each arm's weight is its own motor's.
+    let f = w.model(
+        "each.ink",
+        &arms(
+            "(assembly (s (a 0deg) (b 0deg)) (instance m1 arm (at (rot-x 90)) (turn z (+ a b)) (effort-limits (neg wide) ends)) (instance m2 arm (at (rot-x 90) (move 0 50 0)) (turn z (- a b)) (effort-limits (neg wide) wide)))
+             (assembly root (instance s (s (* 20deg (/ t 1s)) (* 10deg (/ t 1s)))))",
+        ),
+    );
+    let (now, over) = read(&f);
+    for (k, at) in [(0, 24f64), (1, 8.)] {
+        // 10 N, 50 mm out.
+        assert!(now[k].get("effort_incomplete").is_none() && close(n(&now[k]["effort"]).abs(), 500. * at.to_radians().cos(), 1e-6), "{}", pretty(&now));
+        assert!(over["actuators"][k]["peak"].is_object() && over["series"]["actuators"][k]["effort"][2].is_number(), "{}", pretty(&over["actuators"]));
+    }
+}
+
+/// A motor the simulation refuses still turns as written, within the limits written.
+#[test]
+fn a_sprung_motor_refused_keeps_its_speed_and_limits() {
+    let w = Scratch::new("dyn-effort-sprung-refused");
+    let f = w.model(
+        "lift.ink",
+        "(import \"std\")\n(gravity 0 0 -10m/s2)\n(t-span 0 1s)\n(springs)\n(body wheel (shape (cylinder-z 10 5)) (attr mass 1g))\n(body weight (shape (box 60 60 60)) (attr mass 1kg))\n\
+         (assembly (lift (up 0mm)) (instance drum wheel (at (rot-y 90)) (turn z (* (/ up -10mm) 1rad)) (effort-limits -1000N*mm 1000N*mm))\n\
+         (instance weight weight (at (move 0 -10 -130)) (slide z up))\n\
+         (relate drum weight (cable-span (vec (vec 0 -10 0) (vec 0 -10 (- up 100mm))) 0N 1 (tensile-stiffness 5000N))))\n\
+         (assembly root (instance l (lift (* 20mm (/ t 1s)))))\n",
+    );
+    let now = w.ink(["effort", &f, "--t", "0.5"]).ok()["actuators"][0].clone();
+    assert!(now["refused"].is_string() && now.get("effort").is_none() && close(n(&now["rate"]), -2f64.to_degrees(), 1e-6) && now["hi"] == 1000., "{}", pretty(&now));
+    let over = w.ink(["effort", &f, "--series", "3"]).ok();
+    let (series, extremes) = (&over["series"]["actuators"][0], &over["extremes"][0]);
+    assert!(
+        series.get("effort").is_none() && series["rate"].as_array().is_some_and(|r| r.len() == 3) && series["lo"].is_array() && extremes["rate"].is_object(),
+        "{} {}",
+        pretty(series),
+        pretty(extremes)
+    );
+}
+
 #[test]
 fn an_actuator_whose_drive_reads_no_coordinate_is_refused_saying_how_to_write_one() {
     let w = Scratch::new("dyn-effort-no-coordinate");
@@ -318,5 +611,72 @@ fn a_root_an_import_defines_moves_its_actuators_under_the_callers_gravity() {
         let coordinate = by(&d["coordinates"], "name", "mount.pos");
         assert!(close(n(&lift["peak"]["effort"]), 9.81, 1e-9) && close(n(&lift["margin"]["margin"]), -7.81, 1e-9), "{tag}: {}", pretty(&d));
         assert!(close(n(&coordinate["peak"]["effort"]), 9.81, 1e-9), "{tag}: {}", pretty(&d));
+    }
+}
+
+/// One call answers what `--t` does at each moment, and says of every peak whether it is proven.
+#[test]
+fn a_series_is_what_each_moment_gives_with_the_extremes_beside_it() {
+    let w = Scratch::new("dyn-effort-series");
+    let f = w.model("effort.ink", EFFORT);
+    let d = w.ink(["effort", &f, "--series", "9"]).ok();
+    let (series, t) = (&d["series"], &d["series"]["t"]);
+    assert!(same(t, &serde_json::json!([0, 0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2])) && s(&series["reads"]).contains("none is a proof"), "{}", pretty(series));
+    let bar = by(&series["actuators"], "path", "root/p/bar");
+    let held = by(&series["reactions"], "path", "root/p/bar");
+    // Nothing drives the gate, so its joint's load is refused here as at a moment.
+    let gate = by(&series["reactions"], "path", "root/gate/leaf");
+    assert!(gate.get("force").is_none() && s(&gate["refused"]["why"]).contains("no actuator supplies"), "{}", pretty(gate));
+    for k in [1, 3, 6] {
+        let one = w.ink(["effort", &f, "--t", &t[k].to_string()]).ok();
+        let a = by(&one["actuators"], "path", "root/p/bar");
+        for key in ["effort", "rate", "lo", "hi"] {
+            assert!((n(&bar[key][k]) - n(&a[key])).abs() <= 1e-6 * n(&a[key]).abs() + 1e-9, "{key} at {}: {} against {}", t[k], bar[key][k], a[key]);
+        }
+        let power = n(&a["effort"]) * n(&a["rate"]) * PI / 180.0 / 1000.0;
+        assert!((n(&bar["power_w"][k]) - power).abs() <= 1e-6 * power.abs() + 1e-9, "{} W against {power}", bar["power_w"][k]);
+        let load = n(&by(&one["reactions"], "path", "root/p/bar")["force"][1]);
+        assert!(close(n(&held["force"][1][k]), load, 1e-6), "{} N against {load}", held["force"][1][k]);
+    }
+    let (_, tau, _) = pendulum(&f);
+    let peak = (0..=20000).map(|k| tau(k as f64 / 10000.0).abs()).fold(0.0, f64::max);
+    let e = &by(&d["extremes"], "path", "root/p/bar")["effort"];
+    let most = n(&e["proven"][1]);
+    assert!(most >= peak && most <= 1.03 * peak && close(n(&e["estimated"][1]), peak, 1e-3), "the peak is {peak}: {}", pretty(e));
+}
+
+/// The narrow peak the samples miss is in what is proven, and in the table beside them.
+#[test]
+fn a_peak_between_the_samples_is_in_the_extremes_and_the_table() {
+    let w = Scratch::new("dyn-effort-series-peak");
+    let f = w.model(
+        "bump.ink",
+        "(import \"std\") (gravity 0 0 0) (t-span 0 1s)
+         (body block (shape (box 50 50 50)) (attr mass 1000g))
+         (assembly (axis (s 0)) (instance c block (at) (slide x s) (effort-limits -20N 20N)))
+         (assembly root (instance m (axis (* 10mm/s t))))
+         (load push root/m/c (force (* 1N (+ 10 (* 5 (exp (neg (square (/ (- t 0.3141s) 0.0002s))))))) 0 0))",
+    );
+    let table = w.join("out/loads.csv");
+    let d = w.ink(["effort", &f, "--series", "11", "--out", &table.to_string_lossy()]).ok();
+    let e = &d["extremes"][0]["effort"];
+    assert!(n(&e["proven"][0]) <= -15.0 && n(&e["proven"][0]) >= -15.5 && d["series"]["t"].is_null() && d["series"]["points"] == 11, "{}", pretty(&d));
+    let text = std::fs::read_to_string(&table).unwrap();
+    let rows: Vec<Vec<&str>> = text.lines().map(|l| l.split(',').collect()).collect();
+    let column = |name: &str| rows[0].iter().position(|h| h.starts_with(name)).unwrap_or_else(|| panic!("no {name} in {:?}", rows[0]));
+    let (sampled, proven) = (column("root/m/c effort sampled [N]"), column("root/m/c effort proven least [N]"));
+    assert_eq!(rows.len(), 12, "{text}");
+    for row in &rows[1..] {
+        assert!((row[sampled].parse::<f64>().unwrap() + 10.0).abs() < 1e-3 && row[proven].parse::<f64>().unwrap() <= -15.0, "{row:?}");
+    }
+}
+
+#[test]
+fn a_series_needs_a_span_and_a_count() {
+    let w = Scratch::new("dyn-effort-series-asked");
+    let f = w.model("effort.ink", EFFORT);
+    for (args, why) in [(["--series", "5", "--t", "1"], "a series is over a span"), (["--series", "1", "--t-span", "0:1"], "from 2 to 10000")] {
+        let r = w.ink([&["effort", &f][..], &args[..]].concat()).run();
+        assert!(r.code == Some(1) && r.stdout.contains(why), "{args:?}: {}", r.stdout);
     }
 }

@@ -1,7 +1,7 @@
 use crate::cells::{K, MIN_FRACTION, cell_box, face_neighbours, place, rounded};
+use crate::gaps::{KeptPiece, Shape};
 use crate::occupancy::at_xi;
 use crate::report::{Actor, HeldIssue, Incomplete, Warning};
-use crate::surface::{KeptPiece, enclosed_apart};
 use crate::{Boundary, RegionSel};
 use ink_core::{V3, interval};
 use ink_kernel::mesh::find;
@@ -155,8 +155,8 @@ pub(super) fn connect(st: &Study, cells: &Cells, holds: &Holds, held: &HeldCells
             let (ctr, side) = place(grid, c);
             if anchored[r as usize] || keep_free {
                 let piece = bodies.entry(cells.material_comp.get(ci).copied().unwrap_or(r)).or_default();
-                if piece.cells.is_empty() || multiple && piece.cells.last() != Some(&c.idx) {
-                    piece.cells.push(c.idx);
+                if multiple {
+                    piece.cells.entry(c.idx).or_default().push(ci as u32);
                 }
                 if !anchored[r as usize] && s.transient.is_some() {
                     insulated.insert(r);
@@ -171,13 +171,12 @@ pub(super) fn connect(st: &Study, cells: &Cells, holds: &Holds, held: &HeldCells
         })
         .collect();
 
-    if incomplete.is_empty() {
-        for (&body, piece) in &bodies {
-            if let Some((_, other)) = bodies.range(..body).find(|(_, other)| !enclosed_apart(&s.shape, ctx, grid, piece, other)) {
-                let (at, from) = (grid.pos(piece.cells[0]), grid.pos(other.cells[0]));
-                incomplete.push(Incomplete::Separation(format!("the mesh separated material near {at:?} mm from material near {from:?} mm, but the shape may join them through a web the cells missed. Refine (res r) across the possible connection")));
-                break;
-            }
+    if incomplete.is_empty() && bodies.len() > 1 {
+        let bodies: Vec<KeptPiece> = bodies.into_values().collect();
+        let first: Vec<_> = bodies.iter().map(|p| *p.cells.keys().next().expect("a piece's cell")).collect();
+        if let Some((a, b)) = (Shape { shape: &s.shape, local: Some(&st.local), ctx, grid, cells: classified }).not_apart(bodies) {
+            let [at, from] = [a, b].map(|p| grid.pos(first[p]));
+            incomplete.push(Incomplete::Separation(format!("the mesh separated material near {at:?} mm from material near {from:?} mm, but the shape may join them through a web the cells missed. Refine (res r) across the possible connection")));
         }
     }
     let insulated_notes = insulated_pieces.into_values().collect();

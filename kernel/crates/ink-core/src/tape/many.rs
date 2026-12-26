@@ -99,6 +99,14 @@ impl Tape {
         Self::from_ssa(ssa, outputs)
     }
 
+    /// Which instruction each output is; the last alone for a tape of one.
+    pub fn output_ids(&self) -> Vec<usize> {
+        match self.outputs.is_empty() {
+            true => vec![self.code.len() - 1],
+            false => self.outputs.iter().map(|&o| o as usize).collect(),
+        }
+    }
+
     /// The slot holding each output after a run (`many`); the root's alone for a tape of one.
     pub fn outputs(&self) -> Vec<usize> {
         match self.outputs.is_empty() {

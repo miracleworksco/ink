@@ -434,6 +434,128 @@ fn faces_meet_is_read_off_both_shapes_where_the_mates_teeth_work() {
 }
 
 #[test]
+fn a_mesh_needs_positive_tooth_overlap_throughout_the_turn() {
+    let s = sc("mesh-contact");
+    let m = s.model("lift.ink", &related());
+    for (lift, want) in [("7.84", "holds"), ("8", "fails"), ("8.01", "fails")] {
+        let d = run(&s, &["require", &m, "--param", &format!("lift={lift}")]);
+        let face = d["requirements"].as_array().unwrap().iter().find(|x| x["name"] == "relate:root/p~w/faces-meet").unwrap();
+        assert_eq!(face["status"], want, "{lift}: {}", pretty(face));
+        assert!((f(&face["terms"]["faces-meet"]) - (8.0 - lift.parse::<f64>().unwrap())).abs() < 1e-6, "{}", pretty(face));
+    }
+    // At a radius of 22.5 mm the tilt moves the end by 0.39 mm, more than the overlap at the shaft.
+    assert_eq!(short(&s, &[&m, "--param", "lift=7.84", "--param", "tilt=1"])["faces-meet"], "fails");
+    assert_eq!(short(&s, &[&m, "--param", "lift=7.84", "--param", "tilt=-1"]), all_hold());
+    // Over a 120 mm shaft offset a degree also moves the entire wheel radially past the pinion tip.
+    let far = s.model("offset.ink", &related().replace("(shape (gear 45 1 8))", "(shape (move (gear 45 1 8) 0 0 120))"));
+    assert_eq!(short(&s, &[&far, "--param", "lift=-120"]), all_hold());
+    assert_eq!(short(&s, &[&far, "--param", "lift=-112.52", "--param", "tilt=1"])["centre-distance"], "fails");
+    // Both ends of the turn are fully engaged. Only the middle loses contact.
+    let moving = related().replace("(param turn 0)", "(t-span 0 1s) (def turn (* 360 (/ t 1s)))").replace("0 lift)", "0 (* lift (sin (* pi (/ t 1s)))))");
+    let m = s.model("moving.ink", &moving);
+    assert_eq!(short(&s, &[&m, "--param", "lift=7.84"]), all_hold());
+    assert_eq!(short(&s, &[&m, "--param", "lift=8.01"])["faces-meet"], "fails");
+}
+
+#[test]
+fn catalog_gear_torque_needs_that_gears_whole_face_throughout_the_turn() {
+    let s = sc("mesh-torque");
+    for w in [5, 10] {
+        s.model(&format!("{w}.json"), &format!(r#"{{"units":"mm","geometry":{{"face-width":{w}}},"gearing":{{"surface-torque-Nm":1.45}}}}"#));
+    }
+    s.model(
+        "limit.json",
+        r#"{"surface":{"ordered":[{"number":0,"unit":"N*m"},{"read":"torque"},{"number":{"record":["gearing","surface-torque-Nm"]},"unit":"N*m"}],"from":"gear table"}}"#,
+    );
+    let pair = r#"(import "std")
+        (t-span 0 1s) (param lift 0) (param tilt 0) (param demand 1.44)
+        (def turn (* 360 (/ t 1s)))
+        (def limit (read-json "limit.json"))
+        (fn gear (n w) (extrude-z (involute-gear-2d n 1 20 0.1) 0 w))
+        (body pinion (shape (gear 15 5)) (attr spec (read-json "5.json")) (attr ratings limit))
+        (body wheel (shape (gear 45 10)) (attr spec (read-json "10.json")) (attr ratings limit))
+        (assembly root
+          (instance p pinion (at (rot-z turn)) (fact torque (* demand 1N*m)))
+          (instance w wheel (at (rot-z (mesh-turn 15 45 0 turn)) (rot-y tilt) (move 30 0 (* lift (sin (* pi (/ t 1s)))))) (fact torque (* demand 1N*m)))
+          (relate p w (gear-mesh 15 45 1 20 0.2)))
+        (require small (within-ratings root/p))
+        (require large (within-ratings root/w))"#;
+    let check = |text: &str, param: &str, small: &str, large: &str, why: &str| {
+        let d = run(&s, &["require", &s.model("pair.ink", text), "--param", param]);
+        let row = |name: &str| d["requirements"].as_array().unwrap().iter().find(|r| r["name"] == name).unwrap();
+        assert_eq!(row("relate:root/p~w/faces-meet")["verdict"], "yes");
+        assert_eq!(row("small")["verdict"], small, "{}", pretty(row("small")));
+        assert_eq!(row("large")["verdict"], large, "{}", pretty(row("large")));
+        if !why.is_empty() {
+            assert!(row("large")["headline"].as_str().unwrap().contains(why), "{}", pretty(row("large")));
+        }
+    };
+    check(pair, "lift=0", "yes", "not settled", "overlap 5 mm");
+    check(pair, "tilt=0.1", "not settled", "not settled", "parallel axes");
+    check(pair, "lift=4.9", "not settled", "not settled", "10 mm");
+    check(pair, "demand=1.46", "no", "no", "");
+    // A recess around the hub has an end plane just past the tooth face.
+    let recessed = "(shape (subtract (min (gear 15 5) (extrude-z (circle-2d 4) 4 11)) (extrude-z (ring-2d 4 6) 4 5.1)))";
+    check(&pair.replace("(shape (gear 15 5))", recessed), "lift=0", "yes", "not settled", "overlap 5 mm");
+    // An oversize hub reaching the tooth tips must not supply the missing width, on either end.
+    check(&pair.replace("(shape (gear 15 5))", "(shape (min (gear 15 5) (extrude-z (circle-2d 8.5) 5 10)))"), "lift=0", "not settled", "not settled", "hub");
+}
+
+#[test]
+fn tooth_rings_do_not_engage_across_the_gap_between_them() {
+    let s = sc("mesh-rings");
+    let rings = related().replace("(gear 15 1 8)", "(gear 15 1 2) (move (gear 15 1 2) 0 0 6)").replace("(gear 45 1 8)", "(gear 45 1 2)");
+    let m = s.model("rings.ink", &rings);
+    // The hub joins the two 2 mm tooth rings. The wheel fits entirely between them.
+    let apart = map([("centre-distance", "holds"), ("faces-meet", "fails"), ("parallel-axes", "holds")]);
+    for lift in ["2", "3", "4"] {
+        assert_eq!(short(&s, &[&m, "--param", &format!("lift={lift}")]), apart);
+    }
+    for lift in ["1.9", "4.1"] {
+        assert_eq!(short(&s, &[&m, "--param", &format!("lift={lift}")]), all_hold());
+    }
+    // A 6 mm wheel spans the gap. The two 1 mm engagements are separate.
+    let bridge = s.model("bridge.ink", &rings.replace("(gear 45 1 2)", "(gear 45 1 6)"));
+    let d = run(&s, &["require", &bridge, "--param", "lift=1"]);
+    let face = d["requirements"].as_array().unwrap().iter().find(|x| x["name"].as_str().unwrap().ends_with("faces-meet")).unwrap();
+    assert!(face["proven"] == true && (f(&face["terms"]["faces-meet"]) - 1.0).abs() < 1e-6, "{}", pretty(face));
+    // Engaged at the start, middle and end of a turn. Between those it crosses the gap.
+    let moving = rings.replace("(param turn 0)", "(t-span 0 1s) (def turn (* 360 (/ t 1s)))").replace("0 lift)", "0 (* lift (sin (* pi (/ t 1s)))))");
+    let m = s.model("moving.ink", &moving);
+    assert_eq!(short(&s, &[&m, "--param", "lift=1.9"]), all_hold());
+    assert_eq!(short(&s, &[&m, "--param", "lift=6"]), apart);
+}
+
+#[test]
+fn a_flush_seam_cannot_move_the_pitch_point_of_a_tilted_gear() {
+    let s = sc("mesh-seam");
+    // Spacing at the middle of the 8 mm face exceeds the limit. At
+    // the middle of the first 5 mm section alone it would pass.
+    let pair = related().replace("(gear 45 1 8)", "(gear 45 1 12)");
+    let flush = pair.replace("(gear 15 1 8)", "(gear 15 1 5) (move (gear 15 1 3) 0 0 5)");
+    for m in [s.model("one.ink", &pair), s.model("flush.ink", &flush)] {
+        let checks = short(&s, &[&m, "--param", "lift=-2", "--param", "gap=0.228", "--param", "tilt=0.5"]);
+        assert_eq!(checks, map([("centre-distance", "fails"), ("faces-meet", "holds"), ("parallel-axes", "holds")]));
+    }
+}
+
+#[test]
+fn a_shifted_pinion_meets_its_mate_at_its_centre_radius() {
+    let s = sc("mesh-shift");
+    let m = s.model(
+        "shift.ink",
+        "(import \"std\")\n(param lift 0)\n(param tilt 0)\n\
+         (body a (shape (extrude-z (involute-gear-shifted-2d 16 1 14.5 0.06 1) 0 8)))\n\
+         (body b (shape (extrude-z (involute-gear-2d 88 1 14.5 0.06) 0 8)))\n\
+         (assembly root (instance a a) (instance b b (at (rot-y tilt) (move 53.2 0 lift)))\n\
+         \x20 (relate a b (gear-mesh (vec 16 18) 88 1 14.5)))\n",
+    );
+    assert_eq!(short(&s, &[&m]), all_hold());
+    // Even the lowest possible tip, 9.572 - 45 sin(2 degrees), is above 8 mm.
+    assert_eq!(short(&s, &[&m, "--param", "lift=9.572", "--param", "tilt=-2"])["faces-meet"], "fails");
+}
+
+#[test]
 fn a_mesh_of_a_param_module_loads_and_one_reading_a_toleranced_face_is_unknown_over_its_range() {
     let s = sc("mesh-params");
     let pmod = LIFTED

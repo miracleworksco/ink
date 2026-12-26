@@ -2,6 +2,7 @@
 
 use crate::cells::{MATERIAL, MAX_DEPTH, Numbering, PROPERTY, Placed, cell_box, face_neighbours, in_cell, lattice, number, place, touch, touching};
 use crate::eval::eval_interval;
+use crate::gaps::parted;
 use crate::occupancy::{Classified, at_xi};
 use crate::solve::classify::key;
 use crate::solve::study::{Study, alike, same};
@@ -127,7 +128,7 @@ pub(super) fn absorb_slivers(st: &Study, classified: &mut Vec<Classified>, slive
                         let p: [i64; 3] = std::array::from_fn(|a| g[a] + o[a]);
                         let i = whole_at((p.map(|v| v.div_euclid(n)), sl.level, p.map(|v| v.rem_euclid(n) as u16)))?;
                         let c = &classified[i];
-                        if !same(c.coef, sl.coef) || !same(c.nu, sl.nu) || !material().1 {
+                        if parted(sl, c) || !same(c.coef, sl.coef) || !same(c.nu, sl.nu) || !material().1 {
                             return None;
                         }
                         let keep = reached_sliver || reached(c);

@@ -450,3 +450,50 @@ fn a_solve_after_its_setup_starts_from_the_setup_s_cells_and_answers_as_a_cold_s
         assert!(same(&answers(&after), &answers(&run(&format!("cold-{i}"), &args))), "{what}:\n{}", pretty(&after));
     }
 }
+
+#[test]
+fn a_glued_gap_names_the_two_parts_it_lies_between() {
+    let sc = Scratch::new("st-glued-between");
+    let f = sc.model(
+        "rig.ink",
+        r#"(import "std")
+(body slab (shape (box-bounds 0 16.13 0 6 0 6)) (attr material "aluminum-6061"))
+(body block (shape (box-bounds 0 12 -2.6 6 0 6)) (attr material "aluminum-6061"))
+(assembly rig (instance left slab (at (move -4 0 0))) (instance far block (at (move 40 0 0))) (instance right block (at (move 12.1302 0 0))))
+(study s (shape (min (shape-of rig/left) (shape-of rig/right))) (heat (k 167W/m/K)) (source q (power 5W) (region (- 18 x)))
+  (temperature cold (+ x 0) 25degC) (res 2))
+(require cool (max-temperature s < 96degC))"#,
+    );
+    let named = "between 'rig/left' and 'rig/right'";
+    let setup = sc.ink(["solve", &f, "--study", "s", "--setup"]).ok();
+    assert!(any_has(&setup["warnings"], &format!("the gap {named} is glued shut")), "{}", pretty(&setup["warnings"]));
+    let claim = &sc.ink(["require", &f]).any()["requirements"][0];
+    assert!(claim["status"] == "unknown" && has(&claim["undecided"], &format!("a gap {named}")), "{}", pretty(claim));
+}
+
+/// A foil met flush by one part and short of the next: the gap is the foil's and the next's, though its middle told to
+/// 0.001 mm lies in the foil, or nearer the first. A part moved for the study has no name of its own.
+#[test]
+fn a_glued_gap_is_named_by_what_holds_each_side_of_it() {
+    let sc = Scratch::new("st-glued-foil");
+    let said = |name: &str, shape: &str, [foil, next]: [f64; 2]| {
+        let f = sc.model(
+            name,
+            &format!(
+                r#"(import "std")
+(body base (shape (box-bounds -2 8.1448 0 1 0 1)))
+(body finish (shape (box-bounds 8.1448 {foil} 0 1 0 1)))
+(body block (shape (box-bounds {next} 16 0 1 0 1)))
+(assembly rig (instance left base) (instance foil finish) (instance right block))
+(study s (shape {shape}) (heat (k 20W/m/K)) (temperature cold x 25degC) (source q (power 1W) (region (- 14 x))) (res 2))"#
+            ),
+        );
+        sc.ink(["solve", &f, "--study", "s", "--setup"]).ok()["warnings"].clone()
+    };
+    for at in [[8.1452, 8.1454], [8.1454, 8.1654]] {
+        let w = said("foil.ink", "(shape-of rig)", at);
+        assert!(any_has(&w, "the gap between 'rig/foil' and 'rig/right' is glued shut"), "{at:?}: {}", pretty(&w));
+    }
+    let w = said("moved.ink", "(move (shape-of rig) 0.01 0 0)", [8.1452, 8.1454]);
+    assert!(any_has(&w, "a gap is glued shut"), "{}", pretty(&w));
+}

@@ -4,7 +4,7 @@ pub(super) fn point_status(c: Comparison, x: f64) -> Status {
     let p = I::point(x);
     if c.holds_on(p) {
         Status::Holds
-    } else if c.fails_on(p) || x.is_nan() {
+    } else if c.fails_on(p) {
         Status::Fails
     } else {
         Status::Unknown
@@ -269,7 +269,11 @@ pub(super) fn apart(v: &mut ModelView, a: u32, b: u32, d: f64, res: Option<f64>,
             clearance(v, a, b, gap, res, (if tol > 0.0 { 0.5 * tol } else { v.finest() }).min(gap / 16.0))
         } else {
             let f = v.doc.g.max(a, b);
-            shallow(v, f, tol, res)
+            let check = shallow(v, f, tol, res);
+            if f != a && f != b {
+                v.forget_clipped(f);
+            }
+            check
         }
     };
     let Some(((ga, ea), (gb, eb))) = axial_mesh(v, a).zip(axial_mesh(v, b)) else { return search(v, d) };
@@ -297,23 +301,51 @@ pub(super) fn apart(v: &mut ModelView, a: u32, b: u32, d: f64, res: Option<f64>,
     checked(Status::Unknown, Evidence::Unproven("the clearance could not be established with both imports' measured deviations included. Import at a finer resolution".into()))
 }
 
+/// Of two shapes, the one that is less to read first.
+pub(crate) fn simpler_first(g: &ink_core::graph::Graph, a: u32, b: u32) -> [u32; 2] {
+    if Tape::new(g, b).len() < Tape::new(g, a).len() { [b, a] } else { [a, b] }
+}
+
+/// Steps to read, from which on a shape may be a whole machine: how far it goes is asked only where nothing else settles.
+const MACHINE: usize = 1 << 12;
+
 pub(super) fn clearance(v: &mut ModelView, pa: u32, pb: u32, d: f64, res: Option<f64>, finest: f64) -> Check {
-    if v.reach(pa).stopped || v.reach(pb).stopped {
-        return checked(Status::Unknown, Evidence::Stopped);
-    }
-    if [pa, pb].into_iter().any(|f| v.whole(f) && v.bounds(f).is_none()) {
-        return checked(Status::Holds, Evidence::Vacuous("one of the shapes is empty"));
-    }
     let finest = res.map_or(finest, |r| r.min(finest));
+    // The boxes of the two may tell by themselves. Beside a whole machine, the other's says where to look.
+    let [one, other] = simpler_first(&v.doc.g, pa, pb);
+    if Tape::new(&v.doc.g, other).len() > MACHINE && v.whole(one) && !v.flat(other) {
+        let c = clearance_by(v, (pa, pb), d, finest, Some(one));
+        if c.status != Status::Unknown || ink_kernel::stop::reached() {
+            return c;
+        }
+    }
+    clearance_by(v, (pa, pb), d, finest, None)
+}
+
+/// `about`: the one of the two whose box says where to look; else both do.
+fn clearance_by(v: &mut ModelView, (pa, pb): (u32, u32), d: f64, finest: f64, about: Option<u32>) -> Check {
     let (ta, tb) = (Arc::new(Tape::new(&v.doc.g, pa)), Arc::new(Tape::new(&v.doc.g, pb)));
-    let whole = v.whole(pa) || v.whole(pb);
+    for f in about.map_or(vec![pa, pb], |one| vec![one]) {
+        if v.reach(f).stopped {
+            return checked(Status::Unknown, Evidence::Stopped);
+        }
+        if v.whole(f) && v.bounds(f).is_none() {
+            return checked(Status::Holds, Evidence::Vacuous("one of the shapes is empty"));
+        }
+    }
+    let whole = about.is_some() || v.whole(pa) || v.whole(pb);
     if !whole {
         let all = query::Way { grown: ta.clone(), covered: tb.clone(), lo: [f64::NEG_INFINITY; 3], hi: [f64::INFINITY; 3], swapped: false };
         if let (verdict @ Verdict::Proven, pair, h) = query::clearance(&[all], &v.ctx, d, finest, v.search_boxes) {
             return checked(Status::Holds, Evidence::ClearanceSearch { verdict, pair, res: h });
         }
     }
-    let Some(ways) = clearance_ways(v, (pa, &ta), (pb, &tb), d) else {
+    let ways = match about {
+        Some(one) if one == pa => ways_about(v, (one, &ta), &tb, d, true),
+        Some(one) => ways_about(v, (one, &tb), &ta, d, false),
+        None => clearance_ways(v, (pa, &ta), (pb, &tb), d),
+    };
+    let Some(ways) = ways else {
         return checked(Status::Holds, Evidence::Vacuous("the shapes' boxes are farther apart than the clearance"));
     };
     if ways.is_empty() {
@@ -333,6 +365,22 @@ pub(super) fn clearance(v: &mut ModelView, pa: u32, pb: u32, d: f64, res: Option
         c.unbounded = true;
     }
     c
+}
+
+/// The same where one is bounded, by its box and what of the other is within the clearance of that. `first`: it is the first of the pair.
+fn ways_about(v: &mut ModelView, (one, tape): (u32, &Arc<Tape>), other: &Arc<Tape>, d: f64, first: bool) -> Option<Vec<query::Way>> {
+    let grown = |(lo, hi): (V3, V3)| (lo.map(|x| (x - d).next_down()), hi.map(|x| (x + d).next_up()));
+    let (lo, hi, _) = v.bounds(one)?;
+    let (from, to) = grown((lo, hi));
+    let near = query::focus(other, &v.ctx, from, to);
+    let (from, to, _) = query::bounds(&near, &v.ctx, from, to)?;
+    let within = grown((from, to));
+    let (lo, hi): (V3, V3) = (std::array::from_fn(|k| lo[k].max(within.0[k])), std::array::from_fn(|k| hi[k].min(within.1[k])));
+    if (0..3).any(|k| lo[k] > hi[k]) {
+        return None;
+    }
+    let mine = query::Way { grown: other.clone(), covered: v.clipped(one), lo, hi, swapped: first };
+    Some(vec![query::Way { grown: tape.clone(), covered: near, lo: from, hi: to, swapped: !first }, mine])
 }
 
 fn clearance_ways(v: &mut ModelView, (pa, ta): (u32, &Arc<Tape>), (pb, tb): (u32, &Arc<Tape>), d: f64) -> Option<Vec<query::Way>> {

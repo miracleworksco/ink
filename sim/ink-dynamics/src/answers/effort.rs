@@ -212,17 +212,48 @@ fn a_round_rotor_needs_no_steps_for_its_spin() {
 }
 
 #[test]
-fn a_rotor_with_a_spin_inertia_is_balanced_about_its_axis() {
+fn a_rotor_with_a_spin_inertia_is_out_of_balance_by_its_flat_alone() {
     let src = motor_rotor("(body rotor (shape (max (cylinder-z 2.5 46) (- y 2))) (attr density 7.85g/cm3) (attr spin-inertia 5400g*mm2))", "430", "(* 9000 (/ t 1s) (/ t 1s))");
     let m = model(&src);
     let s = m.steps((0.0, 2.0));
     assert!(s.ends.len() < 100 && s.loose.is_empty(), "{} steps, {} loose", s.ends.len() - 1, s.loose.len());
     let j_alpha = 5400.0 * 18000f64.to_radians() * 1e-6;
+    // The flat, 2 mm from the axis of a 2.5 mm shaft, takes (2/3) 1.5^3 mm3 mm for each mm of its 46 off the axis.
+    let flat = 7.85e-3 * 46.0 * (2.0 / 3.0) * 1.5f64.powi(3) * 9.81e-3;
     for t in [0.3, 1.1, 2.0] {
-        let e = m.at(t).effort[0];
-        assert!((e - j_alpha).abs() < 1e-9 * j_alpha, "{e} N mm at {t} s, not J alpha {j_alpha}");
+        let (e, weight) = (m.at(t).effort[0], flat * (9000.0 * t * t).to_radians().sin());
+        near((e - j_alpha).abs(), weight.abs(), 1e-3 * flat, &format!("{e} N mm at {t} s"));
     }
     assert_eq!(claims(&src)[0].1, Status::Holds);
+}
+
+/// 500 g centred 100 mm from its motor's axis: 490.5 N mm held level, 0.05 w^2 N on its bearing, and m g r / J let go.
+#[test]
+fn a_lever_with_a_spin_inertia_weighs_where_its_shape_is() {
+    let lever = |j: &str, gravity: &str, at: &str, limit: &str, root: &str| {
+        format!(
+            r#"(import "std") (gravity 0 {gravity} 0) (t-span 0 0.1s)
+            (body lever (shape (move (box 200 20 46.3) 100 0 0)) (attr mass 500g) (attr spin-inertia {j}g*mm2))
+            (assembly (arm (a 0)) (instance lever lever (at) (turn z a) {limit}))
+            (assembly root (instance m (arm {at}))) {root}"#
+        )
+    };
+    let is = |src: &str| claims(src).remove(0).1;
+    for j in ["6683333", "9e6"] {
+        for (limit, held) in [(100.0, Status::Fails), (490.0, Status::Fails), (491.0, Status::Holds)] {
+            let limits = format!("(effort-limits -{limit}N*mm {limit}N*mm)");
+            assert_eq!(is(&lever(j, "-9.81m/s2", "(* 1 (/ t 1s))", &limits, "")), held, "{limit} N mm, J {j}");
+        }
+        let turned = 0.05 * 3600f64.to_radians().powi(2);
+        let pull = format!("(require pull (value (abs (nth (reaction root/m/lever) 0)) < {}N))", 0.99 * turned);
+        let spun = lever(j, "0", "(* 3600 (/ t 1s))", "(effort-limits -1N*m 1N*m)", &pull).replace("0 0.1s", "0 0.001s");
+        claim_value(&spun, "pull", Status::Fails, turned, 1e-3 * turned);
+        let fallen = crate::simulation(&super::doc(&lever(j, "-9.81m/s2", "(simulate 0)", "", ""))).unwrap().unwrap().at(0, 1e-3).unwrap()[2];
+        near(fallen, -(490.5e6 / j.parse::<f64>().unwrap()).to_degrees(), 0.01, "let go");
+    }
+    // Its moment about its own centre, which a CAD program gives, is less than its mass alone has 100 mm off the axis.
+    let c = claims(&lever("1683333", "0", "(* 600 (/ t 1s) (/ t 1s))", "(effort-limits -1N*m 1N*m)", ""));
+    assert!(c[0].1 == Status::Unknown && c[0].2.contains("about its own z axis"), "{c:?}");
 }
 
 #[test]
@@ -240,8 +271,8 @@ fn an_eccentric_past_its_limits_is_still_resolved() {
           (instance c cart (at) (slide x x) (effort-limits -20N 20N))
           (instance r rotor (frame-of c axle) (turn z spin) (effort-limits -100N*mm 100N*mm)))
         (assembly root (instance b (bench (* 5 (sin (* 180deg/s t))) (* 9000 (/ t 1s) (/ t 1s)))))"#;
-    for src in [eccentric.as_str(), carried, shaken] {
-        assert!(!model(src).steps((0.0, 2.0)).loose.is_empty());
+    for (src, followed) in [(eccentric.as_str(), false), (carried, false), (shaken, true)] {
+        assert_eq!(model(src).steps((0.0, 2.0)).loose.is_empty(), followed);
         let c = claims(src);
         assert!(c[0].1 != Status::Holds, "{c:?}");
     }
@@ -292,8 +323,9 @@ fn a_hub_sprocket_and_collar_riding_a_hex_shaft_decide_at_6000_rpm() {
     // Includes the eccentric collar+screw measurement-perturbation departure carried at rest (`+0.0107 N mm`).
     // The sprocket (z=22) is proven an exact 22-fold symmetry with slack 0 (atan2's cut
     // counted in copies through degrees in std.ink's involute-external-2d), so no slack
-    // reach is added for it; the band tightens from the earlier 0.2991 to 0.290171.
-    assert!(c[0].3.contains("within 0.290171"), "{}", c[0].3);
+    // reach is added for it; the band tightens from the earlier 0.2991 to 0.290171, and to 0.289219 with the collar
+    // weighed about its ring on the shaft, not its lug beside it.
+    assert!(c[0].3.contains("within 0.289219"), "{}", c[0].3);
 }
 
 #[test]
@@ -649,4 +681,68 @@ fn an_effort_claims_accuracy_eases_no_other_claim() {
     assert!(others(&ce) == others(&cn) && others(&ce).len() == 3, "{ce:?}\n{cn:?}");
     let a = |c: &[(String, Status, String, String)]| c.iter().find(|x| x.0 == "effort-limits:root/a/b").expect("a's claim").1;
     assert!(a(&ce) == Status::Holds && a(&cn) != Status::Holds, "{ce:?}");
+}
+
+/// A refusal counts where the answer rests on it: behind the branch of a drive that is taken, and in a body that moves.
+/// One that stands still, and a wire that was not laid, are left out and named.
+#[test]
+fn a_refusal_stops_only_the_effort_that_rests_on_it() {
+    let rig = |drive: &str, more: &str, placed: &str| {
+        format!(
+            "(import \"std\") (gravity 0 0 -9.81m/s2) (t-span 0 1s) (param u 1) (def no (estimate-when 0 0 \"stop unavailable\"))
+            (body car (shape (box 10 10 10)) (attr density 1g/cm3)) (body cover (shape (box (+ 50 no) 5 5)) (attr density 1g/cm3)) {more}
+            (assembly (rig (q 0)) (instance car car (at) (slide z q) (effort-limits -1N 1N)) {placed})
+            (assembly root (instance r (rig {drive})))"
+        )
+    };
+    let two = "(* 2 (/ t 1s))";
+    let asked = |src: &str| super::reacting(src, &[], false).map(|m| (m.read(0.5).effort[0], m.left_out.clone(), m.refused(0, &m.read(0.5)).map(|e| e.why))).map_err(|e| e.message);
+    let (plain, none, _) = asked(&rig(two, "", "")).unwrap();
+    assert!((plain - 0.00981).abs() < 1e-6 && none.is_empty(), "{plain}");
+    // Behind a branch: not taken it is no part of the drive, taken it is.
+    assert_eq!(asked(&rig(&format!("(select u (+ 5 no) {two})"), "", "")).unwrap().0, plain);
+    assert!(asked(&rig(&format!("(select (- u) (+ 5 no) {two})"), "", "")).map_or_else(|e| e, |r| r.2.unwrap_or_default()).contains("stop unavailable"));
+    // A cover that stands still, a wire that moves, and a part that moves.
+    let (effort, left, _) = asked(&rig(two, "", "(instance cover cover (at (move 50 0 0)))")).unwrap();
+    assert_eq!((effort, &left[..]), (plain, &[("root/r/cover".to_string(), "stop unavailable".to_string())][..]));
+    let wire = "(body wire (shape (box (+ 50 no) 1 1)) (attr density 1g/cm3) (attr harness \"wire\"))";
+    let (effort, left, _) = asked(&rig(two, wire, "(instance wire wire (at (move 0 0 q)))")).unwrap();
+    assert_eq!((effort, left[0].0.as_str()), (plain, "root/r/wire"));
+    assert!(asked(&rig(two, "", "(instance cover cover (at (move 0 0 q)))")).unwrap_err().contains("'root/r/cover' is not available: stop unavailable"));
+}
+
+/// A cosine from rest to rest, held from the moment it ends: at the span's end, inside it, or not at all, one answer. Held from
+/// anywhere else its speed jumps, and there is none.
+#[test]
+fn a_motion_held_where_it_comes_to_rest_keeps_its_answer() {
+    let src = |s: &str, span: &str| {
+        format!(
+            r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 {span})
+            (body cart (shape (box 20 20 10)) (attr mass 20g))
+            (assembly (axis (s 0)) (instance cart cart (at) (slide x s) (effort-limits -4N 4N)))
+            (assembly root (instance a (axis (* 200 (- 1 (cos (* 45deg/s {s})))))))"#
+        )
+    };
+    let peak = 20.0 * 200.0 * (std::f64::consts::PI / 4.0).powi(2) * 1e-6;
+    for (s, span) in [("t", "4s"), ("(clamp t 0 4s)", "4s"), ("(min t 4s)", "4s"), ("(clamp t 0 4s)", "6s")] {
+        let steps = model(&src(s, span)).steps((0.0, 4.0));
+        assert!(steps.unchecked.is_empty() && steps.loose.is_empty(), "{s} over {span}: {:?} unchecked, {:?} loose", steps.unchecked, steps.loose);
+        claim_value(&src(s, span), "effort-limits:root/a/cart", Status::Holds, 4.0 - peak, 1e-6);
+    }
+    assert!(!model(&src("(min t 3.9s)", "4s")).steps((0.0, 4.0)).unchecked.is_empty());
+}
+
+/// A speed that goes as |t - 2|^0.9 there has no jump, and the acceleration no bound: no force is enough, by however little the speed changes in a
+/// float's step of time.
+#[test]
+fn a_speed_with_an_unbounded_rise_is_not_taken_for_a_steady_one() {
+    for power in [1.6, 1.9, 1.99] {
+        let src = format!(
+            r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 4s) (body cart (shape (box 20 20 10)) (attr mass 20g))
+            (assembly (axis (s 0)) (instance cart cart (at) (slide x s) (effort-limits -0.2N 0.2N)))
+            (assembly root (instance a (axis (* 100 (pow (abs (/ (- t 2s) 1s)) {power})))))"#
+        );
+        assert_ne!(claims(&src)[0].1, Status::Holds, "{power}");
+        assert!(!model(&src).steps((0.0, 4.0)).unchecked.is_empty(), "{power}");
+    }
 }

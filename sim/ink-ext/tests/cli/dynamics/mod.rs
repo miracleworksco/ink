@@ -37,7 +37,7 @@ const EFFORT: &str = concat!(
     "(import \"std\")\n(gravity 0 0 -9.81m/s2)\n(t-span 0 2s)\n",
     "(body bar (shape (move (box 20 300 10) 0 150 0)) (attr density 2.7g/cm3))\n",
     "(assembly (pendulum (angle 0)) (instance bar bar (at (rot-x -90)) (turn z angle) (effort-limits -150N*mm 150N*mm)))\n",
-    "(body leaf (shape (move (box 60 4 80) 30 0 -40)) (attr density 2.7g/cm3) (attr spin-inertia 5000g*mm2))\n",
+    "(body leaf (shape (move (box 60 4 80) 30 0 -40)) (attr density 2.7g/cm3) (attr spin-inertia 62277g*mm2))\n",
     "(assembly (flap (angle 0)) (instance leaf leaf (at) (turn y angle)))\n",
     "(body planet (shape (cylinder-z 10 5)) (attr density 7.85g/cm3))\n",
     "(body (spring (len 30)) (shape (move (box 5 5 len) 0 0 (/ len 2))) (attr density 7.85g/cm3))\n",

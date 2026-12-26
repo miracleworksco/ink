@@ -650,16 +650,31 @@ fn single_grid_film_area() {
     assert!(claim["status"] == "unknown" && has(&claim["estimate"], "three grids oscillating"), "{claim}");
 }
 
-#[test]
-fn a_solve_that_does_not_converge_is_an_error() {
-    let sc = Scratch::new("st-not-converged");
-    let f = sc.model(
-        "carrier.ink",
+/// A diode's carrier, bored, under a film of `coefficient` W/m2/K.
+fn carrier(coefficient: &str) -> String {
+    format!(
         r#"(import "std")
 (study diode (shape (subtract (box 40.64 40.64 8.89) (cylinder-z 3 12))) (heat (k 167W/m/K))
   (source flange (power 1W) (region (cylinder-z 5 5)))
-  (convection ambient -1 (coefficient 10W/m2/K) (ambient 25degC)) (res 1))"#,
-    );
+  (convection ambient -1 (coefficient {coefficient}W/m2/K) (ambient 25degC)) (res 1))"#
+    )
+}
+
+/// On 2 mm cells the bore just grazes a sample's face, which gave its cell a negative stiffness and stopped the solve.
+#[test]
+fn a_face_that_grazes_a_sample_solves_as_on_any_other_grid() {
+    let sc = Scratch::new("st-grazed");
+    let f = sc.model("carrier.ink", &carrier("10"));
+    let hottest = |res: &str| n(&fresh(&sc, ["solve", &f, "--res", res]).ok()["results"]["max_temperature"]["value"]);
+    let (grazed, other) = (hottest("2"), hottest("1.5"));
+    assert!((grazed - other).abs() < 0.03, "{grazed} C against {other} C");
+}
+
+#[test]
+fn a_solve_that_does_not_converge_is_an_error() {
+    let sc = Scratch::new("st-not-converged");
+    // So little heat is shed that rounding hides it: nothing sets the carrier's temperature.
+    let f = sc.model("carrier.ink", &carrier("1e-12"));
     let r = fresh(&sc, ["solve", &f, "--res", "2"]).run();
     let d = r.json();
     assert!(r.code == Some(1) && d["ok"] == false && d.get("results").is_none(), "{:?}: {}", r.code, pretty(&d));

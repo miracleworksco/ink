@@ -41,8 +41,15 @@ impl Tool for Derived<'_> {
             fact.notes.extend(note);
             Some(fact)
         };
+        if let Some(why) = &formula.unfounded {
+            return refuse(fact, Verdict::NotAvailable(Unavailable::Outside), Some(why.clone()));
+        }
         if reads.is_empty() {
             fact.strength = None;
+        }
+        if let Some(why) = crate::estimated(&self.view.borrow().inexact(&[formula.value], &[])) {
+            fact.strength = Some(ink_claims::Strength::Estimated);
+            fact.notes.push(why);
         }
         if let Some(open) = reads.iter().find_map(|f| f.held.filter(|v| v.open())) {
             return refuse(fact, open, None);

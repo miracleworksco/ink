@@ -530,6 +530,10 @@ pub(super) fn bent_from(flat: (f64, V3, [f64; 6]), bent: (f64, V3, [f64; 6]), s:
     if part.1.iter().all(|c| c.abs() <= 0.5 * s) && psd {
         return part;
     }
+    // A flat part that counts as nothing (`WHOLE`) has no middle to lend: the material lies where the bend puts it.
+    if flat.0 <= WHOLE * cube {
+        return (v / cube, part.1.map(|c| c.clamp(-0.5 * s, 0.5 * s)), [0.0; 6]);
+    }
     let plain = part_from(flat.0, flat.1, flat.2, s);
     (v / cube, plain.1, plain.2)
 }

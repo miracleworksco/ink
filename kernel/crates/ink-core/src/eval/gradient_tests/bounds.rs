@@ -381,3 +381,37 @@ fn fast_seams_tracks_param_changes_and_matches_across_threads() {
         h.join().unwrap();
     }
 }
+
+#[test]
+fn time_cache_follows_readers_beyond_a_fork() {
+    use crate::eval::{GradTimeCache, eval_interval_grad};
+    use crate::graph::UnOp;
+    use crate::interval::{self, I};
+
+    let mut g = Graph::new();
+    let x = g.var(Var::X);
+    let t = g.var(Var::T);
+    let f = g.un(UnOp::Floor, t);
+    let one = g.constant(1.0);
+    let two = g.constant(2.0);
+    let k = g.add(x, one);
+    // k lies inside the floor's fork window, but its second reader lies outside.
+    let d = g.sub(f, k);
+    let m = g.mul(d, f);
+    let m = g.sub(m, f);
+    let u = g.mul(two, k);
+    let root = g.sub(m, u);
+    let tape = Tape::new(&g, root);
+    let bx = [I::new(1.0, 2.0), I::point(0.0), I::point(0.0)];
+    let mut ctx = Ctx::new(0.0, vec![]);
+    let mut cache = GradTimeCache::new(&tape, &ctx, bx);
+    for a in [0.0, 1.0, 0.0] {
+        ctx.t = a + 0.25;
+        ctx.t_span = Some((a, a + 0.5));
+        let cached = cache.eval(&ctx);
+        let direct = eval_interval_grad(&tape, &ctx, bx);
+        assert_eq!(cached.v, direct.v);
+        assert_eq!(interval::lipschitz(&cached), interval::lipschitz(&direct));
+        assert!(interval::lipschitz(&cached) >= a + 2.0);
+    }
+}

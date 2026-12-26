@@ -12,7 +12,7 @@ impl Xf {
     }
 }
 
-pub(super) fn frame_dot(g: &mut Graph, mut acc: NodeId, row: [NodeId; 3], col: [NodeId; 3]) -> NodeId {
+pub(crate) fn frame_dot(g: &mut Graph, mut acc: NodeId, row: [NodeId; 3], col: [NodeId; 3]) -> NodeId {
     for (a, b) in row.into_iter().zip(col) {
         let p = g.frame_bin(BinOp::Mul, a, b);
         acc = g.frame_bin(BinOp::Add, acc, p);
@@ -318,8 +318,9 @@ impl Doc {
                     return Err(self.err_hint(step, format!("the step '{head}' takes {} number(s) ({ps}), got {}", ps.split(' ').count(), sp.len() - 1), Some(hint)));
                 }
                 let mut nums = Vec::new();
+                let since = self.g.nodes.len();
                 for (k, a) in sp[1..].iter().enumerate() {
-                    let mut v = self.eval(a, env)?;
+                    let mut v = self.strictly(|me| me.eval(a, env))?;
                     match head {
                         "move" => self.fits(&mut v, a, Quantity::Length, "move")?,
                         "rot" if k < 3 => {}
@@ -327,6 +328,7 @@ impl Doc {
                     }
                     nums.push(self.as_field(v, a)?);
                 }
+                self.g.read_as_numbers(&nums, since);
                 let (z, o) = (self.g.constant(0.0), self.g.constant(1.0));
                 match (head, nums.as_slice()) {
                     ("move", [dx, dy, dz]) => {
@@ -358,6 +360,7 @@ impl Doc {
         let usage = "usage: (axes (origin ox oy oz) (x xx xy xz) (z zx zy zz)): the frame at origin with those directions, as ink check prints one \
                      (each clause 3 numbers or a vec of 3); z keeps its direction, x is made square to it, y is z cross x";
         let mut got: [Option<[NodeId; 3]>; 3] = [None; 3];
+        let since = self.g.nodes.len();
         for a in args {
             let (k, nums) = match a.list() {
                 Some([k, nums @ ..]) => (k.sym().unwrap_or(""), nums),
@@ -368,9 +371,10 @@ impl Doc {
                 return Err(self.err_hint(a, why, Some(usage.into())));
             };
             let v = match nums {
-                [v] => self.fields(v, env)?,
-                _ => nums.iter().map(|n| self.field(n, env)).collect::<R<Vec<_>>>()?,
+                [v] => self.strictly(|me| me.fields(v, env))?,
+                _ => self.strictly(|me| nums.iter().map(|n| me.field(n, env)).collect::<R<Vec<_>>>())?,
             };
+            self.g.read_as_numbers(&v, since);
             if got[slot].is_some() || v.len() != 3 {
                 let why = if v.len() != 3 { format!("({k} ...) takes 3 numbers or a vec of 3") } else { format!("({k} ...) is given twice") };
                 return Err(self.err_hint(a, why, Some(usage.into())));

@@ -165,7 +165,9 @@ fn a_bevel_pairs_forces_by_hand() {
     frictions_do_their_loss(pair, 0.25);
 }
 
-/// By hand: the motor gives 400 x 10 x 0.98 = 3920 N mm, separating force 392 tan 20 = 142.676 N.
+/// By hand: the rack slides steadily under a 400 N load, so its teeth carry 400 N along it whichever way power passes,
+/// parting the pair by 400 tan 20 = 145.588 N. Driving the pinion, its motor holds back 400 x 10 x 0.98 = 3920 N mm;
+/// driven, it takes 4000 / 0.98.
 #[test]
 fn a_rack_and_pinions_force_by_hand() {
     let src = |dir: &str| {
@@ -185,9 +187,11 @@ fn a_rack_and_pinions_force_by_hand() {
         )
     };
     let of = values_at(&src("1"), 0.0);
-    near(of("tooth"), 392.0 / 20f64.to_radians().cos(), 1e-9, "the tooth force along the line of action");
-    near(of("px"), -400.0, 1e-9, "the pinion's force along the rack: the tooth's and the friction's");
-    near(of("py"), -392.0 * 20f64.to_radians().tan(), 1e-9, "the parting force, the pinion held from the rack");
+    near(of("tooth"), 400.0 / 20f64.to_radians().cos(), 1e-9, "the tooth force along the line of action");
+    near(of("px"), -400.0, 1e-9, "the pinion's force along the rack: the tooth's");
+    near(of("py"), -400.0 * 20f64.to_radians().tan(), 1e-9, "the parting force, the pinion held from the rack");
+    let driven = values_at(&src("1").replace("(force 400N 0 0)", "(force -400N 0 0)"), 0.0);
+    near(driven("tooth"), 400.0 / 20f64.to_radians().cos(), 1e-9, "driven by the pinion, the same tooth force");
     let e = claims_at_moment(&src("1"), 0.25).into_iter().find(|x| x.0 == "effort-limits:root/g/p").unwrap();
     near(9000.0 - e.3, 4000.0 * 0.98, READ * (4000.0 * 0.98), "driven back: the ideal 4000 N mm times the efficiency");
     frictions_do_their_loss(&src("1"), 0.25);

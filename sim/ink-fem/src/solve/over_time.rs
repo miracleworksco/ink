@@ -111,10 +111,11 @@ impl<'a> UniformTimedHolds<'a> {
             for l in model.lent.iter().filter(|l| l.fix == fi) {
                 let to_cell = model.mesh.final_of[l.to] as usize;
                 let nodes = sys.cells[to_cell].nodes;
+                let pf = l.pf(1, ne);
                 for col in 0..ne {
                     let masters = sys.node_masters(nodes[col], &mut single);
                     for &(q, wq) in masters {
-                        f_unit[q as usize] -= l.w * l.pf[col] * wq;
+                        f_unit[q as usize] -= l.w * pf[col] * wq;
                     }
                 }
             }
@@ -399,6 +400,10 @@ pub(super) fn transient(
             spread = spread.max(sp);
             add_spread(out, timed_loads, &totals, ndof);
         }
+        // Compare before adding time-varying held values. Sources on the same nodes can cancel.
+        if !st.thermal_drive.load(std::sync::atomic::Ordering::Relaxed) && out != f_held {
+            st.thermal_drive.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         Ok(())
     };
     // A time-varying held temperature is held as at each step's end (backward Euler), its hold terms remade then;
@@ -569,6 +574,7 @@ pub(super) fn transient(
         let own = li + 1 == levels.len();
         let (start, vals0) = if let Some(ut) = &uniform_timed {
             let vals = ut.eval_at(st.ctx, 0.0);
+            st.temperatures(vals.iter().copied());
             (ut.lift_at(&vals), Some(vals))
         } else if timed {
             (held_at_slow(0.0)?.1, None)
@@ -631,6 +637,7 @@ pub(super) fn transient(
             let now = held_before(a, t);
             let step_vals = if let Some(ut) = &uniform_timed {
                 let vals = ut.eval_at(st.ctx, now);
+                st.temperatures(vals.iter().copied());
                 ut.add_delta_f(&vals, &mut b_buf);
                 Some(vals)
             } else {

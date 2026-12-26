@@ -7,6 +7,23 @@ pub(super) const RMS_USAGE: &str = "(effort-rms PATH): the RMS over the file's (
     its instance path, root/arm/s/output), a torque a turn or a force a slide, as ink effort's rms: compare it with a record's continuous rating, \
     its unit said, e.g. (value (effort-rms root/arm/s/output) < (* 1N*m (get (get m.spec \"gearing\") \"rated-torque-Nm\")))";
 
+impl Shared {
+    fn friction(&self, actuator: usize) -> Option<String> {
+        let (model, index) = self.model.get()?.as_ref().ok()?;
+        model.effort_friction(index[actuator])
+    }
+
+    // The rigid model alone does not read the stiffness used by the spring simulation.
+    fn effort_reads(&self, sim: Option<Arc<simulate::Simulation>>) -> Option<Vec<usize>> {
+        let (model, _) = self.model().ok()?;
+        let names = model.reads.iter().chain(sim.iter().flat_map(|s| &s.model().reads));
+        let mut out: Vec<usize> = names.filter_map(|n| self.names.iter().position(|m| m == n)).collect();
+        out.sort_unstable();
+        out.dedup();
+        Some(out)
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Effort {
     pub(super) shared: Arc<Shared>,
@@ -80,37 +97,30 @@ impl ParamProvider for Effort {
     }
 
     fn provide(&self, params: &mut [f64], t: f64) -> Result<Option<String>, Refused> {
-        if let Sprung::Spring { i, k } = self.shared.sprung(self.actuator)? {
-            let sim = self.shared.springs().expect("a simulation of springs")?;
-            params[self.owns[0]] = spring_effort(&sim, i, k, t)?;
-            return Ok(None);
+        if let Sprung::Spring { sim, i, k } = self.shared.sprung(self.actuator)? {
+            params[self.owns[0]] = spring_effort(&sim, i, k, t)?.0;
+            return Ok(self.shared.model().ok().and_then(|(model, index)| model.effort_wires(index[self.actuator])));
         }
         let (model, index) = self.shared.model()?;
         params[self.owns[0]] = model.point_effort(index[self.actuator], t, self.tol)?.effort;
-        Ok(unmeasured(&model.unsettled))
+        Ok(unmeasured(&model.unsettled, model.effort_wires(index[self.actuator])))
     }
 
     fn error(&self, _params: &[f64], t: f64) -> Option<Vec<f64>> {
-        let Ok(Sprung::Spring { i, k }) = self.shared.sprung(self.actuator) else {
+        let Ok(Sprung::Spring { sim, i, k }) = self.shared.sprung(self.actuator) else {
             let (model, index) = self.shared.model().ok()?;
             let read = model.point_effort(index[self.actuator], t, self.tol).ok()?;
             return read.measured.then(|| vec![read.band]);
         };
-        let sim = self.shared.springs()?.ok()?;
-        Some(vec![k * sim.point_band(i, t)])
+        Some(vec![k * sim.point_band(i, t) + spring_effort(&sim, i, k, t).ok()?.1])
     }
 
     fn reads(&self) -> Option<Vec<usize>> {
-        let (model, _) = self.shared.model().ok()?;
-        let mut names: Vec<&String> = model.reads.iter().collect();
-        let sim = self.shared.springs().and_then(Result::ok);
-        if let Some(sim) = &sim {
-            names.extend(&sim.model().reads);
-        }
-        let mut out: Vec<usize> = names.into_iter().filter_map(|n| self.shared.names.iter().position(|m| m == n)).collect();
-        out.sort_unstable();
-        out.dedup();
-        Some(out)
+        self.shared.effort_reads(self.shared.springs().and_then(Result::ok))
+    }
+
+    fn left_out(&self) -> Option<String> {
+        self.shared.friction(self.actuator)
     }
 
     fn note(&self) -> Option<String> {
@@ -132,14 +142,13 @@ impl ParamProvider for Effort {
                 model.unseparated.join(", ")
             )
         });
-        let notes: Vec<String> = loss.into_iter().chain(model.moved_by_t_note()).collect();
+        let notes: Vec<String> = loss.into_iter().chain(model.assumes(index[self.actuator])).chain(model.moved_by_t_note()).collect();
         (!notes.is_empty()).then(|| notes.join("; "))
     }
 
     fn steps(&self, _params: &[f64], span: (f64, f64)) -> Option<Result<Steps, Refused>> {
-        if let Ok(Sprung::Spring { i, k }) = self.shared.sprung(self.actuator) {
-            let read = |sim: Arc<simulate::Simulation>| self.shared.model().map(|(m, index)| spring_steps(m, index[self.actuator], &sim, i, k, span, self.tol));
-            return Some(self.shared.springs().expect("a simulation of springs").map_err(Refused::from).and_then(read));
+        if let Ok(Sprung::Spring { sim, i, k }) = self.shared.sprung(self.actuator) {
+            return Some(self.shared.model().map(|(m, index)| spring_steps(m, index[self.actuator], &sim, i, k, span, self.tol)));
         }
         Some(self.shared.model().and_then(|(m, index)| {
             let a = index[self.actuator];
@@ -281,6 +290,9 @@ impl ParamProvider for Rmsing {
             Ok(m) => m,
             Err(why) => return Some(why),
         };
+        if let Some(why) = &model.actuators[index[self.actuator]].rms_refusal {
+            return Some(Refused::from(why.as_str()));
+        }
         match (model.span, self.shared.sprung(self.actuator)) {
             (None, _) | (_, Ok(Sprung::Spring { .. })) => self.provide(&mut params.to_vec(), t).err(),
             (_, Err(why)) => Some(why),
@@ -294,29 +306,37 @@ impl ParamProvider for Rmsing {
         if let Some(why) = model.missing_effort_at(a, _t) {
             return Err(why);
         }
+        if let Some(why) = &model.actuators[a].rms_refusal {
+            return Err(Refused::from(why.as_str()));
+        }
         let span = model.span.ok_or_else(|| format!("an RMS effort is over the file's span: it declares no (t-span A B) ({RMS_USAGE})"))?;
-        if let Sprung::Spring { i, k } = self.shared.sprung(self.actuator)? {
-            let sim = self.shared.springs().expect("a simulation of springs")?;
+        if let Sprung::Spring { sim, i, k } = self.shared.sprung(self.actuator)? {
             params[self.owns[0]] = k * sim.rms(i, span)?;
-            return Ok(None);
+            return Ok(model.effort_wires(a));
         }
         params[self.owns[0]] = model.rms(a, span)?.0;
-        Ok(unmeasured(&model.unsettled))
+        Ok(unmeasured(&model.unsettled, model.effort_wires(a)))
     }
 
     fn reads(&self) -> Option<Vec<usize>> {
-        let (model, _) = self.shared.model().ok()?;
-        Some(model.reads.iter().filter_map(|n| self.shared.names.iter().position(|m| m == n)).collect())
+        let sim = match self.shared.sprung(self.actuator).ok()? {
+            Sprung::Spring { sim, .. } => Some(sim),
+            Sprung::No => None,
+        };
+        self.shared.effort_reads(sim)
     }
 
     fn error(&self, _: &[f64], _t: f64) -> Option<Vec<f64>> {
-        if let Ok(Sprung::Spring { i, k }) = self.shared.sprung(self.actuator) {
-            let sim = self.shared.springs()?.ok()?;
+        if let Ok(Sprung::Spring { sim, i, k }) = self.shared.sprung(self.actuator) {
             return Some(vec![k * sim.rms_band(i, self.shared.model().ok()?.0.span?)]);
         }
         let (model, index) = self.shared.model().ok()?;
         let band = model.rms(index[self.actuator], model.span?).ok()?.1;
         (band > 0.0).then(|| vec![band])
+    }
+
+    fn left_out(&self) -> Option<String> {
+        self.shared.friction(self.actuator)
     }
 
     fn note(&self) -> Option<String> {

@@ -1,11 +1,14 @@
+use super::sums::{NEAR, far_is_air};
 use super::*;
 use crate::query::proof::worked;
-use ink_core::eval::eval_interval_rounded_while;
+use ink_core::eval::{eval_interval_rounded_far, eval_interval_rounded_while};
 
 /// Linear forms collect terms over the reals. Replay the original tape on the
 /// complement before accepting a sector or compact-box cover of the rounded field.
-/// Undecided while the exterior is not accounted for within `reads`, fewer than the most.
-pub(super) fn certify_cover(tape: &Tape, ctx: &Ctx, proposal: Extent, limit: Limit, reads: usize) -> Result<Option<Extent>, Undecided> {
+/// Undecided while the exterior is not accounted for within `reads`, fewer than the most: `kept` then holds what is
+/// left of it, and asked again of the same proposal with more reads goes on from there. The boxes are read in one
+/// order whatever the budget, so it ends as it would have from the start.
+pub(super) fn certify_on(tape: &Tape, ctx: &Ctx, proposal: Extent, limit: Limit, reads: usize, kept: &mut Option<Exterior>) -> Result<Option<Extent>, Undecided> {
     let mut proof = RoundedCover { tape, ctx, limit, clamps: Vec::new(), values: Vec::new() };
     Ok(match proposal {
         Extent::Bounded(lo, hi) => {
@@ -14,15 +17,28 @@ pub(super) fn certify_cover(tape: &Tape, ctx: &Ctx, proposal: Extent, limit: Lim
                 return Ok(Some(proposal));
             }
             proof.clamp_material();
-            match partitioned_exterior(lo, hi, &mut |slab| proof.air(slab, 0), limit, reads) {
+            if kept.is_none() && proof.air_by_cones(lo, hi, reads) {
+                return Ok(Some(proposal));
+            }
+            let Some(mut left) = kept.take().or_else(|| Exterior::of((lo, hi), EVERYWHERE)) else { return Ok(widened.map(|(lo, hi)| Extent::Bounded(lo, hi))) };
+            match left.account(&mut |slab| proof.air(slab, 0), limit, reads) {
                 Ok(true) => Some(proposal),
-                Err(u) if reads < EXTERIOR_READS && !limit.reached() => return Err(u),
+                Err(u) if reads < EXTERIOR_READS && !limit.reached() => {
+                    *kept = Some(left);
+                    return Err(u);
+                }
                 _ => widened.map(|(lo, hi)| Extent::Bounded(lo, hi)),
             }
         }
         Extent::Empty => proof.air([I::new(-f64::MAX, f64::MAX); 3], 0).then_some(proposal),
         _ => None,
     })
+}
+
+/// `certify_on`, from the start.
+#[cfg(test)]
+pub(super) fn certify_cover(tape: &Tape, ctx: &Ctx, proposal: Extent, limit: Limit, reads: usize) -> Result<Option<Extent>, Undecided> {
+    certify_on(tape, ctx, proposal, limit, reads, &mut None)
 }
 
 /// Most exteriors are accounted for within a few thousand reads, but one with a rounding seam
@@ -92,6 +108,30 @@ fn a_cover_undecided_within_its_reads_is_certified_with_more() {
     assert_eq!(certify_cover(&tape, &ctx, proposal, Limit::NEVER, 1), Err(Undecided));
     assert_eq!(certify_cover(&tape, &ctx, proposal, Limit::NEVER, EXTERIOR_READS), Ok(Some(proposal)));
     assert_eq!(certify_reads(EXTENT_BUDGET), EXTERIOR_READS);
+    // Asked a little more at a time it ends as it does asked once, having read each box once.
+    let whole = {
+        let mut left = Exterior::of(([-3.001, -2.601, -1.001], [3.001, 2.601, 1.001]), EVERYWHERE).unwrap();
+        let mut proof = RoundedCover { tape: &tape, ctx: &ctx, limit: Limit::NEVER, clamps: Vec::new(), values: Vec::new() };
+        assert_eq!(left.account(&mut |b| proof.air(b, 0), Limit::NEVER, EXTERIOR_READS), Ok(true));
+        left.read
+    };
+    let mut left = Exterior::of(([-3.001, -2.601, -1.001], [3.001, 2.601, 1.001]), EVERYWHERE).unwrap();
+    let (mut proof, mut asked) = (RoundedCover { tape: &tape, ctx: &ctx, limit: Limit::NEVER, clamps: Vec::new(), values: Vec::new() }, 0);
+    for reads in (1..).map(|k| k * whole / 7) {
+        let got = left.account(
+            &mut |b| {
+                asked += 1;
+                proof.air(b, 0)
+            },
+            Limit::NEVER,
+            reads,
+        );
+        assert_eq!(got, if reads < whole { Err(Undecided) } else { Ok(true) }, "{reads} of {whole}");
+        if got.is_ok() {
+            break;
+        }
+    }
+    assert_eq!(asked, whole);
 }
 
 /// A stair's band (stair.rs in ink-lang) holds the original's floats, which may
@@ -120,12 +160,12 @@ fn an_empty_cover_must_read_every_number_in_a_band() {
     assert!(rounded.contains(-1.0), "{rounded:?}");
 }
 
-struct RoundedCover<'a> {
-    tape: &'a Tape,
-    ctx: &'a Ctx,
-    limit: Limit,
-    clamps: Vec<(usize, I)>,
-    values: Vec<I>,
+pub(super) struct RoundedCover<'a> {
+    pub(super) tape: &'a Tape,
+    pub(super) ctx: &'a Ctx,
+    pub(super) limit: Limit,
+    pub(super) clamps: Vec<(usize, I)>,
+    pub(super) values: Vec<I>,
 }
 
 impl RoundedCover<'_> {
@@ -136,7 +176,7 @@ impl RoundedCover<'_> {
 
     /// A field can depend on z*x while a different term confines z. Keep a
     /// level constraint only after proving its excluded half contains no material.
-    fn clamp_material(&mut self) {
+    pub(super) fn clamp_material(&mut self) {
         let domain = [I::new(-f64::MAX, f64::MAX); 3];
         for &(i, level) in ink_core::sign::levels(self.tape).iter().take(64) {
             let below = I::new(f64::NEG_INFINITY, level);
@@ -155,6 +195,32 @@ impl RoundedCover<'_> {
                 }
             }
         }
+    }
+
+    /// Whether every float outside `lo`..`hi` is accounted for with most read as cones (`far_is_air`): the floats
+    /// nearer than those start and farther than they end are read box by box.
+    pub(super) fn air_by_cones(&mut self, lo: V3, hi: V3, reads: usize) -> bool {
+        if !matches!(self.range([I::new(-f64::MAX, f64::MAX); 3]), Ok(Some(_))) {
+            return false;
+        }
+        let (values, kept) = (self.values.clone(), self.clamps.len());
+        let mut rates = Vec::new();
+        let far = far_is_air(self.tape, &values, (lo, hi), |cell, ranges, rays| {
+            self.clamps.extend_from_slice(ranges);
+            worked(self.tape);
+            let limit = self.limit;
+            let range =
+                eval_interval_rounded_far(self.tape, self.ctx, cell, &self.clamps, rays, &mut self.values, &mut rates, || if limit.reached() { Err(Stopped) } else { Ok(()) });
+            self.clamps.truncate(kept);
+            range.is_ok_and(|r| r.is_none_or(I::none_inside))
+        });
+        let Some((far_lo, far_hi)) = far else { return false };
+        // Rounded out, so the boxes meet the cones.
+        let near = |end: f64, other: f64| 0.5 * end + 0.5 * other + (2.0 * NEAR) * (0.5 * end - 0.5 * other);
+        let start = (std::array::from_fn(|k| near(lo[k], hi[k])), std::array::from_fn(|k| near(hi[k], lo[k])));
+        let limit = self.limit;
+        let mut air = |slab| self.air(slab, 0);
+        exterior_within((lo, hi), start, &mut air, limit, reads) == Ok(true) && partitioned_exterior(far_lo, far_hi, &mut air, limit, reads) == Ok(true)
     }
 
     /// A repeated operand must take the same value at every read, including
@@ -207,38 +273,57 @@ pub(in crate::query) fn certified_box(mut lo: V3, mut hi: V3, mut air: impl FnMu
 /// box on its longest axis until every exterior float has been accounted for:
 /// false at an undecided single float, undecided past `reads` or the limit.
 pub(in crate::query) fn partitioned_exterior(lo: V3, hi: V3, air: &mut impl FnMut([I; 3]) -> bool, limit: Limit, reads: usize) -> Result<bool, Undecided> {
-    let width = max_extent(lo, hi);
-    if !(width.is_finite() && width > 0.0) {
-        return Ok(false);
-    }
-    let bands: [[I; 3]; 3] = std::array::from_fn(|k| [I::new(-f64::MAX, lo[k].next_down()), I::new(lo[k], hi[k]), I::new(hi[k].next_up(), f64::MAX)]);
-    let mut stack = Vec::new();
-    for n in (0..27).filter(|&n| n != 13) {
-        let b = [bands[0][n % 3], bands[1][n / 3 % 3], bands[2][n / 9]];
-        if b.iter().all(|r| r.lo <= r.hi) {
-            stack.push(b);
-        }
-    }
-    let mut read = 0;
-    while let Some(mut b) = stack.pop() {
-        if limit.reached() || read >= reads {
-            return Err(Undecided);
-        }
-        read += 1;
-        if air(b) {
-            continue;
-        }
+    exterior_within((lo, hi), EVERYWHERE, air, limit, reads)
+}
 
-        let widths = b.map(|r| 0.5 * r.hi - 0.5 * r.lo);
-        let Some(k) = (0..3).filter(|&k| b[k].lo < b[k].hi).max_by(|&a, &b| widths[a].total_cmp(&widths[b])) else { return Ok(false) };
-        let mid = exterior_split(b[k].lo, b[k].hi);
-        let mut other = b;
-        other[k].lo = mid.next_up();
-        b[k].hi = mid;
-        stack.push(b);
-        stack.push(other);
+const EVERYWHERE: (V3, V3) = ([-f64::MAX; 3], [f64::MAX; 3]);
+
+/// `partitioned_exterior`, of the floats within `place` alone.
+fn exterior_within(inner: (V3, V3), place: (V3, V3), air: &mut impl FnMut([I; 3]) -> bool, limit: Limit, reads: usize) -> Result<bool, Undecided> {
+    Exterior::of(inner, place).map_or(Ok(false), |mut left| left.account(air, limit, reads))
+}
+
+/// The boxes of an exterior not yet accounted for, the next last, and how many have been read.
+pub(super) struct Exterior {
+    left: Vec<[I; 3]>,
+    read: usize,
+}
+
+impl Exterior {
+    /// Every float of `place` outside `lo`..`hi`. None where that is no box.
+    fn of((lo, hi): (V3, V3), place: (V3, V3)) -> Option<Exterior> {
+        let width = max_extent(lo, hi);
+        if !(width.is_finite() && width > 0.0) {
+            return None;
+        }
+        let bands: [[I; 3]; 3] = std::array::from_fn(|k| [I { lo: place.0[k], hi: lo[k].next_down() }, I::new(lo[k], hi[k]), I { lo: hi[k].next_up(), hi: place.1[k] }]);
+        let left = (0..27).filter(|&n| n != 13).map(|n| [bands[0][n % 3], bands[1][n / 3 % 3], bands[2][n / 9]]).filter(|b| b.iter().all(|r| r.lo <= r.hi)).collect();
+        Some(Exterior { left, read: 0 })
     }
-    Ok(true)
+
+    /// Reads on until `reads` have been read in all.
+    fn account(&mut self, air: &mut impl FnMut([I; 3]) -> bool, limit: Limit, reads: usize) -> Result<bool, Undecided> {
+        while let Some(&(mut b)) = self.left.last() {
+            if limit.reached() || self.read >= reads {
+                return Err(Undecided);
+            }
+            self.left.pop();
+            self.read += 1;
+            if air(b) {
+                continue;
+            }
+
+            let widths = b.map(|r| 0.5 * r.hi - 0.5 * r.lo);
+            let Some(k) = (0..3).filter(|&k| b[k].lo < b[k].hi).max_by(|&a, &b| widths[a].total_cmp(&widths[b])) else { return Ok(false) };
+            let mid = exterior_split(b[k].lo, b[k].hi);
+            let mut other = b;
+            other[k].lo = mid.next_up();
+            b[k].hi = mid;
+            self.left.push(b);
+            self.left.push(other);
+        }
+        Ok(true)
+    }
 }
 
 /// Partition point `mid` with `lo <= mid < hi` for finite floats.

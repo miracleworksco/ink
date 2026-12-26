@@ -258,10 +258,6 @@ impl ModelView {
         self.by_file.filter(|_| self.motion.is_none())
     }
 
-    pub fn motion_of(&mut self, file: crate::Scope) -> Result<(), InkError> {
-        self.motion_over(self.doc.span_of(file))
-    }
-
     pub fn motion_over(&mut self, span: Option<(f64, f64)>) -> Result<(), InkError> {
         let Some(t) = self.by_file else { return Ok(()) };
         if span == self.motion {

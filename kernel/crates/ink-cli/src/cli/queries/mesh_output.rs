@@ -3,7 +3,9 @@ use super::mesh::{MeshHow, Meshed, Playback, RES_CELLS, looks, make_meshes, move
 use super::print;
 use super::target::EMPTY_CAUSE;
 use crate::{Arc, Args, CliView, HashMap, InkError, Instant, Item, J, Rigid, Session, V3, Value, bounds, export, json, max_extent, measured, mesh, n, v3};
+use ink::hash::MixHash;
 use ink::v3::{EMPTY_BOX, box_union, mid};
+use std::borrow::Cow;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -49,6 +51,18 @@ pub fn left_out_json(meshed: &[Meshed]) -> Vec<J> {
             entry
         })
         .collect()
+}
+
+/// The parts asked for that are left out of a picture or a file at this moment, as it says so itself.
+pub(super) fn not_shown(s: &Session) -> Option<String> {
+    let who: Vec<&str> = s.refused.iter().map(|(who, _)| who.as_str()).collect();
+    let at = match s.doc.t_span {
+        None => String::new(),
+        // (An animation is refused what one of its moments is.)
+        Some(_) if s.refused.iter().any(|(_, e)| e.message.starts_with("at t = ")) => " over the motion".into(),
+        Some(_) => format!(" at t = {} s", measured(s.ctx.t)),
+    };
+    (!who.is_empty()).then(|| format!("Not shown: {} (no answer{at})", ink::lang::a_few(&who)))
 }
 
 pub(super) fn mesh_warnings(meshed: &[Meshed]) -> Vec<String> {
@@ -297,15 +311,17 @@ impl PrintFormat {
     }
 
     /// The triangles a reader of the file gets, placed.
-    pub(super) fn mesh(self, m: &Meshed) -> mesh::Mesh {
+    pub(super) fn mesh(self, m: &Meshed) -> Cow<'_, mesh::Mesh> {
         match self {
-            Self::Stl => stl_placed_mesh(&m.mesh, m.place),
-            Self::ThreeMf => {
-                let file = export::three_mf_mesh(&m.mesh, &m.paint);
-                let local = self.local(Some(&file));
-                m.mapped_from(written(m, Some(&file)), |p| m.world_point(local(p)))
-            }
+            Self::Stl => m.stl.as_deref().map_or_else(|| Cow::Owned(stl_placed_mesh(&m.mesh, m.place)), Cow::Borrowed),
+            Self::ThreeMf => Cow::Owned(self.held(m, &export::three_mf_mesh(&m.mesh, &m.paint))),
         }
+    }
+
+    /// `mesh`, of a 3MF whose own mesh of `m` is `file`.
+    fn held(self, m: &Meshed, file: &export::ThreeMfMesh) -> mesh::Mesh {
+        let local = self.local(Some(file));
+        m.mapped_from(written(m, Some(file)), |p| m.world_point(local(p)))
     }
 }
 
@@ -332,7 +348,7 @@ fn split_flat_stl_faces(mesh: &mut mesh::Mesh) {
         return;
     }
     let edges = |[a, b, c]: [u32; 3]| [(a, b), (b, c), (c, a)];
-    let mut faces = HashMap::with_capacity(3 * mesh.tris.len());
+    let mut faces: HashMap<(u32, u32), usize, MixHash> = HashMap::with_capacity_and_hasher(3 * mesh.tris.len(), MixHash::default());
     for (i, &t) in mesh.tris.iter().enumerate() {
         for edge in edges(t) {
             if faces.insert(edge, i).is_some() {
@@ -381,7 +397,7 @@ fn unfold_stl_faces(mesh: &mut mesh::Mesh) {
         return;
     }
     let edges = |[a, b, c]: [u32; 3]| [(a, b), (b, c), (c, a)];
-    let mut faces = HashMap::with_capacity(3 * mesh.tris.len());
+    let mut faces: HashMap<(u32, u32), usize, MixHash> = HashMap::with_capacity_and_hasher(3 * mesh.tris.len(), MixHash::default());
     for (i, &t) in mesh.tris.iter().enumerate() {
         for edge in edges(t) {
             if faces.insert(edge, i).is_some() {
@@ -568,20 +584,22 @@ fn stl_bytes(meshed: &[Meshed], _total: usize, header: &str, reports: &mut Repor
     boxes.sort_unstable_by(|a, b| a.0[0].total_cmp(&b.0[0]));
     let overlap =
         boxes.iter().enumerate().any(|(i, (lo, hi))| boxes[i + 1..].iter().take_while(|(a, _)| a[0] <= hi[0]).any(|(a, b)| (1..3).all(|k| a[k] <= hi[k] && b[k] >= lo[k])));
-    let prepared: Vec<(Option<mesh::Mesh>, Report, Vec<u8>)> = meshed
+    let prepared: Vec<(Option<Cow<mesh::Mesh>>, Report, Vec<u8>)> = meshed
         .par_iter()
         .map(|m| {
             let mesh = PrintFormat::Stl.mesh(m);
             let mut report = Report::new(&mesh);
             // Already welded and rounded by PrintFormat::Stl, including any split faces.
-            report.folded = mesh::folded_faces(&mesh, mesh::Coordinates::Binary, ink::stop::reached).unwrap_or_default();
+            if m.stl.is_none() {
+                report.folded = mesh::folded_faces(&mesh, mesh::Coordinates::Binary, ink::stop::reached).unwrap_or_default();
+            }
             report.placed = true;
             report.collapsed = stl_collapse(m, &mesh);
             let facets = export::stl_facets(&mesh);
             (overlap.then_some(mesh), report, facets)
         })
         .collect();
-    let mut ids: HashMap<[u32; 3], u32, ink::hash::MixHash> = HashMap::default();
+    let mut ids: HashMap<[u32; 3], u32, MixHash> = HashMap::default();
     let mut tris = Vec::new();
     let mut shared = false;
     let mut separate = (0, 0);
@@ -649,12 +667,23 @@ fn stl_collapse(m: &Meshed, mesh: &mesh::Mesh) -> Option<(String, V3)> {
     Some(("STL loses triangles to float32 rounding that change its shells or holes".into(), lost[0]))
 }
 
-fn report_for<'a>(m: &Meshed, cache: &'a mut Reports, format: Option<PrintFormat>) -> &'a mut Report {
-    if format == Some(PrintFormat::Stl) {
-        return cache.objects.get_mut(&(std::ptr::from_ref(m) as usize)).expect("STL analyzed while writing");
+impl Reports {
+    /// An STL's report is of each placement's own triangles, any other's of the mesh placements share.
+    fn key(m: &Meshed, format: Option<PrintFormat>) -> usize {
+        if format == Some(PrintFormat::Stl) { std::ptr::from_ref(m) as usize } else { Arc::as_ptr(&m.mesh) as usize }
     }
-    let make = || if format.is_some() { Report::three_mf(m) } else { Report::new(&m.mesh) };
-    cache.objects.entry(Arc::as_ptr(&m.mesh) as usize).or_insert_with(make)
+
+    fn of(&self, m: &Meshed, format: Option<PrintFormat>) -> Option<&Report> {
+        self.objects.get(&Self::key(m, format))
+    }
+}
+
+fn report_for<'a>(m: &Meshed, cache: &'a mut Reports, format: Option<PrintFormat>) -> &'a mut Report {
+    cache.objects.entry(Reports::key(m, format)).or_insert_with(|| match format {
+        Some(PrintFormat::Stl) => panic!("STL analyzed while writing"),
+        Some(PrintFormat::ThreeMf) => Report::three_mf(m),
+        None => Report::new(&m.mesh),
+    })
 }
 
 fn topology_groups<'a>(meshes: &'a [Meshed], format: Option<PrintFormat>, cache: &Reports) -> Vec<(&'a Meshed, usize)> {
@@ -745,7 +774,16 @@ fn check_strict(path: &str, meshes: &[Meshed], cache: &mut Reports) -> Result<()
     Err(InkError::msg(format!("--strict refused {path}. No files written. {}.{advice}", issues.join(". "))))
 }
 
-fn mesh_report(m: &Meshed, cache: &mut Reports, format: Option<PrintFormat>) -> J {
+/// What printing the shells of the file's `m` may do, where it is closed and has several.
+fn shell_hint(m: &Meshed, report: &Report, format: PrintFormat) -> Option<String> {
+    if !report.watertight() || report.analysis.shells.len() < 2 {
+        return None;
+    }
+    let mesh = report.file.as_ref().map_or_else(|| format.mesh(m), |file| Cow::Owned(format.held(m, file)));
+    mesh::printability::print_shells(&mesh).and_then(|s| s.warning())
+}
+
+fn mesh_report(m: &Meshed, cache: &mut Reports, format: Option<PrintFormat>, shells: Option<String>) -> J {
     let report = report_for(m, cache, format);
     let an = &report.analysis;
     let q = &m.quality;
@@ -772,10 +810,7 @@ fn mesh_report(m: &Meshed, cache: &mut Reports, format: Option<PrintFormat>) -> 
     if let Some(format) = format {
         // An intentional gap can be perfectly reproduced. Keep the print
         // hint separate from export defects and use the file's coordinates.
-        if report.watertight()
-            && an.shells.len() > 1
-            && let Some(issue) = mesh::printability::print_shells(&format.mesh(m)).and_then(|s| s.warning())
-        {
+        if let Some(issue) = shells {
             r["hint"] = json!(issue);
         }
         r["mesh_extents"] = print_extents(m, report, format);
@@ -910,12 +945,22 @@ pub(crate) fn cmd_mesh(s: &mut Session, a: &Args) -> Result<J, InkError> {
         None
     };
     let t0 = Instant::now();
-    let items = s.items(a)?;
+    let mut items = s.items(a)?;
+    if PrintFormat::of(out).is_some()
+        && let [it] = items.as_mut_slice()
+    {
+        let plan = ink::lang::print_plan::PrintPlan::read(&s.doc, it).map_err(InkError::msg)?;
+        plan.place(s, it)?;
+    }
     let paint = pair || !out.ends_with(".stl");
     let stl = pair || out.ends_with(".stl");
     let how = if out.ends_with(".glb") { SEEN } else { MeshHow { measure: true, paint, paint_color_only: paint, stl, ..MeshHow::PRINT } };
     let mut plan = plan_meshes(s, a, &items, &how)?;
     let playback = std::mem::take(&mut plan.playback);
+    items.retain(|it| !s.refused.iter().any(|(who, _)| *who == it.label));
+    if let (true, Some((who, e))) = (strict, s.refused.first()) {
+        return Err(ink::lang::not_available(who, e));
+    }
     let n_targets = plan.targets.len();
     let staged = if pair || strict { stage(paths)? } else { vec![] };
     if pair {
@@ -927,6 +972,14 @@ pub(crate) fn cmd_mesh(s: &mut Session, a: &Args) -> Result<J, InkError> {
     let mut write = |path: &str, meshes: &[Meshed], staged: Option<fs::File>| -> Result<J, InkError> {
         let mut cache = Reports::default();
         let mut warnings = budget.as_ref().map_or_else(Vec::new, |b| b.warnings());
+        if PrintFormat::of(path).is_some() && items.len() > 1 && check.is_none() {
+            for it in &items {
+                let plan = ink::lang::print_plan::PrintPlan::read(&s.doc, it).map_err(InkError::msg)?;
+                if plan.orient.is_some_and(|o| o != ink::lang::print_plan::Orientation::AsPlaced) {
+                    warnings.push(format!("The assembly stays together. Export --target {} separately for its stated print rotation.", it.label));
+                }
+            }
+        }
         if strict && !path.ends_with(".stl") {
             check_strict(path, meshes, &mut cache)?;
         }
@@ -1001,6 +1054,7 @@ fn encode(s: &mut Session, items: &[Item], playback: &Playback, out: &str, meshe
             return Err(InkError::msg(format!("{total} triangles is too many for STL (no instancing); write .3mf instead")));
         }
         let header = if meshed.len() == 1 { note(&meshed[0]) } else { format!("{} objects", meshed.len()) };
+        let header = not_shown(s).map_or(header.clone(), |gone| format!("{gone}; {header}"));
         stl_bytes(meshed, total, &header, cache)?
     } else if out.ends_with(".3mf") {
         let mut index: HashMap<usize, usize> = HashMap::new();
@@ -1015,7 +1069,8 @@ fn encode(s: &mut Session, items: &[Item], playback: &Playback, out: &str, meshe
             placed.push(export::Placed { object: k, name: &m.label, transform: m.place.map(|p| (p.r, p.t)) });
         }
         let objs: Vec<export::Object> = uniques.iter().map(|m| export::Object { name: &m.label, mesh: &m.mesh, colors: &m.colors, paint: &m.paint }).collect();
-        let description = format!("mm; {}", uniques.iter().map(|m| note(m)).collect::<Vec<_>>().join("; "));
+        let gone = not_shown(s).map_or(String::new(), |gone| gone + "; ");
+        let description = format!("{gone}mm; {}", uniques.iter().map(|m| note(m)).collect::<Vec<_>>().join("; "));
         // Prepare 3MF repair/topology reports for distinct meshes in parallel before encoding.
         let missing: Vec<&Meshed> = uniques.iter().copied().filter(|m| !cache.objects.contains_key(&(Arc::as_ptr(&m.mesh) as usize))).collect();
         if missing.len() > 1 {
@@ -1046,7 +1101,10 @@ pub(super) fn fold_warning([i, j]: [usize; 2]) -> String {
 
 fn file_report(items: &[Item], a: &Args, out: &str, bytes: usize, mesh_ms: Option<f64>, meshed: &[Meshed], first: Vec<String>, cache: &mut Reports) -> Result<J, InkError> {
     let format = PrintFormat::of(out);
-    let objects: Vec<J> = meshed.iter().map(|m| mesh_report(m, cache, format)).collect();
+    use rayon::prelude::*;
+    meshed.iter().for_each(|m| _ = report_for(m, cache, format));
+    let shells: Vec<Option<String>> = meshed.par_iter().map(|m| shell_hint(m, cache.of(m, format)?, format?)).collect();
+    let objects: Vec<J> = meshed.iter().zip(shells).map(|(m, shells)| mesh_report(m, cache, format, shells)).collect();
     let mut r = json!({"out": out, "bytes": bytes});
     if let Some(ms) = mesh_ms {
         r["mesh_ms"] = n(ms);
@@ -1149,6 +1207,9 @@ fn glb_bytes(s: &mut Session, items: &[Item], playback: &Playback, meshed: &[Mes
         info["span"] = bounds(span.0, span.1);
         warnings.extend_from_slice(&playback.warnings);
     }
+    if let Some(gone) = not_shown(s) {
+        info["not_shown"] = json!(gone);
+    }
     let left = left_out_json(meshed);
     if !left.is_empty() {
         info["left_out"] = json!(left);
@@ -1192,6 +1253,7 @@ mod tests {
             quality: Arc::new(Quality { res: 0.5, tol: 0.0, uniform_triangles: 0, moved: 0.0, deviation: None, unresolved, bounds: ([0.0; 3], [1.0; 3]) }),
             place: None,
             off: 0.0,
+            stl: None,
         }
     }
 

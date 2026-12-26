@@ -38,6 +38,11 @@ pub struct Plan {
     pub unbounded_items: Vec<String>,
     pub apart: usize,
     pub boxed_apart: usize,
+    /// Pairs apart only on the commanded path, without the springs' give.
+    pub spring_unchecked: usize,
+    /// What the kernel made and does not ask of itself, a cable chain's links on each other: its path, how many pairs, why,
+    /// and the claims that ask it instead, a wire's in the links.
+    pub within: Vec<(String, usize, String, Vec<String>)>,
     pub relations: Vec<PlacedRelation>,
     pub one_moment: Vec<(String, f64)>,
     items: Vec<Item>,
@@ -51,6 +56,8 @@ pub struct Plan {
     zones: Vec<Option<u32>>,
     unsolved: Vec<Option<String>>,
     riding: Vec<bool>,
+    /// Pairs of a free wire and a part the load proved it clear of, over all of the motion and with nothing cut away.
+    followed: Vec<bool>,
     /// Of a pair that stands still and reads an allowance, what it is proven from: a search at every value of it.
     ready: HashMap<usize, Arc<claims::Prepared>>,
     /// Pairs that stand still and whose claims have to be asked themselves.
@@ -97,15 +104,29 @@ pub struct Pair {
     pub ms: Option<f64>,
     pub cached: Option<bool>,
     pub one_moment: Option<f64>,
-    /// About how far apart a look at the motion saw the two parts, where one was had: no bound.
+    /// About how far apart a look at the motion saw the two parts, or, of two that stand still where an estimate puts them,
+    /// a look at them there. None where none was had, and no bound.
     pub near: Option<f64>,
     /// A moment a search refined to its finest size and still showed neither a clash nor clear.
     pub level: Option<f64>,
+    /// It holds by a rule of what is shown it ([`Plan::run_watched`]), which allows what the two share: not by its own proof.
+    pub excused: bool,
+    pub spring_motion: bool,
 }
 
 pub enum Answer {
-    Still { check: Check, volume: Option<Volume> },
-    Moving { check: Check },
+    Still {
+        check: Check,
+        volume: Option<Volume>,
+    },
+    Moving {
+        check: Check,
+    },
+    /// Not told yet, asked to `tol`: a brief search was over first. Shown once, for a rule to settle before the search that
+    /// may take a thousand times as long; no answer that is returned.
+    Open {
+        tol: f64,
+    },
     NotBegun,
     Unsolved(String),
 }
@@ -122,7 +143,7 @@ impl Pair {
     pub fn status(&self) -> Status {
         match &self.answer {
             Answer::Still { check, .. } | Answer::Moving { check, .. } => check.status,
-            Answer::NotBegun | Answer::Unsolved(_) => Status::Unknown,
+            Answer::Open { .. } | Answer::NotBegun | Answer::Unsolved(_) => Status::Unknown,
         }
     }
 }
@@ -131,6 +152,7 @@ struct Facts {
     items: [String; 2],
     zones: Vec<usize>,
     set_aside: bool,
+    spring: bool,
     /// Why an overlap here may be one a declared contact is for ([`Excuse::But`]).
     unread: Option<&'static str>,
     relations: Vec<usize>,
@@ -143,9 +165,10 @@ struct Facts {
 
 impl Facts {
     fn pair(&self, answer: Answer, ms: Option<f64>, cached: Option<bool>) -> Pair {
-        let answer = match (self.unread, answer) {
-            (Some(why), Answer::Still { check, .. } | Answer::Moving { check }) if check.status != Status::Holds => Answer::Unsolved(why.into()),
-            (_, answer) => answer,
+        let answer = match (self.unread, self.spring, answer) {
+            (Some(why), _, Answer::Still { check, .. } | Answer::Moving { check }) if check.status != Status::Holds => Answer::Unsolved(why.into()),
+            (_, true, Answer::Still { check, .. } | Answer::Moving { check }) if check.status == Status::Holds => Answer::Unsolved(crate::SPRING_WARNING.into()),
+            (_, _, answer) => answer,
         };
         Pair {
             items: self.items.clone(),
@@ -161,11 +184,15 @@ impl Facts {
             one_moment: self.one_moment,
             near: None,
             level: None,
+            excused: false,
+            spring_motion: self.spring,
         }
     }
 }
 
 struct Question {
+    /// Only a clearance proof on the largest possible solids may replace the nominal answer.
+    outer: bool,
     node: u32,
     region: (V3, V3),
     framed: bool,

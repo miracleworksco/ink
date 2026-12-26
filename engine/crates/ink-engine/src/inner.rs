@@ -171,6 +171,8 @@ pub(crate) struct EngineInner {
     pub(crate) load_gen: u64,
     pub(crate) loading: bool,
     pub(crate) refining: bool,
+    /// What is shown is as another build of Ink left it (`LoadedGeometry::older`).
+    pub(crate) older: bool,
     pub(crate) build_progress: Option<BuildProgressDto>,
     pub(crate) build_started: Option<Instant>,
     pub(crate) build_wait_budget: Duration,
@@ -184,14 +186,22 @@ pub(crate) struct EngineInner {
     /// and `ink mass` subprocesses until after `/bundle` is delivered (or this fallback elapses),
     /// keeping CPU cores free for bundle encoding and browser WebGPU shader compilation.
     pub(crate) evidence_defer: Duration,
+    /// First fetch of the shown revision. A preview confirmed unchanged won't be fetched again.
+    pub(crate) bundle_fetched: Option<Instant>,
     /// The model to check, when to start without a bundle fetch, and how long to wait once the
     /// viewer has fetched the bundle (`EVIDENCE_AFTER_*_BUNDLE`).
     pub(crate) deferred_evidence: Option<(PathBuf, Instant, Duration)>,
+    /// Leave the playhead free to move while the check settles the wires for both jobs.
+    pub(crate) mass_after_check: bool,
+    /// A timed-out reload left no finished check to share with weighing.
+    pub(crate) reload_timed_out: bool,
     /// The current target has already shown an exact scene, so the viewer is warm and a reload
     /// only uploads a delta: its evidence need not wait out a cold first frame.
     pub(crate) warm_target: bool,
     /// While a model is refined: the same one as it was last fitted whole, and its inputs.
     pub(crate) before: Option<(LoadedGeometry, OpenInputs)>,
+    /// CLI identity and playhead at the start of this scene's automatic checks and mass.
+    pub(crate) evidence_origin: Option<crate::engine::loader::EvidenceOrigin>,
     pub(crate) checks_retried: bool,
     pub(crate) mass_retried: bool,
     pub(crate) pending_snapshots: HashMap<String, oneshot::Sender<anyhow::Result<Snapshot>>>,
@@ -335,6 +345,7 @@ impl EngineInner {
             load_gen: 0,
             loading: false,
             refining: false,
+            older: false,
             build_progress: None,
             build_started: None,
             build_wait_budget: Duration::from_secs(90),
@@ -345,9 +356,13 @@ impl EngineInner {
             requirements: Requirements::new(ink_cli.clone()),
             model_mass: ModelMass::new(ink_cli.clone()),
             evidence_defer: Duration::ZERO,
+            bundle_fetched: None,
             deferred_evidence: None,
+            mass_after_check: false,
+            reload_timed_out: false,
             warm_target: false,
             before: None,
+            evidence_origin: None,
             checks_retried: false,
             mass_retried: false,
             pending_camera: None,
@@ -430,6 +445,7 @@ impl EngineInner {
     /// Stops evidence jobs and drops their answers while the scene is not the file's own.
     pub(crate) fn withhold_evidence(&mut self) {
         self.deferred_evidence = None;
+        self.mass_after_check = false;
         self.model_checks.stop();
         self.requirements.stop();
         self.model_mass.stop();
@@ -464,7 +480,8 @@ impl EngineInner {
     }
 
     pub(crate) fn resolved_target(&self) -> Option<String> {
-        if !matches!(self.build, BuildStatus::Ok { .. }) {
+        // (Known from its first picture on: what is shown while refining is this open's.)
+        if !self.refining && !matches!(self.build, BuildStatus::Ok { .. }) {
             return self.target.clone();
         }
         match self.assembly.what.as_str() {
@@ -542,13 +559,16 @@ impl EngineInner {
     }
 
     fn selected(&self) -> Option<Selection> {
-        self.selection.as_ref().map(|pick| Selection { point: pick.point, normal: pick.normal, ..answers::selected(&self.assembly, self.masses(), &pick.part) })
+        self.selection.as_ref().map(|pick| match self.older {
+            true => answers::selected(&Assembly::empty(), &HashMap::new(), &pick.part),
+            false => Selection { point: pick.point, normal: pick.normal, ..answers::selected(&self.assembly, self.masses(), &pick.part) },
+        })
     }
 
     pub(crate) fn viewer_state(&self) -> ViewerState {
         let build = self.build_status();
         let (mass, mass_note) = self.mass(false);
-        let mut notes = answers::model_notes(&self.assembly, self.part_colors.len());
+        let mut notes = if self.older { vec![Self::OLDER.to_string()] } else { answers::model_notes(&self.assembly, self.part_colors.len()) };
         notes.extend(mass_note);
         notes.extend(self.previewing());
         ViewerState {
@@ -566,12 +586,15 @@ impl EngineInner {
             colored_parts: self.part_colors.len(),
             build,
             selection: self.selected(),
-            products: answers::products(&self.assembly, self.focus.as_deref(), self.masses()),
+            products: if self.older { Vec::new() } else { answers::products(&self.assembly, self.focus.as_deref(), self.masses()) },
             mass,
             overlays: self.visible_overlays().iter().filter_map(|o| serde_json::to_value(o.overlay.summary()).ok()).collect(),
             notes,
         }
     }
+
+    /// What is said of a picture another build of Ink left, in place of what it would answer.
+    const OLDER: &str = "The picture shown is this model as it was last drawn, by another version of Ink or another of its programs. This one has not built the model yet, so no sizes, points, materials, products or masses are given.";
 
     /// What the view shows that the file does not say: the values the viewer gives its params.
     fn previewing(&self) -> Option<String> {
@@ -641,15 +664,16 @@ impl EngineInner {
                     subsystem: p.subsystem.clone(),
                     group: p.group.clone(),
                     sku: p.sku.clone(),
-                    material: p.material.clone(),
-                    density_kg_m3: p.density_kg_m3,
+                    material: p.material.clone().filter(|_| !self.older),
+                    density_kg_m3: p.density_kg_m3.filter(|_| !self.older),
                     mass_g: None,
                     color: p.color,
                     lo,
                     hi,
-                    size_mm: p.size_mm,
+                    size_mm: p.size_mm.filter(|_| !self.older),
                     frames: p.frames.clone(),
                     placed_on: p.placed_on.clone(),
+                    guess: p.guess.clone(),
                     mpn: p.catalog.as_ref().and_then(|c| c.mpn.clone()),
                     manufacturer: p.catalog.as_ref().and_then(|c| c.manufacturer.clone()),
                     catalog_name: p.catalog.as_ref().and_then(|c| c.name.clone()),
@@ -785,6 +809,7 @@ impl EngineInner {
             boxes: self.boxes,
             bundle_revision: self.shown.as_ref().map_or(0, |shown| shown.revision),
             refining: self.refining,
+            older: self.older,
             build_progress,
             mcp_url: self.mcp_url.clone(),
             params: self.inputs.params.clone(),
@@ -792,6 +817,8 @@ impl EngineInner {
             shown_sweep: self.shown.as_ref().and(self.shown_inputs.sweep.as_ref()).map(|s| SweepDto { name: s.name.clone(), lo: s.lo, hi: s.hi, t: s.t, owner: None }),
             shows_file: self.shows_file(),
             dropped_params: self.dropped_params.clone(),
+            picture_notes: self.assembly.picture_notes.clone(),
+            live_params: self.assembly.live_params.clone(),
             sse_json: OnceLock::new(),
         }
     }
@@ -801,7 +828,20 @@ impl EngineInner {
         let shown = self.shown.as_ref()?.again();
         let (assembly, studies, part_bounds, watched) = (self.assembly.clone(), self.studies.clone(), self.part_bounds.clone(), self.watched.clone());
         Some((
-            LoadedGeometry { path: path.to_path_buf(), assembly, studies, part_bounds, watched, boxes: self.boxes, pending_bodies: 0, load_ms: 0, shown },
+            LoadedGeometry {
+                path: path.to_path_buf(),
+                assembly,
+                studies,
+                part_bounds,
+                watched,
+                boxes: self.boxes,
+                pending_bodies: 0,
+                older: self.older,
+                kept: false,
+                load_ms: 0,
+                placed: None,
+                shown,
+            },
             self.shown_inputs.clone(),
         ))
     }
@@ -811,15 +851,19 @@ impl EngineInner {
         self.warm_target &= !self.refining;
         let Some((was, inputs)) = self.before.take().filter(|(was, _)| was.shown.drawable()) else { return };
         self.warm_target = true;
-        (self.assembly, self.part_bounds, self.boxes, self.shown_inputs) = (was.assembly, was.part_bounds, was.boxes, inputs);
+        (self.assembly, self.part_bounds, self.boxes, self.older, self.shown_inputs) = (was.assembly, was.part_bounds, was.boxes, was.older, inputs);
         self.sync_assembly_dtos();
         self.show(was.shown);
         self.follow_selection(true);
     }
 
-    /// A revision belongs to one bundle for this engine instance, even across project switches.
+    /// A revision belongs to one bundle for this engine instance, even across project switches: what is up already keeps its own.
     pub(crate) fn show(&mut self, mut shown: Shown) {
+        if shown.revision != 0 && shown.revision == self.bundle_revision && self.shown.is_some() {
+            return;
+        }
         self.bundle_revision = self.bundle_revision.wrapping_add(1);
+        self.bundle_fetched = None;
         shown.revision = self.bundle_revision;
         self.shown = Some(Arc::new(shown));
     }
@@ -842,6 +886,7 @@ impl EngineInner {
         };
         self.declared_requirements = run.declared_requirements.into_iter().map(|r| DeclaredRequirementDto { name: r.name, claim: r.claim, source: r.source, own: r.own }).collect();
         self.checks_meta = Some(ChecksMetaDto {
+            unfinished_requirements: None,
             coverage_line: run.coverage_line,
             has_cases: run.has_cases,
             stopped: run.stopped,
@@ -853,6 +898,7 @@ impl EngineInner {
 
     pub(crate) fn clear_evidence(&mut self, events: &broadcast::Sender<EngineEvent>) {
         self.deferred_evidence = None;
+        self.mass_after_check = false;
         self.model_checks.stop();
         self.requirements.stop();
         self.model_mass.stop();
@@ -887,6 +933,7 @@ impl EngineInner {
         self.refining = false;
         self.in_flight_stamps = None;
         self.deferred_evidence = None;
+        self.mass_after_check = false;
         self.model_checks.stop();
         self.model_mass.stop();
         self.requirements.stop();
@@ -914,6 +961,7 @@ impl EngineInner {
         self.build_progress = None;
         self.build_started = None;
         self.shown = None;
+        self.bundle_fetched = None;
         self.recent.clear();
         self.file = None;
         self.target = None;
@@ -933,6 +981,7 @@ impl EngineInner {
         self.keep_parts.clear();
         self.load_ms = None;
         self.boxes = 0;
+        self.older = false;
         self.inputs = OpenInputs::default();
         self.shown_inputs = OpenInputs::default();
         self.dropped_params.clear();

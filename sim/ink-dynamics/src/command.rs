@@ -6,15 +6,18 @@ use serde_json::{Value as J, json};
 
 pub(crate) static COMMANDS: [Command; 1] = [Command {
     name: "effort",
-    options: &[Opt::reads("target"), Opt::reads("t-span"), Opt::reads("least-time"), Opt::reads("modes")],
+    options: &[Opt::reads("target"), Opt::reads("t-span"), Opt::reads("series"), Opt::writes("out"), Opt::reads("least-time"), Opt::reads("modes")],
     help: "The effort each actuator (a joint with effort-limits) supplies along the written motion, by inverse
                 dynamics, at --t or over --t-span (default the file's): effort, rate, limits, margin and reflected
                 inertia (over a span: peak, RMS, least margin); the effort along each coordinate (an argument the
                 target's instances pass that a joint's drive reads); what no actuator supplies (unpowered).
                 Needs (gravity gx gy gz). Peaks are estimates. loaded_motion checks bounded effort over the span. [--target ASSEMBLY] (default root)
+                [--series N] every one of these at N even moments, in one run: the way to a graph over time (`series`: t,
+                position, rate, effort, limits, power, tensions, reactions), and beside it each actuator's proven least and
+                most over the whole span (`extremes`), which no sample proves. [--out loads.csv] writes the series as a table
                 [--modes] (natural frequencies at the pose at --t, from stated stiffness; needs no gravity)
-                example: ink effort examples/arm.ink",
-    tool: r#"The effort each actuator (a joint with effort-limits) supplies along the written motion, by inverse dynamics, at t or over a span: effort, rate, limits, margin, reflected inertia (over a span: peak, RMS, least margin), effort along each coordinate, what no actuator supplies (unpowered). A rate needs nothing more; an effort needs (gravity gx gy gz) and its bodies' masses, else `lacks` says why. loaded_motion separates prescribed motion from bounded actuator effort under gravity and declared loads. modes: the natural frequencies at t's pose, lowest first, each with the joints moving in it, from stated stiffness (a belt's EA, a stepper's holding stiffness). An estimate. {"target": "root", "t-span": "0:2"} or {"modes": true, "t": 0}"#,
+                example: ink effort examples/arm.ink --series 200",
+    tool: r#"The effort each actuator (a joint with effort-limits) supplies along the written motion, by inverse dynamics, at t or over a span: effort, rate, limits, margin, reflected inertia (over a span: peak, RMS, least margin), effort along each coordinate, what no actuator supplies (unpowered). A rate needs nothing more; an effort needs (gravity gx gy gz) and its bodies' masses, else `lacks` says why. loaded_motion separates prescribed motion from bounded actuator effort under gravity and declared loads. modes: the natural frequencies at t's pose, lowest first, each with the joints moving in it, from stated stiffness (a belt's EA, a stepper's holding stiffness). An estimate. series: N even moments in one call, for a graph over time, with each actuator's proven extremes beside them (out: the same as a .csv). {"series": 200, "t-span": "0:2"} or {"modes": true, "t": 0}"#,
     run: ink_lang::command::Run::Model(cmd_effort),
 }];
 
@@ -31,8 +34,17 @@ fn cmd_effort(s: &mut ModelView, a: &Args) -> Result<J, InkError> {
     }
     let gravity = dynamics::gravity(&s.doc);
     let span = t_span(a)?.or(s.doc.t_span.filter(|_| a.get("t").is_none()));
+    let sampled = match (crate::series::asked(a)?, span) {
+        (Some(count), Some(span)) => Some((span, count)),
+        (Some(_), None) => return Err(InkError::msg("a series is over a span of time: give --t-span A:B, or a (t-span A B) in the file, and no --t")),
+        (None, _) => None,
+    };
     let run = read_kinematic(s, target, span)?;
     let loaded = crate::loaded::report(s, target, &run);
+    let simulation = dynamics::simulation(&s.doc);
+    let sprung = dynamics::with_springs(simulation.clone());
+    let sampled = sampled.map(|(span, count)| crate::series::report(&run, sprung.as_ref(), span, count));
+    let table = sampled.as_ref().filter(|_| a.get("out").is_some()).map(|(series, extremes)| crate::series::csv(&run.model, series, extremes));
     let Read { model, steps, at, gaps, method, weightless, .. } = run;
     let mut out = json!({"target": target, "loaded_motion": loaded, "gravity": gravity.map(|g| g.map(n))});
     let moments = at.clone();
@@ -44,6 +56,9 @@ fn cmd_effort(s: &mut ModelView, a: &Args) -> Result<J, InkError> {
             let middles = at.iter().filter(|(width, _)| *width > 0.0).count();
             out["motion"] = json!({"span": bounds(span.0, span.1), "steps": middles, "basis": steps.basis, "unchecked": spans(&steps.unchecked),
                 "loose": spans(&steps.loose), "partial": !(steps.unchecked.is_empty() && steps.loose.is_empty())});
+            if !steps.strays.is_empty() {
+                out["motion"]["not_followed"] = json!(steps.strays);
+            }
             over_span(&model, span, &at)
         }
         _ => {
@@ -68,11 +83,21 @@ fn cmd_effort(s: &mut ModelView, a: &Args) -> Result<J, InkError> {
     out["driven_by_nothing"] = json!(model.driven_by_nothing);
     out["carried"] = J::Array(model.carried.iter().map(|(t, m)| json!({"target": t, "mass": n(*m)})).collect());
     out["deforming"] = J::Array(model.deforming.iter().map(|(t, m)| json!({"target": t, "mass": m.map(n)})).collect());
+    if !model.left_out.is_empty() {
+        out["left_out"] = model.left_out.iter().map(|(t, why)| json!({"target": t, "reason": why})).collect();
+    }
+    if let Some(why) = model.any_wires() {
+        out["wires_left_out"] = json!(why);
+    }
+    if let Some(why) = model.any_friction() {
+        out["friction_left_out"] = json!(why);
+    }
     out["method"] = json!(method);
     out["accuracy"] = J::Null;
-    let simulation = dynamics::simulation(&s.doc);
-    let sprung = dynamics::with_springs(simulation.clone()).and_then(Result::ok);
-    supplied(&mut out["actuators"], &model, sprung.as_deref(), span.ok_or(s.ctx.t));
+    supplied(&mut out["actuators"], &model, sprung.as_ref(), span.ok_or(s.ctx.t));
+    for i in 0..model.actuators.len() {
+        out["actuators"][i]["nonzero_rate"] = out["loaded_motion"]["actuators"][i]["nonzero_rate"].clone();
+    }
     if !model.simulated.is_empty() || simulation.is_some() {
         let names: Vec<&str> = model.simulated.iter().map(|&(k, _)| model.coords[k].name.as_str()).collect();
         out["simulated"] = json!({"coordinates": names});
@@ -85,6 +110,10 @@ fn cmd_effort(s: &mut ModelView, a: &Args) -> Result<J, InkError> {
                 }
                 out["simulated"]["method"] = json!(sim.note());
                 out["simulated"]["accuracy"] = J::Null;
+                let left: Vec<J> = sim.left().iter().map(|(j, why)| json!({"joint": sim.model().released()[*j].0, "why": why})).collect();
+                if !left.is_empty() {
+                    out["simulated"]["left"] = J::Array(left);
+                }
                 let r = sim.springs();
                 if !r.joints.is_empty() || !r.held.is_empty() {
                     out["simulated"]["springs"] = springs(&r);
@@ -96,10 +125,19 @@ fn cmd_effort(s: &mut ModelView, a: &Args) -> Result<J, InkError> {
     }
     let res = if model.measured > 0 { json!([n(model.res.0), n(model.res.1)]) } else { J::Null };
     out["masses"] = json!({"bodies": model.measured, "published": model.published, "spin_inertia": model.spin_inertia, "res": res, "unsettled": model.unsettled.iter().chain(&model.unsettled_carried).collect::<Vec<_>>()});
+    if let Some((mut series, extremes)) = sampled {
+        if let (Some(path), Some(table)) = (a.get("out"), table) {
+            let folder = std::path::Path::new(path).parent().filter(|d| !d.as_os_str().is_empty());
+            folder.map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(path, table)).map_err(|e| InkError::msg(format!("cannot write {path}: {e}")))?;
+            series = json!({"points": series["points"], "reads": series["reads"]});
+            out["out"] = json!(path);
+        }
+        (out["extremes"], out["series"]) = (extremes, series);
+    }
     Ok(out)
 }
 
-fn withhold(model: &Model, weightless: bool, at: &[(f64, std::sync::Arc<Moment>)], rows: [&mut Vec<J>; 5]) {
+pub(crate) fn withhold(model: &Model, weightless: bool, at: &[(f64, std::sync::Arc<Moment>)], rows: [&mut Vec<J>; 5]) {
     let why = |without: Vec<&str>| match (weightless, without.is_empty()) {
         (true, _) => Some(dynamics::no_gravity().message),
         (false, false) => Some(format!("these moving bodies it rests on have no mass: {}", model.massless_said(&without))),
@@ -170,11 +208,14 @@ fn read_as(s: &mut ModelView, target: &str, span: Option<(f64, f64)>, kinematic:
     let held: Vec<(String, Vec<String>)> = dynamics::divided(&s.doc).into_iter().map(|d| (d.path, d.supports)).collect();
     dynamics::supports_near(s, target, &held)?;
     let paths = dynamics::joints(&mut s.doc, target)?;
-    let model = if kinematic {
+    let mut model = if kinematic {
         dynamics::build_kinematic(&reload, target, gravity, span.map_or(s.ctx.t, |s| s.0), &paths)?
     } else {
         dynamics::build(&reload, target, gravity, span.map_or(s.ctx.t, |s| s.0), &paths, false)?
     };
+    let sprung = dynamics::with_springs(dynamics::simulation(&s.doc));
+    let history = sprung.as_ref().and_then(|r| r.as_ref().ok()).map(|sim| sim.model());
+    model.check_loads(s, target, span.unwrap_or((s.ctx.t, s.ctx.t)), crate::model::LoadClock::Request(history));
     let (steps, at, gaps) = match span {
         None => {
             let m = model.at(s.ctx.t);
@@ -184,7 +225,7 @@ fn read_as(s: &mut ModelView, target: &str, span: Option<(f64, f64)>, kinematic:
             (None, vec![(0.0, m)], Vec::new())
         }
         Some(span) => {
-            let steps = model.steps(span);
+            let steps = if kinematic { model.kinematic_steps(span) } else { model.steps(span) };
             let gaps: Vec<Vec<(f64, f64)>> = (0..model.actuators.len()).map(|a| model.rating_gaps(a, span, &steps, 0.0)).collect();
             let skipped = |w: &[f64]| steps.unchecked.contains(&(w[0], w[1]));
             let middles = steps.ends.windows(2).filter(|w| !skipped(w)).map(|w| (w[1] - w[0], ink_core::eval::span_mid((w[0], w[1]))));
@@ -197,11 +238,10 @@ fn read_as(s: &mut ModelView, target: &str, span: Option<(f64, f64)>, kinematic:
             (Some(steps), at, gaps)
         }
     };
-    let sprung = dynamics::with_springs(dynamics::simulation(&s.doc)).and_then(Result::ok);
     let sprung = (0..model.actuators.len())
         .map(|a| match &sprung {
             None => Ok(false),
-            Some(sim) => dynamics::Sprung::of(sim, model.commanded(a), &model.actuators[a].path).map(|s| matches!(s, dynamics::Sprung::Spring { .. })),
+            Some(sim) => dynamics::Sprung::of(sim, &model, a).map(|s| matches!(s, dynamics::Sprung::Spring { .. })),
         })
         .collect();
     Ok(Read { model, span, steps, at, gaps, sprung, weightless: declared.is_none(), method: if span.is_some() { EFFORT_SPAN } else { EFFORT_MOMENT } })
@@ -240,7 +280,7 @@ fn springs(r: &dynamics::simulate::Springs) -> J {
     json!({"joints": joints, "held": r.held, "spans": spans, "still": r.still.map(n)})
 }
 
-fn supplied(actuators: &mut J, model: &Model, sim: Option<&dynamics::simulate::Simulation>, at: Result<(f64, f64), f64>) {
+pub(crate) fn supplied(actuators: &mut J, model: &Model, sim: Option<&Result<std::sync::Arc<dynamics::simulate::Simulation>, String>>, at: Result<(f64, f64), f64>) {
     let Some(list) = actuators.as_array_mut() else { return };
     for (a, entry) in list.iter_mut().enumerate() {
         let commanded = model.commanded(a);
@@ -248,17 +288,25 @@ fn supplied(actuators: &mut J, model: &Model, sim: Option<&dynamics::simulate::S
             entry["basis"] = json!(if commanded { "command" } else { "rigid" });
             continue;
         };
-        let (i, k) = match dynamics::Sprung::of(sim, commanded, &model.actuators[a].path) {
+        let (sim, i, k) = match dynamics::Sprung::of(sim, model, a) {
             Err(why) => {
-                entry["basis"] = json!("rigid");
-                entry["refused"] = json!(why);
+                let mut rigid = entry.take();
+                rigid.as_object_mut().map(|o| o.remove("path"));
+                *entry = json!({"path": model.actuators[a].path, "basis": "spring", "refused": why});
+                // Its speed and limits are as written, whatever its effort.
+                for key in ["rate", "lo", "hi"] {
+                    if let Some(x) = rigid.get(key) {
+                        entry[key] = x.clone();
+                    }
+                }
+                entry["rigid"] = rigid;
                 continue;
             }
             Ok(dynamics::Sprung::No) => {
                 entry["basis"] = json!(if commanded { "command" } else { "rigid" });
                 continue;
             }
-            Ok(dynamics::Sprung::Spring { i, k }) => (i, k),
+            Ok(dynamics::Sprung::Spring { sim, i, k }) => (sim, i, k),
         };
         let mut rigid = entry.take();
         rigid.as_object_mut().map(|o| o.remove("path"));
@@ -268,7 +316,7 @@ fn supplied(actuators: &mut J, model: &Model, sim: Option<&dynamics::simulate::S
             if let Some(why) = &m.unsolved {
                 return Err(why.clone());
             }
-            Ok((dynamics::spring_effort(sim, i, k, t)?, m))
+            Ok((dynamics::spring_effort(&sim, i, k, t)?.0, m))
         };
         let margin = |e: f64, m: &Moment| (e - m.lo[a]).min(m.hi[a] - e);
         let row = |e: f64, m: &Moment| json!({"effort": n(e), "t": n(m.t), "rate": n(m.rate[a]), "lo": n(m.lo[a]), "hi": n(m.hi[a]), "margin": n(margin(e, m))});
@@ -284,7 +332,7 @@ fn supplied(actuators: &mut J, model: &Model, sim: Option<&dynamics::simulate::S
                 Err(why) => j["refused"] = json!(why),
             },
             Ok(span) => {
-                let steps = dynamics::spring_steps(model, a, sim, i, k, span, 0.0);
+                let steps = dynamics::spring_steps(model, a, &sim, i, k, span, 0.0);
                 let mids = steps.ends.windows(2).map(|w| ink_core::eval::span_mid((w[0], w[1])));
                 let moments: Result<Vec<(f64, std::sync::Arc<Moment>)>, (f64, String)> =
                     [span.0].into_iter().chain(mids).chain([span.1]).map(|t| read(t).map_err(|why| (t, why))).collect();
@@ -385,6 +433,13 @@ fn leaves_out(j: &mut J, a: &dynamics::Actuator) {
     }
 }
 
+/// Several motors on one coordinate: what each reading takes for granted of what joins them.
+fn assumes(j: &mut J, model: &Model, a: usize) {
+    if let Some(what) = model.assumes(a) {
+        j["assumes"] = json!(what);
+    }
+}
+
 fn loss_unknown(j: &mut J, couplings: Vec<&str>) {
     if !couplings.is_empty() {
         j["loss_unknown"] = json!(couplings);
@@ -428,7 +483,7 @@ fn unseparated(j: &mut J, model: &Model) {
     }
 }
 
-fn at_moment(model: &Model, m: &Moment) -> (Vec<J>, Vec<J>, Vec<J>, Vec<J>, Vec<J>) {
+pub(crate) fn at_moment(model: &Model, m: &Moment) -> (Vec<J>, Vec<J>, Vec<J>, Vec<J>, Vec<J>) {
     let acts = model
         .actuators
         .iter()
@@ -437,9 +492,16 @@ fn at_moment(model: &Model, m: &Moment) -> (Vec<J>, Vec<J>, Vec<J>, Vec<J>, Vec<
             let mut j = json!({"path": a.path, "effort": n(m.effort[k]), "rate": n(m.rate[k]), "lo": n(m.lo[k]), "hi": n(m.hi[k]), "margin": n(m.margin(k)),
                    "reflected_inertia": n(m.reflected[k])});
             leaves_out(&mut j, a);
+            assumes(&mut j, model, k);
             loss_unknown(&mut j, model.unknown_losses(k, m));
             if m.loss_bound[k] > 0.0 {
                 j["loss_bound"] = n(m.loss_bound[k]);
+            }
+            if !model.effort_whole(k, m) {
+                if !j["effort"].is_null() && model.own_refusal(k, m, true).is_none() {
+                    j["effort_incomplete"] = j["effort"].take();
+                }
+                j["effort"] = J::Null;
             }
             if let Some(why) = model.refusal(k, m) {
                 j["margin"] = J::Null;
@@ -452,9 +514,16 @@ fn at_moment(model: &Model, m: &Moment) -> (Vec<J>, Vec<J>, Vec<J>, Vec<J>, Vec<
         .coords
         .iter()
         .enumerate()
-        .map(|(k, c)| json!({"name": c.name, "value": n(m.q[k][0]), "rate": n(m.q[k][1]), "acceleration": n(m.q[k][2]), "effort": n(m.f[k])}))
+        .map(|(k, c)| {
+            let mut j = json!({"name": c.name, "value": n(m.q[k][0]), "rate": n(m.q[k][1]), "acceleration": n(m.q[k][2]), "effort": n(m.f[k])});
+            if let Some(why) = model.coordinate_refusal(&[k], m) {
+                (j["effort"], j["refused"]) = (J::Null, json!(why));
+            }
+            j
+        })
         .collect();
-    let unpowered = model.coords.iter().zip(&m.unpowered).filter_map(|(c, u)| Some(json!({"coordinate": c.name, "effort": n((*u)?)}))).collect();
+    let given = |k: usize, u: f64| if model.coordinate_refusal(&[k], m).is_some() { J::Null } else { n(u) };
+    let unpowered = model.coords.iter().zip(&m.unpowered).enumerate().filter_map(|(k, (c, u))| Some(json!({"coordinate": c.name, "effort": given(k, (*u)?)}))).collect();
     let reactions = (0..model.reactions.len())
         .map(|r| {
             let mut j = reaction(model, r);
@@ -503,6 +572,7 @@ fn over_span(model: &Model, span: (f64, f64), at: &[(f64, std::sync::Arc<Moment>
         .map(|(k, a)| {
             let mut j = json!({"path": a.path});
             leaves_out(&mut j, a);
+            assumes(&mut j, model, k);
             let mut unknown: Vec<&str> = Vec::new();
             for (_, m) in at {
                 unknown.extend(model.unknown_losses(k, m).into_iter().filter(|c| !unknown.contains(c)).collect::<Vec<_>>());
@@ -517,12 +587,12 @@ fn over_span(model: &Model, span: (f64, f64), at: &[(f64, std::sync::Arc<Moment>
             if let Some((t, why)) = refusal {
                 j["refused"] = json!({"t": n(t), "why": why});
             }
-            if let Some((e, m)) = peak_of(&|m: &Moment| Some(m.effort[k])) {
-                j["peak"] = json!({"effort": n(e), "t": n(m.t), "rate": n(m.rate[k]), "reflected_inertia": n(m.reflected[k])});
+            let unsplit = at.iter().any(|(_, m)| model.unsplit(k, m).is_some());
+            if let Some((e, m)) = peak_of(&|m: &Moment| (!unsplit && model.own_refusal(k, m, true).is_none()).then_some(m.effort[k])) {
+                let key = if at.iter().all(|(_, m)| model.effort_whole(k, m)) { "peak" } else { "peak_incomplete" };
+                j[key] = json!({"effort": n(e), "t": n(m.t), "rate": n(m.rate[k]), "reflected_inertia": n(m.reflected[k])});
             }
-            let (sum, time) = at.iter().fold((0.0, 0.0), |(s, w), (dt, m)| (s + dt * m.effort[k] * m.effort[k], w + dt));
-            let whole = time >= (span.1 - span.0) * (1.0 - 1e-12);
-            j["rms"] = if refused || !whole { J::Null } else { n((sum / time).sqrt()) };
+            j["rms"] = if refused { J::Null } else { model.rms_read(k, span).map_or(J::Null, |r| n(r.0)) };
             if !refused
                 && let Some((_, m)) =
                     at.iter().filter(|(_, m)| m.lo[k] <= m.hi[k] && (m.lo[k].is_finite() || m.hi[k].is_finite())).map(|(_, m)| (m.margin(k), m)).min_by(|x, y| x.0.total_cmp(&y.0))
@@ -539,6 +609,10 @@ fn over_span(model: &Model, span: (f64, f64), at: &[(f64, std::sync::Arc<Moment>
         .enumerate()
         .map(|(k, c)| {
             let mut j = json!({"name": c.name});
+            if let Some((t, why)) = at.iter().find_map(|(_, m)| Some((m.t, model.coordinate_refusal(&[k], m)?))) {
+                j["refused"] = json!({"t": n(t), "why": why});
+                return j;
+            }
             if let Some((e, m)) = peak_of(&|m: &Moment| Some(m.f[k])) {
                 j["peak"] = json!({"effort": n(e), "t": n(m.t), "value": n(m.q[k][0]), "rate": n(m.q[k][1]), "acceleration": n(m.q[k][2])});
             }
@@ -552,7 +626,8 @@ fn over_span(model: &Model, span: (f64, f64), at: &[(f64, std::sync::Arc<Moment>
         .enumerate()
         .filter_map(|(k, c)| {
             let (e, m) = peak_of(&|m: &Moment| m.unpowered[k])?;
-            let mut j = json!({"coordinate": c.name, "peak": {"effort": n(e), "t": n(m.t)}});
+            let refused = at.iter().any(|(_, m)| model.coordinate_refusal(&[k], m).is_some());
+            let mut j = json!({"coordinate": c.name, "peak": {"effort": if refused { J::Null } else { n(e) }, "t": n(m.t)}});
             bound(&mut j, at.iter().map(|(_, m)| m.bound_u[k]));
             Some(j)
         })

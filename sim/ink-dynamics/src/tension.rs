@@ -53,21 +53,26 @@ impl ParamProvider for Tensing {
             )));
         }
         let m = model.at(t);
-        let k = model.coupling_index(&self.a, &self.b).ok_or_else(|| format!("no coupling relates {} and {}", self.a, self.b))?;
+        let runs = model.couplings_between(&self.a, &self.b);
+        if runs.is_empty() {
+            return Err(Refused::from(format!("no coupling relates {} and {}", self.a, self.b)));
+        }
         if let Some(why) = m.unsolved.as_deref().or(m.invalid_motion.as_deref()) {
             return Err(Refused::from(why));
         }
-        if let Some(why) = model.missing_line_pretension(k) {
-            return Err(why);
+        for &k in &runs {
+            if let Some(why) = model.missing_line_pretension(k) {
+                return Err(why);
+            }
+            if let Some(why) = model.tension_refusal_strict(&m, k).or_else(|| model.tension_loss_unknown(&model.read(t), k)) {
+                return Err(Refused::from(why));
+            }
         }
-        if let Some(why) = model.tension_refusal_strict(&m, k).or_else(|| model.tension_loss_unknown(&model.read(t), k)) {
-            return Err(Refused::from(why));
+        let lines = runs.iter().flat_map(|&k| model.couplings()[k].1.clone());
+        for (k, l) in self.owns.iter().zip(lines) {
+            params[*k] = m.tensions[l];
         }
-        let lines = model.couplings()[k].1.clone();
-        for (k, v) in self.owns.iter().zip(&m.tensions[lines]) {
-            params[*k] = *v;
-        }
-        Ok(unmeasured(model.unsettled.iter().chain(&model.unsettled_carried)))
+        Ok(unmeasured(model.unsettled.iter().chain(&model.unsettled_carried), model.line_wires(&runs)))
     }
 
     fn reads(&self) -> Option<Vec<usize>> {
@@ -81,13 +86,24 @@ impl ParamProvider for Tensing {
 
     fn band(&self, _params: &[f64], t: f64, span: Option<(f64, f64)>) -> Option<(Vec<f64>, Vec<f64>)> {
         let (model, _) = self.shared.model().ok()?;
-        model.tension_band(model.coupling_index(&self.a, &self.b)?, t, span)
+        let bands: Vec<_> = model.couplings_between(&self.a, &self.b).into_iter().map(|k| (k, model.tension_band(k, t, span))).collect();
+        if bands.iter().all(|b| b.1.is_none()) {
+            return None;
+        }
+        // A run with no width beside one with some reads its own tension there.
+        let m = model.at(t);
+        let exact = |k: usize| -> (Vec<f64>, Vec<f64>) {
+            let lines = model.couplings()[k].1.clone();
+            (vec![0.0; lines.len()], lines.map(|l| m.tensions.get(l).copied().unwrap_or(f64::NAN)).collect())
+        };
+        let (widths, centres): (Vec<_>, Vec<_>) = bands.into_iter().map(|(k, b)| b.unwrap_or_else(|| exact(k))).unzip();
+        Some((widths.concat(), centres.concat()))
     }
 
     fn error(&self, _params: &[f64], t: f64) -> Option<Vec<f64>> {
         let (model, _) = self.shared.model().ok()?;
-        let k = model.coupling_index(&self.a, &self.b)?;
-        let widths = model.line_bands(&model.at(t), k);
+        let m = model.at(t);
+        let widths = model.couplings_between(&self.a, &self.b).into_iter().flat_map(|k| model.line_bands(&m, k)).collect::<Vec<f64>>();
         widths.iter().any(|x| *x != 0.0).then_some(widths)
     }
 

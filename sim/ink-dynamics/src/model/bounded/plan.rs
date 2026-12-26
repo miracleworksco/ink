@@ -10,6 +10,8 @@ pub(crate) struct Plan {
     pub(super) others: Vec<Block>,
     pub(super) limits: Vec<usize>,
     pub(super) loss: Option<Loss>,
+    /// The joint it is read at (`Model::own_rows`), where nothing joins it to the other motors on its coordinate.
+    pub(super) own: Option<usize>,
 }
 
 /// Each site doubles the ways power may pass over a step.
@@ -66,11 +68,11 @@ impl Model {
         if act.held() {
             return Err("its rating is one number, held only to its rounding".into());
         }
-        if let Some(b) = self.bodies.iter().find(|b| b.unknown != [0.0; 2]) {
+        if let Some(b) = self.bodies.iter().find(|b| b.unknown != [0.0; 2] && b.rest.is_none()) {
             return Err(format!("{}'s departure from round about its spin is not known within its measure", b.label));
         }
         if let Some(b) = self.bodies.iter().find(|b| b.measure.iter().any(|(dm, dc, di)| !dm.is_finite() || !dc.iter().chain(di.iter().flatten()).all(|x| x.is_finite()))) {
-            return Err(format!("what {}'s mass is known to is not", b.label));
+            return Err(format!("{} has no finite mass or inertia bounds", b.label));
         }
         let nq = self.coords.len();
         let moves = |d: usize, k: usize| !matches!(self.actuators[d].along[k], Num::C(x) if x == 0.0);
@@ -99,6 +101,10 @@ impl Model {
         };
         let own = |b: usize| (0..nq).filter(|&k| moves(b, k)).collect::<Vec<usize>>();
         let mine = own(a);
+        let limits = std::iter::once(a).chain((0..self.actuators.len()).filter(|&b| b != a && own(b).iter().any(|k| mine.contains(k)))).collect();
+        if let Some(row) = self.own_row(a)? {
+            return Ok(Plan { block: Block { axes: Vec::new(), drives: vec![a] }, i: 0, others: Vec::new(), limits, loss: None, own: Some(row) });
+        }
         let first = *mine.first().ok_or("its drive moves no coordinate")?;
         let mut others = Vec::new();
         let mut seen = vec![root[first]];
@@ -117,9 +123,8 @@ impl Model {
         }
         let (block, _) = block(root[first])?;
         let i = block.drives.iter().position(|&d| d == a).expect("its own block");
-        let limits = std::iter::once(a).chain((0..self.actuators.len()).filter(|&b| b != a && own(b).iter().any(|k| mine.contains(k)))).collect();
         let loss = self.loss_plan(a)?;
-        Ok(Plan { block, i, others, limits, loss })
+        Ok(Plan { block, i, others, limits, loss, own: None })
     }
 
     fn loss_plan(&self, a: usize) -> Result<Option<Loss>, String> {

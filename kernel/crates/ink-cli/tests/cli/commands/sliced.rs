@@ -1,5 +1,4 @@
-//! `ink interfere` asks a moving pair its search left undecided over the whole motion again over slices of it
-//! (src/cli/sliced.rs), each in its own process; and `ink slice` draws a cut file whose every side, read back from
+//! A moving pair a search leaves undecided over the whole motion is proven over steps of it; and `ink slice` draws a cut file whose every side, read back from
 //! the DXF, keeps to the exact section.
 
 use super::*;
@@ -14,18 +13,35 @@ const RACK: &str = "(import \"std\")\n(t-span 0 2s)\n(def teeth 12)\n(def m 2)\n
   (relate pinion rack (rack-mesh teeth m pa backlash)))\n";
 
 #[test]
-fn a_moving_pair_undecided_over_the_motion_is_proven_over_its_slices() {
+fn a_moving_pair_undecided_over_the_motion_is_proven_over_its_steps() {
     let s = Scratch::new("sliced-rack");
     let m = s.model("rack.ink", RACK);
     let d = s.ink(["interfere", &m, "--accuracy", "0.05"]).ok();
     let p = &d["pairs"][0];
-    assert!(d["overlapping_pairs"] == 0 && d["undecided_pairs"] == 0 && d["sliced_pairs"] == 1, "{}", pretty(&d));
+    assert!(d["overlapping_pairs"] == 0 && d["undecided_pairs"] == 0, "{}", pretty(&d));
     assert_eq!(d["all_pairs_proven_clear"], true);
     assert!(p["status"] == "holds" && p["accuracy"] == 0.05 && p["motion"]["span"] == serde_json::json!([0.0, 2.0]), "proven, not estimated, over all of it: {}", pretty(p));
-    assert!(p["sliced"]["slices_held"].as_u64().is_some_and(|k| k >= 8) && p["sliced"].get("undecided").is_none(), "{}", pretty(p));
-    // A call at one moment asks no slices.
-    let d = s.ink(["interfere", &m, "--t", "1"]).ok();
-    assert!(d.get("sliced_pairs").is_none() && d["pairs"][0].get("sliced").is_none(), "{}", pretty(&d));
+}
+
+/// A block that starts too close to call over a plate, lifts, and dips into it for a millisecond; and one that circles
+/// a post too fast to settle for a quarter of the motion, then strikes it for a tenth of one.
+#[test]
+fn a_brief_clash_is_found_where_the_rest_of_the_motion_is_not_settled() {
+    let s = Scratch::new("brief-clash");
+    let lift = "(import \"std\")\n(t-span 0 1s)\n(def u (/ t 1s))\n\
+(def lift (- (* 1 (clamp (* 20 u) 0 1)) (* 1.5 (max 0 (- 1 (/ (abs (- u 0.7771)) 0.0005))))))\n\
+(body plate (shape (max (box 40 40 4) (neg (- (len2 (- x 9) y) 3)))))\n(body block (shape (box 20 20 4)))\n\
+(assembly root (instance plate plate (at)) (instance block block (at (move 0 0 3.9)) (slide z lift)))\n";
+    let orbit = "(import \"std\")\n(t-span 0 1s)\n(def u (/ t 1s))\n(def w (min u 0.25))\n(def a (* 200000 w w))\n\
+(def r (- 15 (* 14 (max 0 (- 1 (/ (abs (- u 0.7771)) 0.00005))))))\n\
+(body post (shape (cylinder-z 4 20)))\n(body block (shape (cylinder-z 5 6)))\n\
+(assembly root (instance post post (at)) (instance block block (at (move (* r (cos a)) (* r (sin a)) 0))))\n";
+    for (name, src, accuracy) in [("lift.ink", lift, "0.05"), ("orbit.ink", orbit, "0.02")] {
+        let m = s.model(name, src);
+        let d = s.ink(["interfere", &m, "--accuracy", accuracy]).any();
+        let p = &d["pairs"][0];
+        assert!(p["status"] == "fails", "{name}: {}", pretty(p));
+    }
 }
 
 /// A `w` mm square plate 2 mm thick with a hole of radius `r` through its middle.

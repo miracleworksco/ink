@@ -9,7 +9,7 @@
 ; moves with x and y (the gantry's wheels and the head carry it), its
 ; material anchored at the head's clamp. B is A mirrored in x, its top 50 mm
 ; lower (100 mm shorter); each belt's six spans are couplings (15 lbf
-; installed, efficiency 0.95). Idlers have spin-inertia 0.
+; installed, efficiency `keeps`, 0.95). Idlers have spin-inertia 0.
 (import "std")
 (import "stepper.ink" as motor)
 (def R (/ 20 pi))
@@ -48,7 +48,7 @@
 (fn turned (s) (rad->deg (/ s R)))
 ; A span of a belt in plane z, from a point p of its route to q.
 (fn span (p q z) (vec (vec (nth p 0) (nth p 1) z) (vec (nth q 0) (nth q 1) z)))
-(assembly (corexy (x 0) (y 0))
+(assembly (corexy (x 0) (y 0) (keeps 0.95))
   (instance gantry gantry (at) (slide y y))
   (instance head head (frame-of gantry) (slide x x))
   ; A, in the plane z = 21: its motor top right.
@@ -60,12 +60,12 @@
   (instance outA idler (at (move W 0 21) (frame-of gantry)) (turn z (turned x)))
   (instance backA idler (at (move (- (* 2 R) W) (* -2 R) 21) (frame-of gantry)) (turn z (turned (neg x))))
   (instance beltA (belt 1 HA x y) (at (move 0 0 21)))
-  (relate head outA (belt-span (span (at-s 1 (+ x h) (- y R)) (at-s 1 W (- y R)) 21) 15lbf 0.95))
-  (relate outA pulleyA (belt-span (span (at-s 1 (+ W R) y) (at-s 1 (+ W R) HA) 21) 15lbf 0.95))
-  (relate pulleyA cornerA (belt-span (span (at-s 1 W (+ HA R)) (at-s 1 (neg W) (+ HA R)) 21) 15lbf 0.95))
-  (relate cornerA footA (belt-span (span (at-s 1 (neg (+ W R)) HA) (at-s 1 (neg (+ W R)) (neg F)) 21) 15lbf 0.95))
-  (relate footA backA (belt-span (span (at-s 1 (- R W) (neg F)) (at-s 1 (- R W) (- y (* 2 R))) 21) 15lbf 0.95))
-  (relate backA head (belt-span (span (at-s 1 (- (* 2 R) W) (- y R)) (at-s 1 (- x h) (- y R)) 21) 15lbf 0.95))
+  (relate head outA (belt-span (span (at-s 1 (+ x h) (- y R)) (at-s 1 W (- y R)) 21) 15lbf keeps))
+  (relate outA pulleyA (belt-span (span (at-s 1 (+ W R) y) (at-s 1 (+ W R) HA) 21) 15lbf keeps))
+  (relate pulleyA cornerA (belt-span (span (at-s 1 W (+ HA R)) (at-s 1 (neg W) (+ HA R)) 21) 15lbf keeps))
+  (relate cornerA footA (belt-span (span (at-s 1 (neg (+ W R)) HA) (at-s 1 (neg (+ W R)) (neg F)) 21) 15lbf keeps))
+  (relate footA backA (belt-span (span (at-s 1 (- R W) (neg F)) (at-s 1 (- R W) (- y (* 2 R))) 21) 15lbf keeps))
+  (relate backA head (belt-span (span (at-s 1 (- (* 2 R) W) (- y R)) (at-s 1 (- x h) (- y R)) 21) 15lbf keeps))
   ; B, in the plane z = 41: A mirrored, its motor top left.
   (instance motorB (motor.drive (turned (- x y))) (at (move (neg W) HB 20)))
   (instance pulleyB pulley (at (move 0 0 -3) (frame-of motorB shaft)))
@@ -75,9 +75,9 @@
   (instance outB idler (at (move (neg W) 0 41) (frame-of gantry)) (turn z (turned x)))
   (instance backB idler (at (move (- W (* 2 R)) (* -2 R) 41) (frame-of gantry)) (turn z (turned (neg x))))
   (instance beltB (belt -1 HB x y) (at (move 0 0 41)))
-  (relate head outB (belt-span (span (at-s -1 (- h x) (- y R)) (at-s -1 W (- y R)) 41) 15lbf 0.95))
-  (relate outB pulleyB (belt-span (span (at-s -1 (+ W R) y) (at-s -1 (+ W R) HB) 41) 15lbf 0.95))
-  (relate pulleyB cornerB (belt-span (span (at-s -1 W (+ HB R)) (at-s -1 (neg W) (+ HB R)) 41) 15lbf 0.95))
-  (relate cornerB footB (belt-span (span (at-s -1 (neg (+ W R)) HB) (at-s -1 (neg (+ W R)) (neg F)) 41) 15lbf 0.95))
-  (relate footB backB (belt-span (span (at-s -1 (- R W) (neg F)) (at-s -1 (- R W) (- y (* 2 R))) 41) 15lbf 0.95))
-  (relate backB head (belt-span (span (at-s -1 (- (* 2 R) W) (- y R)) (at-s -1 (- (neg x) h) (- y R)) 41) 15lbf 0.95)))
+  (relate head outB (belt-span (span (at-s -1 (- h x) (- y R)) (at-s -1 W (- y R)) 41) 15lbf keeps))
+  (relate outB pulleyB (belt-span (span (at-s -1 (+ W R) y) (at-s -1 (+ W R) HB) 41) 15lbf keeps))
+  (relate pulleyB cornerB (belt-span (span (at-s -1 W (+ HB R)) (at-s -1 (neg W) (+ HB R)) 41) 15lbf keeps))
+  (relate cornerB footB (belt-span (span (at-s -1 (neg (+ W R)) HB) (at-s -1 (neg (+ W R)) (neg F)) 41) 15lbf keeps))
+  (relate footB backB (belt-span (span (at-s -1 (- R W) (neg F)) (at-s -1 (- R W) (- y (* 2 R))) 41) 15lbf keeps))
+  (relate backB head (belt-span (span (at-s -1 (- (* 2 R) W) (- y R)) (at-s -1 (- (neg x) h) (- y R)) 41) 15lbf keeps)))

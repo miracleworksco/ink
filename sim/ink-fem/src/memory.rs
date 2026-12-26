@@ -1,8 +1,9 @@
 use crate::occupancy::Classified;
 use crate::surface::split_cells;
 use crate::{Physics, Setup, SolveError};
+use ink_kernel::memory::{available, system_available};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Cells {
     pub full: f64,
     pub cut: f64,
@@ -48,43 +49,6 @@ pub(crate) fn needed(s: &Setup, c: Cells) -> f64 {
     any + f * c.full + k * c.cut + a * (c.surface - extra) + 4000.0 * extra + PER_MODE * s.modes as f64 * (c.full + c.cut)
 }
 
-fn available() -> Option<f64> {
-    if let Ok(v) = std::env::var("INK_MEMORY") {
-        match bytes(&v) {
-            Some(b) => return Some(b),
-            None => eprintln!("ink: INK_MEMORY '{v}' is not a size (bytes, or a number with K, M or G: 8G, 512MB); it is not used"),
-        }
-    }
-    system_available(true)
-}
-
-fn system_available(with_swap: bool) -> Option<f64> {
-    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let kb = |key: &str| meminfo.lines().find_map(|l| l.strip_prefix(key)).and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<f64>().ok()).map(|k| k * 1024.0);
-    let swap = if with_swap { kb("SwapFree:").unwrap_or(0.0) } else { 0.0 };
-    let mut least = kb("MemAvailable:")? + swap;
-    // cgroup v2: "0::/path"; each group from it up to the root may cap it.
-    let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
-    if let Some(path) = cgroup.lines().find_map(|l| l.strip_prefix("0::")) {
-        let mut dir = std::path::PathBuf::from("/sys/fs/cgroup").join(path.trim_start_matches('/'));
-        loop {
-            let read = |f: &str| std::fs::read_to_string(dir.join(f)).ok().map(|s| s.trim().to_string());
-            let num = |f: &str| read(f).and_then(|v| v.parse::<f64>().ok());
-            if let Some(max) = num("memory.max") {
-                let anon = read("memory.stat").and_then(|st| st.lines().find_map(|l| l.strip_prefix("anon ")).and_then(|v| v.trim().parse::<f64>().ok()));
-                let held = anon.or_else(|| num("memory.current")).unwrap_or(0.0);
-                // "max" does not parse: swap is not capped here.
-                let swap_left = num("memory.swap.max").map_or(swap, |m| (m - num("memory.swap.current").unwrap_or(0.0)).clamp(0.0, swap));
-                least = least.min((max - held).max(0.0) + swap_left);
-            }
-            if !dir.pop() || !dir.starts_with("/sys/fs/cgroup") {
-                break;
-            }
-        }
-    }
-    Some(least)
-}
-
 /// The fitted estimate can be as low as 0.31 of peak RSS. Use the same headroom as
 /// solves_at_once, but never rely on swap or on INK_MEMORY (an advisory override).
 /// Sample once per grid so earlier grids retained by the document count against the
@@ -92,6 +56,8 @@ fn system_available(with_swap: bool) -> Option<f64> {
 pub(crate) struct Budget {
     limit: f64,
     index: f64,
+    /// What each batch needed, in order. A later load can change the surface allowance.
+    pub(crate) batches: std::sync::Mutex<Vec<(Cells, usize)>>,
 }
 
 impl Budget {
@@ -109,13 +75,14 @@ impl Budget {
     }
 
     fn within(ram: f64, total: i64) -> Self {
-        Self { limit: Self::SHARE * ram, index: total as f64 * size_of::<u32>() as f64 }
+        Self { limit: Self::SHARE * ram, index: total as f64 * size_of::<u32>() as f64, batches: Default::default() }
     }
 
     /// Estimate the occupied cells before a finer comparison grid starts. A
     /// previous volume avoids charging a thin shell for the air in its bounds.
     pub(crate) fn refinement(&self, s: &Setup, volume: f64) -> Result<(), SolveError> {
-        self.check(s, Cells { full: volume / s.h.powi(3), cut: 0.0, surface: 0.0 })
+        // The previous grid is specific to this run, not part of the sampling history.
+        self.check_batch(s, Cells { full: volume / s.h.powi(3), cut: 0.0, surface: 0.0 }, 0)
     }
 
     pub(crate) fn check(&self, s: &Setup, cells: Cells) -> Result<(), SolveError> {
@@ -125,6 +92,12 @@ impl Budget {
     /// A field whose interval cannot exclude air may need many boundary
     /// walks even if few cells have material. Bound the working set too.
     pub(crate) fn meshing(&self, s: &Setup, cells: Cells, scratch: usize) -> Result<(), SolveError> {
+        self.check_batch(s, cells, scratch)?;
+        self.batches.lock().unwrap().push((cells, scratch));
+        Ok(())
+    }
+
+    pub(crate) fn check_batch(&self, s: &Setup, cells: Cells, scratch: usize) -> Result<(), SolveError> {
         self.check_bytes(s, needed(s, cells).max(scratch as f64), (cells.full + cells.cut) * s.physics.ndof() as f64)
     }
 
@@ -149,19 +122,6 @@ impl Budget {
         }
         Ok(())
     }
-}
-
-fn bytes(v: &str) -> Option<f64> {
-    let t = v.trim().to_ascii_uppercase();
-    let t = t.strip_suffix("IB").or_else(|| t.strip_suffix('B')).unwrap_or(&t).trim_end();
-    let (num, scale) = match t.chars().last()? {
-        'K' => (&t[..t.len() - 1], 1024.0),
-        'M' => (&t[..t.len() - 1], 1024.0 * 1024.0),
-        'G' => (&t[..t.len() - 1], 1024.0 * 1024.0 * 1024.0),
-        'T' => (&t[..t.len() - 1], 1024.0f64.powi(4)),
-        _ => (t, 1.0),
-    };
-    num.trim().parse::<f64>().ok().filter(|x| x.is_finite() && *x >= 0.0).map(|x| x * scale)
 }
 
 fn size(b: f64) -> String {
@@ -215,14 +175,7 @@ mod tests {
     }
 
     #[test]
-    fn sizes_read_as_written() {
-        let g = 1024.0 * 1024.0 * 1024.0;
-        for (v, b) in [("123", 123.0), ("4G", 4.0 * g), ("8GB", 8.0 * g), ("8 GiB", 8.0 * g), ("1.5M", 1.5 * 1024.0 * 1024.0), ("512mb", 512.0 * 1024.0 * 1024.0)] {
-            assert_eq!(bytes(v), Some(b), "{v}");
-        }
-        for v in ["x", "8GX", "", "-1G"] {
-            assert_eq!(bytes(v), None, "{v}");
-        }
+    fn sizes_are_told_in_two_figures() {
         assert_eq!(size(378.4 * 1024.0 * 1024.0), "378 MB");
         assert_eq!(size(1.034 * 1024.0 * 1024.0 * 1024.0), "1.0 GB");
         assert_eq!(size(16.24 * 1024.0 * 1024.0 * 1024.0), "16 GB");

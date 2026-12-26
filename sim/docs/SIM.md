@@ -110,6 +110,8 @@ Two things a first machined part meets that this bar does not:
   (fix pin r (pivot (at 0 0 0) (axis 0 1 0)))     ; its mean motion held, but free to turn about the axis (no axis: a ball joint)
   (fix guide r (slide 1 0 0))                     ; its mean motion held, but free to slide along the direction
   (fix lug r (pivot (at 0 0 0) (axis 0 1 0)) (rigid))   ; held rigidly, but free to turn as one about the axis
+  ; Each study load takes one force, pressure or torque and one region.
+  ; To apply several together, give each its own name as below.
   (load books (force 0 0 -49N) (region r))         ; total force (N) spread over the material in r
   (load inside (pressure 1.5MPa) (region r))         ; surface pressure (MPa, any field) on the surface in r
   (load drive (torque 0 0 5000N*mm) (region r))       ; torque (N mm) about the centroid of the material in r
@@ -132,14 +134,19 @@ Two things a first machined part meets that this bar does not:
 regular grid covers the part, and cells the surface cuts are integrated
 by sampling the field, so lattices and material fields need no mesh. The
 grid's planes lie at multiples of `res` from the origin, so a face or a
-region's edge on one is exact. Two cells share a node only where their
-material touches, so the sides of a gap at least half a cell wide move
-apart. A cell holding a feature thinner than two cells across (a fin, a
-web, a slit, a clearance) is split, down to an eighth of a cell, until
-the feature is two cells across: the solve says how many
+region's edge on one is exact. Two cells share a node only where the
+shape joins their material: parts that stand apart, two pieces of one
+part or the sides of a slit move apart, whichever way the gap lies on the
+grid. A cell holding a feature thinner than two cells across (a fin, a
+web, a slit, a clearance), or both sides of a gap within a quarter of
+its side, is split, down to an eighth of a cell: the solve says how many
 (`cells_refined`) and how fine (`refined_res`).
 
 Use `(refine field h)` to resolve a local feature, such as a fillet.
+A stress claim is then decided on the peak there: one elsewhere, on
+cells too coarse for it, may be higher and is not asked. Refine evenly,
+with `res`, where the claim is of the whole part and it has more than one
+tight curve.
 Each material cell whose box may intersect the negative side of `field`
 splits in half until its side is at most `h` (a positive length in mm),
 down to an eighth of the base cell size. Where regions overlap, the
@@ -178,14 +185,13 @@ the finest cells is reported ("a material thinner than 2 of its cells is
 left") and no claim on it is decided. Not seen, and not said: a stiff
 film beside other variation inside one finest cell (its stress read low
 by about its E over the E beside it), and a layer whose value lies
-between its neighbours'. A gap the cells cannot part is glued shut:
-where that joins the gap's sides (a slit, a saw cut, a clearance) the
-solve says so ("glued shut": its width, where, and the cells that part
-it) and decides no claim on it; so too where neither material nor air is
-shown across it (a hairline under any sample). A notch sharper than
-about 15 degrees is glued at every cell size. Some parts' solves stop
-converging on fine cells (a bracket with bores held under washers, below
-1 mm cells): their claims are then unknown. Results:
+between its neighbours'. A gap with both its sides within a quarter of
+the finest cells it is split to is not parted but glued shut: where that
+joins the gap's sides (a slit, a saw cut, a clearance) the solve says so
+("glued shut": its width, where, and the cells that part it) and decides
+no claim on it; so too where neither material nor air is shown across it
+(a hairline). A notch sharper than about 15 degrees is glued at every cell
+size. Results:
 
 - maximum displacement, or maximum and minimum temperature;
 - peak von Mises stress, or peak heat flux, with where (`at`), and
@@ -306,12 +312,12 @@ solve finds is there: no `results`, `reactions`, imbalance, free motions
 or convergence. A setup is cached apart from the solves, by what it reads
 as a solve is: set up again with none of
 those changed, it is served (`solver.cached` true, `setup_ms` the
-first's), and a solve leaves one where none is. A solve after a setup
-does not sample the cells again: it starts from the cells the setup
-kept, where the shape, materials, fixes, loads, cell size and
-refinements are the ones they were sampled for, and answers as it does
-asked alone, to the bit. Only the cells are taken up: a setup's loads
-are never a solve's reactions. But every study a `study-field` in the
+first's), and a solve leaves one where none is. A setup or solve can
+reuse the sampled cells even after a load changes, provided the clipped
+shape, materials, fixes, grid and refinements stay the same. The new
+loads are applied afresh and the solve gives the same answer to the bit
+as sampling again. A setup's loads are never a solve's reactions.
+Every study a `study-field` in the
 file reads (in any study's shape, material or loads, not only the one
 set up) is solved, and cached, as the file loads, before `ink solve`
 runs, as for any command on the file; so the study set up is itself
@@ -427,8 +433,9 @@ With
   A transient study keeps pieces with heat capacity but no temperature
   fix or convection. The solve reports each one's volume and location.
   In every physics, when the mesh keeps multiple pieces, ink checks the
-  original shape for a gap between each pair. It traces cell faces around
-  a piece and requires strictly empty space across a closed surface.
+  original shape for a gap between each pair, one under a cell wide too.
+  It traces around a piece and requires strictly empty space across a
+  closed surface.
   This also works for a pin inside a hole. If the shape could connect
   the pieces through a missed web, whole-study claims are unknown.
   Refine the cells across the possible connection.
@@ -549,7 +556,7 @@ where the yield strength is a field, where its stress over its strength
 as load) is over a billionth of the part's most; past a
 rigid hold, where nothing moves, a corner's cells read about 1e-14 of it,
 and one no load passes is no singularity: it is read with the part. A
-corner load passes leaves `max-stress <` and `min-safety-factor >`
+corner load passes (of the whole part, where a mirror is declared) leaves `max-stress <` and `min-safety-factor >`
 claims unknown, naming it; the stress within its margin, the support
 margin and at least two of the claim's own cells, alike on each grid of
 the claim's ladder (each point nearer left out, and every point past it
@@ -635,7 +642,24 @@ nothing, `null` for an unmeasured possible effect or an unbounded value; `what`;
 stress within a rigid fix's margin; `sharp-corners`, the stress within
 the margin of a sharp inside corner load passes (unbounded, and said at
 the first found, the most strained; one no load passes is read with the
-part, and leaves nothing out); and `buckling`, a buckle (a linear
+part, and leaves nothing out); `unread-load`, a load concentrated within
+one cell width. For stress and safety factor, the spread of a load is
+the root mean square distance of its cells' centres from their mean,
+weighted by the share each carries. If that is at most the largest cell
+width carrying it, the cells may miss the peak there. Refine around the
+load until the peak settles, including each contact separately for a
+load on several spots. The spread of the whole can hide a small spot.
+Another exclusion is `unread-rounds`, a loaded inside round under 6
+of its own cells in radius, away from the peak read, whose own peak may
+be higher: cells read such a one low, by up to 4.7 times at 0.4 cells,
+2.4 at 1.45, 1.8 at 2, 1.4 at 3 and 1.1 at 6, however deep the notch, so
+its read counts that many times over (it cannot be excluded: `hint`
+gives the `(refine ...)` that reads it). A shallow groove can escape all
+three grids. Where Ink finds one whose peak it cannot bound, `unread-groove`
+leaves a stress or safety factor limit open even if the grids agree.
+Refine across the groove and its root, and check that the peak settles.
+The search samples the surface and can miss narrow cuts and pits.
+Other exclusions include `buckling`, a buckle (a linear
 buckling factor whose band reaches 1, or none resolved; on stress, safety
 factor, displacement and compliance); `yield-between-reads`, the bound of the cells not of one material
 (on safety factor); `rigid-motions`, a supported modal study's free
@@ -668,7 +692,9 @@ where the coarser grids split less), and the three converge at an
 observed order p up to the metric's (2; a stress's and a safety
 factor's 1, or 2 where all three grids patch-recover stress on curved
 cut cells; a safety factor's error is computed on linear utilization
-1 / safety-factor and mapped back). Three grids with uneven ratios r1, r2 (each at least 2)
+1 / safety-factor and mapped back an end at a time, so the factor may lie
+further over its value than under it: a claim that it is over a bound asks
+only how far under). Three grids with uneven ratios r1, r2 (each at least 2)
 read p from the generalized rule, e32 / e21 = r1^p (r2^p − 1) / (r1^p − 1),
 by bisection: three grids too close for their coarsest grid's refinement
 (e32 / e21 at or under log_r1(r2)) have no such p and give no grid
@@ -735,7 +761,7 @@ may leave features thin that the finer resolved, which only widens
 on the coarser comparison grids, so they preserve the size ratio in that
 region. Grids whose finest cells are not each at least twice the
 last's (split to the same cells) are no such three. Its `estimate`
-gives its cells and grid error, `grid_error` the error as a number. This is a check,
+gives its cells and grid error, `grid_error` the error as a number, and `grid_error_under` how far under the value it reaches where that is less. This is a check,
 not a proof: two grids blind to the same feature agree. It costs each
 claim two more solves: an eighth and a sixty-fourth of its own, or, for
 a part too thin for coarser cells, 8 and 64 times it; where only the

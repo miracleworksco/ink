@@ -405,18 +405,27 @@ pub(super) fn strained(st: &Study, cells: &Cells, held_parts: &[HeldPart], untra
         .filter(|&(fi, fx)| !distributing[fi] && !fx.normal && fx.film.is_none() && !matches!(fx.boundary, crate::Boundary::Mirror { .. }))
         .filter_map(|(fi, fx)| if let RegionSel::Field(t) = &fx.region { Some((fi, &**t)) } else { None })
         .collect();
+    /// The most halvings of one line down to a rounding; past them its pieces are halved to `COARSE` of a cell alone,
+    /// and one still not shown is taken for free material. A line along the part's own face is shown in neither the
+    /// part nor the air at any length, and took a billion.
+    const FINE: usize = 1024;
+    const COARSE: f64 = 1.0 / 1024.0;
     let across = |&(ci, fi, ref t): &(usize, usize, hold::Trace)| -> Option<(usize, usize, V3, f64, f64, f64)> {
         let (ctr, size) = place(grid, &cells.classified[ci]);
         let q = at_xi(ctr, size, t.xi);
         let at = |d: f64| v3::sub(q, v3::scale(t.n, d));
+        let least = 1e-9 * size;
+        let along = |a: V3, b: V3| std::array::from_fn(|k| interval::I::new(a[k].min(b[k]), a[k].max(b[k])));
+        if !regions.iter().any(|(_, r)| eval_interval(r, ctx, along(at(least), at(size)), None).lo < 0.0) {
+            return None;
+        }
         let value = |f: usize, p: V3| st.values_at(&s.fixes[f], &[p])[0];
         let own = value(fi, q);
-        let least = 1e-9 * size;
         // Nearest first; the hold's own edge, a rounding off, is no other until free material is seen.
-        let (mut todo, mut free) = (vec![(least, size)], false);
+        let (mut todo, mut free, mut halved) = (vec![(least, size)], false, 0);
         while let Some((from, to)) = todo.pop() {
             let (a, b) = (at(from), at(to));
-            let part = std::array::from_fn(|k| interval::I::new(a[k].min(b[k]), a[k].max(b[k])));
+            let part = along(a, b);
             let solid = eval_interval(&s.shape, ctx, part, None);
             if solid.lo > 0.0 {
                 return None;
@@ -426,11 +435,14 @@ pub(super) fn strained(st: &Study, cells: &Cells, held_parts: &[HeldPart], untra
                 free = true;
                 continue;
             }
-            if to - from > least && !(solid.hi <= 0.0 && on.iter().all(|x| x.1 < 0.0)) {
+            let floor = if halved < FINE { least } else { COARSE * size };
+            if to - from > floor && !(solid.hi <= 0.0 && on.iter().all(|x| x.1 < 0.0)) {
+                halved += 1;
                 let mid = 0.5 * (from + to);
                 todo.extend([(mid, to), (from, mid)]);
                 continue;
             }
+            free |= on.is_empty();
             for (f, _) in on.into_iter().filter(|x| x.0 != fi || free) {
                 let other = value(f, a);
                 // Another fix may move against this one by its free motions, or in time.

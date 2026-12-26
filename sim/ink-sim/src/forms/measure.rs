@@ -43,6 +43,35 @@ impl SolvedStudy {
         }
     }
 
+    /// A load whose landing cells are clustered within one local cell width
+    /// (root mean square distance from their weighted centre). The sum of
+    /// the three variances is independent of the choice of coordinate axes.
+    pub(super) fn small_load(&self, metric: &str) -> Option<crate::lang::Excluded> {
+        let report = &self.sol.report;
+        let body = report.applied.len().saturating_sub(report.load_spread.len());
+        report.load_spread.iter().enumerate().find_map(|(i, (name, spread))| {
+            let j = body + i;
+            let f = report.load_footprints.get(j)?.as_ref()?;
+            let radius = ink_core::v3::norm(*spread);
+            if !(f.load_cell > 0.0 && radius <= f.load_cell) {
+                return None;
+            }
+            if report.applied[j].1 == [0.0; 3] && report.applied_moments.get(j).is_none_or(|m| *m == [0.0; 3]) && f.pressure.is_none_or(|p| p == [0.0; 3]) {
+                return None;
+            }
+            let sig = crate::lang::claims::sig;
+            Some(crate::lang::Excluded {
+                possible: false,
+                key: "unread-load",
+                value: if metric == "max-stress" { f64::INFINITY } else { 0.0 },
+                at: Some(f.at),
+                what: format!("a stress peak at load '{name}' that its cells cannot bound (load spread {} mm, cells up to {} mm)", sig(radius), sig(f.load_cell)),
+                decide: format!("refine the cells around load '{name}' until its peak settles, or model the full contact area"),
+                singular: true,
+            })
+        })
+    }
+
     /// The solve its linear buckling ran on (static elastic, converged): its own.
     pub fn buckling(&self) -> Result<&crate::Solution, String> {
         if self.sol.report.buckle.is_some() {
@@ -169,6 +198,17 @@ impl SolvedStudy {
     /// Away from the supports.
     pub fn min_safety_factor(&self) -> Result<crate::Extreme, String> {
         self.sol.max_cell_ratio(&|p| self.yield_at(p), &|b| self.mixed(b)).map(|e| crate::Extreme { value: 1.0 / e.value, at: e.at })
+    }
+
+    /// What a tenth of the part's volume reaches of a peak's metric (`Measured::widely`).
+    pub(super) fn widely(&self, metric: &str) -> Option<f64> {
+        const SHARE: [f64; 1] = [0.9];
+        let read = match metric {
+            "max-stress" => self.sol.cell_scalar_percentiles(&SHARE),
+            "min-safety-factor" => self.sol.cell_ratio_percentiles(&SHARE, &|p| self.yield_at(p), &|b| self.mixed(b)).map(|v| v.iter().map(|u| 1.0 / u).collect()),
+            _ => return None,
+        };
+        read.ok().and_then(|v| v.first().copied()).filter(|v| *v > 0.0 && v.is_finite())
     }
 
     /// The field's rise between surface reads over the peak's read (`climbed_scalar`); at least 1.

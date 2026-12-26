@@ -10,7 +10,10 @@
 //! checked is the strip itself, its width and thickness, not a tube about
 //! its centreline: against the obstacles by their solid, and against itself.
 use super::*;
+use ink_core::eval::Region;
+use std::collections::HashMap;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, SQRT_2, TAU};
+use std::rc::Rc;
 
 /// Rows this close to parallel or square are taken as so, and ports this
 /// close to one plane as in it (radians, mm).
@@ -57,6 +60,13 @@ fn turned(v: V3, axis: V3, angle: f64) -> V3 {
 }
 
 impl Part {
+    /// Flat and straight from one place to another, its pins as nearly along `row` as that lets them.
+    pub fn straight(a: V3, b: V3, row: V3) -> Part {
+        let t = direction(sub(b, a)).unwrap_or([1., 0., 0.]);
+        let w = direction(sub(row, scale(t, dot(row, t)))).unwrap_or_else(|| unit(cross(t, if t[0].abs() < 0.5 { [1., 0., 0.] } else { [0., 1., 0.] })));
+        Part { a, t, w, length: norm(sub(b, a)), turn: None, cut: [0.; 2] }
+    }
+
     /// The centreline, travel and pin row where the run ends.
     pub fn end(&self) -> (V3, V3, V3) {
         match self.turn {
@@ -68,10 +78,27 @@ impl Part {
         }
     }
 
+    /// The same strip run from its other end.
+    fn back(&self) -> Part {
+        let (a, t, w) = self.end();
+        Part { a, t: scale(t, -1.), w, turn: self.turn.map(|k| Turn { axis: scale(k.axis, -1.), ..k }), cut: [-self.cut[1], -self.cut[0]], ..*self }
+    }
+
+    /// All that says how it starts, in steps of `step` or to the last bit.
+    fn start(&self, step: Option<f64>) -> [u64; START] {
+        let (axis, radius) = self.turn.map_or(([0.; 3], 0.), |k| (k.axis, k.radius));
+        let mut all = [self.a, self.t, self.w, axis].concat();
+        all.extend([radius, self.cut[0]]);
+        std::array::from_fn(|i| (step.map_or(all[i], |s| (all[i] / s).round()) + 0.).to_bits())
+    }
+
     fn fold(&self) -> bool {
         self.turn.is_some_and(|k| k.climb != 0.)
     }
 }
+
+/// How many numbers say how a run starts.
+const START: usize = 14;
 
 /// A patch of a run's strip: `u` along it (mm of a flat, radians of a turn),
 /// `v` across it (mm along the pin row, or along the turn's axis).
@@ -111,7 +138,32 @@ impl Block {
             I::new(self.centre[i] - h - e, self.centre[i] + h + e)
         })
     }
+
+    /// Whether it lies along the axes: so the box in space about it is it.
+    fn square(&self) -> bool {
+        self.axes.iter().all(|a| a.iter().any(|x| x.abs() > 1. - 1e-12))
+    }
+
+    /// The box itself, grown by pad to every side of its own. In a slot turned as it is, only this fits.
+    fn grown(&self, pad: f64) -> Region {
+        Region::Turned { c: self.centre, axes: self.axes, half: self.half.map(|h| (h + pad) * (1. + 1e-10)) }
+    }
 }
+
+/// Which obstacles may be in each cube of space, worked out as it is asked and kept: the many routes of a search
+/// go through the same few places, past the same few of a machine's parts.
+#[derive(Default)]
+struct Near {
+    /// By the cube's side, 2 to this, mm, and its place in cubes from the origin.
+    cubes: HashMap<(i32, [i32; 3]), Rc<[u32]>>,
+    /// How far a run goes on clear, and where it is met, by how it starts: many begin alike, at a port or a fold.
+    clear: HashMap<[u64; START], f64>,
+    met: HashMap<[u64; START], (f64, V3)>,
+    slots: Vec<I>,
+}
+
+/// The smallest and largest cubes kept, as powers of 2, mm.
+const CUBES: [i32; 2] = [0, 8];
 
 /// Where a fold sits: the ribbon travelling `along` turns to `across` at the
 /// corner its two centrelines would share, and leaves two radii `up`.
@@ -172,7 +224,7 @@ struct Laid {
 }
 
 /// Why no folded route.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub enum No {
     /// The ports' rows are this many degrees apart, neither parallel nor square.
     Askew(f64),
@@ -329,52 +381,162 @@ impl Folder {
         }
     }
 
-    /// A patch's length and width in mm, and its halves across the longer.
+    /// A patch's length and width in mm.
     fn size(p: &Part, c: &Patch) -> [f64; 2] {
         [(c.u[1] - c.u[0]) * p.turn.map_or(1., |k| k.radius), c.v[1] - c.v[0]]
     }
 
-    fn halves(p: &Part, c: &Patch) -> [Patch; 2] {
-        let [l, w] = Self::size(p, c);
-        if l > w {
-            let m = 0.5 * (c.u[0] + c.u[1]);
-            [Patch { u: [c.u[0], m], ..*c }, Patch { u: [m, c.u[1]], ..*c }]
-        } else {
-            let m = 0.5 * (c.v[0] + c.v[1]);
-            [Patch { v: [c.v[0], m], ..*c }, Patch { v: [m, c.v[1]], ..*c }]
+    /// Its halves, cut along or across.
+    fn halves(c: &Patch, along: bool) -> [Patch; 2] {
+        let half = |[lo, hi]: [f64; 2]| [[lo, 0.5 * (lo + hi)], [0.5 * (lo + hi), hi]];
+        if along { half(c.u).map(|u| Patch { u, ..*c }) } else { half(c.v).map(|v| Patch { v, ..*c }) }
+    }
+
+    /// The least an obstacle's field may be in a box: over 0, none of it is there.
+    fn least(&self, f: u32, b: [I; 3], slots: &mut Vec<I>) -> f64 {
+        let f = &self.fields[f as usize];
+        let plain = eval::eval_interval_plain_in(f, &self.ctx, b, None, slots).lo;
+        if plain > 0. { plain } else { plain.max(eval::eval_interval(f, &self.ctx, b, None).lo) }
+    }
+
+    /// The obstacles that may be in a cube: of those in the one twice its side, the ones not shown to be out of it.
+    fn in_cube(&self, side: i32, at: [i32; 3], near: &mut Near) -> Rc<[u32]> {
+        if let Some(known) = near.cubes.get(&(side, at)) {
+            return known.clone();
         }
+        let mm = libm::exp2(side.into());
+        let b = at.map(|i| I::new(f64::from(i) * mm, (f64::from(i) + 1.) * mm));
+        let all: Rc<[u32]> = if side < CUBES[1] { self.in_cube(side + 1, at.map(|i| i.div_euclid(2)), near) } else { (0..self.fields.len() as u32).collect() };
+        let found: Rc<[u32]> = all.iter().copied().filter(|&f| !(self.least(f, b, &mut near.slots) > 0.)).collect();
+        near.cubes.insert((side, at), found.clone());
+        found
+    }
+
+    /// The obstacles that may be in a box, by the cubes about it.
+    fn in_box(&self, b: [I; 3], near: &mut Near) -> Vec<u32> {
+        let long = b.iter().map(|i| i.hi - i.lo).fold(0., f64::max);
+        let side = (libm::ceil(libm::log2(long)) as i32).clamp(CUBES[0], CUBES[1]);
+        let [x, y, z] = b.map(|i| [i.lo, i.hi].map(|v| libm::floor(v * libm::exp2(-f64::from(side))) as i32));
+        let mut found = Vec::new();
+        for i in x[0]..=x[1] {
+            for j in y[0]..=y[1] {
+                for k in z[0]..=z[1] {
+                    found.extend_from_slice(&self.in_cube(side, [i, j, k], near));
+                }
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        found
     }
 
     /// Where an obstacle comes within the gap of the strip, if it does: the
-    /// strip is cut into patches until the field shows no material in each
-    /// one's box grown by the gap.
-    fn blocked(&self, parts: &[Part], slots: &mut Vec<I>) -> Option<V3> {
+    /// strip is cut into patches until the fields show no material in each
+    /// one's box grown by the gap. Its two ends first, and each half from its own
+    /// end, so that what is known of one that starts alike says it.
+    fn blocked(&self, parts: &[Part], near: &mut Near) -> Option<V3> {
+        let n = parts.len();
+        (0..n).map(|k| if k % 2 == 0 { parts[k / 2] } else { parts[n - 1 - k / 2].back() }).find_map(|p| {
+            // (A fold is one size, and a flat's cut end is no end like another's.)
+            if p.fold() || p.cut[1] != 0. {
+                return self.met(&p, near).map(|m| m.1);
+            }
+            let (same, like) = (p.start(None), p.start(Some(1e-6)));
+            if near.clear.get(&same).is_some_and(|far| p.length <= *far) {
+                return None;
+            }
+            if let Some(&(far, at)) = near.met.get(&like)
+                && far <= p.length
+            {
+                return Some(at);
+            }
+            let met = self.met(&p, near);
+            if let Some((far, at)) = met {
+                near.met
+                    .entry(like)
+                    .and_modify(|m| {
+                        if far < m.0 {
+                            *m = (far, at)
+                        }
+                    })
+                    .or_insert((far, at));
+            } else {
+                near.clear.entry(same).and_modify(|m| *m = m.max(p.length)).or_insert(p.length);
+            }
+            met.map(|m| m.1)
+        })
+    }
+
+    /// Where one part is blocked, and how far along it.
+    fn met(&self, p: &Part, near: &mut Near) -> Option<(f64, V3)> {
+        let root = self.root(p);
+        let about = self.in_box(self.block(p, &root).bounds(self.gap), near);
+        // A run that leans is not much like the box in space about it. What looks at its own box costs far more, and few
+        // need it: so only once the other cannot tell.
+        let leans = p.turn.is_none() && !self.block(p, &root).square();
+        match self.met_by(p, &about, false, near) {
+            Some((of, c, sure)) if leans && !sure && self.left(p, &c, &of, true, near).1.is_empty() => self.met_by(p, &about, true, near),
+            met => met,
+        }
+        .map(|(_, c, _)| (c.u[1] * p.turn.map_or(1., |k| k.radius), self.block(p, &c).centre))
+    }
+
+    /// Of these obstacles, those not shown clear of a patch, and by how much the least clear of them fails to be: by the
+    /// box in space about it, or the patch's own.
+    fn left(&self, p: &Part, c: &Patch, of: &[u32], own: bool, near: &mut Near) -> (f64, Vec<u32>) {
+        let (mut worst, mut kept) = (f64::INFINITY, vec![]);
+        if self.empty(p, c) {
+            return (worst, kept);
+        }
+        let b = self.block(p, c);
+        let (bounds, grown) = (b.bounds(self.gap), b.grown(self.gap));
+        for &f in of {
+            let mut lo = self.least(f, bounds, &mut near.slots);
+            if own && !(lo > 0.) {
+                lo = lo.max(eval::eval_interval_linear(&self.fields[f as usize], &self.ctx, &grown, None).lo);
+            }
+            if !(lo > 0.) {
+                kept.push(f);
+                worst = worst.min(lo);
+            }
+        }
+        (worst, kept)
+    }
+
+    /// The patch of one part where an obstacle is not shown clear of it, which one, and whether it surely is not.
+    fn met_by(&self, p: &Part, about: &[u32], own: bool, near: &mut Near) -> Option<(Vec<u32>, Patch, bool)> {
         let floor = ((self.gap + self.thickness) / 16.).max(0.01);
-        let hull = parts.iter().map(|p| self.block(p, &self.root(p)).bounds(self.gap)).reduce(|a, b| std::array::from_fn(|i| interval::hull(a[i], b[i])))?;
-        for f in &self.fields {
-            let empty = |b: [I; 3], slots: &mut Vec<I>| eval::eval_interval_plain_in(f, &self.ctx, b, None, slots).lo > 0. || eval::eval_interval(f, &self.ctx, b, None).lo > 0.;
-            if empty(hull, slots) {
+        let mut spent = 0;
+        let root = self.root(p);
+        let mut todo = vec![(root, self.left(p, &root, about, own, near).1)];
+        while let Some((c, of)) = todo.pop() {
+            if of.is_empty() {
                 continue;
             }
-            let mut spent = 0;
-            for p in parts {
-                let mut todo = vec![self.root(p)];
-                while let Some(c) = todo.pop() {
-                    if self.empty(p, &c) {
-                        continue;
-                    }
-                    let b = self.block(p, &c);
-                    if empty(b.bounds(self.gap), slots) {
-                        continue;
-                    }
-                    spent += 1;
-                    let [l, w] = Self::size(p, &c);
-                    if l.max(w) < floor || spent > CELLS || (l.max(w) < self.width && eval_point(f, &self.ctx, b.centre) <= 0. && self.holds(p, &c)) {
-                        return Some(b.centre);
-                    }
-                    todo.extend(Self::halves(p, &c));
+            spent += 1;
+            let [l, w] = Self::size(p, &c);
+            let within = |&f: &u32| eval_point(&self.fields[f as usize], &self.ctx, self.block(p, &c).centre) <= 0.;
+            let sure = l.max(w) < self.width && self.holds(p, &c) && of.iter().any(within);
+            if sure || l.max(w) < floor || spent > CELLS {
+                return Some((of, c, sure));
+            }
+            // Cut the way that tells more: along a wall, cuts the one way tell nothing. The least clear half
+            // first: what is blocked is soon seen to be.
+            let mut cut = |along: bool| {
+                let mut two = Self::halves(&c, along).map(|h| (self.left(p, &h, &of, own, near), h));
+                if two[0].0.0 < two[1].0.0 {
+                    two.swap(0, 1);
+                }
+                two
+            };
+            let mut two = cut(l > w);
+            if l.min(w) >= floor && two[1].0.0 < f64::INFINITY {
+                let other = cut(l <= w);
+                if other[1].0.0 > two[1].0.0 {
+                    two = other;
                 }
             }
+            todo.extend(two.map(|((_, of), h)| (h, of)));
         }
         None
     }
@@ -420,9 +582,9 @@ impl Folder {
                         return false;
                     }
                     if mx > my {
-                        todo.extend(Self::halves(&parts[i], &x).map(|h| (h, y)));
+                        todo.extend(Self::halves(&x, sx[0] > sx[1]).map(|h| (h, y)));
                     } else {
-                        todo.extend(Self::halves(&parts[j], &y).map(|h| (x, h)));
+                        todo.extend(Self::halves(&y, sy[0] > sy[1]).map(|h| (x, h)));
                     }
                 }
             }
@@ -530,8 +692,10 @@ impl Folder {
         let ways = [[1., 1.], [-1., -1.], [1., -1.], [-1., 1.]];
         let mut all: Vec<Shape> = Vec::new();
         for w in ways {
-            for wait in [[0., 0.], [0.12, 0.], [0., 0.12], [0.3, 0.], [0., 0.3], [0.6, 0.], [0., 0.6]] {
-                all.push(Shape::Direct { ways: w, wait: wait.map(|f| f * span) });
+            // (By a few bends to be past what a port stands on, by a share of the way to be past what that stands on.)
+            all.push(Shape::Direct { ways: w, wait: [0.; 2] });
+            for mm in [0.12 * span, 0.3 * span, 0.6 * span] {
+                all.extend([[mm, 0.], [0., mm]].map(|wait| Shape::Direct { ways: w, wait }));
             }
         }
         // Toward the bias first, where two sides cost the same.
@@ -734,9 +898,9 @@ impl Folder {
     }
 
     /// The shortest clear ribbon of one plan, under `most` mm.
-    fn lay(&self, a: Port, b: Port, plan: Plan, most: f64, spent: &mut usize, slots: &mut Vec<I>) -> Option<Laid> {
+    fn lay(&self, a: Port, b: Port, plan: Plan, most: f64, spent: &mut usize, near: &mut Near) -> Option<Laid> {
         let (hops, creases) = self.hops(a, b, plan);
-        if creases.iter().any(|c| self.blocked(std::slice::from_ref(c), slots).is_some()) {
+        if creases.iter().any(|c| self.blocked(std::slice::from_ref(c), near).is_some()) {
             return None;
         }
         let runs: Vec<Vec<(f64, Shape)>> = hops
@@ -766,7 +930,7 @@ impl Folder {
                 if let (Some(c), Some(p)) = (creases.get(i), parts.last_mut()) {
                     p.cut[1] = dot(c.end().1, hop.w).signum();
                 }
-                if self.blocked(&parts, slots).is_none() && self.untangled(&parts) {
+                if self.blocked(&parts, near).is_none() && self.untangled(&parts) {
                     kept.push((l, s));
                 }
             }
@@ -783,8 +947,8 @@ impl Folder {
         sets.into_iter().filter(|s| s.0 < most).find_map(|(_, shapes)| self.build(a, b, plan, &shapes).filter(|l| self.untangled(&l.parts)))
     }
 
-    fn checked(&self, laid: Laid, slots: &mut Vec<I>) -> Option<Laid> {
-        (self.untangled(&laid.parts) && self.blocked(&laid.parts, slots).is_none()).then_some(laid)
+    fn checked(&self, laid: Laid, near: &mut Near) -> Option<Laid> {
+        (self.untangled(&laid.parts) && self.blocked(&laid.parts, near).is_none()).then_some(laid)
     }
 
     /// How many numbers place a plan's folds: a route's first.
@@ -818,13 +982,13 @@ impl Folder {
 
     /// Pull a route in: each number that places it moved while that is
     /// shorter and still clear, by ever smaller steps.
-    fn tighten(&self, a: Port, b: Port, mut best: Laid, slots: &mut Vec<I>) -> Laid {
+    fn tighten(&self, a: Port, b: Port, mut best: Laid, near: &mut Near) -> Laid {
         let mut step = 0.25 * norm(sub(b.point, a.point)).max(self.bend);
         while step > 0.01 {
             let mut moved = false;
             for k in 0..8 {
                 for d in [step, -step] {
-                    if let Some(l) = self.nudged(a, b, &best, k, d).filter(|l| l.length < best.length - 1e-6).and_then(|l| self.checked(l, slots)) {
+                    if let Some(l) = self.nudged(a, b, &best, k, d).filter(|l| l.length < best.length - 1e-6).and_then(|l| self.checked(l, near)) {
                         best = l;
                         moved = true;
                     }
@@ -838,7 +1002,7 @@ impl Folder {
     }
 
     /// The shortest clear route found, and the plans by their bare length.
-    fn shortest(&self, a: Port, b: Port, slots: &mut Vec<I>) -> Result<(Laid, Vec<(f64, Plan)>), No> {
+    fn shortest(&self, a: Port, b: Port, near: &mut Near) -> Result<(Laid, Vec<(f64, Plan)>), No> {
         let ranked = self.ranked(a, b, self.plans(a, b)?);
         let mut best: Option<Laid> = None;
         let mut spent = 0;
@@ -847,19 +1011,19 @@ impl Folder {
             if least >= most || spent > CHECKS {
                 break;
             }
-            if let Some(l) = self.lay(a, b, plan, most, &mut spent, slots) {
+            if let Some(l) = self.lay(a, b, plan, most, &mut spent, near) {
                 best = Some(l);
             }
         }
         if let Some(best) = best {
             // Where the bare ribbon is clear there is nothing to pull in.
             let bare = ranked.first().is_some_and(|r| best.length < r.0 + 1e-6);
-            return Ok((if bare { best } else { self.tighten(a, b, best, slots) }, ranked));
+            return Ok((if bare { best } else { self.tighten(a, b, best, near) }, ranked));
         }
         let near = ranked.first().and_then(|&(_, plan)| {
             let (hops, creases) = self.hops(a, b, plan);
             let runs = hops.iter().map(|h| self.moves(h, self.shapes(h).first()?.1)).collect::<Option<Vec<_>>>()?;
-            self.blocked(&self.join(&hops, &creases, &runs)?, slots)
+            self.blocked(&self.join(&hops, &creases, &runs)?, near)
         });
         Err(No::Blocked(near))
     }
@@ -892,7 +1056,7 @@ impl Folder {
     }
 
     /// The route with its slack laid as waves in one of its straights.
-    fn bowed(&self, a: Port, b: Port, laid: &Laid, want: f64, slots: &mut Vec<I>) -> Option<Laid> {
+    fn bowed(&self, a: Port, b: Port, laid: &Laid, want: f64, near: &mut Near) -> Option<Laid> {
         let slack = want - laid.length;
         let (hops, creases) = self.hops(a, b, laid.plan);
         let runs = hops.iter().zip(&laid.shapes).map(|(h, &s)| self.moves(h, s)).collect::<Option<Vec<_>>>()?;
@@ -934,7 +1098,7 @@ impl Folder {
                     let Some(parts) = self.join(&hops, &creases, &all) else { continue };
                     let length = length(&parts);
                     if (length - want).abs() < 1e-9 * want.max(1.)
-                        && let Some(l) = self.checked(Laid { parts, length, ..laid.clone() }, slots)
+                        && let Some(l) = self.checked(Laid { parts, length, ..laid.clone() }, near)
                     {
                         return Some(l);
                     }
@@ -946,7 +1110,7 @@ impl Folder {
 
     /// The route made this long by moving one of the numbers that place it,
     /// or by taking a run up and over.
-    fn stretched(&self, a: Port, b: Port, laid: &Laid, want: f64, slots: &mut Vec<I>) -> Option<Laid> {
+    fn stretched(&self, a: Port, b: Port, laid: &Laid, want: f64, near: &mut Near) -> Option<Laid> {
         let mut tries: Vec<Laid> = Vec::new();
         for i in 0..laid.shapes.len() {
             if laid.shapes.len() == 3 && i == 1 {
@@ -985,7 +1149,7 @@ impl Folder {
                         let m = 0.5 * (lo + hi);
                         if at(m).is_none_or(|l| l.length < want) { lo = m } else { hi = m }
                     }
-                    if let Some(l) = at(hi).filter(|l| (l.length - want).abs() < 1e-9 * want.max(1.)).and_then(|l| self.checked(l, slots)) {
+                    if let Some(l) = at(hi).filter(|l| (l.length - want).abs() < 1e-9 * want.max(1.)).and_then(|l| self.checked(l, near)) {
                         return Some(l);
                     }
                 }
@@ -996,15 +1160,15 @@ impl Folder {
 
     /// The ribbon cut to a length: the shortest route with its slack bowed,
     /// then longer ones.
-    fn cut(&self, a: Port, b: Port, best: &Laid, ranked: &[(f64, Plan)], want: f64, slots: &mut Vec<I>) -> Option<Laid> {
+    fn cut(&self, a: Port, b: Port, best: &Laid, ranked: &[(f64, Plan)], want: f64, near: &mut Near) -> Option<Laid> {
         if (want - best.length).abs() < 1e-9 * want.max(1.) {
             return Some(best.clone());
         }
         if want < best.length {
             return None;
         }
-        let fill = |l: &Laid, slots: &mut Vec<I>| self.bowed(a, b, l, want, slots).or_else(|| self.stretched(a, b, l, want, slots));
-        if let Some(l) = fill(best, slots) {
+        let fill = |l: &Laid, near: &mut Near| self.bowed(a, b, l, want, near).or_else(|| self.stretched(a, b, l, want, near));
+        if let Some(l) = fill(best, near) {
             return Some(l);
         }
         let mut spent = 0;
@@ -1012,7 +1176,7 @@ impl Folder {
             if least > want {
                 break;
             }
-            if let Some(l) = self.lay(a, b, plan, want, &mut spent, slots).and_then(|l| fill(&l, slots)) {
+            if let Some(l) = self.lay(a, b, plan, want, &mut spent, near).and_then(|l| fill(&l, near)) {
                 return Some(l);
             }
         }
@@ -1021,10 +1185,10 @@ impl Folder {
 
     /// The ribbon laid between two ports, cut to `length` where it is bought.
     fn route(&self, a: Port, b: Port, length: Option<f64>) -> Result<Vec<Part>, No> {
-        let mut slots = Vec::new();
-        let (best, ranked) = self.shortest(a, b, &mut slots)?;
+        let mut near = Near::default();
+        let (best, ranked) = self.shortest(a, b, &mut near)?;
         let Some(want) = length else { return Ok(best.parts) };
-        if let Some(l) = self.cut(a, b, &best, &ranked, want, &mut slots) {
+        if let Some(l) = self.cut(a, b, &best, &ranked, want, &mut near) {
             return Ok(l.parts);
         }
         if want < best.length {
@@ -1033,7 +1197,7 @@ impl Folder {
             let mut need = (best.length * 10. - 1e-6).ceil() / 10.;
             let mut step = 0.1;
             for _ in 0..24 {
-                if self.cut(a, b, &best, &ranked, need, &mut slots).is_some() {
+                if self.cut(a, b, &best, &ranked, need, &mut near).is_some() {
                     return Err(No::Short(need));
                 }
                 need = ((need + step) * 10.).round() / 10.;

@@ -28,11 +28,15 @@ impl Doc {
         };
         let (head, form, inputs) = (x.head, x.form.clone(), self.form_inputs(x));
         let mut params = self.load_params();
-        for i in self.solves_read(&inputs) {
+        let under = self.solves_read(&inputs);
+        self.settle_masses(&under);
+        for i in under {
             self.provide_one(i, &mut params, 0.0).map_err(|why| self.solve_error(i, why))?;
         }
         let ctx = Ctx::new(0.0, params);
         self.check_conditions(&ctx, None, &[], false, Some(&inputs))?;
+        // Its field is made as the file loads, of all that the form reads.
+        self.load_ctx_for(&inputs);
         let results: Vec<&str> = form.results().iter().map(|r| r.name).collect();
         if !results.contains(&q.as_str()) {
             let hint = format!("{head} '{st}' gives {}", results.join(", "));

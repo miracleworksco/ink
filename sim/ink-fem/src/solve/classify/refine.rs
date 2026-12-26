@@ -11,7 +11,7 @@ pub(in crate::solve) fn refine(
     refinements: &[Refinement],
     mut absent: BranchMisses,
 ) -> Result<(Vec<Classified>, bool, Vec<V3>, Option<(V3, String)>, Vec<V3>), SolveError> {
-    let Study { s, ctx, h, judge, ref grid, .. } = *st;
+    let Study { s, ctx, h, judge, ref grid, ref xis, .. } = *st;
     // Depth from the claim's own grid (`judge`), so comparison grids split alike.
     let mut local = Vec::new();
     for Refinement { region, res } in refinements {
@@ -352,7 +352,53 @@ pub(in crate::solve) fn refine(
             (s > size * (1.0 + 1e-9)).then(|| thin_hold_at(c, s, left)).flatten()
         })
     };
-    let wants = |c: &Classified| c.thin & PROPERTY != 0 || c.thinnest.is_some_and(|t| t < THIN * judge / f64::from(1u32 << c.level));
+    // A sample holding both sides of a gap: split until none does, where the floor's samples are as narrow.
+    // By the claim's own cells (`judge`), as its comparison grids split alike.
+    let floor_sample = judge / (K * (1 << MAX_DEPTH)) as f64;
+    let bridges = |c: &Classified| {
+        let reach = 3f64.sqrt() * judge / (K << c.level) as f64;
+        c.gap.as_ref().and_then(|g| g.bridge).is_some_and(|(width, _)| (floor_sample..reach).contains(&width))
+    };
+    // Whether the gap is all smaller cells would find: no other air in the cell is as thin as a slot, whose sides the cell
+    // holds as one (a foil across it then joins nothing apart, and is not told), and all its counts leave out is of
+    // bodies, solid for a sample of its own some way, as what lies past the gap is and a foil or a web is not.
+    let gap_alone = |c: &Classified, width: f64| {
+        let (ctr, size) = place(grid, c);
+        let step = size / K as f64;
+        let body = |p: V3| {
+            (0..8usize).any(|o| {
+                let at: Vec<V3> =
+                    (0..27usize).map(|k| std::array::from_fn(|a| p[a] + if o >> a & 1 == 1 { -0.5 } else { 0.5 } * step * [k % 3, k / 3 % 3, k / 9][a] as f64)).collect();
+                let mut f = Vec::new();
+                eval_points(&s.shape, ctx, &at, &mut f);
+                f.iter().all(|v| *v < 0.0)
+            })
+        };
+        let t = c.tape.as_ref().unwrap_or(&s.shape);
+        let (pts, occ, _) = st.sampled(t, ctr, size);
+        let slot = 2.0 * width..THIN * size;
+        if sample_chords(&s.shape, Some(&st.local), Some(t), ctx, &pts, size, THIN * size).iter().any(|c| c[1].is_some_and(|air| slot.contains(&air))) {
+            return false;
+        }
+        let told = crate::uncounted::uncounted_but(t, &s.shape, ctx, size, &pts, xis, &occ, &body);
+        told.layer.is_none()
+    };
+    // A gap narrower than the floor's samples has both its sides in one of them however the cell is split, but where
+    // a plane between them runs along it: what is found of it here is all there is to find. A hairline's 9 cells
+    // were split to 576, 15 s, to say again that they glue it shut.
+    let hopeless = |c: &Classified| {
+        let sample = h / (K * (1 << MAX_DEPTH)) as f64;
+        let Some((width, at)) = c.gap.as_ref().and_then(|g| g.bridge).filter(|(width, _)| *width > 0.0 && *width < sample) else { return false };
+        let Some(n) = crate::occupancy::unit_normal(&crate::eval::eval_grads(&s.shape, ctx, &[at])[0]) else { return false };
+        let a = (0..3).max_by(|&a, &b| n[a].abs().total_cmp(&n[b].abs())).unwrap_or(0);
+        let off = (at[a] - grid.origin[a]) / sample;
+        // A side is seen in a sample from half a block deep: of its coarse blocks, or, where the gap is narrower
+        // than one and so not shown by them, of its fine (`gaps::FINE`).
+        let held = if width < 0.25 * sample { 1.0 / 16.0 } else { 0.125 };
+        (off - off.round()).abs() * sample > 0.5 * width / n[a].abs() + held * sample && gap_alone(c, width)
+    };
+    let thin = |c: &Classified| c.thinnest.is_some_and(|t| t < THIN * judge / f64::from(1u32 << c.level));
+    let wants = |c: &Classified| bridges(c) || c.thin & PROPERTY != 0 || thin(c) && !hopeless(c);
     let mut cur = classified;
     let beside = |c: &Classified| {
         let (level, n) = (c.level, 1i64 << c.level);
@@ -391,6 +437,8 @@ pub(in crate::solve) fn refine(
             .collect();
         let n_split = split.iter().filter(|&&s| s).count();
         if n_split == 0 {
+            // (the gap it is told for is the layer its count leaves out)
+            cur.iter().filter(|c| hopeless(c)).for_each(|c| _ = absent.remove(&key(c)));
             break false;
         }
         if cur.iter().filter(|c| c.level > 0 && c.frac >= MIN_FRACTION).count() + 8 * n_split > budget {

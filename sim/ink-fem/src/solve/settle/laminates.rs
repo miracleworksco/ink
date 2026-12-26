@@ -1,11 +1,12 @@
-//! Laminates fitted in cut cells, and the interfaces the cells step across, glue, or share with a
+//! Laminates fitted in cut cells, and the interfaces the cells step across or share with a
 //! coarser grid.
 
 use crate::cells::{ALL, K, PROPERTY_SHRINK, place, rounded};
 use crate::eval::eval_points;
 use crate::laminate;
 use crate::laminate::Laminate;
-use crate::occupancy::{Classified, at_xi, glued_gap, spread_moments};
+use crate::occupancy::{Classified, at_xi, spread_moments};
+use crate::solve::classify::key;
 use crate::solve::study::{Study, same, width};
 use ink_core::V3;
 use rayon::prelude::*;
@@ -164,20 +165,12 @@ pub(super) fn stepped(st: &Study, classified: &[Classified]) -> Option<(usize, V
     off.first().map(|&i| (off.len(), rounded(place(grid, &classified[i]).0)))
 }
 
-pub(super) fn glued(st: &Study, classified: &[Classified]) -> Option<(usize, V3, f64)> {
-    let Study { s, ctx, ref grid, ref xis, ref local, .. } = *st;
-    let mut cut: Vec<&Classified> = classified.iter().filter(|c| c.moments.is_some() && c.partial != 0).collect();
-    cut.dedup_by_key(|c| (c.idx, c.level, c.sub));
-    let glued_cells: Vec<(f64, V3)> = cut
-        .par_iter()
-        .filter_map(|c| {
-            let t = c.tape.as_ref().expect("a cut cell's tape");
-            let (ctr, size) = place(grid, *c);
-            let pts: Vec<V3> = xis.iter().map(|&xi| at_xi(ctr, size, xi)).collect();
-            glued_gap(t, &s.shape, Some(local), ctx, &pts, c.partial, size, ctr)
-        })
-        .collect();
-    glued_cells.iter().min_by(|a, b| a.0.total_cmp(&b.0)).map(|&(w, at)| (glued_cells.len(), rounded(at), (w * 1000.0).round() / 1000.0))
+/// The cells whose samples hold both sides of a gap, and the narrowest: where, and how wide.
+pub(super) fn glued<'a>(classified: impl Iterator<Item = &'a Classified>) -> Option<(usize, V3, f64)> {
+    let mut at: Vec<_> = classified.filter_map(|c| c.gap.as_ref()?.bridge.map(|b| (key(c), b))).collect();
+    at.sort_by_key(|a| a.0);
+    at.dedup_by_key(|a| a.0);
+    at.iter().map(|a| a.1).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(w, p)| (at.len(), p, w))
 }
 
 /// A whole-cell interface parallel to a wall, on a plane a claim's grid shares with the next

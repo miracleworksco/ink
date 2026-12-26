@@ -74,7 +74,7 @@ fn a_probe_that_ends_on_its_own_gives_the_full_budgets_answer_bit_for_bit() {
         let whole = prove_empty_within(&tape, None, &ctx, lo, hi, None, 0.5 * tol, tol, full);
         let mut answered = false;
         for probe in [1, 4, 16, 64, 256, 384, 512, 640, 1024, full] {
-            match prove_empty_unlimited_within(&tape, &ctx, lo, hi, None, 0.5 * tol, tol, probe) {
+            match prove_empty_unlimited_within(&tape, None, &ctx, lo, hi, None, 0.5 * tol, tol, probe) {
                 Some(p) => {
                     assert_eq!(p, whole, "{name}: a probe of {probe} boxes answered unlike the full budget");
                     (answered, answered_early) = (true, answered_early || probe < full);

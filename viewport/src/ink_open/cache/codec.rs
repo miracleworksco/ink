@@ -1,5 +1,5 @@
 use super::{Fitted, Key, Motion, Refused};
-use crate::ink_open::{Leaf, Made, program};
+use crate::ink_open::{FORMULA_VERSION, Leaf, Made, program};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -30,7 +30,7 @@ impl Kind {
 pub(super) const FIT: &Kind = &Kind { ext: "fit", magic: b"INKFIT03" };
 pub(super) const MADE: &Kind = &Kind { ext: "made", magic: b"INKMAD02" };
 pub(super) const MOTION: &Kind = &Kind { ext: "motion", magic: b"INKMOT04" };
-/// A whole open (`kept`), keyed by the build of Ink that wrote it: its layout is that build's.
+/// A whole open (`kept`), its layout said by its name.
 pub(in crate::ink_open) const OPEN: &Kind = &Kind { ext: "open", magic: b"INKOPEN\0" };
 pub(super) const PAINT: &Kind = &Kind { ext: "paint", magic: b"INKPNT02" };
 
@@ -92,7 +92,9 @@ pub(super) fn encode_fitted(f: &Fitted) -> Option<Vec<u8>> {
     match formulas {
         None => buf.push(0),
         Some(r) => {
-            buf.push(1);
+            // Only a partial fit stores formulas specialized by the kernel's interval bounds.
+            buf.push(2);
+            buf.extend_from_slice(FORMULA_VERSION.as_bytes());
             write_program(&mut buf, &r.whole);
             write_u64(&mut buf, r.own.len() as u64);
             for p in &r.own {
@@ -437,7 +439,8 @@ pub(super) fn decode_fitted_disk(raw: &[u8]) -> Option<Fitted> {
     let program = |r: &mut Reader| r.program().filter(|p| !p.code.is_empty() && p.code.iter().all(|n| n.op as u32 != crate::compiled::GRID));
     let formulas = match r.u8()? {
         0 => None,
-        1 => {
+        // Tag 1 predates formula versioning and may have pruned real material.
+        2 if r.take(FORMULA_VERSION.len())? == FORMULA_VERSION.as_bytes() => {
             let whole = program(&mut r)?;
             let own_len = r.len_of(8)?;
             let own = (0..own_len).map(|_| program(&mut r)).collect::<Option<_>>()?;

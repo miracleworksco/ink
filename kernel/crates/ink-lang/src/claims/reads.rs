@@ -134,11 +134,12 @@ pub fn assembly_reads_t(v: &mut ModelView, top: &str) -> bool {
 }
 
 pub fn claims_at_one_moment(v: &mut ModelView) -> Result<Vec<String>, InkError> {
-    let list: Vec<(String, Claim, Option<u32>, crate::Scope)> = v.doc.asserts.iter().map(|a| (a.name.clone(), a.claim.clone(), a.bound, a.scope)).collect();
+    let span_of = v.doc.claim_span();
+    let list: Vec<(String, Claim, Option<u32>, Option<(f64, f64)>)> = v.doc.asserts.iter().map(|a| (a.name.clone(), a.claim.clone(), a.bound, span_of(a))).collect();
     let mut out = Vec::new();
     let mut dynamics = None;
-    for (name, claim, bound, file) in list {
-        v.motion_of(file)?;
+    for (name, claim, bound, span) in list {
+        v.motion_over(span)?;
         let c = v.doc.claim_at(&claim, bound, &v.ctx);
         let roots = v.doc.claim_motion_inputs(&c, bound);
         if one_moment_of(v, &roots).is_some() && (clock_input(v, &roots) || *dynamics.get_or_insert_with(|| assembly_reads_t(v, "root"))) {

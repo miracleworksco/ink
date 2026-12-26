@@ -108,9 +108,9 @@ pub(super) fn change(here: &[f64], ways: &[bool], left: &mut dyn FnMut(f64) -> R
 fn forcing(model: &Model, lay: &Layout, grip: &[Grip], t: f64, y: &[f64], ev: &Eval) -> Result<Vec<Vec<f64>>, String> {
     let (ns, n, nq) = (lay.ns, lay.n(), model.coords.len());
     let sim: Vec<[f64; 3]> = (0..ns).map(|i| [y[i], y[n + i], ev.acc[i]]).collect();
-    let mut released = vec![0.0; lay.nr];
+    let mut released = vec![[0.0; 3]; lay.nr];
     for (j, &w) in lay.w.iter().enumerate() {
-        released[w] = ev.acc[ns + j];
+        released[w] = [y[ns + j], y[n + ns + j], ev.acc[ns + j]];
     }
     let rows: Vec<usize> = model.simulated.iter().map(|s| s.0).chain(lay.w.iter().map(|&w| nq + w)).collect();
     let sources = model.mass_sources(t, &model.beside(t, &sim)?, &released)?;
@@ -330,11 +330,15 @@ fn either(one: Vec<f64>, other: Vec<f64>) -> (Vec<f64>, Option<Vec<f64>>) {
 impl Sensitivity {
     pub(super) fn start(model: &Model, lay: &Layout, grip: &[Grip], t: f64, y: &[f64], ev: &Eval, still: &[[f64; 3]]) -> Result<Option<Sensitivity>, String> {
         let (ns, n, nq) = (lay.ns, lay.n(), model.coords.len());
-        let at_rest = model.mass_sources(t, still, &vec![0.0; lay.nr])?;
+        let mut leant = vec![[0.0; 3]; lay.nr];
+        lay.w.iter().zip(&y[ns..n]).for_each(|(&w, &d)| leant[w][0] = d);
+        let at_rest = model.mass_sources(t, still, &leant)?;
         if at_rest.is_empty() {
             return Ok(None);
         }
-        let lu = (!lay.w.is_empty()).then(|| Lu::of(ev.keff.clone()).ok_or("the springs' stiffness is singular at the start")).transpose()?;
+        let lu = (!lay.w.is_empty())
+            .then(|| Lu::of(if lay.falls.is_some() { ev.keff.clone() } else { ev.held(ns) }).ok_or("the springs' stiffness is singular at the start"))
+            .transpose()?;
         let mut s = Vec::with_capacity(at_rest.len());
         for source in &at_rest {
             let mut sj = vec![0.0; 2 * n];

@@ -35,6 +35,8 @@ pub(crate) struct DeclaredRequirementDto {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ChecksMetaDto {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) unfinished_requirements: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) coverage_line: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) has_cases: bool,
@@ -65,6 +67,9 @@ pub(crate) struct PartDto {
     pub(crate) size_mm: Option<[f32; 3]>,
     pub(crate) frames: Vec<String>,
     pub(crate) placed_on: Vec<String>,
+    /// Why it is only a guess at where a wire would lie: what the wire was refused for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) guess: Option<String>,
     pub(crate) mpn: Option<String>,
     pub(crate) manufacturer: Option<String>,
     pub(crate) catalog_name: Option<String>,
@@ -163,12 +168,14 @@ pub(crate) struct EngineStateDto {
     pub(crate) project: String,
     pub(crate) file: Option<String>,
     pub(crate) file_abs: Option<String>,
+    // The supervisor reads this prefix without decoding the large parts and checks arrays.
+    pub(crate) refining: bool,
+    pub(crate) build: BuildStatus,
     pub(crate) source_fingerprint: Option<String>,
     /// Changes when an input used only in an alternate case changes.
     pub(crate) case_revision: u64,
     pub(crate) target: Option<String>,
     pub(crate) model_name: String,
-    pub(crate) build: BuildStatus,
     pub(crate) bounds: Option<BoundsDto>,
     pub(crate) time_span: [f64; 2],
     pub(crate) t: f64,
@@ -195,7 +202,8 @@ pub(crate) struct EngineStateDto {
     pub(crate) load_ms: Option<u64>,
     pub(crate) boxes: usize,
     pub(crate) bundle_revision: u64,
-    pub(crate) refining: bool,
+    /// What is shown is as another version of Ink left it, until this one has built the model.
+    pub(crate) older: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) build_progress: Option<BuildProgressDto>,
     pub(crate) mcp_url: String,
@@ -216,6 +224,13 @@ pub(crate) struct EngineStateDto {
     /// Values given that the last load refused, dropped from `params`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) dropped_params: Vec<DroppedParamDto>,
+    /// What of the picture is not as the model has it, for the viewer to say.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) picture_notes: Vec<String>,
+    /// Params the engine draws moved as they are dragged (`POST /params/sweep`), though `ink check` may say `rebuild`: it reads
+    /// the wires between moving parts as they were laid, and here they follow.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) live_params: Vec<String>,
     #[serde(skip)]
     #[cfg_attr(test, schemars(skip))]
     pub(crate) sse_json: OnceLock<Arc<String>>,

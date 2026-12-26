@@ -2,13 +2,16 @@ use super::*;
 use ink_core::interval::I;
 use std::sync::Arc;
 
+ink_core::saved! {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProvidedParam {
     pub param: usize,
     pub range: I,
     pub(crate) allocation: Option<Arc<materials::Allocation>>,
 }
+}
 
+ink_core::saved! {
 /// Where a number param's default is written: what "apply to file" rewrites.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParamSource {
@@ -16,6 +19,7 @@ pub struct ParamSource {
     pub line: u32,
     /// 1-based, in characters (as `Sexp::col`).
     pub col: u32,
+}
 }
 
 /// How a viewer shows a param changed live (`Doc::live`).
@@ -111,6 +115,10 @@ pub trait ParamProvider: Send + Sync {
     fn note(&self) -> Option<String> {
         None
     }
+    /// A physical effect omitted from this answer, even if the solve converged.
+    fn left_out(&self) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -118,6 +126,8 @@ pub struct Steps {
     pub ends: Vec<f64>,
     pub unchecked: Vec<(f64, f64)>,
     pub loose: Vec<(f64, f64)>,
+    /// What moves faster than the loose steps follow, by name: none where that is no one part.
+    pub strays: Vec<String>,
     pub basis: String,
 }
 
@@ -134,6 +144,7 @@ impl Providers {
     }
 }
 
+ink_core::saved! {
 #[derive(Clone, Debug)]
 pub struct Solve {
     pub ext: usize,
@@ -142,6 +153,7 @@ pub struct Solve {
     pub on_t: bool,
     pub on_demand: bool,
     pub warm_starts: bool,
+}
 }
 
 impl Solve {
@@ -202,6 +214,7 @@ pub(super) fn solve_order(solves: &[(&[usize], &[usize])]) -> Result<Vec<usize>,
     Ok(order)
 }
 
+ink_core::saved! {
 #[derive(Clone)]
 pub(crate) struct Provided {
     inputs: Vec<u64>,
@@ -209,6 +222,7 @@ pub(crate) struct Provided {
     values: Vec<f64>,
     bounds: Vec<ProvidedParam>,
     pub(crate) unsettled: Option<String>,
+}
 }
 
 impl Follow {
@@ -362,10 +376,24 @@ impl Doc {
 
     fn provide_each(&self, params: &mut [f64], t: f64) -> Vec<(usize, Refused)> {
         let mut failed = Vec::new();
+        // The params as the estimates read them, made once for all of them that follow one another.
+        let mut pose: Option<Ctx> = None;
         for (i, s) in self.solves.iter().enumerate() {
             if !self.provided_always(i) {
+                // A conditional estimate costs a number to work out, so any pose has it where it applies. Refused, it has no
+                // value there, and is an error to those alone who read it (`available`).
+                if let Some(guard) = estimate::Estimate::of(&self.ext[s.ext]) {
+                    let ctx = pose.get_or_insert_with(|| Ctx::new(t, params.to_vec()));
+                    let known = s.reads.iter().all(|&k| !params[k].is_nan());
+                    let applies = known && if s.on_t { self.provide_one(i, params, t).is_ok() } else { guard.applies(ctx) };
+                    for &k in &s.owns {
+                        params[k] = if applies { 0.0 } else { f64::NAN };
+                        ctx.params[k] = params[k];
+                    }
+                }
                 continue;
             }
+            pose = None;
             let before: Vec<f64> = s.owns.iter().map(|&k| params[k]).collect();
             if let Err(m) = self.provide_one(i, params, t) {
                 for (&k, v) in s.owns.iter().zip(before) {
@@ -406,6 +434,21 @@ impl Doc {
         if self.solves.is_empty() { Vec::new() } else { self.solves_under(&self.params_read(roots)) }
     }
 
+    /// The solves `roots` read, upstream first, each with the params its provider reads now.
+    pub(crate) fn solves_behind(&self, roots: &[NodeId]) -> std::collections::BTreeMap<usize, Vec<usize>> {
+        let (mut todo, mut under) = (self.params_read(roots), std::collections::BTreeMap::new());
+        while let Some(k) = todo.pop() {
+            for (i, s) in self.solves.iter().enumerate() {
+                if s.owns.contains(&k) && !under.contains_key(&i) {
+                    let reads = self.ext[s.ext].form.provider(self).and_then(|p| p.reads()).unwrap_or_else(|| s.reads.clone());
+                    todo.extend(&reads);
+                    under.insert(i, reads);
+                }
+            }
+        }
+        under
+    }
+
     pub fn want(&mut self, roots: &[NodeId]) {
         let ks = self.params_read(roots);
         self.want_params(&ks);
@@ -417,7 +460,19 @@ impl Doc {
     }
 
     pub(crate) fn want_params(&mut self, ks: &[usize]) {
-        for i in self.solves_under(ks) {
+        if self.for_weighing() {
+            return;
+        }
+        let under = self.solves_under(ks);
+        self.want_solves(&under);
+    }
+
+    pub(crate) fn want_solves(&mut self, under: &[usize]) {
+        if self.for_weighing() {
+            return;
+        }
+        self.settle_masses(under);
+        for &i in under {
             if self.solves[i].on_demand {
                 self.wanted.extend(self.solves[i].owns.iter().copied());
             }
@@ -437,7 +492,7 @@ impl Doc {
         !self.wanted.contains(&k) && self.solves.iter().any(|s| s.on_demand && s.owns.contains(&k))
     }
 
-    pub fn ctx_at(&self, overrides: &[(String, crate::Given)], t: f64) -> Result<(Ctx, Vec<(usize, InkError)>), String> {
+    pub(crate) fn ctx_at(&self, overrides: &[(String, crate::Given)], t: f64) -> Result<(Ctx, Vec<(usize, InkError)>), String> {
         self.covers_t(t, None).map_err(|e| format!("{} ({})", e.message, e.hint.unwrap_or_default()))?;
         let providers = self.providers();
         let mut params: Vec<f64> = self.params.iter().map(|p| p.default).collect();

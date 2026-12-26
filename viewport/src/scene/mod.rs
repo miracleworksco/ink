@@ -7,7 +7,8 @@ mod patch;
 #[cfg(test)]
 mod tests;
 mod tlas;
-pub(crate) use tlas::{refit, tree_cost};
+pub(crate) use build::Ready;
+pub(crate) use tlas::{eye_in_body, refit, tree_cost};
 
 pub use body::build_body;
 pub use ops::{build_ops_reg64, rewrite_ops_blob_reg64};
@@ -124,7 +125,7 @@ pub struct GpuInst {
     pub body: u32,
     pub anchor: [f32; 4],
     pub s: [[f32; 4]; 3],
-    /// Its fourth: 1 where the body ever moves (lit/ground.wgsl keeps what it finds of the rest).
+    /// Its fourth: 1 where the body ever moves (lit/ground.wgsl keeps what it finds of the rest), and over 1 by what a strand's rod turns.
     pub lo: [f32; 4],
     pub unit: [f32; 4],
 }
@@ -160,8 +161,15 @@ pub struct Scene {
     pub refused: usize,
     pub placing: Vec<Placing>,
     pub inst_body: Vec<u32>,
+    /// For each placed piece of a belt or chain, the placed body that stands for all of it: one of them, or the whole
+    /// kept beside them (`ink_open::Options::pieces`). None placed by another's: a part of its own.
+    pub piece_of: Vec<Option<u32>>,
+    /// The strands along the timeline, whose rods the placed bodies among these are, for who has no solver.
+    pub hung: std::sync::Arc<[crate::strands::Hanging]>,
     /// Which placed bodies ever move, or change shape: none known, all still.
     pub moves: Vec<bool>,
+    /// How far each placed body turns from end to end, where it is a strand's rod (strands.rs); empty where none is.
+    pub turns: Vec<f32>,
     bounds: Vec<Option<([f32; 3], [f32; 3])>>,
     pub shown: Vec<u32>,
     pub moving: Option<std::sync::Arc<crate::shapes::Moving>>,
@@ -176,6 +184,13 @@ pub struct Scene {
     /// The ops blobs (`254`: lists of steps) `patch` appended after `surf`, as byte offsets from
     /// `meta_ops * 4` (bundle.rs `patch_ops_offsets`: the ops table names only those before).
     pub patch_ops: Vec<u32>,
+}
+
+impl Scene {
+    /// The placed bodies a list of parts shows: a belt drawn as its pieces, once (`piece_of`).
+    pub fn listed(&self) -> impl Iterator<Item = usize> + '_ {
+        self.piece_of.iter().enumerate().filter(|(i, of)| of.is_none_or(|of| of as usize == *i)).map(|(i, _)| i)
+    }
 }
 
 /// The geometry words `Scene::patch` appended: where they start in the scene's words (bundle.rs

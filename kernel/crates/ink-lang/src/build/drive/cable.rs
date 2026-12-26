@@ -70,7 +70,7 @@ fn tangent(c: [f64; 3], u: [f64; 3], r: f64, dir: f64, x: [f64; 3], side: f64) -
 }
 
 impl Doc {
-    fn cable_part(&mut self, path_at: &Sexp) -> R<(String, Xf)> {
+    pub(super) fn cable_part(&mut self, path_at: &Sexp) -> R<(String, Xf)> {
         let path = self.name_of(path_at)?;
         let asm = &self.building.as_ref().unwrap().asm;
         self.check_contact_path(asm, &path).map_err(|m| self.err_hint(path_at, m, Some("a drive's stations are instances placed above it".into())))?;
@@ -78,7 +78,7 @@ impl Doc {
         Ok((path, xf))
     }
 
-    fn point_of(&self, v: &Value, at: &Sexp) -> R<[NodeId; 3]> {
+    pub(super) fn point_of(&self, v: &Value, at: &Sexp) -> R<[NodeId; 3]> {
         match v {
             Value::Vec(p) if p.len() == 3 => Ok([self.as_field(p[0].clone(), at)?, self.as_field(p[1].clone(), at)?, self.as_field(p[2].clone(), at)?]),
             _ => Err(self.err(at, "a cable's path gave no point")),
@@ -191,6 +191,9 @@ impl Doc {
         if open && advance.is_some() {
             return Err(bad(self, c, "its anchors hold an open cable's material, so it has no (advance ...): it follows them"));
         }
+        let read = stops.iter().map(|s| (format!("where '{}' is", s.path), s.xf.entries().into_iter().chain(s.o).chain(s.u).collect()));
+        let read: Vec<_> = read.chain([("its advance".to_string(), advance.into_iter().collect())]).collect();
+        self.drive_unsettled(c, &name, read)?;
         // An end on the wheel it is written beside is fixed to that wheel: the cable's wrap starts there.
         let seated_first = open && n > 2 && stops[1].wheel() && stops[1].path == stops[0].path;
         let seated_last = open && n > 2 && stops[n - 2].wheel() && stops[n - 2].path == stops[n - 1].path;
@@ -376,8 +379,8 @@ impl Doc {
         let shape = self.std_call("cable-along", vec![d_at.clone(), route.clone()], c)?;
         let carried = self.std_call("cable-carried", vec![d_at, route.clone(), fld(nominal), fld(shift)], c)?;
         let body = format!("{asm}/{name}");
-        let sym = |k: &str| Sexp { k: SK::Sym(k.to_string()), line: c.line, col: c.col };
-        let list = |items: Vec<Sexp>| Sexp { k: SK::List(items.into()), line: c.line, col: c.col };
+        let sym = |k: &str| Sexp::new(SK::Sym(k.to_string()), c.line, c.col);
+        let list = |items: Vec<Sexp>| Sexp::new(SK::List(items.into()), c.line, c.col);
         let mut clauses = vec![list(vec![sym("shape"), sym("drive.shape")]), list(vec![sym("attr"), sym("carried"), sym("drive.carried")])];
         {
             // What the cable is bought as, unless the design says: rope of its diameter, cut to its length.
@@ -394,7 +397,7 @@ impl Doc {
             if !says(&["description"]) {
                 let rope = rope_name.clone().unwrap_or_else(|| "rope".to_string());
                 let description = format!("{rope}, {d} mm, cut {cut:.1} mm{}", if open { "" } else { " and joined in a loop" });
-                clauses.push(list(vec![sym("attr"), sym("description"), Sexp { k: SK::Str(description), line: c.line, col: c.col }]));
+                clauses.push(list(vec![sym("attr"), sym("description"), Sexp::new(SK::Str(description), c.line, c.col)]));
             }
             clauses.extend(crate::sexp::parse(&ours.join("\n")).expect("the cable's attributes parse"));
         }
@@ -501,13 +504,13 @@ impl Doc {
             };
             // A cable ending on a wheel is fixed to it: nothing passes, and the wheel is its part's.
             let holds_end = seated(k_in) || seated(k_out);
-            let moves = fx.iter().any(|&f| self.g.constant_value(f).is_none());
+            let moves = self.drive_moves(&fx);
             let asm_now = &self.building.as_ref().unwrap().asm;
             let anchored = stops.iter().any(|e| e.kind == Node::Anchor && e.path == path);
             let own = asm_now.instances.iter().position(|x| x.name == path).filter(|&k| asm_now.instances[k].joint.is_none() && !anchored);
             let free = match kind {
                 Node::Sheave => own,
-                _ => own.filter(|_| !moves && self.rides_a_turn(&path, 0).is_none()),
+                _ => own.filter(|_| !moves && self.rides_a_turn(&path).is_none()),
             };
             if let Some(k) = free {
                 self.drive_unridden(&name, &path, &at)?;
@@ -602,6 +605,7 @@ impl Doc {
         }
         all.push(("drive".into(), Value::Data(Data::new(data))));
         built.attrs = Attrs::new(all);
+        built.shape = self.drive_marked(built.shape);
         let idx = self.bodies.len();
         self.body_index.insert(body, idx);
         self.bodies.push(built);

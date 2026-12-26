@@ -1,5 +1,7 @@
 //! Skipped (said on stderr) where this machine shows no GPU.
-use ink_viewport::{Arrow, CameraPose, Drag, Event, FrameSubmission, Gpu, Image, Input, InstanceMode, LookMode, OpenOptions, SharedGpu, SlicePlane, Stage, ViewPreset, Viewport};
+use ink_viewport::{
+    Arrow, CameraPose, Drag, Event, FrameSubmission, Gpu, Image, Input, InstanceMode, LookMode, OpenOptions, SharedGpu, SlicePlane, Stage, ViewPreset, Viewport, strands,
+};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -453,6 +455,80 @@ fn a_playing_mechanism_keeps_its_history_carried_by_each_parts_motion() {
     assert!(later < off[0], "the history's detail: {off:?}");
 }
 
+/// Turned among ghosts, a solid part is drawn at more pixels than they are traced for (lit/veil_fill.wgsl): it is where it
+/// is and of its colour up to its edge, and they are as strong before it, beside it and behind it as in a whole picture.
+#[test]
+fn a_solid_part_turned_among_ghosts_is_sharper_than_they_are() {
+    let _one = one_at_a_time();
+    let Some(gpu) = host_gpu() else {
+        eprintln!("skipped: no GPU on this machine");
+        return;
+    };
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("viewport-among-ghosts");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("three.ink");
+    let behind: String = (0..6).map(|k| format!(" (instance behind{k} plate (at (move -6 {} 0)))", 12 + 3 * k)).collect();
+    let text = format!(
+        "(import \"std\")\n(body part (shape (box 8 8 8)) (attr color (vec 0.9 0.1 0.05)))\n(body plate (shape (box 30 1 12)))\n\
+         (assembly root (instance part part) (instance before plate (at (move 16 -12 0))){behind})\n"
+    );
+    std::fs::write(&file, text).unwrap();
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let open = || {
+        let mut vp = Viewport::new_in_memory(gpu.clone(), format, (W, H), 1.0);
+        vp.load_ink_with(&file, OpenOptions { fit_in_background: false, ..Default::default() }).unwrap();
+        vp.set_instance_modes(&[&[InstanceMode::Solid][..], &[InstanceMode::Ghost; 7]].concat());
+        vp.set_camera(CameraPose::look_at([4.0, -45.0, 12.0], [0.0, 0.0, 0.0], 40.0).unwrap());
+        vp
+    };
+    let (mut vp, mut whole) = (open(), open());
+    vp.set_moving_scale(0.25);
+    vp.set_target_fps(30.0);
+    let texture = render_texture(&gpu, format);
+    let view = texture.create_view(&Default::default());
+    vp.input(Input::Cursor { x: W as f64 / 2.0, y: H as f64 / 2.0 });
+    vp.input(Input::Press(Drag::Orbit));
+    // (Till the shaders that do it are made, and its cost is known, all is drawn at a quarter or less.)
+    let (began, mut k, mut since) = (Instant::now(), 0, 0);
+    while since < 8 {
+        k += 1;
+        vp.input(Input::Cursor { x: W as f64 / 2.0 + f64::from(k % 40), y: H as f64 / 2.0 });
+        vp.tick(1.0 / 60.0);
+        let f = vp.render_to(&view).unwrap().expect("a moving picture");
+        assert!(f.moving && f.complete, "{f:?}");
+        since = if f.width == W / 2 { since + 1 } else { 0 };
+        // (From the same place whenever that was, so what is compared is always the same picture.)
+        k = if since == 1 { 0 } else { k };
+        assert!(began.elapsed().as_secs() < 60, "never drawn at more: {f:?}");
+    }
+    let shown = target_pixels(&gpu, &texture);
+    whole.set_camera(vp.camera().unwrap());
+    let reference = whole.snapshot(1).unwrap().0.rgba;
+    let red = |p: &[u8; 4]| p[0] as i32 > p[2] as i32 + 40;
+    let pairs = || shown.as_chunks::<4>().0.iter().zip(reference.as_chunks::<4>().0);
+    let (part, astray) = (pairs().filter(|p| red(p.1)).count(), pairs().filter(|p| red(p.0) != red(p.1)).count());
+    assert!(part > 1000 && astray < part / 20, "{astray} of the part's {part} pixels astray");
+    let off = |at: &dyn Fn(&[u8; 4]) -> bool| {
+        let d: Vec<u32> = pairs().filter(|p| at(p.1)).map(|(a, b)| (0..3).map(|c| u32::from(a[c].abs_diff(b[c]))).sum::<u32>() / 3).collect();
+        d.iter().sum::<u32>() as f64 / d.len() as f64
+    };
+    let (on, about) = (off(&|p| red(p)), off(&|p| !red(p)));
+    assert!(on < 6.0 && about < 3.0, "off by {on:.1} of 255 on the part and {about:.1} about it");
+    // Just within its edge, where what is traced about it is mostly of the ghost behind: none of that over it. (Blue, which it has least of.)
+    let at = |x: i32, y: i32| (0..W as i32).contains(&x) && (0..H as i32).contains(&y) && red(&reference.as_chunks::<4>().0[(y * W as i32 + x) as usize]);
+    let all = |x: i32, y: i32, by: i32| (-by..=by).all(|d| at(x + d, y) && at(x, y + d));
+    let rim = |x: i32, y: i32| all(x, y, 3) && !all(x, y, 8);
+    let blue: Vec<i32> = (0..H as i32)
+        .flat_map(|y| (0..W as i32).map(move |x| (x, y)))
+        .filter(|&(x, y)| rim(x, y))
+        .map(|(x, y)| 4 * (y * W as i32 + x) as usize + 2)
+        .map(|i| shown[i] as i32 - reference[i] as i32)
+        .collect();
+    let over = blue.iter().sum::<i32>() as f64 / blue.len() as f64;
+    assert!(blue.len() > 100 && over.abs() < 0.7, "{over:.2} more of the ghosts' blue within the edge ({} pixels)", blue.len());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn a_moving_model_has_a_span_and_plays() {
     let _one = one_at_a_time();
@@ -497,6 +573,43 @@ fn steady_playback_queues_the_next_moment_without_a_sizing_trial() {
     gpu.try_wait().unwrap();
     let receipt = vp.poll_frame().unwrap().unwrap();
     assert!(receipt.complete && receipt.time.unwrap() > warm.time.unwrap(), "{warm:?} -> {receipt:?}");
+}
+
+#[test]
+fn a_dragged_slider_is_drawn_as_play_is_and_rests_where_it_is_left() {
+    let _one = one_at_a_time();
+    let Some(gpu) = host_gpu().filter(|g| g.timer) else { return };
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let mut vp = Viewport::new_in_memory(gpu.clone(), format, (W, H), 1.0);
+    vp.load_ink_with(&fixture("turning.ink"), OpenOptions { fit_in_background: false, ..Default::default() }).unwrap();
+    vp.input(Input::Look(LookMode::Plain));
+    let target = render_target(&gpu, format);
+    let drag = |vp: &mut Viewport, t: f64| {
+        vp.set_time(t);
+        vp.tick(1.0 / 60.0);
+        vp.render_to(&target).unwrap().unwrap()
+    };
+    assert!(!drag(&mut vp, 0.1).moving, "one moment asked for is a picture of it");
+    assert!(drag(&mut vp, 0.12).moving && drag(&mut vp, 0.14).moving);
+    vp.set_time(0.16);
+    vp.tick(1.0 / 60.0);
+    assert_eq!(vp.submit_frame(&target).unwrap(), FrameSubmission::Submitted, "not waited for");
+    gpu.try_wait().unwrap();
+    assert_eq!(vp.poll_frame().unwrap().unwrap().time, Some(0.16));
+    let mut asleep = false;
+    for _ in 0..12 {
+        vp.tick(1.0 / 60.0);
+        asleep = !vp.wants_frame();
+        if !asleep {
+            vp.render_to(&target).unwrap();
+        }
+    }
+    assert!(asleep, "left there, it is drawn as it rests");
+    // A still taken in a drag is of its moment, as any.
+    drag(&mut vp, 0.5);
+    drag(&mut vp, 0.52);
+    let (_, f) = vp.snapshot(1).unwrap();
+    assert!(f.is_some_and(|f| !f.moving && f.time == Some(0.52)), "{f:?}");
 }
 
 #[test]
@@ -667,12 +780,16 @@ fn repairing_an_import_recovers_a_failed_first_open() {
     let child = dir.join("nested/part.ink");
     std::fs::write(&file, "(import \"nested/part.ink\")").unwrap();
     std::fs::write(&child, "(body").unwrap();
+    let target = render_target(&gpu, wgpu::TextureFormat::Rgba8Unorm);
     let mut vp = Viewport::new_in_memory(gpu, wgpu::TextureFormat::Rgba8Unorm, (W, H), 1.0);
     vp.load_ink_in_background(&file, OpenOptions { fit_in_background: false, ..Default::default() });
+    vp.render_to(&target).unwrap();
+    assert!(!vp.wants_frame(), "it says that it is loading");
     assert!(matches!(next_event(&mut vp, Duration::from_secs(30)), Some(Event::LoadFailed(_))));
     std::fs::write(&child, "(import \"missing.ink\")").unwrap();
     let event = next_event(&mut vp, Duration::from_secs(30));
     assert!(matches!(&event, Some(Event::LoadFailed(e)) if e.message.contains("missing.ink")), "{event:?}");
+    assert!(vp.status().contains("would not open") && vp.wants_frame(), "the window says so: {}", vp.status());
     assert!(vp.model().is_none());
     std::fs::write(&child, std::fs::read(fixture("solid.ink")).unwrap()).unwrap();
     let event = next_event(&mut vp, Duration::from_secs(30));
@@ -1618,6 +1735,53 @@ fn a_moving_parts_bounds_are_where_it_is_at_the_time_shown() {
         settle(&mut vp);
         assert!((vp.camera().unwrap().target[0] - 10.0 * t).abs() < 0.01);
     }
+}
+
+/// A host's window left alone, till nothing more is coming: it draws where a frame is wanted, and else sleeps to `next_wake`.
+#[track_caller]
+fn left_alone(vp: &mut Viewport, target: &wgpu::TextureView) {
+    let t = Instant::now();
+    while vp.wants_frame() || vp.upgrading() {
+        assert!(t.elapsed().as_secs() < 120, "it never came to rest: wants a frame {}, upgrading {}", vp.wants_frame(), vp.upgrading());
+        vp.poll_watch();
+        vp.tick(0.0);
+        if vp.wants_frame() {
+            vp.render_to(target).unwrap();
+        } else {
+            std::thread::sleep(vp.next_wake().map_or(Duration::ZERO, |at| at.saturating_duration_since(Instant::now())));
+        }
+    }
+}
+
+/// While the shaders that march it are made, a ghost drawn from a formula is a film (lit/sheets.wgsl `film_box`): none is left in a
+/// window nobody touches, nor in a snapshot.
+#[test]
+fn a_ghosts_film_gives_way_to_its_formula() {
+    let _one = one_at_a_time();
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    // At rest on a device of its own, whose shaders for a ghost are not made yet, as its parts are made ghosts.
+    let ghosts = || {
+        let gpu = host::host_gpu()?;
+        let live = render_texture(&gpu, format);
+        let target = live.create_view(&Default::default());
+        let mut vp = Viewport::new_in_memory(gpu.clone(), format, (W, H), 1.0);
+        vp.load_ink_with(&fixture("moving.ink"), OpenOptions { fit: false, ..Default::default() }).unwrap();
+        left_alone(&mut vp, &target);
+        vp.set_instance_modes(&[InstanceMode::Ghost; 2]);
+        Some((vp, gpu, live, target))
+    };
+    let Some((mut vp, gpu, live, target)) = ghosts() else {
+        eprintln!("skipped: no GPU on this machine");
+        return;
+    };
+    left_alone(&mut vp, &target);
+    let shown = target_pixels(&gpu, &live);
+    let exact = vp.snapshot(16).unwrap().0;
+    let (mut vp, ..) = ghosts().unwrap();
+    vp.start_snapshot(16).unwrap();
+    let kept = std::iter::repeat_with(|| vp.poll_snapshot()).find_map(|r| r).unwrap().unwrap().0;
+    let off = |rgba: &[u8]| rgba.iter().zip(&exact.rgba).filter(|(a, b)| a.abs_diff(**b) > 4).count();
+    assert_eq!((off(&shown), off(&kept.rgba)), (0, 0), "a film in the window left alone, or in the snapshot asked for as the ghosts came");
 }
 
 #[test]
@@ -3051,5 +3215,406 @@ fn snapshots_are_byte_identical(gpu: &Arc<Gpu>, path: &Path) {
         } else {
             baseline = Some(img);
         }
+    }
+}
+
+/// A wire of 40 mm from a fixed point to the slider of moving.ink: two straights and the half turn between them.
+fn hung(from: [f64; 3], to: [f64; 3]) -> Vec<strands::Piece> {
+    let (r, long) = (0.5 * (to[0] - from[0]), 40.0);
+    let low = |p: [f64; 3]| [p[0], p[1], p[2] - 0.5 * (long - std::f64::consts::PI * r)];
+    let bend = strands::Bend { centre: [from[0] + r, from[1], low(from)[2]], axis: [0.0, -1.0, 0.0], radius: r, angle: std::f64::consts::PI };
+    let straight = |from, to| strands::Piece { from, to, bend: None };
+    vec![straight(from, low(from)), strands::Piece { from: low(from), to: low(to), bend: Some(bend) }, straight(low(to), to)]
+}
+
+#[test]
+fn a_strand_is_a_part_that_follows_the_model_and_stills_wait_for_it() {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
+    let _one = one_at_a_time();
+    let Some(gpu) = host_gpu() else {
+        eprintln!("skipped: no GPU on this machine");
+        return;
+    };
+    let (made, takes_ms, fails) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let ends = |t: f64| [[-20.0, 0.0, 0.0], [10.0 * t, 0.0, 0.0]];
+    let make = {
+        let (made, takes_ms, fails) = (made.clone(), takes_ms.clone(), fails.clone());
+        strands::Make(Arc::new(move |_| {
+            made.fetch_add(1, SeqCst);
+            let (takes_ms, fails) = (takes_ms.clone(), fails.clone());
+            vec![strands::Run {
+                strands: vec![strands::Strand { path: "root/wire".into(), on: None, radius: 0.5, color: [0.1, 0.8, 0.1], roughness: 0.5 }],
+                settle: Box::new(move |pose, _, _| {
+                    std::thread::sleep(Duration::from_millis(takes_ms.load(SeqCst)));
+                    if fails.load(SeqCst) == 0 { Ok(vec![hung(ends(pose.t)[0], ends(pose.t)[1])]) } else { Err("no rest".into()) }
+                }),
+                ends: Box::new(move |pose| vec![ends(pose.t)]),
+            }]
+        }))
+    };
+    let mut vp = Viewport::new_in_memory(gpu, wgpu::TextureFormat::Rgba8UnormSrgb, (W, H), 1.0);
+    let info = vp.load_ink_with(&fixture("moving.ink"), OpenOptions { fit_in_background: false, strands: Some(make), ..Default::default() }).unwrap();
+    let wire: Vec<_> = info.parts.iter().filter(|p| p.path == "root/wire").collect();
+    assert_eq!((wire.len(), wire.iter().filter(|p| p.piece_of.is_none()).count()), (strands::PIECES, 1), "one part, of many pieces");
+    let right = |vp: &mut Viewport| f64::from(vp.bounds_of("root/wire").unwrap().1[0]) - 0.5;
+
+    vp.set_view_preset(ViewPreset::Front);
+    settle(&mut vp);
+    takes_ms.store(150, SeqCst);
+    for t in [0.0, 1.0] {
+        vp.set_time(t);
+        let (img, _) = vp.snapshot(1).unwrap();
+        assert!(!vp.strands_behind() && (right(&mut vp) - 10.0 * t).abs() < 0.1, "a still at {t} s is of the wire there: {}", right(&mut vp));
+        assert!(img.rgba.as_chunks::<4>().0.iter().filter(|p| green_pixel(**p)).count() > 50, "and shows it");
+    }
+    let place = (0..H).flat_map(|y| (0..W).map(move |x| (x, y))).step_by(7).find_map(|(x, y)| vp.pick(x.into(), y.into()).filter(|p| p.part == "root/wire"));
+    assert_eq!(place.map(|p| p.instance), Some(wire[0].instance), "picked whole");
+
+    vp.set_time(0.0);
+    let began = Instant::now();
+    vp.tick(0.0);
+    assert!(began.elapsed() < Duration::from_millis(100), "a slow settle holds up no frame: {:?}", began.elapsed());
+    assert!(vp.strands_behind() && right(&mut vp).abs() < 1.5, "till it comes it is carried with where it is held, not left at 10: {}", right(&mut vp));
+    let until = Instant::now() + Duration::from_secs(20);
+    while vp.strands_behind() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+        vp.tick(0.0);
+    }
+    assert!(!vp.strands_behind());
+    takes_ms.store(0, SeqCst);
+    vp.snapshot(1).unwrap();
+    vp.set_time(0.5);
+    vp.snapshot(1).unwrap();
+
+    fails.store(1, SeqCst);
+    vp.set_time(1.0);
+    assert!(vp.snapshot(1).unwrap_err().contains("root/wire not drawn: no rest"));
+    fails.store(0, SeqCst);
+    assert_eq!(made.load(SeqCst), 1);
+    vp.reload().unwrap();
+    assert_eq!(made.load(SeqCst), 2, "a model opened again has its strands made again");
+    vp.snapshot(1).unwrap();
+    vp.unload();
+    assert!(!vp.strands_behind());
+}
+
+#[test]
+fn a_strand_stands_in_for_the_body_of_its_path() {
+    let _one = one_at_a_time();
+    let Some(gpu) = host_gpu() else {
+        eprintln!("skipped: no GPU on this machine");
+        return;
+    };
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("viewport-strand");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("wired.ink");
+    let wire = r##"(body wire (shape (box 60 1 1)) (attr color "#1acc1a") (attr material "abs"))"##;
+    let root = "(assembly root (instance plate plate) (instance wire wire (at (move 0 0 90))) (instance wire-2 wire (at (move 0 0 50))))";
+    std::fs::write(&file, format!("(import \"std\")\n(body plate (shape (box 9 9 9)))\n{wire}\n{root}\n")).unwrap();
+    let from = [[0.0, 0.0, 10.0], [40.0, 0.0, 110.0]];
+    let make = strands::Make(Arc::new(move |_| {
+        vec![strands::Run {
+            strands: vec![strands::Strand { path: "root/wire".into(), on: None, radius: 1.0, color: [1.0, 0.0, 0.0], roughness: 0.5 }],
+            settle: Box::new(move |_, _, _| Ok(vec![vec![strands::Piece { from: from[0], to: from[1], bend: None }]])),
+            ends: Box::new(move |_| vec![from]),
+        }]
+    }));
+    let mut vp = Viewport::new_in_memory(gpu, wgpu::TextureFormat::Rgba8UnormSrgb, (W, H), 1.0);
+    let info = vp.load_ink_with(&file, OpenOptions { fit_in_background: false, strands: Some(make), ..Default::default() }).unwrap();
+    let whole: Vec<_> = info.parts.iter().filter(|p| p.piece_of.is_none()).map(|p| (p.path.as_str(), p.material.as_deref())).collect();
+    assert_eq!(whole, [("root/plate", None), ("root/wire-2", Some("abs")), ("root/wire", Some("abs"))]);
+    let green = |path: &str| info.parts.iter().find(|p| p.path == path).unwrap().color;
+    assert_eq!(green("root/wire"), green("root/wire-2"), "its colour is the body's");
+    let highest = |vp: &mut Viewport| vp.corners_at(0.0).iter().map(|p| p[2]).fold(f64::MIN, f64::max);
+    assert!(highest(&mut vp) > 109.0, "what a film is framed by has it, before a picture is drawn: {}", highest(&mut vp));
+    let away = vp.camera().unwrap().target[2] - f64::from(0.5 * (info.lo[2] + info.hi[2]));
+    assert!(away.abs() > 1.0, "it opens on all of it, its wire too: {away}");
+    vp.snapshot(1).unwrap();
+    let (lo, hi) = vp.bounds_of("root/wire").unwrap();
+    assert!(lo[2] > 8.5 && hi[2] > 109.0 && hi[0] > 39.0, "where its arcs are, not where the body was: {lo:?} {hi:?}");
+}
+
+/// A strand from a fixed point to one 200 mm on in x by the end of a second, for the cases below: how long its settle takes,
+/// and from what moment on it has none.
+struct Lead {
+    takes_ms: std::sync::atomic::AtomicU64,
+    fails_from: std::sync::atomic::AtomicU64,
+}
+
+fn lead() -> (Arc<Lead>, strands::Make) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let lead = Arc::new(Lead { takes_ms: 0.into(), fails_from: 1000.into() });
+    let given = lead.clone();
+    let ends = |t: f64| [[-20.0, 0.0, 5.0], [200.0 * t, 0.0, 5.0]];
+    let make = strands::Make(Arc::new(move |_| {
+        let lead = given.clone();
+        let settle = move |pose: &ink_core::eval::Ctx, _: strands::How, _: &(dyn Fn() -> bool + Sync)| {
+            std::thread::sleep(Duration::from_millis(lead.takes_ms.load(SeqCst)));
+            let [from, to] = ends(pose.t);
+            if (pose.t * 100.0) as u64 >= lead.fails_from.load(SeqCst) { Err(format!("no rest at t={}", pose.t)) } else { Ok(vec![vec![strands::Piece { from, to, bend: None }]]) }
+        };
+        vec![strands::Run {
+            strands: vec![strands::Strand { path: "root/wire".into(), on: None, radius: 0.5, color: [0.1, 0.8, 0.1], roughness: 0.5 }],
+            settle: Box::new(settle),
+            ends: Box::new(move |pose| vec![ends(pose.t)]),
+        }]
+    }));
+    (lead, make)
+}
+
+fn until(vp: &mut Viewport, what: &str, done: impl Fn(&Viewport) -> bool) {
+    let end = Instant::now() + Duration::from_secs(20);
+    while !done(vp) {
+        assert!(Instant::now() < end, "never {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_late_settle_counts_for_the_pose_wanted_and_is_asked_for() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let _one = one_at_a_time();
+    let Some(gpu) = host_gpu() else {
+        eprintln!("skipped: no GPU on this machine");
+        return;
+    };
+    let (lead, make) = lead();
+    let mut vp = Viewport::new_in_memory(gpu.clone(), wgpu::TextureFormat::Rgba8UnormSrgb, (W, H), 1.0);
+    let woken = Arc::new(AtomicUsize::new(0));
+    let count = woken.clone();
+    vp.set_wake(move || _ = count.fetch_add(1, SeqCst));
+    vp.load_ink_with(&fixture("moving.ink"), OpenOptions { strands: Some(make.clone()), ..Default::default() }).unwrap();
+    vp.set_time(0.0);
+    until(&mut vp, "settled", |vp| !vp.strands_behind() || vp.wants_frame());
+    while vp.strands_behind() {
+        vp.tick(0.0);
+    }
+    // (Its fits wake it too: done with first.)
+    while vp.refining() {
+        vp.poll_watch();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let right = |vp: &mut Viewport| vp.bounds_of("root/wire").map(|b| f64::from(b.1[0]));
+    vp.take_warnings();
+
+    // To where it has no rest and back, before that is known: what is there at 0 stays.
+    lead.takes_ms.store(120, SeqCst);
+    lead.fails_from.store(50, SeqCst);
+    vp.set_time(1.0);
+    vp.tick(0.0);
+    vp.set_time(0.0);
+    vp.tick(0.0);
+    let before = woken.load(SeqCst);
+    until(&mut vp, "done", |_| woken.load(SeqCst) > before);
+    vp.tick(0.0);
+    assert!(right(&mut vp).is_some_and(|x| x.abs() < 1.0), "{:?}", right(&mut vp));
+    let failed: Vec<_> = vp.take_warnings().into_iter().filter(|w| w.contains("root/wire")).collect();
+    assert_eq!(failed, Vec::<String>::new());
+
+    // A window gone to sleep on the last picture is woken for the shape, and asks to draw it.
+    let target = render_target(&gpu, wgpu::TextureFormat::Rgba8UnormSrgb);
+    lead.takes_ms.store(1500, SeqCst);
+    vp.set_time(0.25);
+    while vp.wants_frame() {
+        vp.tick(0.0);
+        vp.render_to(&target).unwrap();
+    }
+    // (Twice: for one to draw soon, and for it at rest.)
+    for _ in 0..2 {
+        assert!(vp.strands_behind(), "asleep before it is there");
+        let before = woken.load(SeqCst);
+        until(&mut vp, "woken", |_| woken.load(SeqCst) > before);
+        assert!(vp.wants_frame());
+        vp.tick(0.0);
+    }
+    assert!(!vp.strands_behind());
+
+    // It is told once that it fails, however the words change; and a picture asked for in play is of a settled moment.
+    lead.takes_ms.store(0, SeqCst);
+    for t in [0.6, 0.7, 0.8] {
+        vp.set_time(t);
+        until(&mut vp, "done", |vp| vp.wants_frame());
+        while vp.strands_behind() {
+            vp.tick(0.0);
+        }
+    }
+    assert_eq!(vp.take_warnings().iter().filter(|w| w.contains("root/wire not drawn")).count(), 1);
+    lead.takes_ms.store(60, SeqCst);
+    lead.fails_from.store(1000, SeqCst);
+    vp.set_time(0.1);
+    vp.input(Input::Play(Some(true)));
+    vp.start_snapshot(1).unwrap();
+    let end = Instant::now() + Duration::from_secs(20);
+    while vp.poll_snapshot().map(Result::unwrap).is_none() {
+        assert!(Instant::now() < end);
+        vp.tick(1.0 / 60.0);
+    }
+    vp.input(Input::Play(Some(false)));
+
+    // An open off the host's thread holds nothing of it up.
+    lead.takes_ms.store(1500, SeqCst);
+    vp.load_ink_in_background(&fixture("moving.ink"), OpenOptions { fit_in_background: false, strands: Some(make), ..Default::default() });
+    let mut longest = Duration::ZERO;
+    let end = Instant::now() + Duration::from_secs(60);
+    while vp.busy() {
+        assert!(Instant::now() < end);
+        let began = Instant::now();
+        vp.poll_watch();
+        longest = longest.max(began.elapsed());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(vp.model().is_some() && longest < Duration::from_millis(1000), "{longest:?}");
+}
+
+#[test]
+fn what_asks_where_a_strand_is_gets_where_it_is_then() {
+    let _one = one_at_a_time();
+    let Some(gpu) = host_gpu() else {
+        eprintln!("skipped: no GPU on this machine");
+        return;
+    };
+    let (_, make) = lead();
+    let open = |file: &Path, make: &strands::Make| {
+        let mut vp = Viewport::new_in_memory(gpu.clone(), wgpu::TextureFormat::Rgba8UnormSrgb, (W, H), 1.0);
+        let info = vp.load_ink_with(file, OpenOptions { fit_in_background: false, strands: Some(make.clone()), ..Default::default() }).unwrap();
+        (vp, info)
+    };
+    let (mut vp, _) = open(&fixture("moving.ink"), &make);
+    let far = vp.corners_at(1.0).iter().map(|p| p[0]).fold(f64::MIN, f64::max);
+    assert!((far - 200.0).abs() < 1.0, "a film is framed by where it goes: {far}");
+    vp.set_time(1.0);
+    assert!(vp.focus_part("root/wire"));
+    settle(&mut vp);
+    assert!((vp.camera().unwrap().target[0] - 90.0).abs() < 1.0, "{:?}", vp.camera());
+
+    // The floor under it is of where it is, not of where it was when the model was smaller.
+    vp.set_view_preset(ViewPreset::Iso);
+    settle(&mut vp);
+    for t in [0.0, 0.5, 1.0, 0.3] {
+        vp.set_time(t);
+        vp.snapshot(1).unwrap();
+    }
+    let (kept, _) = vp.snapshot(16).unwrap();
+    let n = vp.model().unwrap().parts.len();
+    vp.set_instance_modes(&vec![InstanceMode::Hidden; n]);
+    vp.snapshot(1).unwrap();
+    vp.reset_visibility();
+    assert!(vp.snapshot(16).unwrap().0 == kept, "the floor made afresh is the one kept");
+
+    // A model of nothing else: it opens, plays its motion, and is as large as the strand.
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("viewport-strand-alone");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("alone.ink");
+    std::fs::write(&file, "(import \"std\")\n(t-span 0 1s)\n(body wire (shape (box 4 4 4)))\n(assembly root (instance wire wire))\n").unwrap();
+    let (mut vp, info) = open(&file, &make);
+    assert!(info.boxes < 10_000, "{}", info.boxes);
+    assert_eq!(vp.time_span(), Some((0.0, 1.0)));
+    let (lo, hi) = vp.reach().unwrap();
+    assert!((lo[0] + 20.0).abs() < 1.0 && hi[0].abs() < 1.0 && lo[2] > 4.0, "{lo:?} {hi:?}");
+    vp.set_time(1.0);
+    let (img, _) = vp.snapshot(1).unwrap();
+    assert!((vp.bounds_of("root/wire").unwrap().1[0] - 200.0).abs() < 1.0);
+    assert!(img.rgba.len() == (4 * W * H) as usize);
+}
+
+#[test]
+fn a_strand_dragged_is_drawn_before_it_rests_and_rests_where_it_is_left() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let _one = one_at_a_time();
+    let Some(gpu) = host_gpu() else {
+        eprintln!("skipped: no GPU on this machine");
+        return;
+    };
+    // A solver of 200 ms, that has something near by the time it is told to stop: 1 mm low.
+    let (soon, given_up) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let ends = |t: f64| [[-20.0, 0.0, 5.0], [200.0 * t, 0.0, 5.0]];
+    let counts = (soon.clone(), given_up.clone());
+    let make = strands::Make(Arc::new(move |_| {
+        let (soon, given_up) = counts.clone();
+        let settle = move |pose: &ink_core::eval::Ctx, how: strands::How, stop: &(dyn Fn() -> bool + Sync)| {
+            let began = Instant::now();
+            while began.elapsed() < Duration::from_millis(200) && !stop() {
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            let rest = began.elapsed() >= Duration::from_millis(200);
+            if how == strands::How::Whole && !rest {
+                given_up.fetch_add(1, SeqCst);
+                return Err("stopped".into());
+            }
+            soon.fetch_add(usize::from(!rest), SeqCst);
+            let [from, to] = ends(pose.t).map(|p| [p[0], p[1], if rest { p[2] } else { p[2] - 1.0 }]);
+            Ok(vec![vec![strands::Piece { from, to, bend: None }]])
+        };
+        vec![strands::Run {
+            strands: vec![strands::Strand { path: "root/wire".into(), on: None, radius: 0.5, color: [0.1, 0.8, 0.1], roughness: 0.5 }],
+            settle: Box::new(settle),
+            ends: Box::new(move |pose| vec![ends(pose.t)]),
+        }]
+    }));
+    let mut vp = Viewport::new_in_memory(gpu, wgpu::TextureFormat::Rgba8UnormSrgb, (W, H), 1.0);
+    vp.load_ink_with(&fixture("moving.ink"), OpenOptions { fit_in_background: false, strands: Some(make), ..Default::default() }).unwrap();
+    let now = |vp: &Viewport| {
+        let (lo, hi) = vp.rods_drawn().expect("it is drawn");
+        (f64::from(hi[0]), f64::from(lo[2]))
+    };
+    let mut near = 0;
+    for k in 1..=60 {
+        // (Each pose for two frames: at the second it is to be settled.)
+        let t = f64::from((k + 1) / 2) / 30.0;
+        vp.set_time(t);
+        vp.tick(0.0);
+        near += usize::from((now(&vp).0 - 200.0 * t).abs() < 1.0);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(near, 60, "its end is on its clamp in every frame");
+    assert!(soon.load(SeqCst) > 20 && given_up.load(SeqCst) > 20, "drawn soon at {soon:?} poses, {given_up:?} settles left");
+    let failed = |vp: &mut Viewport| vp.take_warnings().into_iter().filter(|w| w.contains("root/wire")).collect::<Vec<_>>();
+    assert!(vp.strands_behind());
+    assert_eq!(failed(&mut vp), Vec::<String>::new(), "what was told to stop has not failed");
+    // Left and come back to while it settles, then left alone.
+    for t in [1.0, 0.9, 1.0] {
+        vp.set_time(t);
+        vp.tick(0.0);
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let end = Instant::now() + Duration::from_secs(20);
+    let mut between = 0;
+    while vp.strands_behind() {
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(5));
+        vp.tick(0.0);
+        between += usize::from((3.6..4.4).contains(&now(&vp).1));
+    }
+    assert!(between > 3, "it passes over to its rest: {between}");
+    assert_eq!(failed(&mut vp), Vec::<String>::new());
+    assert!(now(&vp).1 > 4.3, "at rest: {:?}", now(&vp));
+    vp.set_time(0.5);
+    vp.snapshot(1).unwrap();
+    assert!(!vp.strands_behind() && now(&vp).1 > 4.3, "a still is of it at rest: {:?}", now(&vp));
+}
+
+#[test]
+fn a_free_wire_follows_a_slider_its_still_shape_was_laid_at_one_value_of() {
+    let _one = one_at_a_time();
+    let Some(gpu) = host_gpu() else {
+        eprintln!("skipped: no GPU on this machine");
+        return;
+    };
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../kernel/examples/filament-tube.ink");
+    let sweep = ink_viewport::ink_open::Sweep { name: "head-x".into(), lo: -125.0, hi: 125.0, t: 0.0 };
+    let mut vp = Viewport::new_in_memory(gpu, wgpu::TextureFormat::Rgba8UnormSrgb, (W, H), 1.0);
+    let info = vp.load_ink_with(&file, OpenOptions { fit_in_background: false, sweep: Some(sweep), ..Default::default() }).unwrap();
+    let whole: Vec<_> = info.parts.iter().filter(|p| p.piece_of.is_none()).map(|p| p.path.clone()).collect();
+    let tube = whole.iter().find(|p| p.ends_with("/tube")).unwrap_or_else(|| panic!("{whole:?}"));
+    assert_eq!(whole.len(), 3, "the tube once, beside its two fittings: {whole:?}");
+    for (u, x) in [(0.0, -125.0), (1.0, 125.0), (0.25, -62.5)] {
+        vp.set_time(u);
+        vp.snapshot(1).unwrap();
+        let (lo, hi) = vp.bounds_of(tube).unwrap();
+        // (2 mm in radius, and it may bow a little past where it is held.)
+        let end = f64::from(if x < 0.0 { lo[0] } else { hi[0] });
+        assert!((end - x).abs() < 12.0 && hi[2] > 100.0, "the head at {x}: {lo:?} {hi:?}");
     }
 }

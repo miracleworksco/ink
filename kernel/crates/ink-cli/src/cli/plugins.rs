@@ -44,6 +44,7 @@ struct Req {
     action: String,
     words: Vec<String>,
     json: bool,
+    compact: bool,
     dir: Option<PathBuf>,
 }
 
@@ -54,6 +55,7 @@ pub fn main(args: &[String]) -> i32 {
     while let Some(a) = it.next() {
         match a.as_str() {
             "--json" => r.json = true,
+            "--compact" => (r.json, r.compact) = (true, true),
             "-h" | "--help" => r.action = "help".into(),
             "--dir" => match it.next().filter(|d| !d.is_empty()) {
                 Some(d) => r.dir = Some(PathBuf::from(d)),
@@ -93,7 +95,8 @@ pub fn main(args: &[String]) -> i32 {
                 true => {
                     let mut all = Map::from_iter([("ok".to_string(), json!(true))]);
                     all.extend(v.as_object().cloned().unwrap_or_default());
-                    crate::out(&format!("{}\n", serde_json::to_string_pretty(&J::Object(all)).unwrap_or_default()));
+                    let all = J::Object(all);
+                    crate::out(&format!("{}\n", if r.compact { all.to_string() } else { serde_json::to_string_pretty(&all).unwrap_or_default() }));
                 }
                 false => crate::out(&format!("{}\n", text.trim_end())),
             }

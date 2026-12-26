@@ -38,9 +38,6 @@ const FALLBACK_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Adaptive poll interval when OS notifications are unavailable.
 const NO_OS_WATCH_POLL_INTERVAL: Duration = Duration::from_millis(30);
 
-/// Evidence (`ink check` / `ink mass` / `deferred_evidence`) poll cadence while active.
-const EVIDENCE_POLL_INTERVAL: Duration = Duration::from_millis(100);
-
 /// Project catalog refresh cadence.
 const CATALOG_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -345,7 +342,6 @@ mod os_watch {
 pub(crate) async fn run_watch_loop(engine: Engine) {
     let mut coalescer = Coalescer::new(COALESCE_QUIET, COALESCE_MAX);
     let mut last_catalog = Instant::now();
-    let mut last_evidence = Instant::now();
     let mut last_fallback = Instant::now();
     let mut pending_stamps = Vec::new();
 
@@ -400,13 +396,7 @@ pub(crate) async fn run_watch_loop(engine: Engine) {
             continue;
         }
 
-        // Compute the next timer deadline: coalescer flush, active evidence poll, safety-net
-        // disk poll, or 2 s catalog refresh.
-        let evidence_active = engine.has_active_evidence();
         let mut next_tick = last_catalog + CATALOG_POLL_INTERVAL;
-        if evidence_active {
-            next_tick = next_tick.min(last_evidence + EVIDENCE_POLL_INTERVAL);
-        }
         let fallback_interval = {
             #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64", target_arch = "arm", target_arch = "riscv64")))]
             {
@@ -488,11 +478,6 @@ pub(crate) async fn run_watch_loop(engine: Engine) {
             if !pending_stamps.is_empty() {
                 coalescer.mark_dirty(Instant::now(), None);
             }
-        }
-        if evidence_active && now.duration_since(last_evidence) >= EVIDENCE_POLL_INTERVAL {
-            last_evidence = now;
-            let eng = engine.clone();
-            let _ = tokio::task::spawn_blocking(move || eng.poll_evidence()).await;
         }
         if now.duration_since(last_catalog) >= CATALOG_POLL_INTERVAL {
             last_catalog = now;

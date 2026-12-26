@@ -240,7 +240,7 @@ fn a_body_tied_by_drives_alone_to_a_released_joint_is_refused() {
 
 #[test]
 fn a_slack_line_pulls_nothing() {
-    let at = super::At { g: vec![vec![1.0, -1.0]], kl: vec![10.0], t0: vec![5.0], kj: vec![0.0, 2.0], drive: vec![[0.0; 3]; 2], mass: vec![1.0; 2] };
+    let at = super::At { g: vec![vec![1.0, -1.0]], kl: vec![10.0], t0: vec![5.0], kj: vec![0.0, 2.0], drive: vec![[0.0; 3]; 2], mass: vec![1.0; 2], give: super::Give::none(0, 2) };
     assert_eq!(at.tensions(&[0.2, 0.0]), [7.0]);
     assert_eq!(at.force(&[0.2, 0.0]), [-2.0, 2.0]);
     assert_eq!(at.stiffness(&[0.2, 0.0]), [[10.0, -10.0], [-10.0, 12.0]]);

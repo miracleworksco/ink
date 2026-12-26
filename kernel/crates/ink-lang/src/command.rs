@@ -220,17 +220,39 @@ pub fn solved(s: &ModelView) -> Result<(), InkError> {
 }
 
 pub fn items(s: &mut ModelView, a: &Args) -> Result<Vec<Item>, InkError> {
-    Ok(match a.get("target") {
-        Some(t) => s.doc.items(t)?,
-        None => s.doc.default_items()?,
-    })
+    let Some(given) = a.opts.get("target") else { return Ok(s.doc.default_items()?) };
+    let mut items: Vec<Item> = Vec::new();
+    for name in names(given) {
+        for it in s.doc.items(name)? {
+            // One named, and again under an assembly named.
+            if !items.iter().any(|i| i.label == it.label) {
+                items.push(it);
+            }
+        }
+    }
+    Ok(items)
 }
 
-pub fn form_named<T: Form>(s: &ModelView, kind: &str, a: &Args, flag: &str) -> Result<String, InkError> {
-    s.doc.picked::<T>(kind, a.get(flag)).map(|e| e.name.clone()).map_err(|e| match s.doc.forms::<T>().next() {
+/// The targets `a` names, none where it leaves that open.
+pub fn targets(a: &Args) -> impl Iterator<Item = &str> {
+    names(a.opts.get("target").map_or(&[], Vec::as_slice))
+}
+
+/// The targets named: `--target` repeated, or several between commas.
+fn names(given: &[String]) -> impl Iterator<Item = &str> {
+    given.iter().flat_map(|g| g.split(',')).map(str::trim)
+}
+
+/// The name of the form `a` asks to run, with all that it reads worked out: a refusal of any of that is the answer, for a
+/// solver would take it as 0.
+pub fn form_named<T: Form>(s: &mut ModelView, kind: &str, a: &Args, flag: &str) -> Result<String, InkError> {
+    let picked = s.doc.picked::<T>(kind, a.get(flag)).map(|e| (e.name.clone(), s.doc.form_inputs(e)));
+    let (name, inputs) = picked.map_err(|e| match s.doc.forms::<T>().next() {
         Some(_) if e.hint.is_none() => InkError { hint: Some(format!("--{flag} NAME picks one")), ..e },
         _ => e,
-    })
+    })?;
+    s.read(&inputs)?;
+    Ok(name)
 }
 
 pub fn param_word(w: &str) -> bool {
@@ -250,7 +272,8 @@ fn param_specs(raw: &str) -> Vec<String> {
         match c {
             _ if escaped => escaped = false,
             '\\' if quoted => escaped = true,
-            '"' => quoted = !quoted,
+            // Only a leading quote starts JSON. In `name=1",w=2` the inch mark is ordinary text.
+            '"' if quoted || cur.split_once('=').is_some_and(|(_, v)| v.trim_start().is_empty()) => quoted = !quoted,
             ',' if !quoted => {
                 out.push(std::mem::take(&mut cur));
                 continue;
@@ -370,6 +393,9 @@ pub fn t_span(a: &Args) -> Result<Option<(f64, f64)>, InkError> {
     let (x, y) = raw.split_once(':').ok_or_else(|| InkError::msg("--t-span expects a:b"))?;
     let time = |v: &str| crate::sexp::number_of(v.trim(), Quantity::Time, "--t-span").map_err(|e| InkError::msg(format!("--t-span a:b needs times: {e}")));
     let (x, y) = (time(x)?, time(y)?);
+    if x == y {
+        return Err(InkError::msg(format!("--t-span needs finite a < b. For commands that accept one moment, use --t {x} alone.")));
+    }
     if !(x < y && x.is_finite() && y.is_finite()) {
         return Err(InkError::msg("--t-span needs finite a < b"));
     }
@@ -394,7 +420,22 @@ pub fn json_v3(p: &J) -> Option<V3> {
     Some([a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?])
 }
 
+/// One bare comma-separated triple, with the same number syntax as a JSON vector.
+pub fn typed_v3(p: &str) -> Option<V3> {
+    json_v3(&serde_json::from_str(&format!("[{p}]")).ok()?)
+}
+
+/// Points as a shell writes them: `1,2,3`, several apart by spaces or `;`, or one to each `--points`.
+fn typed_points(a: &Args) -> Option<Vec<V3>> {
+    let words = a.opts.get("points")?.iter().flat_map(|raw| raw.split([' ', ';'])).filter(|p| !p.is_empty());
+    let points: Vec<V3> = words.map(typed_v3).collect::<Option<_>>()?;
+    (!points.is_empty()).then_some(points)
+}
+
 pub fn parse_points(a: &Args) -> Result<Vec<V3>, InkError> {
+    if let Some(points) = typed_points(a) {
+        return Ok(points);
+    }
     let v = json_arg(a, "points")?.ok_or_else(|| InkError::msg("eval needs --points '[[x,y,z],...]'"))?;
     if let Some(p) = json_v3(&v) {
         return Ok(vec![p]);
@@ -483,6 +524,9 @@ pub fn inexact_fields(r: &mut J, x: &Inexact, names: &[String]) {
     }
     if !x.typical.is_empty() {
         r["typical_strengths"] = json!(x.typical);
+    }
+    if !x.estimated.is_empty() {
+        r["estimated"] = json!(x.estimated);
     }
     if !x.offsets.is_empty() {
         r["offsets"] = json!(x.offsets);

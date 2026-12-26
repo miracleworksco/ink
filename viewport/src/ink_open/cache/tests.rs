@@ -240,7 +240,8 @@ fn moving_windows_and_motion_come_back_from_disk_and_any_edit_misses() {
              (assembly root (instance slider slider (at (move (* {travel} (/ t 1s)) 0 0))) (instance growing growing (at (move 0 10 0))))\n"
         )
     };
-    let o = Options { grid: 40.0, fit_grid: 40.0, fit_seconds: 0.0, boxes: 0, seconds: 0.0, ..Options::default() };
+    // (With all the time it needs for the motion: a table cut short is not kept.)
+    let o = Options { grid: 40.0, fit_grid: 40.0, fit_seconds: 0.0, boxes: 0, seconds: 0.0, motion_seconds: 0.0, ..Options::default() };
     // Each open in a fresh process's cache: only the disk carries anything over.
     let open = |src: String| {
         std::fs::write(&file, src).unwrap();

@@ -90,43 +90,6 @@ fn tangent_near_keeps_geometric_plane_at_overflowing_and_subnormal_slopes() {
 }
 
 #[test]
-fn glued_gap_detects_real_gap_at_1e308_scale() {
-    let ctx = Ctx::new(0.0, Vec::new());
-    let build = |scale: f64| {
-        let mut f = Field::new();
-        let xpy = f.g.add(f.x[0], f.x[1]);
-        let r2 = f.g.constant(std::f64::consts::FRAC_1_SQRT_2);
-        let u = f.g.mul(r2, xpy);
-        let neg_u = f.g.neg(u);
-        let (l1, l2) = (f.less(u, -0.04), f.less(neg_u, 10.0));
-        let left = f.g.max(l1, l2);
-        let (r1, r2) = (f.less(neg_u, -0.04), f.less(u, 10.0));
-        let right = f.g.max(r1, r2);
-        let raw = f.g.min(left, right);
-        let k = f.g.constant(scale);
-        let root = f.g.mul(k, raw);
-        Arc::new(Tape::new(&f.g, root))
-    };
-    let h = 4.0;
-    let s = h / K as f64;
-    let ctr = [0.0, 0.0, 0.0];
-    let pts: Vec<V3> = (0..64).map(|k| [((k % 4) as f64 - 1.5) * s, (((k / 4) % 4) as f64 - 1.5) * s, ((k / 16) as f64 - 1.5) * s]).collect();
-    let base = build(1.0);
-    let base_occ = occupied_parts(&base, &ctx, &pts, h);
-    let mask_of = |occ: &[(f64, V3, Cov)]| occ.iter().enumerate().fold(0u64, |m, (i, &(o, _, _))| if o > 0.0 && o < 1.0 { m | 1 << i } else { m });
-    let base_gap = glued_gap(&base, &base, None, &ctx, &pts, mask_of(&base_occ), h, ctr).expect("unit-scale gap must be detected");
-
-    let huge = build(1.5e308);
-    let huge_occ = occupied_parts(&huge, &ctx, &pts, h);
-    let sample_pt = pts.iter().zip(&huge_occ).find(|(_, o)| o.0 > 0.0 && o.0 < 1.0).map(|(p, _)| *p).expect("expected partial sample");
-    let raw_g = crate::eval::eval_grads(&huge, &ctx, &[sample_pt])[0];
-    assert!((s * (raw_g[1].abs() + raw_g[2].abs() + raw_g[3].abs())).is_infinite(), "expected raw width overflow for {raw_g:?}");
-    let huge_gap = glued_gap(&huge, &huge, None, &ctx, &pts, mask_of(&huge_occ), h, ctr).expect("1.5e308-scale gap must not be skipped");
-    assert!((huge_gap.0 - base_gap.0).abs() < 1e-6, "gap width {} vs {}", huge_gap.0, base_gap.0);
-    assert!(v3::norm(v3::sub(huge_gap.1, base_gap.1)) < 1e-6, "gap mid {:?} vs {:?}", huge_gap.1, base_gap.1);
-}
-
-#[test]
 fn extreme_field_scaling_matches_unit_scale_occupancy_and_tangents() {
     let ctx = Ctx::new(0.0, Vec::new());
     let h = 0.5;

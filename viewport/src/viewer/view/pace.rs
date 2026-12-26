@@ -41,6 +41,32 @@ pub(super) fn resting_samples(share: f64, look: Look, ms: f64, most: u32) -> u32
     }
 }
 
+/// A moving picture with ghosts in it, for the share it is given (each way, as they all are): that of its solid parts, and how
+/// much coarser its ghosts are traced, the logarithm of a block's side (lit/veil_fill.wgsl). They are nearly all it costs, so
+/// for what a picture alike throughout takes at an eighth, its solid parts are at a quarter or a half.
+/// (Never all the solid parts' pixels: what is traced is put by in the veil's room past the picture's own.)
+pub fn with_ghosts(share: f64) -> (f64, u32) {
+    match share {
+        // (The least there is, where the budget is spent: as it is.)
+        s if s < 0.125 => (s, 0),
+        s if s < 0.25 => (0.25, 1),
+        s if s < 0.375 => (0.5, 2),
+        s if s < 0.5 => (0.5, 1),
+        s if s < 0.75 => (0.75, 1),
+        s if s < 1.0 => (0.875, 1),
+        _ => (1.0, 0),
+    }
+}
+
+/// What the last step of `with_ghosts` asks of them: from this share, all their pixels are so many times what they were traced for.
+pub const ALL_GHOSTS: (f64, f64) = (0.875, 5.3);
+
+/// Which pixel of a block of `1 << log` a side the `n`th picture traces: each once in turn, and far from the one before.
+pub fn traced(log: u32, n: u32) -> (u32, u32) {
+    let bit = |k: u32| n >> k & 1;
+    (0..log).fold((0, 0), |(x, y), k| (x << 1 | (bit(2 * k) ^ bit(2 * k + 1)), y << 1 | bit(2 * k)))
+}
+
 pub fn stepped(was: f64, full_ms: f64, budget_ms: f64) -> f64 {
     let step = |budget: f64| ((share_within(full_ms, budget) * STEPS).floor() / STEPS).max(LEAST);
     let (fits, roomy) = (step(budget_ms), step(budget_ms * SPARE));
@@ -159,6 +185,23 @@ mod tests {
         assert_eq!(stepped(0.625, 20.0, 30.0), 1.0);
         assert_eq!(stepped(0.25, 45.0, 30.0), 0.625);
         assert_eq!(stepped(1.0, 1e9, 30.0), LEAST);
+    }
+
+    #[test]
+    fn ghosts_are_traced_coarser_than_the_solid_parts_and_never_much_coarser_than_they_would_be() {
+        let shares: Vec<f64> = [LEAST].into_iter().chain((1..=8).map(|k| k as f64 / STEPS)).collect();
+        for w in shares.windows(2) {
+            let film = |s: f64| with_ghosts(s).0 / f64::from(1 << with_ghosts(s).1);
+            assert!(with_ghosts(w[0]).0 <= with_ghosts(w[1]).0 && film(w[0]) <= film(w[1]), "{w:?}");
+            assert!(with_ghosts(w[0]).0 >= w[0] && film(w[0]) >= 0.5 * w[0], "{w:?}");
+        }
+        for log in 1..=2 {
+            let mut at: Vec<_> = (0..1 << (2 * log)).map(|n| traced(log, n)).collect();
+            at.sort_unstable();
+            at.dedup();
+            assert_eq!(at.len(), 1 << (2 * log), "each pixel of a block once");
+            assert!(at.iter().all(|p| p.0 < 1 << log && p.1 < 1 << log));
+        }
     }
 
     #[test]

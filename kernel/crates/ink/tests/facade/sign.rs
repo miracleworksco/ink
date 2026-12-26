@@ -318,7 +318,7 @@ fn a_mark_s_report_does_not_depend_on_its_region_s_scale() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to the mesher's crossings or sweeps (a CPU budget, not an answer)"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to the mesher's crossings or sweeps (a CPU budget, not an answer)")]
 fn a_sweep_meshes_in_seconds() {
     if std::env::var_os("INK_SWEEP_ALONE").is_some() {
         let doc = ink::load_str(&std::fs::read_to_string(Path::new(ROOT).join("benchmarks/19-spline-sweep-loft.ink")).unwrap(), "duct", Path::new(ROOT)).unwrap();

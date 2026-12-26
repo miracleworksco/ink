@@ -17,11 +17,13 @@ pub(super) struct LazyPass {
     text: String,
     bindings: Vec<u32>,
     kept: bool,
+    /// Its pipeline, where another thread makes it (`later`): none asked to, or not there yet.
+    later: std::cell::OnceCell<std::sync::Arc<std::sync::OnceLock<wgpu::ComputePipeline>>>,
 }
 
 impl LazyPass {
     pub(super) fn new(entry: &'static str, text: String, bindings: Vec<u32>, kept: bool) -> LazyPass {
-        LazyPass { cell: std::cell::OnceCell::new(), entry, text, bindings, kept }
+        LazyPass { cell: std::cell::OnceCell::new(), entry, text, bindings, kept, later: std::cell::OnceCell::new() }
     }
 
     pub(super) fn get(&self) -> Option<&Pass> {
@@ -30,10 +32,44 @@ impl LazyPass {
 
     pub(super) fn get_or_init(&self, device: &wgpu::Device, checked: bool, bind: impl FnOnce(&Pass)) -> &Pass {
         self.cell.get_or_init(|| {
-            let p = pipeline_pass_as(device, checked, self.entry, self.text.clone(), self.bindings.clone(), self.kept);
+            let made = self.later.get().and_then(|l| l.get()).cloned();
+            let pipeline = made.unwrap_or_else(|| frame::pipeline(device, self.entry, &self.text, checked, None, self.kept));
+            let p = Pass { pipeline, bindings: self.bindings.clone(), group: Default::default(), listed: None };
             bind(&p);
             Box::new(p)
         })
+    }
+
+    /// What makes its pipeline, for another thread to run. Till it has, the pass is `awaited`.
+    pub(super) fn later(&self, device: &wgpu::Device, checked: bool) -> impl FnOnce() + Send + 'static {
+        let made = self.later.get_or_init(Default::default).clone();
+        let (device, entry, text, kept) = (device.clone(), self.entry, self.text.clone(), self.kept);
+        move || {
+            // (One the driver refuses is never there: what stands in for it goes on doing so.)
+            let pipeline = crate::readback::gpu_errors(&device, || Ok(frame::pipeline(&device, entry, &text, checked, None, kept)));
+            if let Ok(p) = pipeline {
+                let _ = made.set(p);
+            }
+        }
+    }
+
+    /// Taken from the pipelines kept, where it was made before (for the model as it was, say): true where it need not be asked for.
+    pub(super) fn there(&self, device: &wgpu::Device, checked: bool) -> bool {
+        self.asked() || (self.kept && frame::kept_pipeline(device, self.entry, &self.text, checked).is_some_and(|p| self.later.get_or_init(Default::default).set(p).is_ok()))
+    }
+
+    /// Made, or asked of another thread.
+    fn asked(&self) -> bool {
+        self.cell.get().is_some() || self.later.get().is_some()
+    }
+
+    pub(super) fn made(&self) -> bool {
+        self.asked() && !self.awaited()
+    }
+
+    /// Asked of another thread, and on its way (not where that was stopped first).
+    pub(super) fn awaited(&self) -> bool {
+        self.cell.get().is_none() && self.later.get().is_some_and(|l| l.get().is_none() && std::sync::Arc::strong_count(l) > 1)
     }
 }
 
@@ -47,18 +83,18 @@ pub(super) struct Pass {
     pub(super) listed: Option<LazyPass>,
 }
 
-pub(super) struct Slot<T>(std::sync::Mutex<Option<T>>);
+pub(crate) struct Slot<T>(std::sync::Mutex<Option<T>>);
 
 impl<T> Slot<T> {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(std::sync::Mutex::new(None))
     }
 
-    pub(super) fn set(&self, v: T) {
+    pub(crate) fn set(&self, v: T) {
         *self.0.lock().unwrap() = Some(v);
     }
 
-    pub(super) fn take(self) -> T {
+    pub(crate) fn take(self) -> T {
         self.0.into_inner().unwrap().expect("parallel compile job ran")
     }
 }
@@ -68,20 +104,20 @@ type Job<'a> = Box<dyn FnOnce() + Send + 'a>;
 /// Runs independent shader compilations concurrently across up to 8 threads while forwarding
 /// the caller's thread-local `frame::Keeper` + `PipelineCache` to every worker. Where the device
 /// `frame::compiles_in_turn`, the caller's thread compiles them all.
-pub(super) struct Parallel<'a> {
+pub(crate) struct Parallel<'a> {
     jobs: Vec<Job<'a>>,
 }
 
 impl<'a> Parallel<'a> {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { jobs: Vec::new() }
     }
 
-    pub(super) fn push(&mut self, job: impl FnOnce() + Send + 'a) {
+    pub(crate) fn push(&mut self, job: impl FnOnce() + Send + 'a) {
         self.jobs.push(Box::new(job));
     }
 
-    pub(super) fn run(self, device: &wgpu::Device) -> Result<(), String> {
+    pub(crate) fn run(self, device: &wgpu::Device) -> Result<(), String> {
         let n = self.jobs.len();
         let threads = if frame::compiles_in_turn(device) { 1 } else { std::thread::available_parallelism().map_or(1, |k| k.get()).min(n).min(8) };
         if threads <= 1 {
@@ -279,6 +315,16 @@ impl Sheets {
         Some(Sheets { boxes: formula_boxes, interp, texts, painted, compiled: Default::default(), lean: Default::default() })
     }
 
+    /// The interpreter runs its formulas: no text is written for this model alone.
+    pub(super) fn interpreted(&self) -> bool {
+        self.interp.is_some()
+    }
+
+    /// Some clear part is painted.
+    pub(super) fn paints(&self) -> bool {
+        !self.painted.is_empty()
+    }
+
     pub(super) fn compiled(&self) -> &str {
         self.compiled.get_or_init(|| {
             let m = &self.texts.moving;
@@ -461,7 +507,7 @@ pub(super) fn make_pass(device: &wgpu::Device, checked: bool, build: frame::Buil
 fn sheets_text(build: frame::Build, moving: bool, text: Option<SheetText>) -> (String, bool) {
     let changing = text.map(|t| t.0);
     let kept = changing.is_none_or(crate::interp::is_wgsl);
-    (frame::lit_sheets(build, moving, changing, text.map_or(Cross::Proof, |t| t.1), text.is_some_and(|t| t.2)), kept)
+    (frame::lit_sheets(build, moving, changing, text.map_or(Cross::Proof, |t| t.1), text.is_some_and(|t| t.2), frame::SheetsOf::Every), kept)
 }
 
 /// The bindings of a clear walls' entry of `text` that reads `more` past the scene's.
@@ -478,11 +524,69 @@ pub(super) fn sheets_pass(device: &wgpu::Device, checked: bool, build: frame::Bu
     Pass { pipeline: frame::pipeline(device, "sheets_tiled", &text, checked, None, kept), bindings, group: Default::default(), listed }
 }
 
+/// The passes of lit/veil_fill.wgsl.
+pub(super) fn fill_lazy() -> [LazyPass; 4] {
+    [("plan_coarse", vec![40, 42, 54]), ("plan_fill", vec![42, 54]), ("gather", vec![0, 21, 25, 40, 42]), ("fill", vec![0, 21, 25, 40, 42])]
+        .map(|(entry, bindings)| LazyPass::new(entry, frame::VEIL_FILL.into(), bindings, true))
+}
+
 /// Lazy descriptor for a moving clear-walls pass (`sheets_tiled` in `FAST_F32`).
 pub(super) fn sheets_fast_lazy(build: frame::Build, text: Option<SheetText>) -> LazyPass {
     let (text, kept) = sheets_text(build, true, text);
     let bindings = sheets_bindings(build, &text, &[25, 40, 42]);
     LazyPass::new("sheets_tiled", text, bindings, kept)
+}
+
+/// The clear walls where one is drawn from formulas, in two: every tile as fitted, then the pixels those left, marched. One
+/// pass that marched all of them ran each pixel of each ghost face by face with the interpreter's registers.
+pub(super) struct SplitSheets {
+    /// At rest, and moving.
+    pub(super) tiles: [LazyPass; 2],
+    pub(super) left: [LazyPass; 2],
+    /// `tiles` at rest, of a later round's listed pixels.
+    pub(super) listed: LazyPass,
+    /// Before `tiles`, and before `left`.
+    pub(super) plan: [LazyPass; 2],
+}
+
+impl SplitSheets {
+    pub(super) fn new(build: frame::Build, (text, march, _): SheetText) -> SplitSheets {
+        let kept = crate::interp::is_wgsl(text);
+        let fitted = |entry, moving, more: &[u32]| {
+            let text = frame::lit_sheets(build, moving, None, march, false, frame::SheetsOf::Fitted);
+            let bindings = sheets_bindings(build, &text, more);
+            LazyPass::new(entry, text, bindings, true)
+        };
+        let left = |moving| {
+            let text = frame::lit_sheets(build, moving, Some(text), march, true, frame::SheetsOf::Left);
+            let bindings = sheets_bindings(build, &text, &[25, 40, 42]);
+            LazyPass::new("sheets_left", text, bindings, kept)
+        };
+        SplitSheets {
+            tiles: [false, true].map(|moving| fitted("sheets_tiled", moving, &[25, 40, 42])),
+            left: [left(false), left(true)],
+            listed: fitted("sheets", false, &[25, 40, 41, 42]),
+            plan: ["plan_tiles", "plan_paint"].map(|entry| LazyPass::new(entry, frame::PLAN_SHEETS.into(), vec![42, 54], true)),
+        }
+    }
+
+    /// What draws a ghost's film: made for a model with nothing clear drawn from formulas yet.
+    pub(super) fn first(&self) -> impl Iterator<Item = &LazyPass> {
+        [&self.tiles[0], &self.listed].into_iter().chain(&self.plan)
+    }
+
+    /// What pictures at rest and moving want, a resting one's first. The march's take a driver new to them seconds, and are
+    /// made once there is something to march.
+    pub(super) fn all(&self, marches: bool) -> impl Iterator<Item = &LazyPass> {
+        let left = |k: usize| marches.then_some(&self.left[k]);
+        self.first().chain(left(0)).chain([&self.tiles[1]]).chain(left(1))
+    }
+
+    /// A moving picture's own were asked for, and are not on their way: one nobody asked for would hold it.
+    pub(super) fn moving_ready(&self, marches: bool) -> bool {
+        let left = marches.then_some(&self.left[1]);
+        [&self.tiles[1]].into_iter().chain(left).all(LazyPass::made)
+    }
 }
 
 /// Lazy descriptor for a moving-eye pass (`MOVING_EYE`, `FAST_F32`).

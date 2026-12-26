@@ -14,6 +14,15 @@ fn check_flags_a_construction_hidden_inside_another_not_a_narrow_groove() {
     );
     let w = warnings(&run(&s, &["check", &hid]), "forms none");
     assert!(w.len() == 1 && w[0].contains("'boss'"), "{w:?}");
+    // The room a part of unknown height may take is no shape that could be hidden. A post at an estimated place is.
+    let room = s.model(
+        "room.ink",
+        "(import \"std\")\n(def boss (move (sphere 3) 2 0 0))\n(body b (shape (min (box 20 20 20) boss\n\
+        \x20 (max (cylinder-z 5 40) (tag \"estimated: feature height unknown\" (+ 1 (abs z))))\n\
+        \x20 (tag \"estimated: feature post\" (move (sphere 2) -4 0 0)))))\n",
+    );
+    let w = warnings(&run(&s, &["check", &room]), "forms none");
+    assert!(w.len() == 2 && w.iter().any(|w| w.contains("'boss'")) && w.iter().any(|w| w.contains("feature post'")), "{w:?}");
     let groove = s.model(
         "groove.ink",
         "(import \"std\")\n(body bar (shape (subtract (move (box 400 12 8) 200 0 4)\n\
@@ -24,7 +33,7 @@ fn check_flags_a_construction_hidden_inside_another_not_a_narrow_groove() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to check's unseen-name search"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to check's unseen-name search")]
 fn check_says_where_it_sought_a_name_it_did_not_see_and_bounds_nothing() {
     let s = sc("unseen");
     let f = s.model("cubed.ink", "(import \"std\")\n(body b (shape (tag cube (pow (box 10 10 10) 3))))\n");
@@ -79,7 +88,7 @@ fn a_void_count_stops_at_the_calls_time_limit() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to the void count, its budget or its warnings"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to the void count, its budget or its warnings")]
 fn a_void_count_its_budget_stops_says_so() {
     let s = sc("voids-budget");
     let f =
@@ -404,4 +413,226 @@ fn a_placement_swaps_one_instance_of_an_assembly_and_keeps_its_motion() {
     let body = car("(swap case cut)").replace("(instance fixed sv.still (at (move 0 80 0)) (swap output cut))", "(instance fixed cut (at) (swap case bare))");
     let e = refused(&s, &["check", &s.model("body.ink", &body)]);
     assert!(msg(&e).contains("'cut' is a body: a swap replaces an instance of an assembly"), "{}", pretty(&e));
+}
+
+#[test]
+fn a_live_undefined_number_neither_decides_a_requirement_nor_places_a_part() {
+    let s = sc("undefined-number");
+    let m = s.model(
+        "numbers.ink",
+        r#"(import "std")
+        (param w 0)
+        (body b (shape (box 2 2 2)))
+        (assembly root (instance p b (at (move (/ w w) 0 0))))
+        (def bad (sqrt -1))
+        (require alias (value 1 > bad))
+        (require ratio (volume (shape-of b) > (/ w w)))
+        (require pole (volume (shape-of b) < (/ 1 (* w w))))
+        (require root-limit (volume (shape-of b) > (sqrt -1)))
+        (require log-limit (value 1 > (+ 0.5 (ln (- w 1)))))
+        (require left (value (/ w w) < 1))
+        (require dead (value 1 > (select (- w 1) 0 (/ w w))))"#,
+    );
+    let d = run(&s, &["require", &m]);
+    let rows = d["requirements"].as_array().unwrap();
+    assert_eq!(rows.len(), 7);
+    for r in rows {
+        if r["name"] == "dead" {
+            assert_eq!(r["verdict"], "yes", "{r}");
+        } else {
+            assert!(r["status"] == "unknown" && r.to_string().contains("undefined:"), "{r}");
+        }
+    }
+    let e = refused(&s, &["bounds", &m]);
+    assert!(msg(&e).contains("division by zero in (/ w w)"), "{e}");
+}
+
+#[test]
+fn a_tolerance_on_an_unused_branch_cannot_hide_division_by_zero() {
+    let s = sc("decided-choice");
+    let m = s.model(
+        "choice.ink",
+        r#"(import "std")
+        (param q -1)
+        (param p 1 (tol -0.1 0.1))
+        (param a 0.1) (param b1 0.2) (param c 0.3) (param big 10000000000000000)
+        (body b (shape (box 2 2 2)))
+        (def bad (/ 1 (+ 1 (select q -1 p))))
+        (require fixed (value bad < 1))
+        (require across (value (/ 1 (select (- p 2) 0 2)) < 1))
+        (require varying (value (/ p (select q 0 p)) < 1))
+        (def delta (- c (+ (select q a p) b1)))
+        (require decimal (value (select delta 0 bad) < 1))
+        (require folded (value (/ 1 (sqrt (abs delta))) < 1))
+        (require defined (value (/ 1 (- (select delta 2 (+ big 1)) big)) < 2))
+        (require dead (value (select p bad 0) < 1))
+        (require live (value (/ 1 (select q p 0)) < 1.05))"#,
+    );
+    let d = run(&s, &["require", &m]);
+    let st = statuses(&d);
+    for name in ["fixed", "across", "varying", "decimal", "folded"] {
+        assert_eq!(st[name], "unknown", "{d}");
+        let row = d["requirements"].as_array().unwrap().iter().find(|r| r["name"] == name).unwrap();
+        assert!(row.to_string().contains("division by zero"), "{row}");
+    }
+    assert_eq!(st["dead"], "holds", "{d}");
+    assert_eq!(st["live"], "fails", "{d}");
+    assert_eq!(st["defined"], "holds", "{d}");
+}
+
+#[test]
+fn a_switch_cannot_hide_a_zero_divisor_inside_a_tolerance() {
+    let s = sc("varying-choice");
+    let m = s.model(
+        "switch.ink",
+        r#"(import "std")
+        (param p 1 (tol -0.1 0.1))
+        (param a 0.1) (param b1 0.2) (param c 0.3)
+        (def d (- p 1))
+        (def ratio (/ 1 (select d 0 1)))
+        (body b (shape (box 2 2 2)))
+        (require below (value ratio < 2))
+        (require above (value (/ 1 (* p (select d 1 0))) < 2))
+        (require equality (value (select (neg d) 0 (/ 1 (select d 1 0))) < 2))
+        (def e (- c (+ a b1)))
+        (def rounded-d (- (+ d 1e16) 1e16))
+        (require folded (value (/ 1 (select d e 1)) < 2))
+        (require both (value (/ p (select d e (* 2 e))) < 2))
+        (require rounded (value (select rounded-d 0 ratio) < 2))
+        (require shifted (value (select rounded-d 0 (/ 1 (select (- p 0.9375) 0 1))) < 2))
+        (require guarded (value (select d 0 ratio) < 2))
+        (require opposite (value (select (neg d) ratio 0) < 2))
+        (require signed (value (/ 1 (select d -1 1)) < 2))
+        (require tight (value (/ 3 (select d 1 2)) < 2))"#,
+    );
+    let d = run(&s, &["require", &m]);
+    let st = statuses(&d);
+    for name in ["below", "above", "equality", "folded", "both", "rounded", "shifted"] {
+        assert_eq!(st[name], "unknown", "{d}");
+    }
+    for name in ["guarded", "opposite", "signed"] {
+        assert_eq!(st[name], "holds", "{d}");
+    }
+    assert_eq!(st["tight"], "fails", "{d}");
+}
+
+#[test]
+fn a_root_of_a_negative_is_refused_as_a_number_but_not_where_rounding_or_a_dead_branch_made_it() {
+    let s = sc("root-boundary");
+    let m = s.model(
+        "boundary.ink",
+        r#"(import "std")
+        (param a 0.3) (param w -1)
+        (def h (sqrt (- (* a a) (square (+ 0.1 0.2)))))
+        (def row-of-one (repeat-linear (sphere 1) 1 0 0 0))
+        (def nothing-times (* 0 (/ 0 0)))
+        (body b (shape (box 2 2 2)))
+        (body flat (shape (box 2 2 (+ 2 (sqrt (* 2 w))))))
+        (assembly root (instance p b (at (move (+ 50 (sqrt -1)) 0 0))) (instance q b (at) (slide x (sqrt w))))
+        (require equal (volume (shape-of b) > h))
+        (require turned (value (sqrt (- a (* 0.6 (cos 60deg)))) < 1))
+        (require rounded (value (/ (acos (/ (+ 0.1 0.2) a)) 1rad) < 1))
+        (require shape (volume (shape-of flat) > 7))
+        (require nothing-to-fillet (disjoint (fillet-union (sphere 1) inf 1 90) (move (sphere 1) 50 0 0)))
+        (require no-place (disjoint (sphere 1) (move (sphere 1) (+ 50 (* 0 inf)) 0 0)))
+        (require named-row (volume row-of-one > 4))
+        (require row (volume (repeat-linear (sphere 1) 1 0 0 0) > 4))
+        (require to-a-point (value (segment-distance-at (vec 3 4 0) (vec 0 0 0) (vec 0 0 0)) <= 5))
+        (require no-blend (value (smooth-union 1 2 0) <= 1))
+        (require times-0 (value nothing-times < 1))
+        (require negative (value (sqrt (- 1 1.000000001)) < 1))
+        (require tiny (value (sqrt -1e-17) < 1))
+        (require placed (disjoint (shape-of root/p) (sphere 1)))
+        (require slid (disjoint (shape-of root/q) (move (sphere 1) 50 0 0)))
+        (require moved (disjoint (sphere 1) (let ((d (sqrt w))) (move (sphere 1) (+ 50 d) 0 0))))"#,
+    );
+    let d = run(&s, &["require", &m]);
+    let st = statuses(&d);
+    for (name, want) in [
+        ("equal", "holds"),
+        ("turned", "holds"),
+        ("rounded", "holds"),
+        ("shape", "holds"),
+        ("nothing-to-fillet", "holds"),
+        ("named-row", "holds"),
+        ("row", "holds"),
+        ("to-a-point", "holds"),
+        ("no-blend", "holds"),
+    ] {
+        assert_eq!(st[name], want, "{name}: {d}");
+    }
+    for name in ["negative", "tiny", "placed", "slid", "moved", "no-place", "times-0"] {
+        assert_eq!(st[name], "unknown", "{name}: {d}");
+    }
+    assert!(msg(&refused(&s, &["bounds", &m])).contains("sqrt of a negative number"));
+    let motion = s.model(
+        "span.ink",
+        r#"(import "std")
+        (t-span 0 1s)
+        (def u (/ t 1s))
+        (def n (box 10 10 10))
+        (body m (shape (sphere 1)))
+        (assembly arm (instance i m (at (move (/ 0 0) 0 0))))
+        (assembly root (instance q arm (at) (turn z (* 90deg (floor (* 2 u))))))
+        (require nowhere-in-a-jumping-joint (clearance (shape-of root/q/i) (move n 50 0 0) 1))
+        (require dead (disjoint n (move n (select (- u 2) 50 (/ 1 (- u u))) 0 0)))
+        (require live-at-the-end (disjoint n (move n (select (- u 1) 50 (/ 1 (- u u))) 0 0)))
+        (require negative-later (value (sqrt (- 0.5 u)) < 5))
+        (require never-negative (value (sqrt (- 1 u)) < 5))"#,
+    );
+    let d = run(&s, &["require", &motion]);
+    let st = statuses(&d);
+    for (name, want) in [("dead", "holds"), ("live-at-the-end", "unknown"), ("nowhere-in-a-jumping-joint", "unknown"), ("negative-later", "unknown"), ("never-negative", "holds")] {
+        assert_eq!(st[name], want, "{name}: {d}");
+    }
+}
+
+#[test]
+fn nothing_is_proven_of_a_model_that_a_number_with_no_value_chose_something_of() {
+    let s = sc("undefined-choice");
+    s.model("part.ink", "(import \"std\")\n(param k 2)\n(body given (shape (box k 1 1)))");
+    let asked = |name: &str, form: &str| {
+        let text = format!(
+            "(import \"std\")\n(param w 0)\n(body b (shape (box 2 2 2)))\n(body (sized (k 1)) (shape (box k 1 1)))\n\
+             (assembly root (instance p b (at)) (instance q b (at (move 50 0 0))))\n(require sure (value 1 > 0))\n{form}"
+        );
+        s.model(&format!("{name}.ink"), &text)
+    };
+    for (name, form) in [
+        ("inline", "(require c (value 1 > (if (/ w w) 2 0)))"),
+        ("unused", "(def unused (if (< (/ w w) 1) 1 99))"),
+        ("dropped", "(param set (if (* 0 (/ w w)) 99 1))"),
+        ("counted", "(for i (range (/ 3 w)) (require made-$i (value 0 < 1)))"),
+        ("index", "(require c (value (nth (vec 0 9) (/ w w)) < 1))"),
+        ("text", "(param word (if (/ w w) \"big\" \"small\"))"),
+        ("measured", "(def grown (sphere (+ 1 (/ w w)))) (require c (value (nth (nth (bounds grown) 1) 0) < 1.5))"),
+        ("span", "(t-span 0 (if (/ w w) 9s 1s))"),
+        ("argument", "(assembly more (instance s (sized (if (sqrt -1) 9 1)) (at)))"),
+        ("placed", "(assembly more (instance s b (at (move (if (/ w w) 0 50) 0 0))))"),
+        ("imported", "(import \"part.ink\" (k (if (/ w w) 99 1)))"),
+        ("shaped", "(body other (shape (if (/ w w) (box 9 9 9) (sphere 1))))"),
+    ] {
+        let m = asked(name, form);
+        let d = run(&s, &["require", &m]);
+        for r in d["requirements"].as_array().unwrap() {
+            let why = r["unavailable"].as_str().unwrap_or_default();
+            assert!(r["verdict"] == "not available" && why.contains("undefined: ") && why.contains(&format!("{name}.ink:7")), "{name}: {r}");
+        }
+        assert!(msg(&refused(&s, &["interfere", &m])).contains("undefined"), "{name}");
+        // What is measured or drawn for show still is.
+        let far = run(&s, &["distance", &m, "root/p", "root/q", "--min-clearance", "5"]);
+        assert!(far["distance"]["lower_proven"].as_f64().unwrap() > 47.0 && far["clearance"]["status"] == "unknown", "{name}: {far}");
+        run(&s, &["mass", &m]);
+        run(&s, &["check", &m]);
+    }
+    for (name, form) in [
+        ("untaken", "(require c (value 1 > (if (== w 0) 0 (if (/ w w) 2 0))))"),
+        ("rounded", "(require c (value 1 > (if (sqrt (- 0.3 (+ 0.1 0.2))) 2 0)))"),
+        ("not-gone-by", "(def spare (/ w w))"),
+    ] {
+        let d = run(&s, &["require", &asked(name, form)]);
+        assert!(d["requirements"].as_array().unwrap().iter().all(|r| r["verdict"] == "yes"), "{name}: {d}");
+    }
+    let none = s.model("none.ink", "(import \"std\")\n(param w 0)\n(body b (shape (box 2 2 2)))\n(for i (range (/ 3 w)) (require made-$i (value 0 < 1)))");
+    assert_ne!(run(&s, &["require", &none])["verdict"], "passed");
 }

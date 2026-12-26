@@ -36,9 +36,9 @@ fn every_slow_model_gives_only_the_warnings_it_declares() {
 #[test]
 #[cfg_attr(not(feature = "slow"), ignore = "slow: ./cpu-test.sh --slow")]
 fn slow_models_pass_the_model_rule() {
-    // Cap concurrency to 2 at once: heaviest pair peaks ~11.5 GiB cold against 16 GiB job limit.
-    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    check(models(true), SLOW.len(), (cores / 2).max(8), true);
+    // One at a time: a grid is solved only within 0.3 of the memory free as it starts, so beside another model on a 32 GB
+    // box the pressure vessel's finer grid was refused and its claim read `not settled`.
+    check(models(true), SLOW.len(), std::thread::available_parallelism().map_or(4, |n| n.get()), true);
 }
 
 #[test]

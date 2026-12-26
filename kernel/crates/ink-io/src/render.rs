@@ -215,6 +215,35 @@ pub fn render_with(objects: &[Object], cameras: &[Camera], size: usize, opts: Op
     (img, w, h, drawn.into_iter().map(|d| d.1).collect())
 }
 
+/// What a picture `w` px across does not show, in words, as a strip of its own to go under it or along its foot: light on dark,
+/// whatever is above it, broken into lines so that all of it is read however small the picture. Its RGB and its height.
+pub fn said_below(w: usize, lines: &[String]) -> (Vec<u8>, usize) {
+    let k = (w / 384).max(1);
+    let most = (w.saturating_sub(8 * k) / (6 * k)).max(1);
+    let mut rows: Vec<String> = Vec::new();
+    for line in lines {
+        let mut row = String::new();
+        for word in line.split(' ') {
+            if !row.is_empty() && row.chars().count() + 1 + word.chars().count() > most {
+                rows.push(std::mem::take(&mut row));
+            }
+            for c in if row.is_empty() { "" } else { " " }.chars().chain(word.chars()) {
+                if row.chars().count() == most {
+                    rows.push(std::mem::take(&mut row));
+                }
+                row.push(c);
+            }
+        }
+        rows.push(row);
+    }
+    let h = if rows.is_empty() { 0 } else { (rows.len() * 10 + 5) * k };
+    let mut img = vec![32u8; w * h * 3];
+    for (i, row) in rows.iter().enumerate() {
+        text(&mut img, w, [4 * k, (4 + 10 * i) * k], w, row, k, [245; 3]);
+    }
+    (img, h)
+}
+
 /// `img` with a colour-scale strip appended (`color` maps 0..1 over lo..hi); the image and its height.
 pub fn with_scale(mut img: Vec<u8>, w: usize, label: &str, (lo, hi): (f64, f64), color: &dyn Fn(f64) -> [f32; 3], note: &str) -> (Vec<u8>, usize) {
     let k = (w / 512).max(1);

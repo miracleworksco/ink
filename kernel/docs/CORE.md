@@ -41,7 +41,9 @@ Balance these; don't maximise one at the others' expense.
   failure found at a moment is guaranteed only where the claim, in exact
   real numbers, fails at that moment.
 - A jump in a drive is unbounded speed: speed claims are unknown there,
-  never held.
+  never held. A part that jumps is in one place and then another, so no
+  other claim holds over its span either: what places it must be shown
+  continuous at every value of every ranged param.
 
 Parts carry properties as data (`attr`: heat output, maximum temperature,
 keep-out distance) and requirements, checked in assemblies. Assemblies

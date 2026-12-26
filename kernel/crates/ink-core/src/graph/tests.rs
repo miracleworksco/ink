@@ -485,3 +485,131 @@ fn a_formula_is_known_alike_wherever_in_the_graph_it_is_made() {
     };
     assert_eq!(known(0), known(5));
 }
+
+/// A graph written and read again is the one it was: the same nodes, and the same found or made of them after.
+#[test]
+fn a_graph_read_back_is_the_one_written_and_goes_on_as_it_would() {
+    let mut g = Graph::new();
+    let [x, y, z, t] = [Var::X, Var::Y, Var::Z, Var::T].map(|v| g.var(v));
+    let (p, m) = (g.var(Var::Param(0)), g.marker(3));
+    g.name_param(0, "p");
+    let tenth = g.constant(0.1);
+    let tenth = g.real_constant(tenth, crate::exact::Exact::of(crate::exact::Ratio::new(1, 10).unwrap()));
+    let twice = g.mul(tenth, z);
+    let turn = g.constant(17.0);
+    let [s, c] = g.turn_components(turn);
+    let speed = g.derivative(t, Var::T);
+    let mut acc = g.mul(speed, m);
+    // Past two blocks, so each is unpacked at its own place.
+    for i in 0..60_000 {
+        let k = g.constant(i as f64 * 0.37);
+        let a = g.bin([BinOp::Sub, BinOp::Max, BinOp::Atan2][i % 3], if i % 2 == 0 { x } else { acc }, k);
+        acc = g.un([UnOp::Abs, UnOp::Sin, UnOp::Square][i % 3], a);
+    }
+    let corner = g.corner_reach(x, y, p, twice);
+    let some = [s, c, tenth, corner, acc].into_iter().fold(twice, |a, b| g.select(b, a, p));
+    let body = g.tag_opaque("body", some);
+    let moved = g.subst(body, &[(Var::X, y), (Var::Y, tenth)]);
+
+    let parts = g.save().unwrap();
+    assert!(parts.len() > 3);
+    let read = |parts: &[Vec<u8>]| Graph::load(&|i, into: &mut Vec<u8>| parts.get(i).map(|p| into.clone_from(p)));
+    let mut h = read(&parts).unwrap();
+    let same = |g: &Graph, h: &Graph| {
+        assert_eq!(format!("{:?}", g.nodes), format!("{:?}", h.nodes));
+        assert_eq!((&g.shapes, &g.flags, &g.var_mask, &g.domains.of), (&h.shapes, &h.flags, &h.var_mask, &h.domains.of));
+        assert_eq!((&g.tag_names, &g.param_names, &g.opaque, &g.corners), (&h.tag_names, &h.param_names, &h.opaque, &h.corners));
+        assert_eq!((g.index.len(), g.wild(), g.rules()), (h.index.len(), h.wild(), h.rules()));
+        assert_eq!(
+            (0..g.nodes.len() as u32).map(|n| format!("{:?}", g.motion_reads(n))).collect::<Vec<_>>(),
+            (0..h.nodes.len() as u32).map(|n| format!("{:?}", h.motion_reads(n))).collect::<Vec<_>>()
+        );
+    };
+    same(&g, &h);
+    let more = |g: &mut Graph| {
+        let n = g.nodes.len();
+        assert_eq!(g.subst(body, &[(Var::X, y), (Var::Y, tenth)]), moved);
+        assert_eq!((g.tag("body", some), g.marker(3), g.derivative(t, Var::T)), (body, m, speed));
+        assert_eq!(g.nodes.len(), n, "each was made before");
+        assert!(matches!(g.construction(s), Node::Un(UnOp::Sin, _)));
+        let again = g.subst(body, &[(Var::Z, acc)]);
+        let named = g.tag("another", again);
+        g.max(named, moved)
+    };
+    assert_eq!(more(&mut g), more(&mut h));
+    same(&g, &h);
+    // A grid is known by where it stands, so a graph of one is not written.
+    let grid = std::sync::Arc::new(crate::grid::GridData::new([0.0; 3], 1.0, [2; 3], vec![0.0; 8]));
+    g.grid(grid, [x, y, z]);
+    assert!(g.save().is_none());
+    // A part cut short, or gone, is no graph.
+    for i in 0..parts.len() {
+        let cut = |n: usize| [&parts[..i], &[parts[i][..n].to_vec()], &parts[i + 1..]].concat();
+        assert!(read(&cut(0)).is_none() && read(&cut(parts[i].len() - 1)).is_none());
+    }
+    assert!(read(&parts[..parts.len() - 1]).is_none());
+}
+
+/// A shape is the same in another graph, its param and its `t` numbers there.
+#[test]
+fn a_grafted_shape_reads_the_same() {
+    use crate::eval::{Ctx, eval_point};
+    let mut g = Graph::new();
+    let [x, y, z, t, p] = [Var::X, Var::Y, Var::Z, Var::T, Var::Param(0)].map(|v| g.var(v));
+    let (one, moved) = (g.constant(1.0), g.add(x, t));
+    let squares = [moved, y, z].map(|v| g.un(UnOp::Square, v)).into_iter().reduce(|a, b| g.add(a, b)).unwrap();
+    let far = g.un(UnOp::Sqrt, squares);
+    let ball = g.sub(far, p);
+    let corner = g.corner_reach(ball, y, one, one);
+    let grid = std::sync::Arc::new(crate::grid::GridData::new([0.0; 3], 1.0, [2; 3], (0..8u8).map(f32::from).collect()));
+    let read = g.grid(grid, [y, z, moved]);
+    let either = g.select(z, read, ball);
+    let named = g.tag("part", either);
+    let mut h = Graph::new();
+    h.constant(7.0);
+    let made = h.graft(&g, &[named, corner], Some(0.3), &[1.5]);
+    for (from, to) in [named, corner].into_iter().zip(made) {
+        assert!(!h.depends_on(to, |v| matches!(v, Var::T | Var::Param(_))));
+        let (from, to) = (crate::tape::Tape::new(&g, from), crate::tape::Tape::new(&h, to));
+        for i in 0..200 {
+            let at = [0.7, 1.3, 1.9].map(|s: f64| 3.0 * (s * f64::from(i)).sin());
+            let (a, b) = (eval_point(&from, &Ctx::new(0.3, vec![1.5]), at), eval_point(&to, &Ctx::new(0.0, vec![]), at));
+            assert_eq!(a, b, "at {at:?}");
+        }
+    }
+}
+
+/// Frames set in one another at right angles multiply the bounds of a cosine that is all but 0. Past a few of them
+/// the products are under what a model may say, and no question of the whole model was answered.
+#[test]
+fn the_bounds_of_frames_in_frames_are_not_numbers_the_model_said() {
+    let mut g = Graph::new();
+    let (angle, third) = (g.constant(90.0), g.constant(1.0 / 3.0));
+    let [_, cos] = g.turn_components(angle);
+    let slight = g.within(0.3, 0.4, 1.0 / 3.0, 7);
+    let mut product = g.frame_bin(BinOp::Mul, cos, slight);
+    for _ in 0..8 {
+        product = g.frame_bin(BinOp::Mul, product, cos);
+    }
+    let (value, bound) = g.enclosed_constant(product).unwrap();
+    assert!(value != 0.0 && value.abs() < 1e-120 && bound.contains(value), "{value:e} in {bound:?}");
+    assert_eq!(g.wild(), None);
+    let said = g.constant(1e-120);
+    g.mul(said, third);
+    assert_eq!(g.wild(), Some(1e-120), "one the model says still is");
+}
+
+#[test]
+fn one_expression_but_for_its_params_reads_the_decimals_behind_its_floats() {
+    use crate::exact::{Exact, Ratio};
+    let mut g = Graph::default();
+    let (x, plain) = (g.var(Var::X), g.constant(0.3));
+    let [near, far] = [(3, 10), (3_000_000_000_000_000_001, 10_000_000_000_000_000_000)].map(|(n, d)| g.real_constant(plain, Exact::of(Ratio { n, d })));
+    assert_eq!(g.constant_value(near), g.constant_value(far), "two decimals that are one float");
+    assert!(!g.same_but_params(near, far, |_, _| true) && !g.same_but_params(near, plain, |_, _| true));
+    let [a, again] = [0, 1].map(|k| {
+        let u = g.var(Var::Param(k));
+        g.add(x, u)
+    });
+    assert!(g.same_but_params(a, again, |_, _| true) && !g.same_but_params(a, again, |j, k| j == k), "its params stand for each other only where that is said");
+}

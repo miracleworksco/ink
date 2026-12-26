@@ -1,0 +1,14 @@
+[package]
+name = "ink-wiring"
+version.workspace = true
+edition = "2024"
+license = "MIT"
+rust-version.workspace = true
+repository.workspace = true
+description = "Finds faults in a machine's wiring as a circuit: power, signals, current, protection, and what stays live when it should stop. It never says that a wiring is safe, and knows no geometry"
+
+[dependencies]
+ink-claims.workspace = true
+
+[lints]
+workspace = true

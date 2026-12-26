@@ -1,14 +1,16 @@
 // Deltas (bundle.rs `encode_delta`) parsed and applied, ops blobs rewritten alike for a load and a
 // delta, and pipelines compiled once across loads: on mocks of WebGPU (no GPU under `bun test`).
 import { describe, expect, test } from 'bun:test';
-import { engineBundleUrl, parseDeltaAsync, parseBundleOrDelta, type SceneBundle, type SceneManifest } from '../src/bundle';
+import { engineBundleUrl, parseDeltaAsync, parseBundleOrDelta, withoutGeometry, type SceneBundle, type SceneManifest } from '../src/bundle';
 import { INST_S, INST_WORDS, NOT_RIGID, SceneState, rigidMotion, type V3 } from '../src/nav';
 import { buildOpsReg64, rewriteOpsBlobReg64 } from '../src/ops_reg64';
 import { PipelineCache } from '../src/pipelines';
 import { WebGpuPlayer } from '../src/player';
 import { noPasses, passFlagsOf, shaderPlan, type PlanFlags } from '../src/shader_plan';
+import { paint, recordingPlayer, settle } from './recording_gpu';
 
-(globalThis as Record<string, unknown>).GPUBufferUsage = { STORAGE: 128, COPY_DST: 8, COPY_SRC: 4, UNIFORM: 64 };
+(globalThis as Record<string, unknown>).GPUBufferUsage = { STORAGE: 128, COPY_DST: 8, COPY_SRC: 4, UNIFORM: 64, MAP_READ: 1 };
+(globalThis as Record<string, unknown>).GPUMapMode ??= { READ: 1 };
 
 /** `[magic | version | json_len | bin_len | json, padded to 16 | bin]` (bundle.rs `framed`). */
 function framed(magic: string, version: number, manifest: object, bin: Uint8Array): ArrayBuffer {
@@ -101,6 +103,10 @@ describe('bundles and deltas', () => {
     const alone = geo.slice(20, 28);
     expect(rewriteOpsBlobReg64(alone, 0, alone.length)).toBe(true);
     expect(Array.from(alone)).toEqual(Array.from(loaded.writes[0].bytes.slice(4, 12)));
+    // One an engine on this machine sent so already (bundle.rs `encode`) is uploaded as it came, with no copy made.
+    const sent = geo.slice();
+    sent.set(loaded.writes[0].bytes, 16);
+    expect(buildOpsReg64(sent, 4, 12, 64)).toEqual({ ok: true, writes: [] });
     // A full bundle a patched scene made names its patch's blobs (`patch_ops_offsets`).
     const grown = new Uint8Array(80);
     grown.set(geo);
@@ -156,7 +162,12 @@ describe('bundles and deltas', () => {
 function mockPlayer() {
   const writes: Array<{ label: string; at: number; bytes: number[] }> = [];
   let compiled = 0;
-  const buffer = (d: { label?: string; size: number }) => ({ label: d.label ?? '', size: d.size, destroy() {} });
+  // (Each with its bytes, as the GPU has them: what is written is what is read back.)
+  const buffer = (d: { label?: string; size: number }) => {
+    const bytes = new Uint8Array(d.size);
+    return { label: d.label ?? '', size: d.size, bytes, destroy() {}, mapAsync: async () => {}, getMappedRange: (at = 0, n = d.size) => bytes.buffer.slice(at, at + n), unmap() {} };
+  };
+  type Held = ReturnType<typeof buffer>;
   const device = {
     limits: { maxStorageBufferBindingSize: 1 << 30, maxBufferSize: 1 << 30 },
     createBuffer: buffer,
@@ -165,10 +176,16 @@ function mockPlayer() {
       compiled++;
       return { getBindGroupLayout: () => ({}) };
     },
-    createCommandEncoder: () => ({ copyBufferToBuffer() {}, finish: () => ({}) }),
+    createCommandEncoder: () => ({
+      copyBufferToBuffer: (from: Held, a: number, to: Held, b: number, n: number) => to.bytes?.set(from.bytes.subarray(a, a + n), b),
+      finish: () => ({}),
+    }),
     queue: {
-      writeBuffer: (b: { label: string }, at: number, data: ArrayBufferView) =>
-        writes.push({ label: b.label, at, bytes: Array.from(new Uint8Array(data.buffer, data.byteOffset, data.byteLength)) }),
+      writeBuffer: (b: Held, at: number, data: ArrayBufferView) => {
+        const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+        b.bytes?.set(bytes, at);
+        writes.push({ label: b.label, at, bytes: Array.from(bytes) });
+      },
       submit() {},
       onSubmittedWorkDone: async () => {},
     },
@@ -200,13 +217,67 @@ function mockPlayer() {
     uploadMoments() {},
   });
   const b = bundle();
-  p.state = new SceneState(b);
+  (p.geoBuf as unknown as Held).bytes.set(new Uint8Array(b.buffer, b.binOffset, 64));
+  p.firstMoments = new Uint32Array(0);
+  p.state = new SceneState(withoutGeometry(b));
   p.passFlags = passFlagsOf(b.manifest, false, true);
   p.revision = 7;
   return { p, writes, compiled: () => compiled };
 }
 
 describe('the player', () => {
+  for (const kind of ['tile', 'proxy'] as const) test(`a ${kind} cannot give an exact pick between a delta and its first frame`, async () => {
+    const { p, hooks } = recordingPlayer();
+    await p.loadBundle(bundle(), { revision: 7 });
+    await p.compileReady;
+    await settle(p);
+    paint(p, 32, 24, { inst: 1 });
+    hooks.trace = () => paint(p, 32, 24, { inst: p.bundleRevision === 7 ? 0 : 1 });
+    if (kind === 'tile') p.hiResGbufDirty = true;
+    else p.lastLodRad = 1;
+    expect(await p.pick(32, 24)).toMatchObject({ path: 'a' });
+    const d = delta(7, 0);
+    if (d.kind !== 'delta') throw new Error('a delta');
+    expect(await p.applyDelta(d.delta)).toBe(true);
+    expect(await p.pick(32, 24)).toBe('busy');
+    expect(p.getSelectedInstances()).toEqual([0]);
+    await settle(p);
+    expect(await p.pick(32, 24)).toMatchObject({ path: 'b' });
+  });
+
+  test('a repeated path keeps its occurrence in selections and clicks across a delta', async () => {
+    const { p } = recordingPlayer();
+    const b = bundle();
+    b.manifest.instances[1].path = 'a';
+    await p.loadBundle(b, { revision: 7 });
+    await p.compileReady;
+    await settle(p);
+    paint(p, 32, 24, { inst: 1 });
+    p.selectInstances([1, 0]);
+    const d = delta(7, 0, ['new', 'a', 'a']);
+    if (d.kind !== 'delta') throw new Error('a delta');
+    expect(await p.applyDelta(d.delta)).toBe(true);
+    expect(p.getSelectedInstances()).toEqual([2, 1]);
+    expect(await p.pick(32, 24)).toMatchObject({ instance: 2, path: 'a', fromPreviousScene: true });
+    const removed = delta(8, 0, ['new', 'a']);
+    if (removed.kind !== 'delta') throw new Error('a delta');
+    expect(await p.applyDelta(removed.delta)).toBe(true);
+    expect(p.getSelectedInstances()).toEqual([]);
+    expect(await p.pick(32, 24)).toBeNull();
+  });
+
+  test('a full reload preserves both selected occurrences in their original selection order', async () => {
+    const { p } = recordingPlayer();
+    const b = bundle();
+    b.manifest.instances[1].path = 'a';
+    await p.loadBundle(b);
+    p.selectInstances([1, 0]);
+    const next = bundle();
+    next.manifest.instances = [instance('new', 0), ...b.manifest.instances];
+    await p.loadBundle(next, { preserveCamera: true });
+    expect(p.getSelectedInstances()).toEqual([2, 1]);
+  });
+
   test('a reload of the same shaders compiles no pipeline', async () => {
     const { p, compiled } = mockPlayer();
     const pipes = (p as unknown as { pipes: PipelineCache }).pipes;
@@ -218,9 +289,24 @@ describe('the player', () => {
     expect(compiled()).toBe(3);
   });
 
+  test('a page keeps no shader\'s code once its pipelines are made, and knows it again', async () => {
+    const { p, compiled } = mockPlayer();
+    const pipes = p.pipes as PipelineCache & Record<'ids' | 'modules' | 'pipelines' | 'base', Map<string, unknown>>;
+    const code = (n: number) => `fn f() -> f32 { return ${n}.0; }`.repeat(1000);
+    await Promise.all([1, 2].flatMap((n) => ['fmarch', 'fnormal'].map((entry) => pipes.compute(entry, entry, code(n)))));
+    await pipes.warmBase([{ label: 'eye', entry: 'eye', code: code(3) }]);
+    pipes.made();
+    const held = [pipes.ids, pipes.modules, pipes.pipelines, pipes.base].flatMap((m) => [...m.keys()]);
+    expect(held.length).toBe(5);
+    for (const key of held) expect(key.length).toBeLessThan(80);
+    expect([1, 2, 3, 4].map((n) => pipes.ready(n === 3 ? 'eye' : 'fnormal', code(n)))).toEqual([true, true, true, false]);
+    await pipes.compute('fmarch', 'fmarch', code(1));
+    expect(compiled()).toBe(5);
+  });
+
   test('a bundle still inflating has its passes compiled from its manifest, once', async () => {
     const { p, compiled } = mockPlayer();
-    Object.assign(p, { fused: true });
+    Object.assign(p, { fused: true, resolvedQuality: 'performance' });
     const player = p as unknown as {
       prewarm(m: SceneManifest): { flags: PlanFlags; plan: { jobs: { label: string; entry: string; code: string }[] } };
       pipes: PipelineCache;
@@ -231,7 +317,8 @@ describe('the player', () => {
     expect(warm.plan.jobs.map((j) => j.label)).toEqual(['eye', 'sheets', 'lamp', 'shade-no-ao', 'plan-sheets']);
     const distinct = new Set(warm.plan.jobs.map((j) => `${j.entry}\0${j.code}`)).size;
     expect(distinct).toBe(5);
-    expect(compiled()).toBe(distinct);
+    // (The lamp's waits for the first picture, whose quality casts no shadows.)
+    expect(compiled()).toBe(distinct - 1);
     // (The payload read: the passes its flags ask for, the ones begun.)
     await Promise.all(shaderPlan(m, warm.flags, true, false).jobs.map((j) => player.pipes.compute(j.label, j.entry, j.code)));
     expect(compiled()).toBe(distinct);
@@ -263,10 +350,11 @@ describe('the player', () => {
       return parseDeltaAsync(framed('INKD', 1, manifest, payload));
     };
     expect(await p.applyDelta(await read(7, 8))).toBe(true);
-    const before = p.getLoadedBundle()!.bundle;
+    const shown = () => (p as unknown as { state: SceneState }).state.bundle;
+    const before = shown();
     const kept = await read(8, 8, true);
     expect(await p.applyDelta(kept)).toBe(true);
-    const held = p.getLoadedBundle()!.bundle;
+    const held = shown();
     expect(held.manifest.motion).toBe(kept.manifest.motion);
     const fields = ['motionXf', 'motionGroupXf', 'motionMemberRel', 'motionMoments'] as const;
     for (const key of fields) {
@@ -281,7 +369,7 @@ describe('the player', () => {
     };
     check(8);
     expect(await p.applyDelta(await read(9, 22))).toBe(true);
-    const replaced = p.getLoadedBundle()!.bundle;
+    const replaced = shown();
     for (const key of fields) if (held[key]) expect(replaced[key]).not.toBe(held[key]);
     check(22);
   });
@@ -290,16 +378,17 @@ describe('the player', () => {
     const { p, writes } = mockPlayer();
     const d = delta(7, 4);
     if (d.kind !== 'delta') throw new Error('a delta');
-    const before = p.getLoadedBundle()!.bundle;
+    const before = (p as unknown as { state: SceneState }).state;
     for (const size of [0, 12, 15, 20]) {
       expect(await p.applyDelta({ ...d.delta, patch: new Uint8Array(size) })).toBe(false);
     }
-    expect(p.getLoadedBundle()!.bundle).toBe(before);
+    expect((p as unknown as { state: SceneState }).state).toBe(before);
     expect([writes.length, p.bundleRevision]).toEqual([0, 7]);
   });
 
   test('an odd source view stays in sync with the restored bundle when reused during GPU drain', async () => {
     const { p, writes } = mockPlayer();
+    const before = (await p.readLoadedBundle())!.bundle.buffer;
     const d = delta(7, 8);
     if (d.kind !== 'delta') throw new Error('a delta');
     const patch = new Uint8Array(34).fill(17).subarray(1, 33);
@@ -311,7 +400,60 @@ describe('the player', () => {
     const geo = writes.find(w => w.label === 'geo')!;
     expect(geo.at).toBe(64);
     expect(geo.bytes).toEqual(Array(32).fill(17));
-    expect(Array.from(new Uint8Array(p.getLoadedBundle()!.bundle.buffer, 64))).toEqual(geo.bytes);
+    // The 32-byte append outgrew the buffer's 16 spare bytes. Both the old and new words survive.
+    const grown = (await p.readLoadedBundle())!.bundle.buffer;
+    expect(new Uint8Array(grown, 0, 64)).toEqual(new Uint8Array(before));
+    expect(Array.from(new Uint8Array(grown, 64))).toEqual(geo.bytes);
+  });
+
+  test('a scene read back from the GPU loads as it was: its first moments, a delta\'s words after its own, and nothing kept in the page meanwhile', async () => {
+    const { p } = mockPlayer();
+    const held = p.geoBuf as unknown as { bytes: Uint8Array };
+    const m = (p as unknown as { state: SceneState }).state.bundle.manifest;
+    Object.assign(m, { moment_at: 14, moment_words: 1 });
+    p.firstMoments = Uint32Array.of(0x01020304);
+    // (Another moment is shown: its words are the GPU's now.)
+    held.bytes.set([9, 9, 9, 9], 56);
+    const d = delta(7, 4);
+    if (d.kind !== 'delta') throw new Error('a delta');
+    expect(await p.applyDelta(d.delta)).toBe(true);
+    expect((p as unknown as { state: SceneState }).state.bundle.buffer.byteLength).toBe(0);
+    const { bundle: whole, revision } = (await p.readLoadedBundle())!;
+    expect(revision).toBe(8);
+    const geo = new Uint8Array(whole.buffer, whole.binOffset + whole.manifest.geo_offset);
+    expect(geo.length).toBe(80);
+    expect(Array.from(geo.subarray(56, 60))).toEqual([4, 3, 2, 1]);
+    expect(Array.from(geo.subarray(64))).toEqual(Array.from((p.geoBuf as unknown as { bytes: Uint8Array }).bytes.subarray(64, 80)));
+    // (Its blobs are the GPU's already: a load takes them as they are.)
+    const again = buildOpsReg64(geo, whole.manifest.meta_ops, whole.manifest.tree_at, 80, whole.manifest.patch_ops_offsets);
+    expect(again.ok).toBe(true);
+    const from = again.writes.at(-1)!;
+    expect(Array.from(from.bytes)).toEqual(Array.from(geo.subarray(from.at)));
+  });
+
+  test('an LOD asked for takes hold though a delta comes while the scene is read back for it', async () => {
+    const { p } = mockPlayer();
+    Object.assign(p, { eyeLod: false });
+    let loaded: number | null | undefined;
+    p.loadBundle = async (_: unknown, o: { revision?: number }) => {
+      loaded = o.revision;
+      p.eyeLod = true;
+    };
+    // (The first read ends once the delta is in.)
+    const device = p.device as unknown as { createBuffer(d: object): Record<string, unknown> };
+    const make = device.createBuffer;
+    let deltaIn!: () => void;
+    const waiting = new Promise<void>((r) => (deltaIn = r));
+    let reads = 0;
+    device.createBuffer = (d) => ({ ...make(d), mapAsync: () => (++reads === 1 ? waiting : Promise.resolve()) });
+    p.setLod(2.5);
+    const d = delta(7, 4);
+    if (d.kind !== 'delta') throw new Error('a delta');
+    expect(await p.applyDelta(d.delta)).toBe(true);
+    expect(loaded).toBeUndefined();
+    deltaIn();
+    for (let i = 0; i < 50 && !p.eyeLod; i++) await new Promise((r) => setTimeout(r, 0));
+    expect([loaded, reads]).toEqual([8, 2]);
   });
 
   test('an unchanged delta writes no geometry, its instances shown', async () => {
@@ -322,6 +464,27 @@ describe('the player', () => {
     expect(writes.filter((w) => w.label === 'geo')).toEqual([]);
     expect((p as unknown as { state: SceneState }).state.bundle.manifest.instances.map((i) => i.path)).toEqual(['a', 'b', 'c']);
     expect(p.bundleRevision).toBe(8);
+  });
+
+  test('a clear part not there yet refuses no patch, before it comes or as it does', async () => {
+    const { p } = mockPlayer();
+    const clear = (m: SceneManifest, empty: boolean) => {
+      m.instances[1]!.clear = true;
+      m.instances[1]!.body = 1;
+      m.shown = [0, 1];
+      m.bodies = [m.bodies[0]!, { ...m.bodies[0]!, empty }];
+    };
+    const load = p as unknown as { state: SceneState; passFlags: string; prewarm(m: SceneManifest, begin: boolean): { flags: PlanFlags } };
+    const m = load.state.bundle.manifest;
+    clear(m, true);
+    load.passFlags = passFlagsOf(m, load.prewarm(m, false).flags.hasClear, true);
+    for (const [base, empty] of [[7, true], [8, false]] as const) {
+      const d = delta(base, 0, ['a', 'b']);
+      if (d.kind !== 'delta') throw new Error('a delta');
+      clear(d.delta.manifest, empty);
+      expect(await p.applyDelta(d.delta)).toBe(true);
+      expect(load.state.bundle.manifest.bodies[1]!.empty).toBe(empty);
+    }
   });
 
   test('an appended delta writes its words once after the geometry, its 254 blobs rewritten', async () => {
@@ -341,7 +504,7 @@ describe('the player', () => {
     expect(p.bundleRevision).toBe(9);
   });
 
-  test('snapshot helpers save and restore bundle, slice plane, part overrides, and focus isolated instances', () => {
+  test('snapshot helpers save and restore bundle, slice plane, part overrides, and focus isolated instances', async () => {
     const { p } = mockPlayer();
     Object.assign(p as unknown as Record<string, unknown>, {
       slicePlane: null,
@@ -352,7 +515,7 @@ describe('the player', () => {
     });
     expect(p.getInstanceCount()).toBe(2);
     expect(p.getInstancePaths()).toEqual(['a', 'b']);
-    expect(p.getLoadedBundle()?.revision).toBe(7);
+    expect((await p.readLoadedBundle())?.revision).toBe(7);
 
     p.setSlicePlane({ origin: [1, 2, 3], normal: [0, 0, 1] });
     expect(p.getSlicePlane()).toEqual({ origin: [1, 2, 3], normal: [0, 0, 1] });
@@ -440,8 +603,8 @@ describe('the player', () => {
     expect(overlayPaths).toEqual([['z-new', 'a', 'b', 'c']]);
     expect(overlayInvalidated).toBe(1);
 
-    // P2: Appended delta kept the merged CPU geometry buffer so getLoadedBundle() is complete for snapshot restore.
-    const loaded = p.getLoadedBundle();
+    // P2: the bundle a snapshot puts back is complete, the delta's words after the scene's.
+    const loaded = await p.readLoadedBundle();
     expect(loaded).not.toBeNull();
     expect(loaded!.bundle.manifest.geo_bytes).toBe(80);
     expect(loaded!.bundle.buffer.byteLength - loaded!.bundle.binOffset - loaded!.bundle.manifest.geo_offset).toBeGreaterThanOrEqual(80);

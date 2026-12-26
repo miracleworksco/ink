@@ -1,46 +1,14 @@
-//! Bodies cut, fitted and stored a few at a time, each handed over as it is stored; a body's cells
-//! fitted in chunks across threads, a wave at a time.
+//! Bodies fitted a few at a time, each stored and handed over as it is done.
 
-use super::boxes;
-use super::input::Late;
-use super::memo::AxisMemo;
-use super::store::{Item, Store, cell_slope};
-use super::tree::{self, Built};
-use super::{BodyIn, Memo, Options};
+use super::cut::{self, Late, Source};
+use super::store::{Item, Store};
+use super::tree::{Built, Tables};
+use super::{Memo, Options};
 use crate::scene::{self, Dump};
 use ink_core::hash::MixHash;
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::hash::BuildHasher;
-
-// Adjacent cells can all need deep subdivision. On a small edit, fixed-size runs can
-// strand most of the work on a few threads. Aim for as many stealable runs per worker
-// as in a full wave on 16 threads, without multiplying allocations on large bodies.
-fn run_size(remaining: usize, workers: usize) -> (usize, usize) {
-    const MAX_CHUNK: usize = 64;
-    const RUNS_PER_WORKER: usize = 64;
-    let target_runs = if workers == 1 { 1 } else { workers * RUNS_PER_WORKER };
-    (remaining.div_ceil(target_runs).clamp(1, MAX_CHUNK), target_runs)
-}
-
-// Keep Rayon from combining neighboring runs back into large indivisible jobs.
-fn wave_jobs<T: Sync>(wave: &[T], target_runs: usize) -> impl IndexedParallelIterator<Item = &T> {
-    wave.par_iter().with_max_len(wave.len().div_ceil(target_runs))
-}
-
-#[test]
-fn small_refits_leave_work_to_steal() {
-    let cells = 6512; // Gimbal cradle after the exact boxes are stored.
-    let (chunk, target) = run_size(cells, 16);
-    let runs = vec![chunk; cells.div_ceil(chunk)];
-    // With no steals, measure how many cells one job can keep to itself.
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-    let largest = pool.install(|| wave_jobs(&runs, target).fold(|| 0, |n, cells| n + cells).max().unwrap());
-    assert!(largest < 64, "one job held {largest} cells");
-    assert_eq!(run_size(cells, 1).0, 64);
-    assert_eq!(run_size(WAVE_CELLS, 16).0, 64);
-    assert_eq!(run_size(0, 16).0, 1);
-}
 
 enum OwnedItem {
     Tree(Built, u64),
@@ -48,10 +16,6 @@ enum OwnedItem {
 }
 
 impl OwnedItem {
-    fn as_item(&self) -> Item<'_> {
-        self.keyed().0
-    }
-
     fn keyed(&self) -> (Item<'_>, u64) {
         match self {
             OwnedItem::Tree(b, h) => (Item::Tree(b), *h),
@@ -60,72 +24,110 @@ impl OwnedItem {
     }
 }
 
-struct OwnedRun {
+/// Boxes, each with the number in `items` of what it is fitted by.
+#[derive(Default)]
+struct Run {
     items: Vec<OwnedItem>,
     cells: Vec<scene::Cell>,
-    boxes: usize,
-    refused: usize,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn fit_chunk(
-    b: &BodyIn,
-    c0: usize,
-    c1: usize,
-    o: &Options,
-    t: &mut tree::Table,
-    prog_axes: &[u8],
-    memo: &AxisMemo,
-    short_sc: &mut boxes::ShortScratch,
-    at: &mut HashMap<u64, u32, MixHash>,
-    late: &Late,
-) -> Option<OwnedRun> {
-    let mut r = OwnedRun { items: Vec::new(), cells: Vec::with_capacity(c1 - c0), boxes: 0, refused: 0 };
-    at.clear();
-    let mut refused_id: Option<u32> = None;
-    for c in c0..c1 {
-        if late.is_late() {
-            return None;
+/// The boxes a run is closed at, to be numbered as one.
+const RUN: usize = 4096;
+
+/// Fitted boxes in the cut's order, each tree of a run kept once.
+#[derive(Default)]
+pub(super) struct Fits {
+    runs: Vec<Run>,
+    now: Run,
+    /// Each tree of `now` by its hash.
+    at: HashMap<u64, u32, MixHash>,
+    refused: Option<u32>,
+    /// The cells and the boxes above them that were fitted.
+    pub count: usize,
+}
+
+impl Fits {
+    /// A box fitted by `built` (`hash` its `built_hash`), or refused, `slope` its formula's bound.
+    pub fn push(&mut self, lo: [f32; 3], hi: [f32; 3], built: &Built, hash: u64, slope: f32) {
+        if built.state == 2 {
+            return;
         }
-        let cell = &b.cells[c];
-        let mut slope = None;
-        // (A body's boxes fitted above the cell are stored before its cells are fitted, `fit_and_store`.)
-        let p = cell.program as usize;
-        boxes::fit_cell_with(&b.programs[p], cell.program, prog_axes[p], cell.lo, cell.hi, o, t, memo, short_sc, |lo, hi, built, cached_h| {
-            let program = match built.state {
-                2 => return,
-                0 => {
-                    r.refused += 1;
-                    *refused_id.get_or_insert_with(|| {
-                        r.items.push(OwnedItem::Refused);
-                        r.items.len() as u32 - 1
-                    })
-                }
-                _ => {
-                    let key = Item::Tree(built);
-                    let h = cached_h.unwrap_or_else(|| MixHash::default().hash_one(key));
-                    let found = match at.get(&h) {
-                        Some(&id) if r.items[id as usize].as_item() == key => Some(id),
-                        Some(_) => r.items.iter().position(|it| it.as_item() == key).map(|pos| pos as u32),
-                        None => None,
-                    };
-                    match found {
-                        Some(id) => id,
-                        None => {
-                            let id = r.items.len() as u32;
-                            r.items.push(OwnedItem::Tree(built.clone(), h));
-                            at.entry(h).or_insert(id);
-                            id
-                        }
-                    }
-                }
-            };
-            r.boxes += 1;
-            let lipschitz = if built.state == 0 { *slope.get_or_insert_with(|| cell_slope(b, cell)) } else { 0.0 };
-            r.cells.push(scene::Cell { lo, hi, program, lipschitz });
-        });
+        let program = if built.state == 0 { self.nothing() } else { self.tree(Cow::Borrowed(built), hash) };
+        self.now.cells.push(scene::Cell { lo, hi, program, lipschitz: slope });
+        self.close(RUN);
     }
-    Some(r)
+
+    fn nothing(&mut self) -> u32 {
+        let items = &mut self.now.items;
+        *self.refused.get_or_insert_with(|| {
+            items.push(OwnedItem::Refused);
+            items.len() as u32 - 1
+        })
+    }
+
+    fn tree(&mut self, t: Cow<Built>, hash: u64) -> u32 {
+        let items = &mut self.now.items;
+        let same = |it: &OwnedItem| matches!(it, OwnedItem::Tree(b, h) if *h == hash && Item::Tree(b) == Item::Tree(&t));
+        if let Some(&id) = self.at.get(&hash) {
+            if same(&items[id as usize]) {
+                return id;
+            }
+            if let Some(k) = items.iter().position(same) {
+                return k as u32;
+            }
+        }
+        items.push(OwnedItem::Tree(t.into_owned(), hash));
+        let id = items.len() as u32 - 1;
+        self.at.entry(hash).or_insert(id);
+        id
+    }
+
+    /// Ends the run where it has `most` boxes.
+    fn close(&mut self, most: usize) {
+        if self.now.cells.len() >= most {
+            self.runs.push(std::mem::take(&mut self.now));
+            self.at.clear();
+            self.refused = None;
+        }
+    }
+
+    pub fn append(&mut self, mut o: Fits) {
+        self.count += o.count;
+        if !o.runs.is_empty() || o.now.cells.len() * 4 >= RUN {
+            self.close(1);
+            self.runs.append(&mut o.runs);
+            if self.now.cells.is_empty() {
+                (self.now, self.at, self.refused) = (o.now, o.at, o.refused);
+                return;
+            }
+        }
+        let map: Vec<u32> = (o.now.items.into_iter())
+            .map(|it| match it {
+                OwnedItem::Refused => self.nothing(),
+                OwnedItem::Tree(b, h) => self.tree(Cow::Owned(b), h),
+            })
+            .collect();
+        self.now.cells.extend(o.now.cells.into_iter().map(|c| scene::Cell { program: map[c.program as usize], ..c }));
+        self.close(RUN);
+    }
+
+    /// Adds each box again where `to` moves it along `axis`; none (false) where one has no place there.
+    pub fn mirror(&mut self, axis: usize, to: impl Fn(f32, f32) -> Option<(f32, f32)>) -> bool {
+        let of = |r: &Run| -> Option<Vec<scene::Cell>> {
+            let place = |c: &scene::Cell| {
+                let mut c = *c;
+                (c.lo[axis], c.hi[axis]) = to(c.lo[axis], c.hi[axis])?;
+                Some(c)
+            };
+            r.cells.iter().map(place).collect()
+        };
+        let Some(more) = self.runs.iter().chain([&self.now]).map(of).collect::<Option<Vec<_>>>() else { return false };
+        for (r, mut more) in self.runs.iter_mut().chain([&mut self.now]).zip(more) {
+            r.cells.append(&mut more);
+        }
+        self.count *= 2;
+        true
+    }
 }
 
 pub struct Stored {
@@ -135,36 +137,30 @@ pub struct Stored {
     pub refused: usize,
 }
 
-const WAVE_CELLS: usize = 16 * 4096;
-
-/// Fits `n` bodies, each cut by `cut` in the order `next` gives them (none: no more), and hands each
-/// to `done` as it is stored, on the thread that stored it. A few bodies at a time, each from cut to
-/// stored and let go of, so every thread is busy through one body's ends that run on one thread,
-/// with at most that many bodies' cells in memory.
+/// Fits `n` bodies, each what `body` makes of the number `next` gives (none: no more), and hands
+/// each to `done` as it is stored, on the thread that stored it. A few bodies at a time, so every
+/// thread is busy through one body's ends that run on one thread, with at most that many bodies'
+/// fits in memory (a stand-in's are few: one to a thread).
 pub fn fit_each(
     n: usize,
     next: &(dyn Fn() -> Option<usize> + Sync),
-    cut: &(dyn Fn(usize) -> Option<BodyIn> + Sync),
+    fit: &(dyn Fn(usize) -> Option<Stored> + Sync),
     o: &Options,
     late: &Late,
-    memo: &Memo,
     done: &(dyn Fn(usize, Stored) + Sync),
 ) {
-    let dropped_cells = std::sync::atomic::AtomicUsize::new(0);
-    (0..rayon::current_num_threads().clamp(2, 6).min(n)).into_par_iter().for_each(|_| {
+    let dropped = std::sync::atomic::AtomicUsize::new(0);
+    let threads = rayon::current_num_threads();
+    let at_once = if o.rough { threads } else { threads.clamp(2, 6) };
+    (0..at_once.min(n)).into_par_iter().for_each(|_| {
         while !late.is_late()
             && let Some(k) = next()
         {
-            let Some(body) = cut(k) else { continue };
-            if late.is_late() {
-                break;
-            }
-            let n_cells = body.cells.len();
-            if let Some(s) = fit_and_store(body, o, late, WAVE_CELLS, &memo.tables) {
-                done(k, s);
-            }
-            let prev = dropped_cells.fetch_add(n_cells, std::sync::atomic::Ordering::Relaxed);
-            if prev + n_cells >= 524_288 && dropped_cells.compare_exchange(prev + n_cells, 0, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed).is_ok() {
+            let Some(s) = fit(k) else { continue };
+            let cells = s.cells;
+            done(k, s);
+            let prev = dropped.fetch_add(cells, std::sync::atomic::Ordering::Relaxed);
+            if prev + cells >= 524_288 && dropped.compare_exchange(prev + cells, 0, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed).is_ok() {
                 crate::load::release_freed();
             }
         }
@@ -172,40 +168,29 @@ pub fn fit_each(
     crate::load::release_freed();
 }
 
-/// A body fitted and stored: its boxes fitted above the cell, then its cells in chunks across
-/// threads, a wave at a time. None where stopped.
-pub(super) fn fit_and_store(mut body: BodyIn, o: &Options, late: &Late, wave_cells: usize, tables: &tree::Tables) -> Option<Stored> {
-    let mut store = Store::new(&body);
-    // The boxes already fitted are numbered straight from the cut's, and let go of before the rest are fitted.
-    let fitted = std::mem::take(&mut body.fitted);
-    let (mut boxes, mut refused) = (if fitted.is_empty() { 0 } else { store.push_fitted(&fitted) }, 0);
-    let (first, cells) = (fitted.len(), body.cells.len());
-    drop(fitted);
-    let (chunk, target_runs) = run_size(cells - first, rayon::current_num_threads());
-    let runs: Vec<(usize, usize)> = (first..cells).step_by(chunk).map(|c| (c, (c + chunk).min(cells))).collect();
-    let prog_axes: Vec<u8> = body.programs.iter().map(|p| boxes::active_axes(p)).collect();
-    let memo = AxisMemo::new();
-    for wave in runs.chunks((wave_cells / chunk).max(1)) {
-        let done: Vec<Option<OwnedRun>> = wave_jobs(wave, target_runs)
-            .map_init(
-                || (tables.lend(), boxes::ShortScratch::default(), HashMap::<u64, u32, MixHash>::default()),
-                |(t, short_sc, at), &(c0, c1)| if late.is_late() { None } else { fit_chunk(&body, c0, c1, o, t, &prog_axes, &memo, short_sc, at, late) },
-            )
-            .collect();
-        let mut gathered = done.into_iter().collect::<Option<Vec<_>>>()?;
-        // (Numbered in order, on one thread: the store is the same however the runs were shared out.)
-        let maps: Vec<Vec<u32>> = gathered.iter().map(|r| store.number(r.items.iter().map(OwnedItem::keyed))).collect();
-        gathered.par_iter_mut().zip(&maps).for_each(|(r, map)| {
-            for c in &mut r.cells {
-                c.program = map[c.program as usize];
-            }
-            r.items.clear();
-        });
-        for mut r in gathered {
-            (boxes, refused) = (boxes + r.boxes, refused + r.refused);
-            store.cells.append(&mut r.cells);
-        }
+/// A body fitted in cells `s` wide and stored: none where stopped.
+pub fn fit_body(body: &Source, s: f64, o: &Options, late: &Late, memo: &Memo) -> Option<Stored> {
+    fit_in(body, s, o, late, &memo.tables)
+}
+
+pub(super) fn fit_in(body: &Source, s: f64, o: &Options, late: &Late, tables: &Tables) -> Option<Stored> {
+    let mut fits = cut::cut(body, s, o, late, tables)?;
+    fits.close(1);
+    let mut store = Store::new(body.lo.map(|v| v as f32), body.hi.map(|v| v as f32));
+    // (Numbered in order, on one thread: the store is the same however the runs were shared out.)
+    let maps: Vec<Vec<u32>> = fits.runs.iter().map(|r| store.number(r.items.iter().map(OwnedItem::keyed))).collect();
+    let refused: usize = (fits.runs.par_iter_mut().zip(&maps))
+        .map(|(r, map)| {
+            let none = r.items.iter().position(|it| matches!(it, OwnedItem::Refused)).map_or(u32::MAX, |k| k as u32);
+            let refused = r.cells.iter().filter(|c| c.program == none).count();
+            r.cells.iter_mut().for_each(|c| c.program = map[c.program as usize]);
+            r.items = Vec::new();
+            refused
+        })
+        .sum();
+    for mut r in fits.runs {
+        store.cells.append(&mut r.cells);
     }
-    drop(body);
-    Some(Stored { store: store.finish(), cells, boxes, refused })
+    let store = store.finish();
+    Some(Stored { cells: fits.count, boxes: store.cells.len(), refused, store })
 }

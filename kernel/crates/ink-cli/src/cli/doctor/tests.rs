@@ -441,6 +441,6 @@ fn with_no_catalog_installed_its_server_is_the_catalog_and_kept_parts_are_not() 
     env.catalog_server = Some("https://parts.example".into());
     let c = check(&run_doctor(&env).to_json(), "catalog").clone();
     assert_eq!((&c["status"], &c["details"]["server"]), (&json!("pass"), &json!("https://parts.example")), "{c}");
-    assert!(c["summary"].as_str().unwrap().contains("https://parts.example") && c.get("fix").is_none(), "{c}");
+    assert!(c["summary"].as_str().unwrap().contains("https://parts.example (catalog v2)") && c.get("fix").is_none(), "{c}");
     let _ = std::fs::remove_dir_all(&root);
 }

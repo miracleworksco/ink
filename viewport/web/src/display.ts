@@ -149,16 +149,21 @@ export class DisplayTargets {
   readonly dispUniform: GPUBuffer;
   readonly blitUniform: GPUBuffer;
   private blitSamp: GPUSampler;
+  /** display.wgsl's `composite` (compute, 0 storage writes in a fragment), here once `made` is. */
+  dispPipe!: GPUComputePipeline;
+  readonly made: Promise<void>;
 
   constructor(
     private device: GPUDevice,
     private context: GPUCanvasContext,
-    /** display.wgsl's `composite` (compute, 0 storage writes in a fragment) and blit.wgsl's render pipeline. */
-    readonly dispPipe: GPUComputePipeline,
+    composite: GPUComputePipeline | Promise<GPUComputePipeline>,
+    /** blit.wgsl's. */
     readonly blitPipe: GPURenderPipeline,
     /** Destroys a resource once the frames on the GPU are done with it. */
     private retire: (res: { destroy(): void } | null | undefined) => void,
   ) {
+    this.made = Promise.resolve(composite).then((pipe) => void (this.dispPipe = pipe));
+    this.made.catch(() => {});
     this.dispUniform = device.createBuffer({ label: 'disp', size: DISP_UNIFORM_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.blitUniform = device.createBuffer({ label: 'blit-uv', size: BLIT_UNIFORM_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.blitSamp = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });

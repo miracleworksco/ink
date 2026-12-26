@@ -164,7 +164,7 @@ fn micron_gaps_prove_with_coarse_cells() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to sweeps"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to sweeps")]
 fn varying_sweeps() {
     let path = "(def straight (vec (vec 0 0 0) (vec 0 0 10) (vec 0 0 20) (vec 0 0 40)))";
     let frustum = PI * 40.0 * (16.0 + 8.0 + 4.0) / 3.0;
@@ -296,7 +296,7 @@ fn lattices_are_divided_by_their_greatest_gradient() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to std's lattices or to integrals"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to std's lattices or to integrals")]
 fn graded_lattices_take_the_density_asked() {
     for (name, rho) in [("gyroid", 0.2), ("gyroid", 0.6)] {
         let src = format!("(body b (shape (lattice-fill (box 20 20 20) ({name} 10) ({name}-thickness {rho} 10))))");
@@ -381,7 +381,7 @@ fn thin_faces_form_surface() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to surface_names (check's unseen-name warning) or to tie slopes"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to surface_names (check's unseen-name warning) or to tie slopes")]
 fn edge_only_and_weighted_out_names_are_unseen() {
     let scales = ["1", "1e-9", "1e9"];
     for kb in scales {

@@ -19,5 +19,9 @@ ink-lang.workspace = true
 rayon = "1"
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 
+# Include slow integration tests (benchmarks/run.sh).
+[features]
+slow = []
+
 [lints]
 workspace = true

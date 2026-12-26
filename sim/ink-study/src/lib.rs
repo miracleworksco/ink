@@ -13,7 +13,7 @@
 
 use ink_claims::{About, Claims, Fact, Strength, Tool, Unavailable, Unsettled, Verdict};
 use ink_lang::view::ModelView;
-use ink_lang::{FormMetric, InkError, Open, Outcome, RunOpts, claims, command};
+use ink_lang::{FormMetric, InkError, Open, Outcome, RunOpts, claims};
 use ink_sim::{SolvedStudy, Study, StudyPhysics};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
@@ -40,7 +40,7 @@ impl<'a> Studied<'a> {
         let (shape, left_out) = {
             let doc = &view.doc;
             let st = doc.form::<Study>(&name).expect("picked");
-            if !matches!(st.physics, StudyPhysics::Elastic { .. }) || st.modes.is_some() || st.transient.is_some() {
+            if !matches!(st.physics, Ok(StudyPhysics::Elastic { .. })) || st.modes.is_some() || st.transient.is_some() {
                 return Err(format!("study '{name}' is not a static elastic study: it has no peak stress or deflection under loads"));
             }
             // Each by the name the document keeps it under: an imported study may share the name another was written with.
@@ -66,9 +66,8 @@ impl<'a> Studied<'a> {
         self.run.get_or_init(|| {
             self.runs.set(self.runs.get() + 1);
             let view = &mut *self.view.borrow_mut();
-            command::solved(view)?;
             let inputs = view.doc.form_inputs(view.doc.ext_form(Some("sim"), &self.study).expect("picked"));
-            view.want(&inputs)?;
+            view.read(&inputs)?;
             let ctx = match view.at_worst(Some("sim"), &self.study)? {
                 Some(_) if view.motion.or(view.doc.t_span).is_some() => {
                     return Err(InkError::msg(format!(
@@ -100,14 +99,16 @@ impl<'a> Studied<'a> {
             Err(e) => return open(fact, outside, e.message.clone()),
         };
         let Some(mut read) = run.metric(what) else { return open(fact, outside, format!("the solve has no {what}")) };
-        let (mut grid, mut ladder) = ((0.0, String::new()), None);
+        let (mut grid, mut ladder) = ((claims::GridError::either_way(0.0), String::new()), None);
         if read.value.is_ok() && read.unseen.is_none() {
             let metric = FormMetric { package: "sim", form: self.study.clone(), metric: what, shape: None, of: None };
             match claims::ladder(&mut self.view.borrow_mut(), &metric, None, &read) {
                 Ok(l) => {
                     let ((error, how), [_, x2, x4], [_, h2, h4]) = (l.error(), l.values, &l.named);
-                    grid =
-                        (error, format!("its grid error about {} {unit} ({how}: {} on cells of {h2}, {} on cells of {h4})", claims::sig(error), claims::sig(x2), claims::sig(x4)));
+                    grid = (
+                        l.sides(),
+                        format!("its grid error about {} {unit} ({how}: {} on cells of {h2}, {} on cells of {h4})", claims::sig(error), claims::sig(x2), claims::sig(x4)),
+                    );
                     read = l.finest.clone();
                     ladder = Some(l);
                 }
@@ -139,7 +140,7 @@ impl<'a> Studied<'a> {
         };
         // A fitted read error widens the grid band; it never replaces it.
         let fitted = read.read_error.filter(|r| !r.proven);
-        let (low, high) = claims::widened(value, grid.0);
+        let (low, high) = grid.0.widened(value);
         let (under, over) = fitted.map_or((value, value), |r| r.span(value));
         let mut band = (low - (value - under), high + (over - value));
         // What the value leaves out is counted in its band, as a claim on the study counts it

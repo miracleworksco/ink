@@ -52,13 +52,14 @@ pub mod sim_bridge;
 mod load;
 pub mod memory;
 mod repeat;
-mod train;
+pub mod strands;
+pub mod train;
 #[doc(hidden)]
 pub mod viewer;
 mod viewport;
 
 pub use lit::studio::StudioPreset;
-pub use load::{LoadError, ModelInfo, PartInfo, Stage};
+pub use load::{LoadError, ModelInfo, Opening, PartInfo, Stage, give_way};
 pub use memory::Memory;
 pub use overlay::{
     Colormap, FocusTarget, OverlaySummary, PolylineOverlay, ScalarFieldOverlay, ScalarSummary, ScalarVolume, SimOverlay, VectorOverlay, WitnessGeometry, WitnessOverlay,

@@ -439,7 +439,7 @@ fn guessed_wires_are_in_a_picture_and_in_no_model() {
     std::fs::write(dir.join("wires.ink"), wires.replace("SPARE", &spare.to_string())).unwrap();
     let file = dir.join("main.ink");
     std::fs::write(&file, "(import \"std\")\n(import \"wires.ink\" as w)\n(def leads w.leads)\n(assembly root (instance w w.wires))\n").unwrap();
-    let guess = || Doc::load_guess(&CORE, &file, &[], &[], None, None, None).unwrap();
+    let guess = || Doc::load_guess(&CORE, &file, &[], &[], None, None, None, false).unwrap();
     let first = guess();
     assert_eq!(first.guessed(), 9);
     let drawn = Doc::load_drawing(&CORE, &file, &[]).unwrap();
@@ -476,7 +476,7 @@ fn a_guess_does_not_fail_with_the_model() {
     std::fs::write(&file, text).unwrap();
     let Err(e) = Doc::load_file_in(&CORE, &file, &[]) else { panic!("the tie has room") };
     assert!(e.message.contains("has no room"), "{}", e.message);
-    assert!(Doc::load_guess(&CORE, &file, &[], &[], None, None, None).is_some_and(|d| d.guessed() > 0));
+    assert!(Doc::load_guess(&CORE, &file, &[], &[], None, None, None, false).is_some_and(|d| d.guessed() > 0));
 }
 
 /// An edit to a part settles the wires near it, and no others; nor does the order the parts come in, which an edit moves too.
@@ -514,8 +514,14 @@ fn a_cramped_wire_is_told_what_it_needs() {
             "are 10.8 mm apart and 10.0 mm aside of each other, and a wire that bends to 7.1 mm needs 13.5 mm",
             "move them",
         ),
-        ("(end 0 0 -1)", "(end 60 0 -1)", "(length 68)", "Its first end faces (-1.00, 0.00, 0.00), away from its other end", "turn that end"),
-        ("(end 0 0 1)", "(end 60 0 -1)", "(length 58)", "needs about 60.0 mm, 2.0 mm more than it has", "more (spare MM)"),
+        ("(end 0 0 -1)", "(end 60 0 -1)", "(length 68)", "its first end faces (-1.00, 0.00, 0.00), away from its other end", "turn that end"),
+        (
+            "(end 0 0 1)",
+            "(end 60 0 -1)",
+            "(length 58)",
+            "it has 58.0 mm and is pulled straight. One length found to fit, by estimate, is 60.0 mm, 2.0 mm more than it has. It goes from (0.0, 0.0, 12.0) to (60.0, 0.0, 12.0), which takes 60.0 mm at the least with its straight leads, ",
+            "more (spare MM)",
+        ),
     ] {
         let Err(e) = load(&wire(from, to, options)) else { panic!("{options} is taken") };
         assert!(e.message.contains(says) && e.hint.as_deref().is_some_and(|h| h.contains(does)), "{}\n{:?}", e.message, e.hint);
@@ -525,21 +531,30 @@ fn a_cramped_wire_is_told_what_it_needs() {
 /// Where two wires cross on their way out of a hold, a refusal names the one in the way and says they stand the wrong way round.
 #[test]
 fn wires_that_cross_out_of_a_hold_are_told_so() {
-    let src = |rows: &str| {
+    let src = |rows: &str, cut: &str, lid: &str| {
         format!(
             "(import \"std\")\n(fn end (x y e) (cable-port (vec x y 6) (vec e 0 0) 3 (vec 0 1 0)))\n\
              (def on (tie-mount (axes (origin 0 0 0) (x 0 1 0) (z 1 0 0)) (rows {rows}) (called \"on\")))\n\
-             (def leads (settle-wires (vec (loose-wire (end -60 -3 1) (end 56 -5 -1) (pvc-wire 16) (called \"a\") (spare 2) on (spare 2))\n\
-             (loose-wire (end -60 3 1) (end 56 5 -1) (pvc-wire 16) (called \"b\") (spare 2) on (spare 2))) (min (box-bounds -200 200 -60 60 -4 0) (box-bounds 11 200 -60 60 -4 4.55) (box-bounds 11 200 -60 60 7.2 20))))\n(body wire (shape (cable-shape leads)))\n"
+             (def leads (settle-wires (vec (loose-wire (end -60 -3 1) (end 56 -5 -1) (pvc-wire 16) (called \"a\") (spare 2) on ({cut}))\n\
+             (loose-wire (end -60 3 1) (end 56 5 -1) (pvc-wire 16) (called \"b\") (spare 2) on (spare 2))) (min (box-bounds -200 200 -60 60 -4 0){lid})))\n(body wire (shape (cable-shape leads)))\n"
         )
     };
-    load(&src("(vec \"a\" \"b\")")).unwrap();
-    let Err(e) = load(&src("(vec \"b\" \"a\")")) else { panic!("they cross in a slot no higher than one") };
+    let low = " (box-bounds 11 200 -60 60 -4 4.55) (box-bounds 11 200 -60 60 7.2 20)";
+    load(&src("(vec \"a\" \"b\")", "spare 2", low)).unwrap();
+    let Err(e) = load(&src("(vec \"b\" \"a\")", "spare 2", low)) else { panic!("they cross in a slot no higher than one") };
     assert!(
         e.message.contains("wire 'a'") && e.message.contains("wire 'b'") && e.message.contains("In hold 'on'") && e.hint.as_deref().is_some_and(|h| h.contains("change places")),
         "{} {:?}",
         e.message,
         e.hint
+    );
+    // Cut too short where there is room to cross, it lies once it is longer: that was tried, and is all that is said.
+    let Err(e) = load(&src("(vec \"b\" \"a\")", "length 113", "")) else { panic!("it is shorter than its way") };
+    let hint = e.hint.unwrap_or_default();
+    assert!(
+        e.message.contains("more than it has") && !e.message.contains("across") && hint.contains("longer (length MM)") && !hint.contains("change places"),
+        "{} {hint}",
+        e.message
     );
 }
 

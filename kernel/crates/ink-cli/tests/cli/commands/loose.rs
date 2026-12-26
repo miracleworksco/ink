@@ -200,3 +200,153 @@ fn a_definition_placed_with_arguments_is_a_part_and_not_a_whole_design() {
     let info = s.ink(["render", &gm, "--out", &s.path("gen.png"), "--size", "32"]).ok();
     assert_eq!(info["target"], "machine", "default render must pick sole top-level assembly `machine` (not `addon`): {}", pretty(&info));
 }
+
+#[test]
+fn a_part_placed_by_an_estimate_is_open_alone_and_holds_no_other() {
+    let s = Scratch::new("loose-estimate");
+    let model = |name: &str, b: &str, c: &str| {
+        s.model(
+            name,
+            &format!(
+                "(import \"std\")\n(body cube (shape (box 10 10 10)))\n\
+                 (assembly root (instance a cube) (instance a2 cube (at (move -10 0 0))) (instance b cube (at (move {b} 0 0))) (instance c cube (at (move 0 {c} 0))))\n"
+            ),
+        )
+    };
+    let proof = |file: &str| s.ink(["check", file, "--stage", "proof"]).ok()["checks"]["connectivity"].clone();
+    let plain = proof(&model("plain.ink", "20", "20"));
+    assert!(plain["verdict"] == "failed" && plain["loose"] == json!([["root/b"], ["root/c"]]) && plain.get("open").is_none(), "{plain}");
+    // Good or refused, apart or touching, it hides no other loose part.
+    for (name, given) in [("good.ink", "(estimate-when 20 1 \"ok\")"), ("refused.ink", "(estimate-when 20 0 \"refused\")"), ("near.ink", "(estimate-when 10 1 \"ok\")")] {
+        let file = model(name, "20", given);
+        let row = proof(&file);
+        assert!(row["verdict"] == "failed" && row["loose"] == json!([["root/b"]]) && row["open"] == json!(["root/c"]), "{name}: {row}");
+        let d = s.ink(["interfere", &file]).ok();
+        assert!(d["loose"] == json!([["root/b"]]) && d["loose_open"] == json!(["root/c"]), "{name}: {}", pretty(&d));
+        assert!(d["loose_note"].as_str().is_some_and(|n| n.contains("LOOSE: 1 part") && n.contains("NOT SETTLED: whether anything holds root/c.")), "{name}: {}", pretty(&d));
+    }
+    // All else held, it alone keeps the check from a pass.
+    let whole = s.ink(["check", &model("held.ink", "10", "(estimate-when 10 1 \"ok\")"), "--stage", "proof"]).ok();
+    let row = &whole["checks"]["connectivity"];
+    assert!(row["verdict"] == "unknown" && row["loose"] == json!([]) && row["open"] == json!(["root/c"]), "{whole}");
+    let blocker = whole["blockers"].as_array().unwrap().iter().find(|b| b["check"] == "connectivity").unwrap();
+    assert!(whole["verdict"] == "incomplete" && blocker["reason"] == "unknown" && blocker["detail"] == row["detail"], "{whole}");
+
+    // What stands on an estimated part alone is open with it, not loose and not held.
+    let on_it = "(import \"std\")\n(body cube (shape (box 10 10 10)))\n\
+        (assembly root (instance a cube) (instance b cube (at (move (estimate-when 10 1 \"ok\") 0 0))) (instance c cube (at (move 20 0 0))))\n";
+    let row = proof(&s.model("on-it.ink", on_it));
+    assert!(row["verdict"] == "unknown" && row["loose"] == json!([]) && row["open"] == json!(["root/b", "root/c"]), "{row}");
+}
+
+#[test]
+fn loose_wires_say_how_a_wire_is_held() {
+    let s = Scratch::new("loose-wire");
+    let text = |held: &str| {
+        format!(
+            "(import \"std\")\n(def wires (wire-bundle (cable-port (vec 2 0 9) (vec 1 0 0) 4 (vec 0 1 0)) (cable-port (vec 60 0 9) (vec -1 0 0) 4 (vec 0 1 0)) inf 2.5 .8 .35 8 (vec \"#C82D26\" \"#1E2024\") (length 58mm)))\n\
+             (body post (shape (box-bounds -5 0 -5 5 0 20)))\n(body tie (shape (box-bounds 28 32 -5 5 0 {held})))\n(body (wire (i 0)) (shape (nth (cable-shapes wires) i)))\n\
+             (assembly root (instance post post) (instance tie tie) (relate post tie (lambda (fa fb sa sb) (relation pivot))) (for i (range 2) (instance wire-$i (wire i))))\n"
+        )
+    };
+    let d = s.ink(["interfere", &s.model("free.ink", &text("5"))]).ok();
+    assert_eq!(d["loose"], json!([["root/wire-0", "root/wire-1"]]), "{}", pretty(&d));
+    assert!(d["loose_note"].as_str().is_some_and(|n| n.contains("name both in (wiring ...)")), "{}", pretty(&d));
+    let d = s.ink(["interfere", &s.model("tied.ink", &text("8"))]).ok();
+    assert!(d["loose"] == json!([]) && d.get("loose_note").is_none(), "{}", pretty(&d));
+}
+
+/// Where a wire hangs is an estimate. It is held by what it goes into, and a part 300 mm up in the air is named all the same.
+#[test]
+fn a_hanging_wire_hides_no_part_in_the_air() {
+    let s = Scratch::new("loose-beside-wire");
+    let text = "(import \"std\")\n(body deck (shape (box-bounds -80 80 -50 50 -3 0)))\n(body crumb (shape (box 4 4 4)))\n\
+        (body unit (shape (box-bounds -8 8 -10 10 0 20)) (port q (at (rot-x 90) (move 0 -10 16)) (pins a b) (pitch 6) (lead 3)))\n\
+        (assembly root (instance deck deck) (instance a unit (at (move -50 30 0))) (instance b unit (at (move 50 30 0))) CRUMB\n\
+          (wiring loom (wire lead a/q/a b/q/b (fep-wire 24) (length 130))))\n";
+    let row = |name: &str, crumb: &str| s.ink(["check", &s.model(name, &text.replace("CRUMB", crumb)), "--stage", "proof"]).ok()["checks"]["connectivity"].clone();
+    let up = row("up.ink", "(instance crumb crumb (at (move 0 0 300)))");
+    assert!(up["verdict"] == "failed" && up["loose"] == json!([["root/crumb"]]) && up.get("open").is_none(), "{up}");
+    let down = row("down.ink", "(instance crumb crumb (at (move 0 0 2)))");
+    assert!(down["verdict"] == "passed" && down["loose"] == json!([]) && down.get("open").is_none(), "{down}");
+}
+
+/// A wire holds nothing up, whatever hangs on it: a box, what stands on that, and the very mount the wire is tied to.
+#[test]
+fn what_only_a_wire_holds_is_loose() {
+    let s = Scratch::new("loose-hung");
+    let row = |name: &str, more: &str| {
+        let text = format!(
+            "(import \"std\")\n(body deck (shape (box-bounds -80 80 -50 50 -3 0)))\n(body cube (shape (box 8 8 8)))\n(body post (shape (box-bounds 45 55 25 35 0 200)))\n\
+             (body mount (shape tie-mount-shape) (hold clip (at) (grip 9.2) (face 4.6) (wide 9.2) (tie 1.2)))\n\
+             (body unit (shape (box-bounds -8 8 -10 10 0 20)) (port q (at (rot-x 90) (move 0 -10 16)) (pins a b) (pitch 6) (lead 3)))\n\
+             (assembly root (instance deck deck) (instance a unit (at (move -50 30 0))) (instance b unit (at (move 50 30 200))) (instance on cube (at (move 50 30 224))) {more}\n"
+        );
+        let file = s.model(name, &text);
+        (s.ink(["check", &file, "--stage", "proof"]).ok()["checks"]["connectivity"].clone(), file)
+    };
+    let loom = "(wiring loom (wire lead a/q/a b/q/b (fep-wire 24) (length 300) STEP) (tied 60 lead))";
+    let wired = |step: &str| loom.replace("STEP", step);
+    let (hung, file) = row("hung.ink", &format!("{})", wired("")));
+    assert!(hung["verdict"] == "failed" && hung["loose"] == json!([["root/b", "root/on"]]) && hung.get("open").is_none(), "{hung}");
+    let said = hung["detail"].as_str().unwrap();
+    assert!(said.starts_with("LOOSE, HELD ONLY BY A WIRE: root/b, root/on (touching only each other).") && said.contains("(relate PART WIRE hanging)"), "{said}");
+    let d = s.ink(["interfere", &file]).ok();
+    assert!(d["loose"] == hung["loose"] && d["loose_note"] == hung["detail"], "{}", pretty(&d));
+
+    let (stood, _) = row("stood.ink", &format!("(instance post post) {})", wired("")));
+    assert!(stood["verdict"] == "passed" && stood["loose"] == json!([]) && stood.get("detail").is_none(), "{stood}");
+
+    // Of a shape that is an estimate no one knows what it touches: left open, and named.
+    let about = std::fs::read_to_string(&file).unwrap().replace("(shape (box-bounds -8 8 -10 10 0 20))", "(shape (+ (box-bounds -8 8 -10 10 0 20) (estimate-when 0 1 \"ok\")))");
+    let about = s.ink(["check", &s.model("about.ink", &about), "--stage", "proof"]).ok()["checks"]["connectivity"].clone();
+    assert!(about["verdict"] == "unknown" && about["open"].as_array().is_some_and(|o| o.contains(&json!("root/b")) && o.contains(&json!("root/on"))), "{about}");
+
+    // On purpose: said of the wire itself, and not of some assembly that it runs in.
+    // It may have more parts than what it hangs from.
+    let more = "(instance more cube (at (move 50 30 232)))";
+    let (hangs, _) = row("hangs.ink", &format!("{more} {} (relate b loom/lead hanging))", wired("")));
+    assert!(hangs["verdict"] == "passed" && hangs["loose"] == json!([]), "{hangs}");
+    // Of an assembly said to hang, what touches none of the rest of it is loose all the same.
+    let pack = |crumb: &str| {
+        let text = std::fs::read_to_string(&file)
+            .unwrap()
+            .replace("(assembly root", &format!("(assembly pack (instance unit unit) (instance on cube (at (move 0 0 24))) {crumb})\n(assembly root"));
+        let text = text
+            .replace("(instance b unit", "(instance b pack")
+            .replace("(instance on cube (at (move 50 30 224)))", "")
+            .replace("b/q/b", "b/unit/q/b")
+            .replace("(tied 60 lead)))", "(tied 60 lead)) (relate b loom/lead hanging))");
+        s.ink(["check", &s.model("pack.ink", &text), "--stage", "proof"]).ok()["checks"]["connectivity"].clone()
+    };
+    assert_eq!(pack("")["verdict"], "passed");
+    assert_eq!(pack("(instance crumb cube (at (move 0 0 60)))")["loose"], json!([["root/b/crumb"]]));
+    // Nor does it hang on a wire that comes nowhere near it.
+    let far = "(wiring up (wire other a/q/b over/q/a (fep-wire 24) (length 130))) (instance over unit (at (move -50 30 60))) (instance pole cube (at (move -50 30 24)))";
+    let (elsewhere, _) = row("elsewhere.ink", &format!("{far} {} (relate b up/other hanging))", wired("")));
+    assert!(elsewhere["loose"].as_array().is_some_and(|l| l.contains(&json!(["root/b", "root/on"]))), "{elsewhere}");
+    let (vague, _) = row("vague.ink", &format!("{} (relate b loom hanging))", wired("")));
+    assert_eq!(vague["loose"], hung["loose"], "{vague}");
+
+    // The wire does not hold up its own holder.
+    let mount = "(instance post post) (instance m mount (axes (origin 0 0 100) (x 0 1 0) (z 1 0 0)))";
+    let (up, _) = row("mount.ink", &format!("{mount} {})", wired("m")));
+    assert!(up["verdict"] == "failed" && up["loose"] == json!([["root/m"]]), "{up}");
+}
+
+/// Joined to a part whose place is refused, a part may be anywhere: it is not held by it.
+#[test]
+fn a_relation_to_a_part_that_is_nowhere_holds_nothing() {
+    let s = Scratch::new("loose-relation-refused");
+    let row = |name: &str, x: &str| {
+        let text = format!(
+            "(import \"std\")\n(body cube (shape (box 10 10 10)))\n(fn on (fa fb sa sb) (relation pivot))\n\
+             (assembly root (instance a cube) (instance x cube (at (move 0 {x} 0))) (instance high cube (at (move 0 0 500))) (relate a x on) (relate x high on))\n"
+        );
+        s.ink(["check", &s.model(name, &text), "--stage", "proof"]).ok()["checks"]["connectivity"].clone()
+    };
+    let known = row("known.ink", "40");
+    assert!(known["verdict"] == "passed" && known.get("open").is_none(), "{known}");
+    let refused = row("refused.ink", "(estimate-when 40 0 \"no\")");
+    assert!(refused["verdict"] == "unknown" && refused["loose"] == json!([]) && refused["open"] == json!(["root/x", "root/high"]), "{refused}");
+}

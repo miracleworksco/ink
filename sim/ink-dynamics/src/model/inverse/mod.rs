@@ -5,14 +5,16 @@ pub(super) use sums::size_of;
 
 use self::sources::Placed;
 use self::sums::{Apart, Posed, Sums, by, inertia_turns, known_err};
-use super::couplings::{compound_sites, times_up, unfed_need};
+use super::couplings::{compound_sites, times_up};
 use super::drives::effort_split;
 use super::moves;
 use super::spin::about_axis;
-use super::{M3, Model, Moment, Num, ROUNDING, V3, Wrench, dot_n, mul, mv, split, tr, vee};
+use super::springs::Give;
+use super::{Applied, M3, Model, Moment, Num, ROUNDING, V3, Wrench, dot_n, mul, mv, split, tr, vee};
 use ink_core::eval::Ctx;
 use ink_core::interval::{I, add_up, mag, mul_up, sub_o};
 use ink_core::v3::cross;
+use rayon::prelude::*;
 use std::sync::Arc;
 
 pub(super) struct ProbeValues {
@@ -129,26 +131,32 @@ impl Model {
         })
     }
 
-    // A load's point partial velocity: dR R^T (x - T) + dT.
-    fn sum_loads(&self, ctx: &Ctx, frames: &[(V3, V3, bool)], nq: usize, sums: &mut Sums, apart: &mut Apart) {
+    /// A load's point, the force and torque there, and each coordinate's (and released joint's) partial velocity of it,
+    /// dR R^T (x - T) + dT, and of its body's turn.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn load_partials(&self, ctx: &Ctx, frames: &[(V3, V3, bool)], nq: usize, l: &Applied) -> (V3, [V3; 2], Vec<(usize, V3, V3)>) {
         let vals = |ns: &[Num]| -> Vec<f64> { ns.iter().map(|e| e.at(ctx)).collect() };
         let v3 = |ns: &[Num; 3]| -> V3 { ns.each_ref().map(|e| e.at(ctx)) };
+        let x = v3(&l.at);
+        let on = vals(&l.on);
+        let (ro, o) = split(&on);
+        let arm: V3 = std::array::from_fn(|k| x[k] - o[k]);
+        let mut partials: Vec<(usize, Vec<f64>)> = l.dq.iter().map(|(k, d)| (*k, vals(d))).collect();
+        partials.extend(l.released.iter().map(|&i| (nq + i, self.unit_motion(frames, i, &on[..9], &on[9..]).to_vec())));
+        let dq = partials
+            .iter()
+            .map(|(k, d)| {
+                let (dr, dp) = split(d);
+                let w = mul(&dr, &tr(&ro));
+                (*k, std::array::from_fn(|i| mv(&w, &arm)[i] + dp[i]), vee(&w))
+            })
+            .collect();
+        (x, [v3(&l.force), v3(&l.torque)], dq)
+    }
+
+    fn sum_loads(&self, ctx: &Ctx, frames: &[(V3, V3, bool)], nq: usize, sums: &mut Sums, apart: &mut Apart) {
         for l in &self.loads {
-            let x: V3 = std::array::from_fn(|k| l.at[k].at(ctx));
-            let (force, torque) = (v3(&l.force), v3(&l.torque));
-            let on = vals(&l.on);
-            let (ro, o) = split(&on);
-            let arm: V3 = std::array::from_fn(|k| x[k] - o[k]);
-            let mut partials: Vec<(usize, Vec<f64>)> = l.dq.iter().map(|(k, d)| (*k, vals(d))).collect();
-            partials.extend(l.released.iter().map(|&i| (nq + i, self.unit_motion(frames, i, &on[..9], &on[9..]).to_vec())));
-            let dq: Vec<(usize, V3, V3)> = partials
-                .iter()
-                .map(|(k, d)| {
-                    let (dr, dp) = split(d);
-                    let w = mul(&dr, &tr(&ro));
-                    (*k, std::array::from_fn(|i| mv(&w, &arm)[i] + dp[i]), vee(&w))
-                })
-                .collect();
+            let (x, [force, torque], dq) = self.load_partials(ctx, frames, nq, l);
             sums.adding(l.apart.then_some(&mut *apart), |sums| sums.load(force, torque, x, &dq, &l.of));
         }
     }
@@ -202,6 +210,7 @@ impl Model {
             noise_f: vec![0.0; nq],
             noise: vec![0.0; na],
             pm: vec![vec![0.0; nq]; na],
+            joints: vec![Vec::new(); na],
             bound_f: vec![0.0; nq],
             bound: vec![0.0; na],
             mass: vec![0.0; na],
@@ -225,6 +234,8 @@ impl Model {
             joint_errors: Vec::new(),
             dead_point: None,
             closure: Default::default(),
+            unplaced: Vec::new(),
+            unsplit: Vec::new(),
             lossless: Vec::new(),
             idle: Vec::new(),
             loss_bound: vec![0.0; na],
@@ -249,6 +260,21 @@ impl Model {
 
     pub fn at(&self, t: f64) -> Arc<Moment> {
         self.moment(t, &vec![false; self.groups.len()])
+    }
+
+    /// `at` of each of `ts`, worked out beside each other and kept for who asks for them one after another.
+    pub fn make_ready(&self, ts: &[f64]) {
+        ts.par_iter().for_each(|&t| drop(self.at(t)));
+    }
+
+    /// `at`, kept by nothing: a long series reads each of its moments once.
+    pub(crate) fn uncached(&self, t: f64) -> Arc<Moment> {
+        self.fresh(t, &vec![false; self.groups.len()])
+    }
+
+    /// Where actuator `a`'s joint is at `t`, deg or mm. No number where the motion has no value.
+    pub(crate) fn position(&self, a: usize, t: f64) -> f64 {
+        self.ctx(t).map_or(f64::NAN, |c| self.actuators[a].drive.at(&c))
     }
 
     pub(super) fn moment(&self, t: f64, rest: &[bool]) -> Arc<Moment> {
@@ -334,29 +360,36 @@ impl Model {
                 &mut dead_point,
                 &mut closure,
                 &mut None,
+                &mut Vec::new(),
+                &mut Vec::new(),
                 true,
+                &[],
             );
         }
-        let EffortSplit { lo, hi, effort, .. } = self.split_efforts(&ctx, &f);
+        let EffortSplit { lo, hi, bm, mut effort, .. } = self.split_efforts(&ctx, &f);
+        for r in self.read_own(t, &reactions, &f, &bm, (&lo, &hi)) {
+            effort[r.a] = r.effort;
+        }
         Some(ProbeValues { effort, lo, hi, reactions })
     }
 
     fn fresh(&self, t: f64, rest: &[bool]) -> Arc<Moment> {
         let mut m = self.compute(t, rest);
         let ctx = Ctx::new(t, self.params.clone());
-        let coupled = match self.balances.is_empty() {
-            true => vec![0.0; self.coords.len()],
+        let (coupled, through) = match self.balances.is_empty() {
+            true => (vec![0.0; self.coords.len()], Vec::new()),
             false => {
                 let reach = self.spread(&m, &self.departures(&[], &ctx, &ctx));
                 let passing = m.may_pass(&reach);
                 m.lossless.extend(passing);
-                reach.f
+                (reach.f, reach.r)
             }
         };
         let unknown: Vec<f64> = self.unknown_moves(&ctx).iter().zip(&coupled).map(|(x, y)| x + y).collect();
         if unknown.iter().any(|b| *b != 0.0) && m.pm.iter().all(|p| p.len() == unknown.len()) {
             m.set_coordinate_band(m.bound_f.iter().zip(&unknown).map(|(x, y)| x + y).collect());
         }
+        self.shake_joints(&mut m, |r| self.unknown_shakes(r, &ctx, &ctx), &through);
         Arc::new(m)
     }
 
@@ -403,11 +436,27 @@ impl Model {
     /// need does not say. A moment with no bounds has no far side: it is moved that share of its own size (of 1,
     /// where it is less), a change that says what it reaches and not by how much.
     pub(super) fn compute_moved(&self, t: f64, ctx: Result<Ctx, String>, rest: &[bool], moved: Option<(usize, f64)>) -> Moment {
+        let (mut m, rounded, mass_f) = self.compute_raw(t, ctx, rest, moved, &[]);
+        self.own_joints(&mut m, (&rounded, &mass_f));
+        m
+    }
+
+    /// The moment with its couplings' friction as its coordinates creep by `creep` past their own rates: what stands still has
+    /// a way to be moved, and nothing else in it moves otherwise.
+    pub(super) fn compute_creeping(&self, t: f64, creep: &[f64]) -> Moment {
+        let (mut m, rounded, mass_f) = self.compute_raw(t, self.ctx(t), &vec![false; self.groups.len()], None, creep);
+        self.own_joints(&mut m, (&rounded, &mass_f));
+        m
+    }
+
+    /// Each coordinate's need shared among all the motors reading it, with how far its couplings round it and its bodies'
+    /// measures may move it.
+    pub(super) fn compute_raw(&self, t: f64, ctx: Result<Ctx, String>, rest: &[bool], moved: Option<(usize, f64)>, creep: &[f64]) -> (Moment, Vec<f64>, Vec<f64>) {
         let nq = self.coords.len();
         let nr = self.springs.as_ref().map_or(0, |s| s.joints.len());
         let ctx = match ctx {
             Ok(ctx) => ctx,
-            Err(why) => return self.unsolved_moment(t, why),
+            Err(why) => return (self.unsolved_moment(t, why), vec![0.0; nq], vec![0.0; nq]),
         };
         let gv = self.gravity.map(|x| 1000.0 * x);
         let n = nq + nr;
@@ -428,6 +477,7 @@ impl Model {
         let mut line_wrenches = Vec::new();
         let (mut base_f, mut moved_f) = (vec![0.0; n], vec![0.0; n]);
         let static_bodies = (moved.is_none() && use_static_bodies()).then(|| self.static_bodies_table());
+        let (swings, mut give) = (self.swings(&ctx, &frames), Give::none(if nr > 0 { n } else { 0 }, nr));
         let mut source = 0;
         for (bi, b) in self.bodies.iter().enumerate() {
             if let Some(sb) = static_bodies.and_then(|t| t[bi].as_ref()) {
@@ -468,6 +518,9 @@ impl Model {
             source += own.len();
             let (mass, about, turning) = far.unwrap_or((b.mass, c, inertia));
             sums.adding(b.apart.then_some(&mut apart), |sums| sums.rigid(&posed, mass, about, &turning, &b.of));
+            if !b.released.is_empty() {
+                posed.give(b.at.dp.each_ref().map(|n| n.at(&ctx)), gv, mass, about, &turning, &b.released, &swings, &mut give);
+            }
             if !b.measure.is_empty() {
                 let mut along: Vec<usize> = dq.iter().map(|d| d.0).filter(|&k| k < nq).collect();
                 along.sort_unstable();
@@ -511,6 +564,10 @@ impl Model {
             }
         }
         self.sum_loads(&ctx, &frames, nq, &mut sums, &mut apart);
+        for l in self.loads.iter().filter(|l| !l.leans.is_empty()) {
+            let (x, wrench, rows) = self.load_partials(&ctx, &frames, nq, l);
+            super::springs::lean(x, wrench, &rows, &l.leans, &swings, &mut give);
+        }
         for s in &self.strips {
             let far = moved.filter(|m| s.err != 0.0 && m.0 == source).map_or(0.0, |m| m.1);
             source += usize::from(s.err != 0.0);
@@ -540,7 +597,7 @@ impl Model {
         }
         let fr = f.split_off(nq);
         let noise_r: Vec<f64> = scale.split_off(nq).iter().map(|s| ROUNDING * s).collect();
-        let springs = self.springs.as_ref().map(|_| Arc::new(self.springs_at(&ctx, &frames, carried)));
+        let springs = self.springs.as_ref().map(|_| Arc::new(self.springs_at(&ctx, &frames, carried, give)));
         let f_ideal = f.clone();
         let mut frictions = Vec::new();
         let (mut tension_noise, mut tension_scale) = (Vec::new(), Vec::new());
@@ -551,7 +608,7 @@ impl Model {
         let mut coupling_refusals: Vec<Option<String>> = Vec::new();
         let mut shared = Vec::new();
         let mut dead_point: Option<String> = None;
-        let mut invalid_motion = None;
+        let (mut invalid_motion, mut unplaced, mut unsplit) = (None, Vec::new(), Vec::new());
         let (tensions, coupling, mut lossless, sites) = self.couple(
             &ctx,
             &mut reactions,
@@ -577,7 +634,10 @@ impl Model {
             &mut dead_point,
             &mut closure,
             &mut invalid_motion,
+            &mut unplaced,
+            &mut unsplit,
             false,
+            creep,
         );
         let coupling = coupling.or_else(|| {
             let off = self.belts_off(&ctx);
@@ -623,7 +683,7 @@ impl Model {
                 sub_o(I::point(compound_sites(&sites, moving)), I::point(1.0)).hi
             })
             .collect();
-        let loss_bound = (0..na).map(|a| worst[a] * unfed_need(&pm[a], &apart.f, &sites, None)).collect();
+        let loss_bound = (0..na).map(|a| worst[a] * pm[a].iter().zip(&apart.f).map(|(p, f)| (p * f).abs()).sum::<f64>()).collect();
         let mut mass_w = moves::Writing::new(self.reactions.len());
         mass_w.lines(line_wrenches);
         for ch in &changes {
@@ -652,7 +712,7 @@ impl Model {
                 }
             })
             .collect();
-        self.withhold_installation(Moment {
+        let m = self.withhold_installation(Moment {
             t,
             q: self.coords.iter().map(|c| [at(&c.q), at(&c.dq), at(&c.ddq)]).collect(),
             f,
@@ -665,6 +725,7 @@ impl Model {
             noise_f,
             noise,
             pm,
+            joints: vec![Vec::new(); na],
             bound_f: vec![0.0; nq],
             bound: vec![0.0; na],
             mass,
@@ -689,6 +750,8 @@ impl Model {
             joint_errors,
             dead_point,
             closure,
+            unplaced,
+            unsplit,
             lossless,
             idle,
             f_ideal,
@@ -703,6 +766,7 @@ impl Model {
             noise_r,
             springs,
             unsolved: None,
-        })
+        });
+        (m, rounded, mass_f)
     }
 }

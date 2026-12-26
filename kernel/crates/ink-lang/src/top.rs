@@ -1,4 +1,5 @@
 use super::*;
+use load_reads::{Passed, Read, ReadSet};
 
 impl Doc {
     pub(super) fn top(&mut self, form: &Sexp, base: &Path) -> R<()> {
@@ -33,8 +34,19 @@ impl Doc {
                     }
                 } else {
                     let given = self.import_values(values, usage)?;
-                    let path = self.find(target, p)?;
-                    let member = family::lookup(&path, Some(&mut self.lookups)).map_err(|e| self.err(target, e))?;
+                    let mut path = self.find(target, p)?;
+                    let mut member = family::lookup(&path, Some(&mut self.lookups)).map_err(|e| self.err(target, e))?;
+                    if let Some(why) = self.path_gone(&path, p, member.is_some() || path.exists()) {
+                        return Err(self.err(target, why));
+                    }
+                    if member.is_none()
+                        && (!path.exists() || family::is_template(&path))
+                        && let Some(now) = self.path_now(&path, p)
+                    {
+                        path = self.find(target, &now)?;
+                        member = family::lookup(&path, Some(&mut self.lookups)).map_err(|e| self.err(target, e))?;
+                    }
+                    self.record_import(p, &path);
                     let canon = canonical(&path);
                     let source = member.as_ref().map_or(path.as_path(), |m| m.family.as_path());
                     if let Some(i) = self.running.iter().position(|&r| self.files[r as usize].path == canon) {
@@ -88,11 +100,16 @@ impl Doc {
                         })?;
                         self.import_depth += 1;
                         self.member = member.clone();
-                        let i = self.run_source_as(&src, &shown(&path), Some(&path), dir, ns.as_deref(), given.iter().map(|(v, _)| v.clone()).collect())?;
+                        let chose = load_reads::both(&self.form_reads(form, target), &target.reads);
+                        let outer = std::mem::replace(&mut self.load_reads.file, chose);
+                        let read = self.run_source_as(&src, &shown(&path), Some(&path), dir, ns.as_deref(), given.iter().map(|(v, _)| v.clone()).collect());
+                        self.load_reads.file = outer;
+                        let i = read?;
                         self.import_depth -= 1;
                         self.namespaces.insert(key, (i, format!("{}:{}", self.file, form.line)));
                         (i, None)
                     };
+                    self.imports_span_of(i);
                     if !self.refused.is_empty() {
                         return Ok(());
                     }
@@ -116,8 +133,10 @@ impl Doc {
                 let n = self.name_of(name)?;
                 self.check_param_name(name, &n, "the param")?;
                 self.check_new_value_name(name, &n)?;
-                let dv = self.eval(default, &mut Vec::new())?;
-                if let Value::Str(text) = dv {
+                let (dv, read) = self.reading(|me| me.eval(default, &mut Vec::new()));
+                let mut reads = load_reads::both(&read, &self.form_reads(form, name));
+                if let Value::Str(text) = dv? {
+                    self.given_by(&self.public(&n), Read::Text(self.texts.len()), reads);
                     return self.text_param(form, name, n, text, opts, usage);
                 }
                 let (mut tol, mut cases, mut limits) = (None, None, None);
@@ -145,7 +164,10 @@ impl Doc {
                 let (mut v, mut said, exact) = self.constant(default, "param default must be a constant finite number")?;
                 let mut exacts: Vec<(u64, ink_core::exact::Ratio)> = exact.map(|r| (v.to_bits(), r)).into_iter().collect();
                 let requirement = units::UnitRequirement::of(default, v, said.as_deref());
-                let mut tol = tol.map(|t| self.tol(&n, t, said.as_deref(), requirement.as_ref(), usage).map(|(b, _)| b)).transpose()?;
+                let (mut tol, mut ends) = match tol.map(|t| self.tol(&n, t, said.as_deref(), requirement.as_ref(), usage)).transpose()? {
+                    Some((b, ends)) => (Some(b), ends),
+                    None => (None, Vec::new()),
+                };
                 let limits = limits.map(|l| self.param_limits_of(&n, l, v, default, said.as_deref(), requirement.as_ref(), usage)).transpose()?;
                 // Before anything reads the value: a count read at load is never built at a value the limits refuse.
                 if let Some(l) = limits
@@ -163,7 +185,7 @@ impl Doc {
                     let selected = self.overrides.iter().find(|(k, _)| *k == n).and_then(|(_, g)| g.case);
                     let mut vs = Vec::new();
                     for e in &c.list().expect("a list")[1..] {
-                        let mut x = self.eval(e, &mut Vec::new())?;
+                        let mut x = self.case_value(e, selected == Some(vs.len()), Read::Param(self.params.len()))?;
                         if let Some(s) = &said {
                             self.fits(&mut x, e, s.unit.quantity, "a case")?;
                         }
@@ -207,6 +229,11 @@ impl Doc {
                         return Err(g.error(format!("{}'s {}, given by this import", self.file, beyond_limits(&w, l, g.value)), g.line, 0));
                     }
                     self.set_at.insert(self.params.len(), (v, format!("{}:{}", g.file, g.line)));
+                    reads = load_reads::both(&g.reads, &self.form_reads(form, name));
+                    exacts.extend(g.exact.map(|r| (g.value.to_bits(), r)));
+                    if g.tol.is_some() {
+                        ends = g.ends.clone();
+                    }
                     (v, said, tol) = (g.value, g.said.or_else(|| said.map(|s| Arc::new(units::Said { explicit_when: Some(self.g.constant(0.0)), ..(*s).clone() }))), g.tol.or(tol));
                 }
                 self.defined(&w, name.line, BoundName::Param(self.params.len()));
@@ -220,6 +247,36 @@ impl Doc {
                 if let Some(s) = case_said.or(given) {
                     self.param_said.insert(self.params.len(), s);
                 }
+                if let Some((_, g)) = self.overrides.iter().find(|(k, _)| k == &n) {
+                    // An override replaces the default even if both round to the same float.
+                    for (bits, value) in g.written() {
+                        exacts.retain(|(b, _)| *b != bits);
+                        exacts.push((bits, value));
+                    }
+                    if let Some(s) = g.text.as_deref().map(str::trim)
+                        && let Ok((x, u)) = sexp::number(s)
+                        && sexp::number_written(s).is_none()
+                        && let Some(d) = sexp::decimal(s, u)
+                    {
+                        exacts.retain(|(bits, _)| *bits != x.to_bits());
+                        self.param_decimal.insert(self.params.len(), (x.to_bits(), d));
+                    }
+                } else if let SK::Num(_, _, Some(lit)) = &default.k
+                    && lit.exact.ratio.is_none()
+                    && let Some(d) = &lit.decimal
+                    && !self.set_at.contains_key(&self.params.len())
+                {
+                    self.param_decimal.insert(self.params.len(), (v.to_bits(), d.clone()));
+                }
+                if let [TolEnd { exact: Some(lo), .. }, TolEnd { exact: Some(hi), .. }] = ends[..] {
+                    self.tol_exact.insert(self.params.len(), (lo, hi));
+                }
+                if ends.iter().any(|e| e.exact.is_none())
+                    || !exacts.iter().any(|(b, _)| *b == v.to_bits()) && matches!(default.k, SK::Num(..))
+                    || self.overrides.iter().any(|(k, g)| k == &n && g.rough())
+                {
+                    self.param_rough.insert(self.params.len());
+                }
                 if !exacts.is_empty() {
                     self.param_exact.insert(self.params.len(), exacts);
                 }
@@ -229,6 +286,7 @@ impl Doc {
                 let file = &self.files[self.scope.file as usize];
                 let at = file.member.as_ref().map_or_else(|| file.path.clone(), |m| m.family.clone());
                 self.param_source.insert(self.params.len(), ParamSource { file: at, line: default.line, col: default.col });
+                self.given_by(&n, Read::Param(self.params.len()), reads);
                 let p = Param { name: n, default: v, tol };
                 if let Some(w) = p.outside_band() {
                     let w = format!("{}:{}: {w}", self.file, form.line);
@@ -301,7 +359,11 @@ impl Doc {
                 self.check_new_value_name(name, &n)?;
                 let (w, n) = (n.clone(), self.public(&n));
                 let made = self.ranged.len();
-                let mut v = self.eval(e, &mut Vec::new())?;
+                let (v, reads) = self.reading(|me| me.eval_named(e, &mut Vec::new()));
+                let mut v = v?;
+                if let Some(reads) = load_reads::both(&reads, &self.form_reads(form, name)) {
+                    self.load_reads.defs.insert(self.defs.len(), reads);
+                }
                 if let Some((k, _)) = self.ranged_of(&v).filter(|r| self.ranged[made..].contains(r)) {
                     self.params[k].name = n.clone();
                     self.g.name_param(k as u32, &n);
@@ -336,7 +398,8 @@ impl Doc {
                 self.check_new_value_name(name, &n)?;
                 let (w, n) = (n.clone(), self.public(&n));
                 let (params, rest) = self.arg_names(ps, "fn")?;
-                let def = Arc::new(FnDef { params, rest, body: body.clone(), file: self.file.clone(), scope: self.scope });
+                let body = Sexp { reads: load_reads::both(&body.reads, &self.form_reads(form, name)), ..body.clone() };
+                let def = Arc::new(FnDef { params, rest, body, file: self.file.clone(), scope: self.scope });
                 self.defined(&w, name.line, BoundName::Function(def.clone()));
                 if !self.origin.contains_key(&n) || self.scope.file != 0 {
                     self.fns.insert(n, def);
@@ -350,7 +413,7 @@ impl Doc {
             }
             "require" => {
                 let usage = "usage: (require NAME (within-ratings PATH [(excluding P ...)])): asks whether every rating of every part at or under PATH (an assembly or an \
-                             instance path) holds, less the parts P under it left out on purpose; (require NAME CLAIM [(accuracy x)] [(res r)]): asks whether CLAIM holds (Claims)";
+                             instance path) holds, less the parts P under it left out on purpose; (require NAME CLAIM [(accuracy x)] [(res r)]): asks whether CLAIM holds (Claims). Of what is wired (Wiring): (unpowered PATH (state PART STATE) ...) and (earthed PATH)";
                 let [name, asked, options @ ..] = args else {
                     let msg = match args {
                         [asked] if asked.list().is_some() => format!("a requirement needs a name before what it asks: (require NAME {asked})"),
@@ -365,8 +428,15 @@ impl Doc {
                 if self.drawing.is_some() && self.claim_has_no_reads(form) {
                     return Ok(());
                 }
-                let mut excluding = Vec::new();
+                let (mut excluding, mut wired) = (Vec::new(), None);
                 let within = match asked.list() {
+                    Some([head, ..]) if matches!(head.sym(), Some("unpowered" | "earthed")) => {
+                        if let Some(o) = options.first() {
+                            return Err(self.err_hint(o, format!("what is asked of wiring takes no other clause than its own, not {o}"), Some(usage.into())));
+                        }
+                        wired = Some(self.asked_wired(asked)?);
+                        None
+                    }
                     Some([head, path @ ..]) if head.sym() == Some("within-ratings") => {
                         let ([path, left @ ..], []) = (path, options) else {
                             return Err(self.err_hint(
@@ -401,29 +471,37 @@ impl Doc {
                         None
                     }
                 };
-                self.requires.push(Require { name: n, within, excluding, file: self.file.clone(), line: form.line });
+                self.requires.push(Require { name: n, within, excluding, wired, file: self.file.clone(), line: form.line });
             }
             "t-span" => {
                 let usage = "usage: (t-span A B): claims that read t are checked at every moment from A to B";
                 let [a, b] = args else { return Err(self.err_hint(form, "wrong arguments", Some(usage.into()))) };
-                let end = |d: &mut Doc, e: &Sexp| {
+                let end = |d: &mut Doc, e: &Sexp| -> R<(f64, (u64, Option<ink_core::exact::Ratio>))> {
                     let f = d.field_of(e, Quantity::Time, "t-span", &mut Vec::new())?;
-                    d.const_of(e, f)
+                    let x = d.const_of(e, f)?;
+                    Ok((x, (x.to_bits(), d.exact_value(f, &d.load_params()))))
                 };
-                let (a, b) = (end(self, a)?, end(self, b)?);
+                let ((a, first), (b, last)) = (end(self, a)?, end(self, b)?);
                 if !(a < b && a.is_finite() && b.is_finite()) {
                     return Err(self.err_hint(form, "a time span needs finite A < B", Some(usage.into())));
                 }
                 if self.import_depth == 0 {
                     self.t_span = Some((a, b));
+                    self.t_ends = vec![first, last];
                 }
                 self.file_mut(self.scope.file).span = Some((a, b));
             }
             other => {
                 if let Some((package, head)) = self.registry.package(other) {
-                    let mut r = Reader::new(self);
-                    let f = package.read(&mut r, form, head, args)?;
-                    let reads = r.into_reads();
+                    let (made, read) = self.reading(|me| {
+                        let mut r = Reader::new(me);
+                        package.read(&mut r, form, head, args).map(|f| (f, r.into_reads()))
+                    });
+                    let (f, reads) = made?;
+                    // (What it answers comes of what it was given: `form_metric`.)
+                    if let Some(read) = read.filter(|r| r.iter().any(|r| matches!(r, Read::Mass(_) | Read::ByBody(_)))) {
+                        self.load_reads.forms.insert(self.public(f.name()), read);
+                    }
                     return self.keep_form(package.name(), head, form, f, reads);
                 }
                 let all = self.registry.top_forms();
@@ -440,6 +518,16 @@ impl Doc {
             }
         }
         Ok(())
+    }
+
+    /// A selected case supplies the value just as an import does. An explicit override reads neither.
+    fn case_value(&mut self, e: &Sexp, selected: bool, param: Read) -> R<Value> {
+        if !selected {
+            return self.eval(e, &mut Vec::new());
+        }
+        let (v, read) = self.reading(|me| me.eval(e, &mut Vec::new()));
+        self.load_reads.given.extend(read.map(|r| (param, r)));
+        v
     }
 
     fn param_cases(&mut self, n: &str, vs: Vec<Given>, form: &Sexp) -> R<()> {
@@ -476,9 +564,11 @@ impl Doc {
                     len = Some((lo as usize, hi as usize));
                 }
                 Some([h, vs @ ..]) if h.sym() == Some("cases") && cases.is_none() => {
+                    let public = self.public(&n);
+                    let selected = self.overrides.iter().find(|(k, _)| *k == public).and_then(|(_, g)| g.case);
                     let mut c = Vec::new();
                     for v in vs {
-                        match self.eval(v, &mut Vec::new())? {
+                        match self.case_value(v, selected == Some(c.len()), Read::Text(self.texts.len()))? {
                             Value::Str(t) => c.push(Given::text(&t)),
                             other => return Err(self.err_hint(v, format!("a text param's case is a text, not a {}", other.kind()), Some(usage.into()))),
                         }
@@ -506,6 +596,8 @@ impl Doc {
                 return Err(bad(m));
             }
             (p.value, p.set_at) = (t.to_string(), Some(at));
+            let reads = load_reads::both(&g.reads, &self.form_reads(form, name));
+            self.given_by(&n, Read::Text(self.texts.len()), reads);
         }
         if let Some((_, g)) = self.overrides.iter().find(|(k, _)| *k == n).cloned() {
             let t = g.text.as_deref().unwrap_or_default().to_string();
@@ -539,6 +631,7 @@ impl Doc {
         let w = self.name_of(name)?;
         let n = self.public(&w);
         self.check_new_object_name(name, &n)?;
+        self.load_reads.forms.extend(self.form_reads(form, name).map(|r| (n.clone(), r)));
         self.file_mut(self.scope.file).objects.insert(w.clone(), n.clone());
         let mut params: Vec<(String, Sexp)> = Vec::new();
         for p in ps {
@@ -556,11 +649,11 @@ impl Doc {
             }
             return Ok(());
         }
-        let (env, texts) = self.def_args(&def, &n, Vec::new(), form)?;
+        let (env, texts, reads) = self.def_args(&def, &n, Vec::new(), form)?;
         let depth = env.iter().any(|(_, v)| crate::value_carries_depth(v)).then_some(self.asm_depth);
         let site = (!body).then_some((self.scope, depth));
-        let key = (n.clone(), self.env_key(&env, form)?, site, Vec::new());
-        self.build(n.clone(), None, &def, env, texts, None, body, form, Vec::new())?;
+        let key = (n.clone(), self.env_key(&env, &reads, form)?, site, Vec::new());
+        self.build(n.clone(), None, &def, env, reads, texts, None, body, form, Vec::new())?;
         if !def.params.is_empty() {
             self.built.insert(key, n.clone());
         }
@@ -571,22 +664,30 @@ impl Doc {
         Ok(())
     }
 
-    pub(super) fn def_args(&mut self, def: &ArgDef, name: &str, args: Vec<(Value, String)>, at: &Sexp) -> R<(Env, Vec<(String, String)>)> {
+    pub(super) fn def_args(&mut self, def: &ArgDef, name: &str, args: Vec<Passed>, at: &Sexp) -> R<(Env, Vec<(String, String)>, Vec<ReadSet>)> {
         if args.len() > def.params.len() {
             let ps: Vec<&str> = def.params.iter().map(|p| p.0.as_str()).collect();
             return Err(self.err(at, format!("'{name}' takes {} argument(s) ({}), got {}", ps.len(), ps.join(" "), args.len())));
         }
         let mut env = Env::new();
         let mut texts = Vec::new();
+        let mut reads: Vec<ReadSet> = Vec::new();
         let mut args = args.into_iter();
         let local = self.local_assembly.take();
         let saved = (std::mem::replace(&mut self.file, def.file.clone()), std::mem::replace(&mut self.scope, def.scope));
         let r = (|| {
             for (p, d) in &def.params {
-                let (v, text) = match args.next() {
+                let (v, text, read) = match args.next() {
                     Some(a) => a,
-                    None => (self.eval(d, &mut env)?, self.form_text(d)?),
+                    None => {
+                        let (v, mut read) = self.reading(|me| me.eval(d, &mut env));
+                        for (_, theirs) in env.iter().zip(&reads).filter(|((n, _), r)| r.is_some() && load_reads::mentions(d, n)) {
+                            read = load_reads::both(&read, theirs);
+                        }
+                        (v?, self.form_text(d)?, read)
+                    }
                 };
+                reads.push(read);
                 env.push((p.clone(), v));
                 texts.push((p.clone(), text));
             }
@@ -594,7 +695,7 @@ impl Doc {
         })();
         self.local_assembly = local;
         (self.file, self.scope) = saved;
-        r.map(|_| (env, texts))
+        r.map(|_| (env, texts, reads))
     }
 }
 

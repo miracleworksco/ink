@@ -140,14 +140,7 @@ fn set_up_key(s: SetupRef<'_>, ctx: &Ctx) -> Option<(u128, Ctx)> {
     s.key_as(ctx, &format!("set up to {:?}", s.setup.tol), &[], s.setup.both_ways)
 }
 
-/// Where the cache keeps a study's settled cells (`solve::settle::kept`), apart from its setup's
-/// entry and its solve's: all a solve's key holds, so cells are read back only for the very shape,
-/// materials, fixes, loads, cells' size and refinements they were sampled for, by this code. Neither
-/// tol (it sets the solver's residual and how pressure is integrated) nor `both_ways` (buckling's)
-/// is read before the cells settle, so a setup's cells serve its solve to any tolerance.
+/// The same settled cells as in the document, even across processes.
 fn cells_key(s: SetupRef<'_>, ctx: &Ctx) -> Option<u128> {
-    if !cache::enabled() {
-        return None;
-    }
-    s.key_as(ctx, "cells", &[], false).map(|(k, _)| k)
+    cache::enabled().then(|| s.cells_mem_key(ctx)).flatten()
 }

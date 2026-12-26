@@ -1,6 +1,6 @@
 use super::budget::SEEN;
 use super::mesh::{MIN_PAINT_INWARD, MeshHow, mesh_items};
-use super::mesh_output::{left_out_json, mesh_warnings, not_drawn, unresolved_json, unresolved_summary};
+use super::mesh_output::{left_out_json, mesh_warnings, not_drawn, not_shown, unresolved_json, unresolved_summary};
 use super::print::{counted, print_opts};
 use super::spatial::parse_v3;
 use super::target::{bound_all, bounded_local, whole_placed_field};
@@ -85,11 +85,13 @@ pub(crate) fn cmd_render(s: &mut Session, a: &Args) -> Result<J, InkError> {
     };
     let mut items = match tops.first() {
         Some(t) => s.doc.items(t)?,
-        None => s.items(a)?,
+        None => ink::lang::command::items(s, a)?,
     };
+    let guesses = s.doc.show_guesses(&mut items);
     let drawn = tops.first().map(String::as_str).or(a.get("target")).unwrap_or("root");
     let given = |k: &str| a.opts.get(k).map_or(&[][..], Vec::as_slice);
     let hidden = hide(&mut items, drawn, given("only"), given("hide"))?;
+    let mut items = s.readable(a, items)?;
     let verbose = a.flag("verbose")?;
     // Clean by default: a picture for people. `--clean` (the default, kept for older callers) and
     // `--show-unresolved` / `--diagnostics` (magenta boxes and caption where a mesh may miss
@@ -267,7 +269,7 @@ pub(crate) fn cmd_render(s: &mut Session, a: &Args) -> Result<J, InkError> {
             );
         }
     }
-    let (mut img, w, hh, views) = render::render_with(
+    let (mut img, w, mut hh, views) = render::render_with(
         &objs,
         &cameras,
         size,
@@ -278,6 +280,21 @@ pub(crate) fn cmd_render(s: &mut Session, a: &Args) -> Result<J, InkError> {
         let seams = reports.clone().map(|u| u.seams).sum();
         let undecided = reports.map(|u| u.undecided).sum();
         diagnostic_counts(&mut img, w, seams, undecided, !marks.is_empty());
+    }
+    // The picture says itself what is not in it: it is looked at without this answer beside it.
+    if !a.flag("no-note")? {
+        let blank: Vec<&str> = meshed.iter().filter(|m| m.mesh.tris.is_empty() && m.quality.unresolved.at.is_some()).map(|m| m.label.as_str()).collect();
+        let guessed: Vec<&str> = guesses.iter().map(|g| g.label.as_str()).collect();
+        let mut lines: Vec<String> = not_shown(s).into_iter().collect();
+        if !blank.is_empty() {
+            lines.push(format!("Not shown: {} (nothing found of it at this size)", ink::lang::a_few(&blank)));
+        }
+        if !guessed.is_empty() {
+            lines.push(format!("Only a guess: {} does not fit", ink::lang::a_few(&guessed)));
+        }
+        let (strip, rows) = render::said_below(w, &lines);
+        img.extend(strip);
+        hh += rows;
     }
     export::write(&out, &export::png(w, hh, &img)).map_err(|e| InkError::msg(format!("cannot write {out}: {e}")))?;
     let vj: Vec<J> = views.iter().map(|v| json!({"view": v.name, "camera_from": v3(v.eye)})).collect();
@@ -317,7 +334,8 @@ pub(crate) fn cmd_render(s: &mut Session, a: &Args) -> Result<J, InkError> {
     if !left.is_empty() {
         r["left_out"] = json!(left);
     }
-    let warnings = mesh_warnings(&meshed);
+    let mut warnings = mesh_warnings(&meshed);
+    warnings.extend(guesses.into_iter().map(|g| g.said));
     if !warnings.is_empty() {
         r["warnings"] = json!(warnings);
     }

@@ -5,58 +5,110 @@ mod files;
 mod paths;
 mod remote;
 pub use files::read_file;
-pub(crate) use files::{allowed, read_source};
-pub(crate) use paths::{ImportDirs, canonical, in_import_dirs, index_read, not_read, real_dir, sibling, source_name};
+pub(crate) use files::{Stamp, allowed, read_source, stamp};
+pub(crate) use paths::{ImportDirs, canonical, in_import_dirs, index_read, is_catalog, not_read, real_dir, sibling, source_name};
 pub use paths::{
     catalog_above, clean_path, count_ink_files_bounded, default_catalog_dirs, import_dirs, import_dirs_for, import_path, imports_rest_on, installed_import_dirs, shown,
     strip_verbatim_str,
 };
 pub(crate) use remote::why as why_not_sent;
-pub use remote::{asked_for as catalog_server_asked_for, catalog_server, is_kept as is_kept_catalog, search_catalog_server};
+pub use remote::{CATALOG as SERVED_CATALOG, asked_for as catalog_server_asked_for, asks_again_of, catalog_server, is_kept as is_kept_catalog, search_catalog_server};
 
-/// Each source parsed in this process, by its content key (`Doc::content_key`): what parsing
-/// its text makes, so a load that reads the same bytes again finds them parsed. Filled by loads
-/// and by `parse_ahead`; emptied past `PARSED_MOST`.
-static PARSED: std::sync::LazyLock<std::sync::Mutex<FxMap<u128, Arc<[Sexp]>>>> = std::sync::LazyLock::new(Default::default);
+/// Keep one parse per file, including files parsed ahead. Look up by content alone:
+/// two files can share syntax, and a load can still be using a file's previous text.
+#[derive(Default)]
+struct Parsed {
+    files: FxMap<PathBuf, Arc<[Sexp]>>,
+    content: FxMap<u128, std::sync::Weak<[Sexp]>>,
+}
+
 const PARSED_MOST: usize = 1 << 13;
 
-fn parsed(content: u128) -> Option<Arc<[Sexp]>> {
-    PARSED.lock().unwrap_or_else(|e| e.into_inner()).get(&content).cloned()
+fn parsed() -> std::sync::MutexGuard<'static, Parsed> {
+    static PARSED: std::sync::LazyLock<std::sync::Mutex<Parsed>> = std::sync::LazyLock::new(Default::default);
+    PARSED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The one parse of this content every load in the process shares: `forms` unless another load
-/// kept its own first, then that one. Two imports of one file on two threads both find nothing
-/// parsed and both parse it: each keeping its own, functions that should share syntax would not.
-fn intern_parsed(content: u128, forms: Arc<[Sexp]>) -> Arc<[Sexp]> {
-    intern(&mut PARSED.lock().unwrap_or_else(|e| e.into_inner()), content, forms)
-}
-
-fn intern(all: &mut FxMap<u128, Arc<[Sexp]>>, content: u128, forms: Arc<[Sexp]>) -> Arc<[Sexp]> {
-    if all.len() >= PARSED_MOST {
-        all.clear();
+impl Parsed {
+    fn get(&self, key: u128) -> Option<Arc<[Sexp]>> {
+        self.content.get(&key)?.upgrade()
     }
-    all.entry(content).or_insert(forms).clone()
+
+    fn keep(&mut self, path: &Path, key: u128, forms: Arc<[Sexp]>) -> Arc<[Sexp]> {
+        if self.files.get(path).is_some_and(|old| Arc::ptr_eq(old, &forms)) {
+            return forms;
+        }
+        let full = self.files.len() >= PARSED_MOST;
+        if full {
+            self.files.clear();
+        }
+        // A weak reference still holds space for the top-level forms. Reclaim it after edits.
+        if self.files.insert(path.to_owned(), forms.clone()).is_some() || full {
+            self.content.retain(|_, f| f.strong_count() > 0);
+        }
+        self.content.insert(key, Arc::downgrade(&forms));
+        forms
+    }
+
+    // Two loads can both miss and parse at once. Both must take the first one's syntax.
+    fn intern(&mut self, path: &Path, key: u128, forms: Arc<[Sexp]>) -> Arc<[Sexp]> {
+        self.keep(path, key, self.get(key).unwrap_or(forms))
+    }
+}
+
+pub(super) fn parse_source(path: &Path, key: u128, src: &str) -> Result<Arc<[Sexp]>, sexp::ParseError> {
+    {
+        let mut all = parsed();
+        if let Some(forms) = all.get(key) {
+            return Ok(all.keep(path, key, forms));
+        }
+    }
+    let forms = parse(src)?.into();
+    Ok(parsed().intern(path, key, forms))
+}
+
+/// As in another process, which has parsed nothing.
+#[cfg(test)]
+pub(crate) fn forget_parsed() {
+    *parsed() = Parsed::default();
 }
 
 #[test]
 fn the_first_parse_kept_of_a_source_is_the_one_every_load_gets() {
     let parsed = || -> Arc<[Sexp]> { parse("(fn twice (v) (* 2 v))").unwrap().into() };
-    let (first, second, mut all) = (parsed(), parsed(), FxMap::default());
-    assert!(Arc::ptr_eq(&intern(&mut all, 7, first.clone()), &first));
+    let (first, second, mut all) = (parsed(), parsed(), Parsed::default());
+    let file = Path::new("family.ink");
+    assert!(Arc::ptr_eq(&all.intern(file, 7, first.clone()), &first));
     // A load that parsed the same bytes meanwhile takes the first's forms and drops its own.
-    assert!(Arc::ptr_eq(&intern(&mut all, 7, second.clone()), &first) && Arc::ptr_eq(&all[&7], &first));
-    assert!(Arc::ptr_eq(&intern(&mut all, 8, second.clone()), &second));
+    assert!(Arc::ptr_eq(&all.intern(file, 7, second.clone()), &first) && Arc::ptr_eq(&all.get(7).unwrap(), &first));
+    assert!(Arc::ptr_eq(&all.intern(file, 8, second.clone()), &second));
+}
+
+#[test]
+fn edits_release_old_parses_except_while_another_file_or_load_holds_them() {
+    let (a, b) = (Path::new("a/part.ink"), Path::new("b/part.ink"));
+    let mut all = Parsed::default();
+    let forms = || -> Arc<[Sexp]> { parse("(def width 10)").unwrap().into() };
+    let old = all.intern(a, 1, forms());
+    all.intern(b, 1, forms());
+    all.intern(a, 2, forms());
+    assert!(Arc::ptr_eq(&all.files[b], &old));
+    all.intern(b, 3, forms());
+    // Undo while the first load is still running.
+    assert!(Arc::ptr_eq(&all.intern(a, 1, forms()), &old));
+    drop(old);
+    for key in 4..204 {
+        all.intern(a, key, forms());
+    }
+    assert!(all.get(1).is_none() && all.get(3).is_some());
+    assert_eq!(all.content.len(), 2);
 }
 
 /// The source at `path` read and parsed ahead of a load that will (`profile::prefetch`):
 /// the load reads it again, and finds what its bytes parse to.
 pub(crate) fn parse_ahead(path: &Path) {
-    let Some(src) = read_source(path) else { return };
-    let content = Doc::content_key(src.as_bytes());
-    if parsed(content).is_none()
-        && let Ok(forms) = parse(&src)
-    {
-        intern_parsed(content, forms.into());
+    if let Some(src) = read_source(path) {
+        _ = parse_source(&canonical(path), Doc::content_key(src.as_bytes()), &src);
     }
 }
 
@@ -90,9 +142,103 @@ fn read_text(path: &Path, reads: &mut Vec<(PathBuf, Option<u128>)>) -> std::io::
 /// Steps of evaluation between asking whether to stop (`Doc::spend`).
 pub(super) const ASK_EVERY: usize = 4096;
 
+impl Origin {
+    fn file(path: &Path, src: String, dirs: &[PathBuf], project: Option<Arc<Path>>, read_as: As, polygons: Arc<profile::Solved>) -> Self {
+        Self {
+            src,
+            name: shown(path),
+            path: path.to_path_buf(),
+            base: path.parent().unwrap_or(Path::new(".")).to_path_buf(),
+            member: None,
+            import_dirs: dirs.to_vec(),
+            project,
+            polygons,
+            from_file: true,
+            read_as,
+            record_construction: false,
+            sweep: None,
+            cancel: None,
+            guessing: None,
+            weighing: false,
+            ahead: None,
+            downs: Default::default(),
+            tilts: Default::default(),
+            round: Vec::new(),
+            hung: Default::default(),
+            left: Default::default(),
+            reads: Default::default(),
+            read_color: Default::default(),
+            as_measured: false,
+            met: Default::default(),
+        }
+    }
+}
+
+/// What the loads made for another have read and looked for, as `Doc::files_to_watch`: those that weigh it at another size, or run
+/// its solves. They, and the loads made for them, all add to the same.
+#[derive(Clone, Default)]
+pub struct FilesRead(Arc<std::sync::Mutex<std::collections::BTreeSet<(PathBuf, Option<u128>)>>>);
+
+impl FilesRead {
+    pub fn add<'a>(&self, files: impl IntoIterator<Item = &'a (PathBuf, Option<u128>)>) {
+        let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        for f in files {
+            if !all.contains(f) {
+                all.insert(f.clone());
+            }
+        }
+    }
+
+    pub(super) fn add_of(&self, loaded: &Result<Doc, (InkError, Vec<(PathBuf, Option<u128>)>)>) {
+        match loaded {
+            Ok(d) => self.add(d.files_to_watch()),
+            Err((_, files)) => self.add(files),
+        }
+    }
+
+    pub fn all(&self) -> Vec<(PathBuf, Option<u128>)> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect()
+    }
+
+    /// All but `known`.
+    pub fn beyond<'a>(&self, known: impl Iterator<Item = &'a (PathBuf, Option<u128>)>) -> Vec<(PathBuf, Option<u128>)> {
+        let known: HashSet<_> = known.collect();
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|f| !known.contains(f)).cloned().collect()
+    }
+}
+
+/// Whether a file is as it was read, or as absent as it was.
+pub fn is_as_read((path, key): &(PathBuf, Option<u128>)) -> bool {
+    match key {
+        Some(key) => read_file(path).is_ok_and(|b| Doc::content_key(&b) == *key),
+        None => std::fs::metadata(path).is_err(),
+    }
+}
+
 impl Doc {
+    /// Whether a live drawing can start with its wire surroundings already known. A viewer
+    /// with the last drawing still up can then do without a guess. The drawing checks again
+    /// on its own read of the file, using the same parse while the text stays the same.
+    pub fn knows_live_surroundings(registry: &'static Registry, path: &Path, dirs: &[PathBuf], overrides: &[(String, Given)]) -> bool {
+        let base = path.parent().unwrap_or(Path::new("."));
+        let project = files::published(base);
+        let _dirs = ImportDirs::set(dirs, project.as_ref(), base);
+        if path.file_name().is_none_or(|name| allowed(base, &name.to_string_lossy()).is_err()) || !matches!(family::lookup(path, None), Ok(None)) {
+            return false;
+        }
+        let Some(src) = read_source(path) else { return false };
+        let origin = Origin::file(path, src, dirs, project, As::Live, Default::default());
+        warm::stored::Stood::of(&origin, overrides, &Self::empty(registry)).is_some_and(|key| key.has_surroundings(registry))
+    }
+
     pub fn load_file_in(registry: &'static Registry, path: &Path, overrides: &[(String, Given)]) -> R<Doc> {
         Self::load_file_reads(registry, path, overrides).map_err(|(e, _)| e)
+    }
+
+    /// At the load pose only. For claims or a change of pose, load the
+    /// model with its motion before taking any fields from the graph.
+    pub fn load_pose(registry: &'static Registry, path: &Path, overrides: &[(String, Given)]) -> R<Doc> {
+        Self::read_mode(registry, path, overrides, false, &[], As::Pose, None, None, None, false).map_err(|(e, _)| e)
     }
 
     pub fn load_file_with_construction(registry: &'static Registry, path: &Path, overrides: &[(String, Given)]) -> R<Doc> {
@@ -178,9 +324,34 @@ impl Doc {
         sweep: Option<&Sweeping>,
         cancel: Option<&Arc<AtomicBool>>,
     ) -> Result<Doc, (InkError, Vec<(PathBuf, Option<u128>)>)> {
+        Self::drawing_as(registry, path, dirs, default_target.then_some(As::Drawing), overrides, sweep, cancel)
+    }
+
+    /// For a viewer replacing the default assembly's free wires with [Doc::live_wires]
+    /// at every pose. Their ordinary fields are valid only at the load pose.
+    pub fn load_live_drawing(
+        registry: &'static Registry,
+        path: &Path,
+        dirs: &[PathBuf],
+        overrides: &[(String, Given)],
+        sweep: Option<&Sweeping>,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<Doc, (InkError, Vec<(PathBuf, Option<u128>)>)> {
+        Self::drawing_as(registry, path, dirs, Some(As::Live), overrides, sweep, cancel)
+    }
+
+    fn drawing_as(
+        registry: &'static Registry,
+        path: &Path,
+        dirs: &[PathBuf],
+        drawing: Option<As>,
+        overrides: &[(String, Given)],
+        sweep: Option<&Sweeping>,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<Doc, (InkError, Vec<(PathBuf, Option<u128>)>)> {
         let mut drawing_reads = Vec::new();
-        if default_target {
-            match Self::read_mode(registry, path, overrides, false, dirs, As::Drawing, sweep, cancel, None, false) {
+        if let Some(mode) = drawing {
+            match Self::read_mode(registry, path, overrides, false, dirs, mode, sweep, cancel, None, false) {
                 Ok(doc) if doc.is_drawn() => return Ok(doc),
                 Ok(doc) => drawing_reads.extend(doc.files_to_watch().cloned()),
                 Err((_, files)) => drawing_reads = files,
@@ -193,9 +364,11 @@ impl Doc {
         })
     }
 
-    /// As `load_drawing_swept`, for a picture until that is done: loose wires that would take long to settle are laid as
-    /// if nothing were in their way (`guessed`), which `guessing` is told at the first of them. None where only the whole
-    /// load will do.
+    /// A provisional picture while the drawing loads. Loose wires may ignore
+    /// obstacles and moving wires may be drawn only at their load pose. Use
+    /// [Doc::live_wires] to show them at another pose. The first provisional
+    /// wire triggers `guessing`. `unwired`: of wirings and cables it is only told how many wires there are, and not even what is kept of them is
+    /// looked for, which takes longer than all else. Returns None where only the whole load will do.
     pub fn load_guess(
         registry: &'static Registry,
         path: &Path,
@@ -204,11 +377,39 @@ impl Doc {
         sweep: Option<&Sweeping>,
         cancel: Option<&Arc<AtomicBool>>,
         guessing: Option<&Guessing>,
+        unwired: bool,
     ) -> Option<Doc> {
-        Self::read_mode(registry, path, overrides, false, dirs, As::Guess, sweep, cancel, guessing, false).ok().filter(Doc::is_drawn)
+        let read = |mode| Self::read_mode(registry, path, overrides, false, dirs, mode, sweep, cancel, guessing, false).ok().filter(Doc::is_drawn);
+        // (What reads a wire may not load without one.)
+        unwired.then(|| read(As::Unwired)).flatten().or_else(|| read(As::Guess))
     }
 
-    /// How many stretches of its loose wires are not where they will come to rest. None: it is the model itself.
+    /// Leaves out of a [Doc::load_guess] what nobody has laid yet: how many wires that is. One that was tried and refused
+    /// stays, as `refused` shows it.
+    pub fn drop_unlaid(&mut self, items: &mut Vec<Item>, refused: &[crate::estimate::Guess]) -> usize {
+        let mut wires = HashSet::new();
+        if !self.quick() {
+            return 0;
+        }
+        items.retain(|it| {
+            let unlaid = self.is_guess(it.shape) && !refused.iter().any(|g| g.label == it.label);
+            if unlaid && !crate::loose::tie(it) {
+                // (By its own name, of one that chains part.)
+                let whole = it.attrs.iter().find_map(|(k, v)| match v {
+                    Value::Vec(v) if k == "stretch-of" => match (v.first(), v.last()) {
+                        (Some(Value::Str(wire)), Some(Value::Str(of))) => Some(format!("{of}/{wire}")),
+                        _ => None,
+                    },
+                    _ => None,
+                });
+                wires.insert(whole.unwrap_or_else(|| it.label.clone()));
+            }
+            !unlaid
+        });
+        wires.len()
+    }
+
+    /// How many stretches of loose or moving wire are provisional.
     pub fn guessed(&self) -> usize {
         self.drawing.as_ref().map_or(0, |d| d.guessed)
     }
@@ -233,15 +434,19 @@ impl Doc {
         let base = path.parent().unwrap_or(Path::new("."));
         let project = files::published(base);
         let _dirs = ImportDirs::set(dirs, project.as_ref(), base);
+        // A hosted project has its own cache but a different working directory on every call.
+        // Only prefetch hints are relative. Actual reads and source fingerprints stay unchanged.
+        let root = std::env::var_os("INK_PROJECT_PREFETCH").and_then(|_| std::env::current_dir().ok());
+        let hint_path = |p: &Path| root.as_ref().and_then(|r| p.strip_prefix(r).ok()).unwrap_or(p).to_path_buf();
         let mut hints = graph::Fingerprint::default();
-        hints.str("load hints").str(&canonical(path).to_string_lossy());
-        dirs.iter().for_each(|d| _ = hints.str(&d.to_string_lossy()));
+        hints.str("load hints").str(&hint_path(&canonical(path)).to_string_lossy());
+        dirs.iter().for_each(|d| _ = hints.str(&hint_path(d).to_string_lossy()));
         if let (Some(_), Some(name)) = (&project, path.file_name()) {
             hints.str("published");
             allowed(base, &name.to_string_lossy()).map_err(|e| (InkError::msg(e), Vec::new()))?;
         }
-        let (hints, polygons) = (hints.value(), Arc::<profile::Solved>::default());
-        let read = profile::prefetch(hints);
+        let hints = hints.value();
+        let polygons = Arc::new(profile::Solved::expecting(hints));
         let mut probes = Vec::new();
         let member = match family::lookup(path, Some(&mut probes)) {
             Ok(member) => member,
@@ -260,21 +465,12 @@ impl Doc {
             }
         };
         let origin = Origin {
-            src,
-            name: shown(path),
-            path: path.to_path_buf(),
-            base: base.to_path_buf(),
             member,
-            import_dirs: dirs.to_vec(),
-            project,
-            polygons: polygons.clone(),
-            from_file: true,
-            read_as,
             record_construction,
             sweep: sweep.cloned(),
             cancel: cancel.cloned(),
             guessing: guessing.cloned(),
-            ahead: None,
+            ..Origin::file(path, src, dirs, project, read_as, polygons.clone())
         };
         let mut r = Self::load_origin(registry, origin, overrides, None, claim_materials);
         let reads: Vec<_> = match &mut r {
@@ -287,7 +483,7 @@ impl Doc {
                 f.clone()
             }
         };
-        profile::remember(hints, &read, &polygons, &reads);
+        profile::remember(hints, &polygons, &reads, hint_path);
         r
     }
 
@@ -347,6 +543,13 @@ impl Doc {
         Ok(path)
     }
 
+    pub(super) fn record_import(&mut self, spec: &str, path: &Path) {
+        if let Some(recorder) = &mut self.construction {
+            let requested = canonical(&self.files[self.scope.file as usize].dir).join(spec);
+            recorder.imports.insert(requested, path.to_path_buf());
+        }
+    }
+
     pub(crate) fn read_again(&mut self, path: &Path) {
         if !self.files_read.iter().any(|(f, _)| f == path) {
             match read_file(path) {
@@ -369,7 +572,39 @@ impl Doc {
         self.files_read.iter().chain(&self.lookups)
     }
 
-    /// The forms from this revision, if still cached. Never read a newer file off disk.
+    /// What the loads made for this one have read, also from now on: as it is weighed or its solves are run.
+    pub fn reads(&self) -> FilesRead {
+        self.source.as_ref().map(|o| o.reads.clone()).unwrap_or_default()
+    }
+
+    /// Has `files_to_watch` tell what the loads made for this one have read, `and` this.
+    pub(super) fn note_reads(&mut self, and: &FilesRead) {
+        // A copy kept after the imports must remember what a nested load read, too.
+        if self.source.as_ref().is_some_and(|o| o.read_color.load(Ordering::Relaxed)) {
+            self.load_reads.read_color.set(true);
+        }
+        for reads in [&self.reads(), and] {
+            let more = reads.beyond(self.files_to_watch());
+            self.lookups.extend(more);
+        }
+    }
+
+    /// A load made for the one `origin` is of, which is to know what it read.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn load_for(
+        registry: &'static Registry,
+        origin: Origin,
+        overrides: &[(String, Given)],
+        coordinates_of: Option<(String, bool)>,
+    ) -> Result<Doc, (InkError, Vec<(PathBuf, Option<u128>)>)> {
+        let reads = origin.reads.clone();
+        let loaded = Self::load_origin(registry, origin, overrides, coordinates_of, false);
+        reads.add_of(&loaded);
+        loaded
+    }
+
+    /// The forms from this revision: as parsed, or (a load started from another process's parsed none of its imports,
+    /// `warm`) the file's again where it still holds what was read. Never a newer file's.
     pub fn parsed_forms(&self, path: &Path) -> Option<Arc<[Sexp]>> {
         let key = self
             .files_read
@@ -380,7 +615,10 @@ impl Doc {
                 self.files_read.iter().find(|(p, _)| p.file_name() == path.file_name() && canonical(p) == real)
             })?
             .1?;
-        self.parsed.get(&key).cloned().or_else(|| parsed(key))
+        self.parsed.get(&key).cloned().or_else(|| parsed().get(key)).or_else(|| {
+            let text = read_file(path).ok().filter(|b| Doc::content_key(b) == key)?;
+            parse_source(&canonical(path), key, std::str::from_utf8(&text).ok()?).ok()
+        })
     }
 
     pub fn sources(&self) -> u128 {
@@ -414,7 +652,17 @@ impl Doc {
             sweep: None,
             cancel: None,
             guessing: None,
+            weighing: false,
             ahead: None,
+            downs: Default::default(),
+            tilts: Default::default(),
+            round: Vec::new(),
+            hung: Default::default(),
+            left: Default::default(),
+            reads: Default::default(),
+            read_color: Default::default(),
+            as_measured: false,
+            met: Default::default(),
         };
         Self::load_origin(registry, origin, overrides, None, false).map_err(|(e, _)| e)
     }
@@ -429,11 +677,35 @@ impl Doc {
 
     /// Whether this only looks for wires to settle ahead of another load (`services::route::ahead`).
     pub(super) fn passes(&self) -> bool {
-        self.source.as_ref().is_some_and(Origin::passes)
+        self.source.as_ref().is_some_and(|s| s.read_as == As::Guess && s.ahead.is_some())
     }
 
     pub(super) fn may_guess(&self) -> bool {
-        self.source.as_ref().is_some_and(|s| s.read_as == As::Guess)
+        self.source.as_ref().is_some_and(|s| s.read_as.guesses() || s.downs == hung::Downs::Finding)
+    }
+
+    /// Whether this is a picture to show before any wire is laid: it lays none, and asks nothing of them that takes long.
+    /// What is kept of them it has.
+    pub(super) fn quick(&self) -> bool {
+        self.drawing.is_some() && self.source.as_ref().is_some_and(|s| s.read_as.guesses() && s.ahead.is_none())
+    }
+
+    /// Whether it is one that looks for no wire.
+    pub(super) fn unwired(&self) -> bool {
+        self.source.as_ref().is_some_and(|s| s.read_as == As::Unwired)
+    }
+
+    // The load and its cache key must agree. A live drawing can
+    // replace the wire at each pose. A coordinate load cannot.
+    pub(super) fn pose_wires(&self) -> bool {
+        self.source.as_ref().is_some_and(|s| s.read_as == As::Pose || self.drawing.is_some() && matches!(s.read_as, As::Live | As::Guess | As::Unwired))
+    }
+
+    pub(super) fn guessed_wires(&mut self, count: usize) {
+        if let Some(drawing) = &mut self.drawing {
+            drawing.guessed += count;
+        }
+        self.source.as_ref().and_then(|s| s.guessing.as_ref()).inspect(|told| told());
     }
 
     pub fn states(&self) -> bool {
@@ -442,10 +714,21 @@ impl Doc {
 
     pub fn reloader(&self) -> Option<Reload> {
         let mut origin = self.source.clone()?;
-        if origin.read_as == As::Guess {
+        if origin.read_as.guesses() {
             origin.read_as = As::Drawing;
         }
         Some(Reload { registry: self.registry, origin, overrides: self.overrides.clone() })
+    }
+
+    /// This load's file loaded with `overrides` instead of its own, to weigh what is published for them (`materials::Configuration`).
+    pub(crate) fn load_for_weighing(&self, overrides: &[(String, Given)]) -> Option<R<Doc>> {
+        let origin = Origin { read_as: As::Model, sweep: None, guessing: None, ahead: None, weighing: true, ..self.source.clone()? };
+        Some(Self::load_for(self.registry, origin, overrides, None).map_err(|(e, _)| e))
+    }
+
+    /// Whether this is such a load.
+    pub(crate) fn for_weighing(&self) -> bool {
+        self.source.as_ref().is_some_and(|o| o.weighing)
     }
 
     /// A load, of one state of the parts catalog: where a part it asked for (or another process)
@@ -457,30 +740,45 @@ impl Doc {
         coordinates_of: Option<(String, bool)>,
         claim_materials: bool,
     ) -> Result<Doc, (InkError, Vec<(PathBuf, Option<u128>)>)> {
+        let mut origin = origin;
         let mut began = remote::current();
         for _ in 0..4 {
-            let loaded = Self::load_origin_once(registry, origin.clone(), overrides, coordinates_of.clone(), claim_materials);
+            let loaded = Self::load_hung(registry, origin.clone(), overrides, coordinates_of.clone(), claim_materials);
+            if loaded.is_err() && !origin.as_measured && origin.met.load(std::sync::atomic::Ordering::Relaxed) {
+                origin.reads.add_of(&loaded);
+                origin.as_measured = true;
+                continue;
+            }
             let ended = remote::current();
             // The first parts ever kept are no change.
             if ended == began || (began == 0 && ended == 1) {
-                return loaded;
+                return loaded.map(|mut d| {
+                    // A drawing can ask for a catalog frame later than a full load. List the table's
+                    // dependencies last in both, keeping the order and multiplicity of ordinary reads.
+                    if let Some(rest) = d.files_read.get_mut(1..) {
+                        rest.sort_by_key(|(path, _)| crate::old_names::is_of_table(path));
+                    }
+                    d.unfounded = d.load_reads.take_undefined();
+                    d.say_measured();
+                    d
+                });
             }
             began = ended;
         }
-        Err((InkError::msg("the parts catalog changed each time this was loaded: try again"), Vec::new()))
+        Err((InkError::msg("the parts catalog changed each time this was loaded: try again"), origin.reads.all()))
     }
 
-    fn load_origin_once(
+    pub(super) fn load_origin_once(
         registry: &'static Registry,
         mut origin: Origin,
         overrides: &[(String, Given)],
         coordinates_of: Option<(String, bool)>,
         claim_materials: bool,
     ) -> Result<Doc, (InkError, Vec<(PathBuf, Option<u128>)>)> {
-        let _ahead = (origin.read_as != As::Guess).then(|| services::route::ahead::Led::new(&mut origin));
+        let _ahead = (!origin.read_as.guesses()).then(|| services::route::ahead::Led::new(&mut origin));
         let _dirs = ImportDirs::set(&origin.import_dirs, origin.project.as_ref(), &origin.base);
         let mut d = Doc::empty(registry);
-        if coordinates_of.is_none() && origin.read_as != As::Model {
+        if coordinates_of.is_none() && matches!(origin.read_as, As::Drawing | As::Live | As::Guess | As::Unwired) {
             d.drawing = Some(Default::default());
         }
         if origin.record_construction {
@@ -492,13 +790,26 @@ impl Doc {
         (d.coordinates_of, d.states) = coordinates_of.map_or((None, false), |(t, s)| (Some(t), s));
         d.source = Some(origin.clone());
         d.member = origin.member.clone();
-        let key = d.warm_key(&origin);
+        let mut key = d.warm_key(&origin);
+        // Which way its wires hang is not looked for again where a copy that is kept says so, here or on disk.
+        if origin.downs == hung::Downs::Unasked
+            && let Some(k) = &mut key
+            && let Some((downs, (tilts, round))) = Doc::hung_kept(k, &origin).or_else(|| warm::stored::Stood::of(&origin, overrides, &d)?.read(registry))
+        {
+            (origin.downs, origin.tilts, origin.round) = (downs, tilts, round);
+            k.downs.clone_from(&origin.downs);
+            d.source = Some(origin.clone());
+        }
+        let _storing = warm::stored::Storing::new();
         let mut read = match key.as_ref().and_then(|k| Doc::finished(k, &origin)) {
             Some(copy) => {
                 d = copy;
                 Ok(())
             }
             None => {
+                if key.is_none() {
+                    origin.polygons.read_ahead();
+                }
                 d.warm.clone_from(&key);
                 let mut read = d.run_source_as(&origin.src, &origin.name, Some(&origin.path), &origin.base, None, Vec::new()).map(|_| ());
                 d.parsed.clear();
@@ -517,15 +828,30 @@ impl Doc {
                     if let Some(key) = key
                         && !d.needs_full_eval()
                     {
+                        d.note_reads(&FilesRead::default());
                         d.keep_finished(key);
                     }
                 }
                 read
             }
         };
+        // Even a pass that stopped to ask how a wire hangs may have read paint. A package
+        // asking for every item at finish, after the assemblies stand, cannot move one.
+        if d.load_reads.read_color.get() {
+            origin.read_color.store(true, Ordering::Relaxed);
+        }
         d.scope = Scope { file: 1 };
         if read.is_ok() && d.needs_full_eval() {
             return Ok(d);
+        }
+        if read.is_ok() {
+            read = d.downs();
+            if read.is_ok() && !matches!(*origin.hung.lock().unwrap(), hung::Hung::Right) {
+                return Ok(d);
+            }
+        }
+        if read.is_ok() && d.coordinates_of.is_none() && (d.drawing.is_none() || d.assemblies.iter().any(|a| !a.free_wires.is_empty())) {
+            read = d.machine_asked();
         }
         if read.is_ok() && d.coordinates_of.is_none() {
             read = registry.packages.iter().try_for_each(|p| {
@@ -558,6 +884,9 @@ impl Doc {
                 e
             }
         };
+        if !d.measured.borrow().is_empty() {
+            origin.met.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         d.files_read.append(&mut d.lookups);
         Err((failed, d.files_read))
     }
@@ -572,14 +901,34 @@ impl Doc {
         Ctx::new(0.0, params)
     }
 
+    /// The values `roots` are worked out at as the file loads, a number's or a shape's: what comes of one is what the
+    /// file goes by, so a number in it that has no value is noted (`Doc::unfounded`).
     pub(super) fn load_ctx_for(&self, roots: &[NodeId]) -> Ctx {
+        let ctx = self.ctx_for(roots);
+        for &f in roots.iter().filter(|&&f| self.g.may_lack_a_result(f)) {
+            if let Some(why) = validity::no_number(self, &ctx, f) {
+                self.load_reads.note_undefined(format!("a number the file goes by as it loads, at {}, has no value: {why}", self.form_at));
+            }
+        }
+        ctx
+    }
+
+    /// `load_ctx_for`, but for what the load does not go by.
+    pub(super) fn ctx_for(&self, roots: &[NodeId]) -> Ctx {
+        self.ctx_with(roots, 0.0, &[])
+    }
+
+    /// What these read at this time, with these parameters set.
+    pub(super) fn ctx_with(&self, roots: &[NodeId], t: f64, set: &[(usize, f64)]) -> Ctx {
+        self.load_reads.note(self.params_read(roots).into_iter().map(load_reads::Read::Param));
         let mut params = self.load_params();
+        set.iter().for_each(|&(k, v)| params[k] = v);
         for i in self.solves_read(roots) {
-            if self.provide_one(i, &mut params, 0.0).is_err() {
+            if self.provide_one(i, &mut params, t).is_err() {
                 break;
             }
         }
-        Ctx::new(0.0, params)
+        Ctx::new(t, params)
     }
 
     pub(super) fn load_params(&self) -> Vec<f64> {
@@ -614,13 +963,19 @@ impl Doc {
         let content = path.map(|_| Doc::content_key(src.as_bytes())).unwrap_or_default();
         let forms = if path.is_none() {
             std_forms().clone()
-        } else if let Some(forms) = self.parsed.get(&content).cloned().or_else(|| parsed(content)) {
-            self.parsed.entry(content).or_insert_with(|| forms.clone());
-            forms
+        } else if let Some(forms) = self.parsed.get(&content) {
+            forms.clone()
         } else {
-            let forms: Arc<[Sexp]> =
-                parse(src).map_err(|e| InkError { message: e.msg, file: name.to_string(), line: e.line, col: e.col, hint: None, called_from: Vec::new(), open: None })?.into();
-            let forms = intern_parsed(content, forms);
+            let file = member.as_ref().map_or(&self.files[id as usize].path, |m| &m.family);
+            let forms = parse_source(file, content, src).map_err(|e| InkError {
+                message: e.msg,
+                file: name.to_string(),
+                line: e.line,
+                col: e.col,
+                hint: None,
+                called_from: Vec::new(),
+                open: None,
+            })?;
             self.parsed.insert(content, forms.clone());
             forms
         };
@@ -657,10 +1012,10 @@ impl Doc {
             }
             let since = self.lists.expanded();
             if let Some((outer, var, list, body)) = author::for_parts(f) {
-                let (var, values) = self.at_form(f, |d| d.for_values_in(var, list, &mut d.arg_env()))?;
-                for (val, text) in values {
+                let (var, values, count) = self.at_form(f, |d| d.for_values_in(var, list, &mut d.arg_env()))?;
+                for value in values {
                     let since = self.lists.expanded();
-                    let made = self.at_form(f, |d| d.for_made(f, body, outer, &var, val, text))?;
+                    let made = self.at_form(f, |d| d.for_made(f, body, outer, &var, value, &count))?;
                     self.run_forms(&made, base)?;
                     self.forms_done(f, since);
                 }
@@ -700,10 +1055,16 @@ impl Doc {
         if let Some(value) = self.g.as_const(f) {
             return value;
         }
-        let (tape, ctx) = (Tape::new(&self.g, f), self.load_ctx_for(&[f]));
-        let cases = ink_core::eval::undefined_cases(&tape, &ctx, &[[0.0; 3]]);
+        let ctx = self.load_ctx_for(&[f]);
+        self.eval_at_load(f, &ctx)
+    }
+
+    /// The 0 of an undefined case and all, with a warning. `load_eval`, but for a number the load does not go by.
+    pub(super) fn eval_at_load(&self, f: NodeId, ctx: &Ctx) -> f64 {
+        let tape = Tape::new(&self.g, f);
+        let cases = ink_core::eval::undefined_cases(&tape, ctx, &[[0.0; 3]]);
         self.undefined_at_load.borrow_mut().extend(cases.iter().map(|u| u.what));
-        eval_point(&tape, &ctx, [0.0; 3])
+        eval_point(&tape, ctx, [0.0; 3])
     }
 
     pub(super) fn err(&self, at: &Sexp, msg: impl Into<String>) -> InkError {
@@ -751,11 +1112,11 @@ impl Doc {
     /// What is said where wires were still to settle then.
     pub(super) fn unwaited(&mut self, at: &Sexp) -> InkError {
         let hint = "give the call a larger time limit (timeout_s); the wires that came to rest are kept for the next call";
-        self.ask_now(at).err().unwrap_or_else(|| self.err_hint(at, "the call's time limit (timeout_s) passed while loading, settling these wires", Some(hint.into())))
+        self.ask_now(at).err().unwrap_or_else(|| self.err_hint(at, format!("{} while loading, settling these wires", ink_kernel::stop::why()), Some(hint.into())))
     }
 
     pub(super) fn stopped(&self, at: &Sexp) -> InkError {
         let hint = "give the call a larger time limit (timeout_s); the grids sampled are cached for the next call";
-        self.err_hint(at, "the call's time limit (timeout_s) passed while loading, sampling this", Some(hint.into()))
+        self.err_hint(at, format!("{} while loading, sampling this", ink_kernel::stop::why()), Some(hint.into()))
     }
 }

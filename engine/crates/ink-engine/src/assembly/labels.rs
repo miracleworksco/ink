@@ -156,6 +156,7 @@ pub fn from_labels(file: &Path, labels: &[String], time_span: Option<(f64, f64)>
             catalog: None,
             frames: Vec::new(),
             placed_on: Vec::new(),
+            guess: None,
             product: None,
         });
     }
@@ -173,6 +174,8 @@ pub fn from_labels(file: &Path, labels: &[String], time_span: Option<(f64, f64)>
         sources: None,
         what: String::new(),
         undrawn: Vec::new(),
+        picture_notes: Vec::new(),
+        live_params: Vec::new(),
         part_index,
         product_index: HashMap::new(),
         product_indexed_len,

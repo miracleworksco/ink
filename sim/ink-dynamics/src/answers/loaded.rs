@@ -304,21 +304,30 @@ fn stiff_spring_and_antagonistic_drive_edge_cases() {
     assert!(reasons.iter().any(|r| r.contains("spring-driven")), "{reasons:?}");
     assert!(supplied(&out, "root/j/link").is_finite());
 
-    // 2. Two actuators sharing a coordinate without a modeled mechanical tie: raw inverse dynamics splits the
-    //    effort evenly (1.5 kg * 9.81 m/s2 each = 14.715 N on a 3 kg lift), while loaded_motion properly refuses
-    //    to verify until the load path between them is modeled.
-    let dual_src = format!(
-        r#"(import "std") {GRAVITY} (t-span 0 1s)
+    // 2. Two actuators on one coordinate with nothing declared joining them: each lifts what is on its own joint.
+    let dual_src = |left: &str, more: &str| {
+        format!(
+            r#"(import "std") {GRAVITY} (t-span 0 1s)
         (body carriage (shape (box 100 100 20)) (attr mass 1000g))
         (body payload (shape (box 80 80 50)) (attr mass 2000g))
-        (assembly (dual-lift (s 0))
-          (instance left carriage (at (move -60 0 0)) (slide z s) (effort-limits -20N 20N))
-          (instance right payload (at (move 60 0 0)) (slide z s) (effort-limits -20N 20N)))
+        (body mote (shape (box 1 1 1)) (attr mass 0.001g))
+        (assembly (dual-lift (s 0)) {more}
+          (instance left {left} (effort-limits -20N 20N)))
         (assembly root (instance a (dual-lift (* 50 (/ t 1s)))))"#
-    );
-    let dual = effort(&dual_src);
-    near(supplied(&dual, "root/a/left").abs(), 1.5 * 9.81, 1e-5, "equal split across parallel actuators");
-    near(supplied(&dual, "root/a/right").abs(), 1.5 * 9.81, 1e-5, "equal split across parallel actuators");
+        )
+    };
+    let dual = effort(&dual_src("carriage (at (move -60 0 0)) (slide z s)", "(instance right payload (at (move 60 0 0)) (slide z s) (effort-limits -20N 20N))"));
+    near(supplied(&dual, "root/a/left").abs(), 9.81, 1e-5, "the carriage's motor lifts the carriage");
+    near(supplied(&dual, "root/a/right").abs(), 2.0 * 9.81, 1e-5, "the payload's motor lifts the payload");
+    let (dual_status, dual_reasons) = loaded(&dual);
+    assert_eq!(dual_status, "verified", "{dual_reasons:?}");
+
+    // 3. A plate between them that no joint declared carries: which of them does is not known, and no effort is given.
+    let plate = "(instance c carriage (at) (slide z s)) (instance p payload (at) (slide z s)) (instance right mote (at (move 60 0 0)) (slide z s) (effort-limits -20N 20N))";
+    let dual = effort(&dual_src("mote (at (move -60 0 0)) (slide z s)", plate));
+    for lift in dual["actuators"].as_array().unwrap() {
+        assert!(lift["peak"].is_null() && lift["refused"]["why"].as_str().is_some_and(|w| w.contains("nothing declared carries")), "{lift}");
+    }
     let (dual_status, dual_reasons) = loaded(&dual);
     assert_eq!(dual_status, "unknown", "uncoupled parallel actuators must not verify without a modeled tie: {dual_reasons:?}");
     assert!(dual_reasons.iter().any(|r| r.contains("moves with") && r.contains("outside its load path")), "{dual_reasons:?}");

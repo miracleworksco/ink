@@ -7,12 +7,12 @@ mod round;
 pub(super) use self::detect::{Spin, spin, turning};
 #[cfg(test)]
 pub(super) use self::round::own_round;
-pub(super) use self::round::{about_axis, own_round_in, spun};
+pub(super) use self::round::{about_axis, core_error, own_round_in, spun};
 pub(crate) use self::round::{known_round, project_measure, radial_shift_error};
 
 use self::detect::entries;
 
-use super::{Group, M3, Model, Num, Turn, V3};
+use super::{Body, Group, M3, Model, Num, Turn, V3};
 use ink_core::eval::Ctx;
 use ink_core::graph::{NodeId, Var};
 use ink_core::interval::{I, add_o, add_up, mag, mul_o, mul_up, sqrt_up, sub_o};
@@ -205,21 +205,29 @@ fn ivee(w: [[I; 3]; 3]) -> [I; 3] {
     [mul_o(half, sub_o(w[2][1], w[1][2])), mul_o(half, sub_o(w[0][2], w[2][0])), mul_o(half, sub_o(w[1][0], w[0][1]))]
 }
 
+impl Body {
+    /// What is not known of its departure from round about the axis of the link it spins with, `r` and `t` its place in that
+    /// link's frame.
+    pub(super) fn unknown_about(&self, axis: usize, r: &M3, t: &V3) -> (f64, f64, f64) {
+        let u = self.unknown;
+        if u == [0.0; 2] {
+            return (0.0, 0.0, 0.0);
+        }
+        // Shift first-moment uncertainty from the body's center to the group frame's origin:
+        // - axial offset `z` adds `|z| * u[0]` to mixed moment `d1` (`|z| * |h| * w^2`)
+        // - radial offset `rad` (when center was not snapped to the axis) adds `rad * u[0]` to `d2` (`R * Δh_perp`).
+        let coord = |k: usize| mag((0..3).fold(I::point(t[k]), |s, c| add_o(s, mul_o(I::point(r[k][c]), I::point(self.center[c])))));
+        let (z, rad) = (coord(axis), hypot_up(coord((axis + 1) % 3), coord((axis + 2) % 3)));
+        let shift = |by: f64| if u[0] == 0.0 { 0.0 } else { mul_up(by, u[0]) };
+        (u[0], add_up(u[1], shift(rad)), add_up(u[1], shift(z)))
+    }
+}
+
 impl Model {
     fn unknown(&self, g: &Group) -> (f64, f64, f64) {
-        let (i, j, a) = ((g.turn.axis + 1) % 3, (g.turn.axis + 2) % 3, g.turn.axis);
-        g.members.iter().fold((0.0, 0.0, 0.0), |(h, d2, d1), &(_, b, r, t)| {
-            let b = &self.bodies[b];
-            let u = b.unknown;
-            // Shift first-moment uncertainty from the body's center to the group frame's origin:
-            // - axial offset `z` adds `|z| * u[0]` to mixed moment `d1` (`|z| * |h| * w^2`)
-            // - radial offset `rad` (when center was not snapped to the axis) adds `rad * u[0]` to `d2` (`R * Δh_perp`).
-            let coord = |k: usize| mag((0..3).fold(I::point(t[k]), |s, c| add_o(s, mul_o(I::point(r[k][c]), I::point(b.center[c])))));
-            let z = coord(a);
-            let rad = hypot_up(coord(i), coord(j));
-            let shift_d1 = if u[0] == 0.0 { 0.0 } else { mul_up(z, u[0]) };
-            let shift_d2 = if u[0] == 0.0 { 0.0 } else { mul_up(rad, u[0]) };
-            (add_up(h, u[0]), add_up(d2, add_up(u[1], shift_d2)), add_up(d1, add_up(u[1], shift_d1)))
+        g.members.iter().fold((0.0, 0.0, 0.0), |(h, d2, d1), (_, b, r, t)| {
+            let (bh, b2, b1) = self.bodies[*b].unknown_about(g.turn.axis, r, t);
+            (add_up(h, bh), add_up(d2, b2), add_up(d1, b1))
         })
     }
 

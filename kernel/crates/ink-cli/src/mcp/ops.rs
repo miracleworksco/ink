@@ -56,15 +56,17 @@ pub(super) fn schema(cmd: &str, k: &str) -> J {
         ("check", "readiness") => (json!({"type":"boolean"}), help),
         ("check", "stage") => (json!({"type":"string","enum":["edit","proof"]}), "Omit for the original model check."),
         ("check", "deadline-ms") => (json!({"type":"integer","minimum":0,"x-unit":"ms"}), "Stage time budget."),
-        ("check", "dfm-process") => (json!({"type":"string","enum":["3d-print","cnc","cnc-turn","cnc-mill","sheet-metal","molded-plastic","3dp"]}), "Manufacturing process."),
+        ("check", "dfm-process") => (json!({"type":"string","enum":ink::lang::fabrication::Process::names().collect::<Vec<_>>()}), "Manufacturing process."),
         ("check", "min-bend-radius") => (json!({"type":["number","string"],"x-unit":"mm"}), "Minimum inside bend radius."),
         ("inspect", "targets") => (list(), "Instance paths or named bodies."),
-        ("inspect", "frames" | "bounds" | "world" | "construction") => (
+        ("inspect", "frames" | "ports" | "bounds" | "world" | "construction" | "fingerprint") => (
             json!({"type":"boolean"}),
             match k {
                 "world" => "Use placed coordinates.",
                 "bounds" => "Include bounds.",
+                "ports" => "Include where each pin is and what it does.",
                 "construction" => "Include structured shape construction IR.",
+                "fingerprint" => "Include one number for each part's shape and place.",
                 _ => "Include frames.",
             },
         ),
@@ -75,6 +77,8 @@ pub(super) fn schema(cmd: &str, k: &str) -> J {
         ("effort", "t-span") => (json!({"type":"string"}), "Time interval for peak and RMS effort."),
         ("interfere", "t-span") => (json!({"type":"string"}), "Motion interval for collision checks."),
         ("solve", "size") => (json!({"type":["integer","string"],"x-unit":"px"}), "Side length of the solution image."),
+        ("effort", "series") => (json!({"type":["integer","string"],"minimum":2}), "Samples over the t-span, for a graph."),
+        ("effort", "out") => (json!({"type":"string"}), "Write the series to a .csv file."),
         ("effort", "modes") => (json!({"type":"boolean"}), "Natural frequencies at this pose."),
         ("solve", "setup") => (json!({"type":"boolean"}), "Report setup without solving."),
         ("solve", "study") => (json!({"type":"string"}), "Study name."),
@@ -95,6 +99,7 @@ pub(super) fn schema(cmd: &str, k: &str) -> J {
         ("interfere", "accuracy") => {
             (json!({"type":["number","string"]}), "How deep the parts may share a point and still pass, mm (default 0.001). Flat faces pass up to twice this.")
         }
+        ("ray", "accuracy") => (json!({"type":["number","string"]}), "Material a ray is in for less than this may be passed over, mm (default 1e-9 of its length)."),
         ("distance", "accuracy") => (json!({"type":["number","string"]}), "How closely the two bounds meet, mm."),
         (_, "accuracy") => (json!({"type":["number","string"]}), "Max simplification error, mm (0 = uniform)."),
         (_, "points") => (json!({"oneOf":[{"type":"string"}, vector, {"type":"array","items":vector}]}), help),
@@ -120,6 +125,7 @@ pub(super) fn schema(cmd: &str, k: &str) -> J {
             | "verbose"
             | "clean"
             | "no-labels"
+            | "no-note"
             | "no-contact-zones"
             | "show-unresolved"
             | "highlight-overhangs"
@@ -314,6 +320,7 @@ pub(super) fn normalize(cmd: &str, given: &Map<String, J>, schema: &J) -> Result
     for (k, v) in given {
         // A JSON-minded `all_params` is `all-params`, as `ink help` names it.
         let k = &if props.contains_key(k) { k.clone() } else { k.replace('_', "-") };
+        let k = &crate::spelling::option(k, |k| props.contains_key(k)).to_owned();
         let Some(prop_schema) = props.get(k) else {
             if k == "query" {
                 let what = if crate::no_file(crate::registry(), cmd) {
@@ -415,7 +422,8 @@ mod tests {
         assert!(as_ink("check", &json!({"file": "a.ink", "bogus": []})).is_err_and(|e| e.contains("unknown option --bogus")));
         let all = as_ink("eval", &json!({"file": "a.ink", "points": [0, 0, 0], "all_params": true, "timeout_s": 5})).unwrap();
         assert_eq!(all["options"], json!({"points": [0, 0, 0], "all-params": true}), "a JSON-minded all_params is all-params: {all}");
-        assert!(as_ink("eval", &json!({"file": "a.ink", "point": [0, 0, 0]})).is_err_and(|e| e.ends_with("did you mean 'points'?")));
+        assert!(as_ink("eval", &json!({"file": "a.ink", "pionts": [0, 0, 0]})).is_err_and(|e| e.ends_with("did you mean 'points'?")));
+        assert_eq!(as_ink("eval", &json!({"file": "a.ink", "at": [0, 0, 0]})).unwrap()["options"], json!({"points": [0, 0, 0]}), "at, elsewhere's name for it");
         assert!(as_ink("eval", &json!({"file": "a.ink", "points": [1, 2, 3]})).is_ok());
         assert!(as_ink("eval", &json!({"file": "a.ink", "points": []})).is_ok());
         assert!(as_ink("eval", &json!({"file": "a.ink", "points": [1, 2]})).is_err());

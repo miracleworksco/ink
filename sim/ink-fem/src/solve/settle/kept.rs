@@ -5,6 +5,7 @@
 //! the loads: an entry says where the material is, never what it carries.
 
 use crate::cells::MAX_DEPTH;
+use crate::gaps::Gap;
 use crate::laminate::Laminate;
 use crate::memory;
 use crate::occupancy::Classified;
@@ -22,6 +23,7 @@ use super::super::study::Study;
 use super::{Cells, Slivers, Unresolved};
 
 const KIND: &str = "cells";
+const BATCHES: &str = "cell-batches";
 
 /// A cell's grid cell, level and place in it (`classify::key`), level and place as one array.
 type At = ([i64; 3], [u16; 4]);
@@ -80,6 +82,12 @@ struct Columns {
     /// n, whether d and d, fa, a, b, whether yields and yields.
     #[serde(with = "bits")]
     lam: Vec<(u32, [f64; 13])>,
+    /// The samples a gap parts: the cell, its sample and the other's; and the other cell.
+    #[serde(with = "bits")]
+    apart: Vec<([u32; 3], At)>,
+    /// The gaps no cells part: the cell, how wide and where.
+    #[serde(with = "bits")]
+    bridge: Vec<(u32, [f64; 4])>,
 }
 
 impl Columns {
@@ -90,7 +98,10 @@ impl Columns {
             let (d, y) = (l.d.unwrap_or(0.0), l.yields.unwrap_or([0.0; 2]));
             [l.n[0], l.n[1], l.n[2], flag(l.d.is_some()), d, l.fa, l.a.0, l.a.1, l.b.0, l.b.1, flag(l.yields.is_some()), y[0], y[1]]
         };
+        let gaps = || cells.iter().enumerate().filter_map(|(i, c)| Some((at(i), c.gap.as_deref()?)));
         Columns {
+            apart: gaps().flat_map(|(i, g)| g.apart.iter().map(move |&((idx, l, s), a, b)| ([i, u32::from(a), u32::from(b)], (idx, [u16::from(l), s[0], s[1], s[2]])))).collect(),
+            bridge: gaps().filter_map(|(i, g)| g.bridge.map(|(w, p)| (i, [w, p[0], p[1], p[2]]))).collect(),
             idx: cells.iter().map(|c| c.idx).collect(),
             values: cells.iter().map(|c| [c.frac, c.coef, c.nu]).collect(),
             masks: cells.iter().map(|c| [c.mask, c.partial]).collect(),
@@ -132,6 +143,7 @@ impl Columns {
                     sub,
                     thinnest: None,
                     lam: None,
+                    gap: None,
                 };
                 if own != 0 {
                     c.tape = Some(fields.get(&at_of(&c))?.clone());
@@ -148,6 +160,16 @@ impl Columns {
         for (i, [n0, n1, n2, has_d, d, fa, a0, a1, b0, b1, has_y, y0, y1]) in self.lam {
             cells.get_mut(i as usize)?.lam =
                 Some(Box::new(Laminate { n: [n0, n1, n2], d: (has_d != 0.0).then_some(d), fa, a: (a0, a1), b: (b0, b1), yields: (has_y != 0.0).then_some([y0, y1]) }));
+        }
+        let mut gaps: std::collections::BTreeMap<u32, Gap> = std::collections::BTreeMap::new();
+        for ([i, a, b], other) in self.apart {
+            gaps.entry(i).or_default().apart.push((at_from(other)?, u8::try_from(a).ok()?, u8::try_from(b).ok()?));
+        }
+        for (i, [w, x, y, z]) in self.bridge {
+            gaps.entry(i).or_default().bridge = Some((w, [x, y, z]));
+        }
+        for (i, gap) in gaps {
+            cells.get_mut(i as usize)?.gap = Some(Arc::new(gap));
         }
         Some(cells)
     }
@@ -194,6 +216,7 @@ pub(super) struct Kept {
     missed_at: Said,
     stepped: Counted,
     glued: Counted,
+    /// With how wide the narrowest is, where all of it is air.
     thin_left: Counted,
     material_left: Counted,
     interface_shared: Counted,
@@ -212,12 +235,13 @@ impl Drop for Keeping {
 }
 
 /// Keeps the settled cells (before a hold touches them) and where material was missed under `key`,
-/// where the cache holds none yet. The cache keeps nothing past the call's time limit.
+/// replacing a damaged entry too. The cache keeps nothing past the call's time limit.
 pub(in crate::solve) fn keep(key: u128, st: &Study, cells: &Cells, missed_at: &Option<(V3, String)>) -> Keeping {
+    cache::store(BATCHES, key, &*st.budget.batches.lock().unwrap());
     let kept = Arc::new(Kept::of(st, cells, missed_at));
     // The solve that waits for this thread may be on one of rayon's own (claims solved side by side):
     // it packs alone, for what it asked of the pool the workers waiting on it would never run.
-    let store = move |kept: &Kept| crate::packed::alone(|| cache::store_if_absent(KIND, key, kept));
+    let store = move |kept: &Kept| crate::packed::alone(|| cache::store(KIND, key, kept));
     let theirs = kept.clone();
     match std::thread::Builder::new().name("ink-cells".into()).spawn(move || store(&theirs)) {
         Ok(writing) => Keeping(Some(writing)),
@@ -230,8 +254,15 @@ pub(in crate::solve) fn keep(key: u128, st: &Study, cells: &Cells, missed_at: &O
 
 /// The cells kept under `key` as `settle` left them, with where material was missed. None where
 /// none is kept or what is kept is not whole cells of this study's grid: the cells are then sampled.
-pub(in crate::solve) fn kept(key: u128, st: &Study) -> Option<(Cells, Option<(V3, String)>)> {
-    cache::load::<Kept>(KIND, key)?.cells(st)
+pub(in crate::solve) fn kept(key: Option<u128>, st: &Study) -> Result<Option<(Cells, Option<(V3, String)>)>, crate::SolveError> {
+    let Some(key) = key else { return Ok(None) };
+    // Before decompressing a large entry, replay the same checks as fresh sampling, including
+    // the first batch that would refuse. A missing or damaged list forces a fresh sample.
+    let Some(batches) = cache::load::<Vec<(memory::Cells, usize)>>(BATCHES, key) else { return Ok(None) };
+    for (counts, scratch) in batches {
+        st.budget.check_batch(st.s, counts, scratch)?;
+    }
+    Ok(cache::load::<Kept>(KIND, key).and_then(|k| k.cells(st)))
 }
 
 impl Kept {
@@ -239,7 +270,7 @@ impl Kept {
         // Every field named, so one added is kept too (`material_comp` and `parted` are the holds', empty until them).
         let Cells { classified, depth, cell_nodes, node_idx, hang, taken_pairs, taken_alone, material_comp: _, parted: _, counted: n, slivers, missed, unresolved } = cells;
         let Slivers { taken, left, volume, unalike, apart } = slivers;
-        let Unresolved { stepped, glued, thin_left, material_left, interface_shared } = unresolved;
+        let Unresolved { stepped, glued, thin_left, thin_gap, material_left, interface_shared } = unresolved;
         let mut taken: Vec<(At, At)> =
             taken.iter().map(|(&(i, l, s), &(bi, bl, bs))| ((i, [u16::from(l), s[0], s[1], s[2]]), (bi, [u16::from(bl), bs[0], bs[1], bs[2]]))).collect();
         taken.sort_unstable();
@@ -265,7 +296,7 @@ impl Kept {
             missed_at: said(missed_at),
             stepped: point(stepped),
             glued: sized(glued),
-            thin_left: point(thin_left),
+            thin_left: thin_left.map(|(n, at)| counted(n, at, thin_gap.unwrap_or(0.0))),
             material_left: point(material_left),
             interface_shared: sized(interface_shared),
         }
@@ -318,6 +349,7 @@ impl Kept {
                 stepped: point(k.stepped),
                 glued: k.glued.map(counted_back),
                 thin_left: point(k.thin_left),
+                thin_gap: k.thin_left.map(counted_back).map(|(_, _, w)| w).filter(|w| *w > 0.0),
                 material_left: point(k.material_left),
                 interface_shared: k.interface_shared.map(counted_back),
             },

@@ -46,7 +46,7 @@ fn sphere() -> (Arc<Tape>, Ctx) {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to time limits in the mesher or distance tree"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to time limits in the mesher or distance tree")]
 fn a_timed_mesh_and_its_distance_tree_stop_at_the_limit() {
     if crate::common::ran_alone("stop::a_timed_mesh_and_its_distance_tree_stop_at_the_limit", &[]) {
         return;

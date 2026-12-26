@@ -85,10 +85,17 @@ pub struct StudyLoad {
     pub from_model: Option<[NodeId; 3]>,
 }
 
+#[derive(Clone)]
+pub struct MissingMaterial {
+    pub heat: bool,
+    pub why: String,
+}
+
+#[derive(Clone)]
 pub struct Study {
     pub name: String,
     pub shape: NodeId,
-    pub physics: StudyPhysics,
+    pub physics: Result<StudyPhysics, MissingMaterial>,
     pub fixes: Vec<StudyFix>,
     pub loads: Vec<StudyLoad>,
     /// m/s^2, applied through the density field.
@@ -103,6 +110,7 @@ pub struct Study {
     pub moved: bool,
     /// Each material property and its source: as written, or its `(material name)`.
     pub material_from: Vec<(String, String)>,
+    pub(crate) material_warning: Option<String>,
 }
 
 pub struct Sim;
@@ -145,7 +153,7 @@ impl Package for Sim {
             ("compliance", "the compliance (N mm, the loads' work: lower is stiffer) of an elastic study"),
             (
                 "min-safety-factor",
-                "the least of the yield strength over the stress, point by point (each material's own yield where it is), of an elastic study whose material has (yield ...)",
+                "the least of the yield strength over the stress, point by point (each material's own yield where it is), of an elastic study whose material has (yield ...); a study that states its own stiffness must also state its strength",
             ),
             ("min-frequency", "the lowest natural frequency (Hz) of an elastic study with (modes n)"),
             (
@@ -187,48 +195,28 @@ impl Package for Sim {
     }
 
     fn metric_grid_error(&self, metric: &str, grids: [&Measured; 3]) -> Option<(f64, &'static str)> {
-        if !matches!(metric, "max-stress" | "min-safety-factor") {
-            return None;
+        match metric {
+            "max-stress" => patch_recovered(&grids).then(|| ink_lang::claims::grids_error(&grids, StressRecovery::Patch.order()).ok()).flatten(),
+            "min-safety-factor" => {
+                let (sf, u, eu, how) = self.utilization_error(&grids)?;
+                let over = if eu < u { sf * eu / (u - eu) } else { f64::INFINITY };
+                // The factor is no more than what a tenth of the part has, whatever its worst point's does.
+                let most = self.carried(&grids, true).map_or(f64::INFINITY, |u| (1.0 / u - sf).max(0.0));
+                Some((over.min(most), how))
+            }
+            _ => None,
         }
-        // When all three grids' stress peaks were recovered by a quadratic patch, formal asymptotic
-        // accuracy is O(h^2) rather than the raw trilinear derivative's O(h): by the typed recovery.
-        let recovery = |g: &&Measured| g.read_error.as_ref().and_then(StressRecovery::of);
-        let quadratic_spr = grids.iter().all(|g| recovery(g) == Some(StressRecovery::Patch));
-        let order = if quadratic_spr { StressRecovery::Patch.order() } else { self.metric_order(metric) };
+    }
+
+    fn metric_grid_error_under(&self, metric: &str, grids: [&Measured; 3]) -> Option<f64> {
         if metric == "max-stress" {
-            return quadratic_spr.then(|| ink_lang::claims::grids_error(&grids, order).ok()).flatten();
+            // The peak is no less than what a tenth of the part carries.
+            let (e, _) = self.metric_grid_error(metric, grids).or_else(|| ink_lang::claims::grids_error(&grids, self.metric_order(metric)).ok())?;
+            let least = grids[0].value.as_ref().ok().zip(self.carried(&grids, false)).map(|(x, w)| (x - w).max(0.0));
+            return least.filter(|l| *l < e);
         }
-        // Safety factor `sf = 1 / u` is the reciprocal of peak utilization `u = max(sigma / yield)`,
-        // which is linear in the solved displacement field. Running Richardson extrapolation directly
-        // on `1 / u(h)` injects a nonlinear `(c/u*)^2 h^(2p)` term that inflates the apparent order `p`
-        // whenever `u(h)` approaches `u*` from below. Run GCI on linear utilization `u = 1 / sf` and
-        // conservatively propagate `[u - e_u, u + e_u]` back to `sf`.
-        let mut inv = Vec::with_capacity(3);
-        let mut sf0 = 0.0;
-        for (i, g) in grids.iter().enumerate() {
-            let sf = g.value.as_ref().ok().copied()?;
-            if !(sf > 0.0 && sf.is_finite()) {
-                return None;
-            }
-            if i == 0 {
-                sf0 = sf;
-            }
-            let mut m = (*g).clone();
-            m.value = Ok(1.0 / sf);
-            m.resolves = if g.resolves > 0.0 && g.resolves.is_finite() { g.resolves / (sf * sf) } else { 0.0 };
-            if let Some(b) = &mut m.band {
-                if !(b.low > 0.0 && b.low.is_finite() && b.high > 0.0 && b.high.is_finite()) {
-                    return None;
-                }
-                (b.low, b.high) = (1.0 / b.high, 1.0 / b.low);
-            }
-            inv.push(m);
-        }
-        let refs: Vec<&Measured> = inv.iter().collect();
-        let (eu, how) = ink_lang::claims::grids_error(&refs, order).ok()?;
-        let u0 = 1.0 / sf0;
-        let esf = if eu.is_finite() && eu < u0 { sf0 * eu / (u0 - eu) } else { f64::INFINITY };
-        Some((esf, how))
+        let (sf, u, eu, _) = (metric == "min-safety-factor").then(|| self.utilization_error(&grids))??;
+        Some(if eu.is_finite() { sf * eu / (u + eu) } else { f64::INFINITY })
     }
 
     fn metric_quantity(&self, metric: &str) -> Option<Quantity> {
@@ -247,7 +235,82 @@ impl Package for Sim {
     }
 }
 
+/// Whether a quadratic patch recovered every grid's peak, which then converges at O(h^2), not the
+/// raw trilinear derivative's O(h): by the typed recovery.
+fn patch_recovered(grids: &[&Measured; 3]) -> bool {
+    grids.iter().all(|g| g.read_error.as_ref().and_then(StressRecovery::of) == Some(StressRecovery::Patch))
+}
+
+impl Sim {
+    /// The finest grid's safety factor, its utilization, and the grids' error of the utilization.
+    ///
+    /// Safety factor `sf = 1 / u` is the reciprocal of peak utilization `u = max(sigma / yield)`,
+    /// which is linear in the solved displacement field. Running Richardson extrapolation directly
+    /// on `1 / u(h)` injects a nonlinear `(c/u*)^2 h^(2p)` term that inflates the apparent order `p`
+    /// whenever `u(h)` approaches `u*` from below. So the GCI runs on `u`, and `[u - e_u, u + e_u]`
+    /// goes back to `sf` an end at a time: the factor may lie further over its value than under it.
+    fn utilization_error(&self, grids: &[&Measured; 3]) -> Option<(f64, f64, f64, &'static str)> {
+        let order = if patch_recovered(grids) { StressRecovery::Patch.order() } else { self.metric_order("min-safety-factor") };
+        let mut inv = Vec::with_capacity(3);
+        for g in grids {
+            let sf = g.value.as_ref().ok().copied()?;
+            if !(sf > 0.0 && sf.is_finite()) {
+                return None;
+            }
+            let mut m = (*g).clone();
+            m.value = Ok(1.0 / sf);
+            m.resolves = if g.resolves > 0.0 && g.resolves.is_finite() { g.resolves / (sf * sf) } else { 0.0 };
+            if let Some(b) = &mut m.band {
+                if !(b.low > 0.0 && b.low.is_finite() && b.high > 0.0 && b.high.is_finite()) {
+                    return None;
+                }
+                (b.low, b.high) = (1.0 / b.high, 1.0 / b.low);
+            }
+            inv.push(m);
+        }
+        let refs: Vec<&Measured> = inv.iter().collect();
+        let (eu, how) = ink_lang::claims::grids_error(&refs, order).ok()?;
+        let sf = grids[0].value.as_ref().ok().copied()?;
+        Some((sf, 1.0 / sf, eu, how))
+    }
+
+    /// The least that a tenth of the part's volume carries (`Measured::widely`), by its grids: of the stress, or with
+    /// `factor` of the stress over the yield.
+    fn carried(&self, grids: &[&Measured; 3], factor: bool) -> Option<f64> {
+        let mut read = Vec::with_capacity(3);
+        for g in grids {
+            // (a peak read over a band of loads has an end for each, this one read at one load alone)
+            let w = g.widely.filter(|w| *w > 0.0 && g.band.is_none())?;
+            read.push(Measured { value: Ok(if factor { 1.0 / w } else { w }), resolves: 0.0, unbounded: None, extent: None, ..(*g).clone() });
+        }
+        let (e, _) = ink_lang::claims::grids_error(&read.iter().collect::<Vec<_>>(), self.metric_order("max-stress")).ok()?;
+        let least = *read[0].value.as_ref().ok()? - e;
+        (least > 0.0).then_some(least)
+    }
+}
+
 impl Form for Study {
+    fn remainder(&self, out: &dyn Outcome) -> Option<std::sync::Arc<dyn Form>> {
+        if !self.static_elastic() || self.loads.iter().any(|l| l.from_model.is_some()) {
+            return None;
+        }
+        let report = &out.as_any()?.downcast_ref::<SolvedStudy>()?.sol.report;
+        let mut skip = vec![false; self.loads.len()];
+        for issue in &report.incomplete {
+            let crate::Incomplete::NoFreeLoad { load } = issue else { return None };
+            skip[*load] = true;
+        }
+        if !skip.contains(&true) || (!skip.contains(&false) && self.gravity.is_none() && !self.moved) {
+            return None;
+        }
+        // A cut cell can retain a numerical residue of a force on the clamp.
+        // Solve again without that force, including on the comparison grids.
+        let mut rest = self.clone();
+        let mut skip = skip.into_iter();
+        rest.loads.retain(|_| !skip.next().unwrap());
+        Some(std::sync::Arc::new(rest))
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -257,28 +320,40 @@ impl Form for Study {
     }
 
     fn results(&self) -> Vec<ResultSpec> {
-        match self.physics {
-            StudyPhysics::Heat { .. } => vec![ResultSpec::scalar("temperature", "°C"), ResultSpec::scalar("heat-flux", "W/mm²")],
-            StudyPhysics::Elastic { .. } => vec![
+        if self.is_heat() {
+            vec![ResultSpec::scalar("temperature", "°C"), ResultSpec::scalar("heat-flux", "W/mm²")]
+        } else {
+            vec![
                 ResultSpec::scalar("von-mises", "MPa"),
                 ResultSpec { vector: Some(["displacement-x", "displacement-y", "displacement-z"]), ..ResultSpec::scalar("displacement", "mm") },
                 ResultSpec::scalar("displacement-x", "mm"),
                 ResultSpec::scalar("displacement-y", "mm"),
                 ResultSpec::scalar("displacement-z", "mm"),
-            ],
+            ]
         }
     }
 
     fn metrics(&self) -> Vec<&'static str> {
-        match self.physics {
-            StudyPhysics::Heat { .. } => vec!["max-temperature"],
-            StudyPhysics::Elastic { yield_strength, .. } => {
-                let mut m = vec!["max-stress", "max-displacement", "compliance"];
-                m.extend(yield_strength.map(|_| "min-safety-factor"));
-                m.extend(self.modes.map(|_| "min-frequency"));
-                m.extend(self.modes.is_none().then_some("min-buckling-factor"));
-                m
+        if self.is_heat() {
+            vec!["max-temperature"]
+        } else if self.modes.is_some() {
+            vec!["min-frequency"]
+        } else {
+            let mut m = vec!["max-stress", "max-displacement", "compliance"];
+            if !matches!(self.physics, Ok(StudyPhysics::Elastic { yield_strength: None, .. })) {
+                m.push("min-safety-factor");
             }
+            m.push("min-buckling-factor");
+            m
+        }
+    }
+
+    fn metric_setup(&self, metric: &str, result: Option<&dyn Outcome>) -> Option<String> {
+        let report = result.and_then(|out| out.as_any()?.downcast_ref::<SolvedStudy>()).map(|s| &s.sol.report);
+        match metric {
+            "min-buckling-factor" => Some(crate::receipt::buckling_setup(self, report)),
+            "max-displacement" | "max-stress" | "min-safety-factor" | "compliance" => crate::receipt::applied_loads(self, report?),
+            _ => None,
         }
     }
 
@@ -306,17 +381,27 @@ impl Form for Study {
 
     fn run_with_rates(&self, doc: &mut Doc, at: &[(Ctx, RunOpts)], rates: &[&[f64]]) -> R<(Runs, Runs)> {
         let rates = if self.static_elastic() && rates.iter().all(|r| rate_resolvable(r)) { rates } else { &[] };
-        let mut runs: Runs = Vec::new();
+        let mut cases = Vec::new();
         let name = doc.kept_name(self)?.to_string();
         for case in crate::study_cases(doc, at, rates, &name)? {
-            runs.push(Box::new(SolvedStudy::from_case(doc, &name, case)?));
+            cases.push(SolvedStudy::from_case(doc, &name, case)?);
         }
+        // A zero moment is meaningful in a loaded motion or a band with a nonzero rate.
+        if cases.iter().any(|s| s.unloaded.is_none()) {
+            cases.iter_mut().for_each(|s| s.unloaded = None);
+        }
+        let mut runs: Runs = cases.into_iter().map(|s| Box::new(s) as Box<dyn Outcome>).collect();
         let rates = runs.split_off(at.len());
         Ok((runs, rates))
     }
 
     fn of_sums(&self, outcomes: &[&dyn Outcome], weights: &[Vec<f64>], metric: &str) -> Option<Vec<Measured>> {
         let solved: Vec<&SolvedStudy> = outcomes.iter().map(|o| o.as_any()?.downcast_ref()).collect::<Option<_>>()?;
+        let read = |s: &SolvedStudy| {
+            let mut measured = s.metric(metric)?;
+            measured.setup = self.metric_setup(metric, Some(s));
+            Some(measured)
+        };
         let mut sum = solved.first()?.copy();
         sum.sol.report.drop_buckling_warnings();
         (sum.sol.report.modeled_buckle, sum.alternate_low) = (None, None);
@@ -324,7 +409,7 @@ impl Form for Study {
             .iter()
             .map(|row| {
                 if let Some(i) = own_run(row) {
-                    return solved[i].metric(metric);
+                    return read(solved[i]);
                 }
                 let terms: Vec<(f64, &crate::Solution)> = row.iter().copied().zip(solved.iter().map(|s| &s.sol)).collect();
                 if !sum.sol.set_sum(&terms) {
@@ -334,7 +419,7 @@ impl Form for Study {
                     Ok(low) => crate::Buckle::bound(low),
                     Err(why) => crate::Buckle::failed(format!("not bounded at this moment of the motion: {why}")),
                 });
-                sum.metric(metric)
+                read(&sum)
             })
             .collect()
     }
@@ -455,6 +540,9 @@ impl Form for Study {
     }
 
     fn unavailable(&self, metric: &str) -> Option<String> {
+        if let Err(m) = &self.physics {
+            return Some(m.why.clone());
+        }
         match metric {
             "compliance" if self.moved => Some(MOVED_COMPLIANCE.to_string()),
             _ => None,
@@ -463,8 +551,36 @@ impl Form for Study {
 }
 
 impl Study {
+    /// The kind of study is known even when its material is missing.
+    pub fn is_heat(&self) -> bool {
+        matches!(self.physics, Ok(StudyPhysics::Heat { .. }) | Err(MissingMaterial { heat: true, .. }))
+    }
+
+    /// Check the assembled forces, not their resultant. A bending couple has
+    /// zero resultant, but equal and opposite loads at the same nodes cancel.
+    pub(super) fn unloaded(&self, sol: &crate::Solution) -> Option<String> {
+        if self.modes.is_some() || !sol.report.incomplete.is_empty() || sol.report.failure.is_some() {
+            return None;
+        }
+        let why = match self.physics.as_ref().ok()? {
+            StudyPhysics::Elastic { .. } => {
+                if sol.rhs().iter().any(|&x| x != 0.) || self.moved && sol.u.iter().any(|&x| x != 0.) {
+                    return None;
+                }
+                "no load"
+            }
+            StudyPhysics::Heat { .. } => {
+                if sol.thermal_drive {
+                    return None;
+                }
+                "no heat source or temperature difference"
+            }
+        };
+        Some(format!("study {} has {why}", self.name))
+    }
+
     fn static_elastic(&self) -> bool {
-        matches!(self.physics, StudyPhysics::Elastic { .. }) && self.modes.is_none() && self.transient.is_none()
+        matches!(self.physics, Ok(StudyPhysics::Elastic { .. })) && self.modes.is_none() && self.transient.is_none()
     }
 
     /// Detect any sharp inside corner whose relative strain or yield utilization can exceed
@@ -584,6 +700,7 @@ mod own_run_tests {
         // apparent order to p_sf = 1.52 > 1.0 and would falsely trigger "faster than elements can".
         let grid = |res: f64, sigma: f64| Measured {
             value: Ok(51.0 / sigma),
+            setup: None,
             at: None,
             res: Some(res),
             finest: None,
@@ -594,6 +711,8 @@ mod own_run_tests {
             resolves: 1e-6,
             unbounded: None,
             extent: None,
+            widely: None,
+            round: None,
             read_error: None,
             proven: false,
             held: None,
@@ -606,6 +725,33 @@ mod own_run_tests {
         // conservative upper-side propagation: e_sf = sf0 * e_u / (u0 - e_u) = 2.55 * 2.5 / 17.5.
         let want = 2.55 * 2.5 / 17.5;
         assert!((err - want).abs() < 0.02 * want, "got {err}, want ~{want}");
+        // The other end of [u - e_u, u + e_u] is nearer: 51 / 22.5 is 0.283 under 2.55, where 51 / 17.5 is 0.364 over it.
+        let under = Sim.metric_grid_error_under("min-safety-factor", [&g0, &g1, &g2]).unwrap();
+        assert!((under - (2.55 - 51.0 / 22.5)).abs() < 0.02 * under, "{under}");
+        // Peaks 1.2, 1.0 and 1.1 MPa swing: the peak may be 1.8, so the factor of 42.5 may be 28.3 and is over 4, however far over 42.5 it may lie.
+        let swing = [grid(0.5, 1.2), grid(1.0, 1.0), grid(2.0, 1.1)];
+        let under = Sim.metric_grid_error_under("min-safety-factor", swing.each_ref()).unwrap();
+        assert!((42.5 - under - 51.0 / 1.8).abs() < 1e-6, "{under}");
+    }
+
+    /// A peak at a bonded edge grows as the cells shrink and bounds nothing; half the bar over its yield does.
+    #[test]
+    fn a_part_overloaded_widely_is_refuted_whatever_its_peak_does() {
+        use super::{Measured, Package, Sim};
+        let grid =
+            |res: f64, sf: f64, widely: f64| Measured { value: Ok(sf), res: Some(res), widely: Some(widely), unbounded: Some("an edge".into()), ..Measured::none(String::new()) };
+        let of = |w: [f64; 3]| -> f64 { Sim.metric_grid_error("min-safety-factor", [&grid(1.0, 0.963, w[0]), &grid(2.0, 1.056, w[1]), &grid(4.0, 1.177, w[2])]).unwrap().0 };
+        let over = of([1.25, 1.2501, 1.2499]);
+        assert!((0.963 + over - 1.25).abs() < 1e-3, "at most 1.25: {over}");
+        assert_eq!(of([f64::INFINITY; 3]), f64::INFINITY, "nothing carried widely bounds nothing");
+        let banded = [1.0, 2.0, 4.0].map(|r| {
+            let loads = crate::lang::Band { low: 0.9, high: 1.0, parts: vec![], basis: String::new(), narrows: vec![] };
+            Measured { band: Some(loads), ..grid(r, [0.963, 1.056, 1.177][r as usize / 2], 1.25) }
+        });
+        assert_eq!(Sim.metric_grid_error("min-safety-factor", banded.each_ref()).unwrap().0, f64::INFINITY, "read at one load, it bounds no band of them");
+        let peak = [1.0, 2.0, 4.0].map(|r| Measured { value: Ok([60.0, 40.0, 30.0][r as usize / 2]), widely: Some(20.0), ..grid(r, 1.0, 1.0) });
+        let under = Sim.metric_grid_error_under("max-stress", peak.each_ref()).unwrap();
+        assert!((under - 40.0).abs() < 1e-3, "no less than the 20 MPa a tenth of it carries: {under}");
     }
 
     #[test]
@@ -613,6 +759,7 @@ mod own_run_tests {
         use super::{Measured, Package, Sim, StressRecovery, stress_read};
         let grid = |res: f64, sigma: f64, read_error| Measured {
             value: Ok(sigma),
+            setup: None,
             at: None,
             res: Some(res),
             finest: None,
@@ -623,6 +770,8 @@ mod own_run_tests {
             resolves: 1e-6,
             unbounded: None,
             extent: None,
+            widely: None,
+            round: None,
             read_error,
             proven: false,
             held: None,

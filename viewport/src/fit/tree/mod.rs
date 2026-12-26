@@ -12,7 +12,7 @@ mod table;
 
 #[cfg(test)]
 pub use build::run;
-pub use table::{Lent, Table, Tables};
+pub use table::{Table, Tables};
 
 use super::Step;
 use super::algebra::{Form, Poly};
@@ -176,16 +176,12 @@ pub struct TreeBuilder<'a> {
     noise: f64,
     c: [f64; 3],
     h: [f64; 3],
-    pt_ei: [f64; 3],
-    pub strict: bool,
-    pub ei: usize,
     pub exact: bool,
     /// The most atoms an exact tree is kept with (`fit_exact`).
     pub surfaces: usize,
     out_why: i32,
     out_ops: Vec<u8>,
     failed: bool,
-    pub truth: Option<&'a std::cell::OnceCell<[f64; 27]>>,
     l: Lists,
 }
 
@@ -198,23 +194,7 @@ impl<'a> TreeBuilder<'a> {
             h[k] = 0.5 * (hi[k] as f64 - lo[k] as f64);
         }
         let far = (0..3).map(|k| c[k].abs() + h[k]).fold(1.0, f64::max);
-        TreeBuilder {
-            s,
-            tol,
-            noise: 1e-12 * far * far,
-            c,
-            h,
-            pt_ei: c,
-            strict: false,
-            ei: 13,
-            out_why: 0,
-            out_ops: Vec::new(),
-            failed: false,
-            exact: false,
-            surfaces: usize::MAX,
-            truth: None,
-            l: Lists::default(),
-        }
+        TreeBuilder { s, tol, noise: 1e-12 * far * far, c, h, out_why: 0, out_ops: Vec::new(), failed: false, exact: false, surfaces: usize::MAX, l: Lists::default() }
     }
     #[inline]
     fn ensure_pt(&self) {
@@ -247,21 +227,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strict_misfit_checks_the_inner_grid_and_requires_its_recipe() {
-        let steps = [Step { op: 1, ..Default::default() }, Step { op: 11, ..Default::default() }, Step { op: 5, ..Default::default() }];
-        let mut b = TreeBuilder::new(&steps, [0.0; 3], [4.0; 3], 0.01);
+    fn a_misfit_not_finite_at_every_point_is_checked_on_the_inner_grid_and_requires_its_recipe() {
+        let steps =
+            [Step { op: 1, ..Default::default() }, Step { op: 11, ..Default::default() }, Step { op: 5, ..Default::default() }, Step { op: 10, a: 1, ..Default::default() }];
+        let b = TreeBuilder::new(&steps, [0.0; 3], [4.0; 3], 0.01);
         let axis = Piece { step_idx: 0, ..Default::default() };
         let wave = Piece { step_idx: 1, ea: 0, ..Default::default() };
-        let pp = Pp { pieces: vec![axis], spans: vec![(0, 1)] };
+        // The logarithm of a sine: none at the box's ends, and furthest from its form between.
+        let log = Piece { step_idx: 3, ek: 1, ea: 1, ..Default::default() };
+        let pp = Pp { pieces: vec![axis, wave.clone()], spans: vec![(0, 1), (1, 1)] };
         assert_eq!(b.misfit_of(&pp, &wave), 2.0_f64.sin());
-        b.strict = true;
-        assert_eq!(b.misfit_of(&pp, &wave), 1.5_f64.sin());
+        assert_eq!(b.misfit_of(&pp, &log), -0.5_f64.sin().ln());
 
-        let folded = Piece::default();
-        b.keep_outer(&folded, [-1.0; 27]);
+        // (Values kept with no steps to take more by.)
+        let (folded, mut kept) = (Piece::default(), [-1.0; 27]);
+        kept[0] = f64::INFINITY;
+        b.keep_outer(&folded, kept);
         let negate = Piece { step_idx: 2, ea: 0, ..Default::default() };
         let pp = Pp { pieces: vec![folded], spans: vec![(0, 1)] };
-        assert_eq!(b.outer_samples(&pp, &negate), Some([1.0; 27]));
+        assert_eq!(b.outer_samples(&pp, &negate), Some(kept.map(|v| -v)));
         assert_eq!(b.misfit_of(&pp, &negate), f64::INFINITY);
     }
 

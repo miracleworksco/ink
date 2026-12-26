@@ -45,8 +45,20 @@ threads. With 32 threads, -j 3 took about a third of that time.
 import argparse, concurrent.futures, json, os, pathlib, re, subprocess, sys, tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
-LIMIT = re.compile(r'\(\S+\s+\S+\s*(<=|>=|<|>)\s*([-+]?[0-9.]+(?:e[-+]?[0-9]+)?)(in|psi|degF|K)?\b')
-TO_SI = {'in': lambda x: x * 25.4, 'psi': lambda x: x * 0.006894757293168, 'degF': lambda x: (x - 32) * 5 / 9, 'K': lambda x: x - 273.15}
+LIMIT = re.compile(r'\(\S+\s+\S+\s+(<=|>=|<|>)\s*([-+]?[0-9.]+(?:[eE][-+]?[0-9]+)?)\s*([^\s()]*)\s*\)')
+CONVERT = {
+    **dict.fromkeys(('', 'mm', 'MPa', 'degC', 'Hz', 'N*mm'), float),
+    'in': lambda x: x * 25.4, 'psi': lambda x: x * 0.006894757293168,
+    'degF': lambda x: (x - 32) * 5 / 9, 'K': lambda x: x - 273.15,
+}
+
+
+def read_limit(claim):
+    # Read the whole literal. A word boundary can stop at the dot in 0.5mm.
+    m = LIMIT.fullmatch(claim.strip())
+    if not m or m[3] not in CONVERT:
+        raise ValueError(f'Cannot score this claim limit: {claim!r}')
+    return m[1], CONVERT[m[3]](float(m[2]))
 
 
 def classify(r, truth, within=0.0):
@@ -59,12 +71,10 @@ def classify(r, truth, within=0.0):
         return ('refused' if r.get('unavailable') or v is None else 'not settled'), v
     if truth is None:
         return 'no truth', v
-    m = LIMIT.search(r.get('claim') or '')
-    if m:
-        lim = TO_SI.get(m[3], lambda x: x)(float(m[2]))
-        true = {'<': truth < lim, '<=': truth <= lim, '>': truth > lim, '>=': truth >= lim}[m[1]]
-        if true != (st == 'holds'):
-            return 'wrong', v
+    op, lim = read_limit(r.get('claim') or '')
+    true = {'<': truth < lim, '<=': truth <= lim, '>': truth > lim, '>=': truth >= lim}[op]
+    if true != (st == 'holds'):
+        return 'wrong', v
     if v is not None and abs(v - truth) <= 2e-6 * abs(truth):
         return 'right', v  # equal within the solver's precision
     g = r.get('grid_error')

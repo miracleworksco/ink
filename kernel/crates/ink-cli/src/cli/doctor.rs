@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use ink::InkError;
-use ink::lang::command::{Args, to_pretty};
+use ink::lang::command::Args;
 use serde_json::{Value as J, json};
 
 use crate::winpath;
@@ -237,10 +237,10 @@ impl DoctorReport {
 }
 
 pub fn cmd_doctor(a: &Args) -> Result<(String, i32), InkError> {
-    let as_json = a.flag("json")?;
+    let as_json = a.flag("json")? || a.flag("compact")?;
     let report = run_doctor(&DoctorEnv::from_process());
     let code = report.exit_code();
-    let text = if as_json { format!("{}\n", to_pretty(&report.to_json())) } else { report.format_human() };
+    let text = if as_json { crate::format_json(&report.to_json(), a) + "\n" } else { report.format_human() };
     Ok((text, code))
 }
 

@@ -46,8 +46,11 @@ fn find_in(text: &str, name: &str, exact: bool) -> Result<Option<String>, InkErr
     let lines: Vec<&str> = text.lines().collect();
     let heads = heads(&lines);
     let title = |h: &(usize, usize, String)| h.2.rsplit('/').next().unwrap().to_string();
+    // The end of a heading's path names it as the whole path does: "Assemblies/Drives".
+    let end = format!("/{}", name.to_lowercase());
+    let below = |path: &str| name.contains('/') && path.to_lowercase().ends_with(&end);
     let mut hits: Vec<&(usize, usize, String)> = match exact {
-        true => heads.iter().filter(|h| named(&h.2, name, true) || named(&title(h), name, true)).collect(),
+        true => heads.iter().filter(|h| named(&h.2, name, true) || named(&title(h), name, true) || below(&h.2)).collect(),
         false => heads.iter().filter(|h| named(&title(h), name, false)).collect(),
     };
     let tops: Vec<String> = hits.iter().map(|t| format!("{}/", t.2)).collect();
@@ -330,7 +333,8 @@ pub(crate) fn spec(a: &Args) -> Result<String, InkError> {
     if a.get("all").is_some() {
         return Ok(crate::reference().to_string());
     }
-    let Some(name) = a.get("section") else {
+    let names = asked(a);
+    if names.is_empty() {
         let lines: Vec<&str> = crate::reference().lines().collect();
         let mut out: String = heads(&lines).iter().map(|h| format!("{} {}\n", "#".repeat(h.1), h.2)).collect();
         for (section, guide) in guides() {
@@ -340,7 +344,34 @@ pub(crate) fn spec(a: &Args) -> Result<String, InkError> {
             out += &heads(&lines).iter().map(|h| format!("{} {section}/{}\n", "#".repeat(h.1 + 1), h.2)).collect::<String>();
         }
         return Ok(out);
-    };
+    }
+    each(&names, spec_section)
+}
+
+/// What is asked for: every `--section NAME`, then the bare words. `ink std box cylinder-z` is two names.
+fn asked(a: &Args) -> Vec<&str> {
+    let given = a.opts.get("section").into_iter().flatten().chain(&a.file).chain(&a.extra);
+    given.map(String::as_str).collect()
+}
+
+/// Each name's text, a missing one said after the others'. Bare words may be one heading: `ink spec Sheet metal`.
+fn each(names: &[&str], find: fn(&str) -> Result<String, InkError>) -> Result<String, InkError> {
+    if let [name] = names {
+        return find(name);
+    }
+    if let Some(s) = spec_find(&names.join(" "), true)? {
+        return Ok(s);
+    }
+    let (found, missing): (Vec<_>, Vec<_>) = names.iter().map(|n| find(n)).partition(Result::is_ok);
+    let mut missing = missing.into_iter().filter_map(Result::err);
+    if found.is_empty() {
+        return Err(missing.next().expect("more than one name"));
+    }
+    let said = missing.map(|e| format!("({}{})\n", e.message, e.hint.map_or_else(String::new, |h| format!(": {h}"))));
+    Ok(found.into_iter().flatten().chain(said).collect::<Vec<_>>().join("\n"))
+}
+
+fn spec_section(name: &str) -> Result<String, InkError> {
     if let Some(s) = spec_find(name, true)? {
         return Ok(s);
     }
@@ -371,8 +402,40 @@ pub(crate) fn spec(a: &Args) -> Result<String, InkError> {
             return Ok(format!("From std (`ink std --section`):\n{s}"));
         }
     }
-    uses(name)
-        .ok_or_else(|| InkError { hint: Some(nearest(name, "ink spec --contents lists the headings")), ..InkError::msg(format!("no section of the reference is called '{name}'")) })
+    uses(name).ok_or_else(|| {
+        let listed = "ink spec --contents lists the headings";
+        InkError { hint: Some(slash_hint(name, listed).unwrap_or_else(|| nearest(name, listed))), ..InkError::msg(format!("no section of the reference is called '{name}'")) }
+    })
+}
+
+/// Guidance when a slash-separated section path misses: if the parent uniquely names a heading
+/// in the reference, suggest its closest or immediate subsections before `listed`.
+fn slash_hint(name: &str, listed: &str) -> Option<String> {
+    fn leaf(p: &str) -> &str {
+        p.rsplit('/').next().unwrap_or(p)
+    }
+    let (parent, child) = name.rsplit_once('/').map(|(p, c)| (p.trim(), c.trim()))?;
+    let lines: Vec<&str> = crate::reference().lines().collect();
+    let all = heads(&lines);
+    let suffix = format!("/{}", parent.to_lowercase());
+    let mut parents = all.iter().filter(|h| named(&h.2, parent, true) || named(leaf(&h.2), parent, true) || (parent.contains('/') && h.2.to_lowercase().ends_with(&suffix)));
+    let up = match (parents.next(), parents.next()) {
+        (Some(h), None) => &h.2,
+        _ => return None,
+    };
+    let prefix = format!("{up}/");
+    let subs: Vec<&str> = all.iter().filter_map(|h| h.2.strip_prefix(&prefix).filter(|r| !r.contains('/')).map(|_| h.2.as_str())).collect();
+    if !child.is_empty()
+        && let Some(near) = ink::lang::closest(child, subs.iter().map(|p| leaf(p)))
+    {
+        return Some(format!("{near} (under '{up}'). {listed}"));
+    }
+    if subs.is_empty() {
+        return Some(format!("'{up}' has no subsections; read '{up}' itself. {listed}"));
+    }
+    let names: Vec<&str> = subs.iter().take(8).map(|p| leaf(p)).collect();
+    let more = if subs.len() > 8 { ", ..." } else { "" };
+    Some(format!("under '{up}': {}{more} (or read '{up}' itself). {listed}", names.join(", ")))
 }
 
 /// "did you mean 'box'?" among std's definitions and the reference's forms and headings, before `listed`.
@@ -393,7 +456,8 @@ pub(crate) fn std_lib(a: &Args) -> Result<String, InkError> {
     if a.get("all").is_some() {
         return Ok(text);
     }
-    let Some(name) = a.get("section") else {
+    let names = asked(a);
+    if names.is_empty() {
         let mut out = String::new();
         for b in text.split("\n\n") {
             if let Some(t) = banner(b) {
@@ -405,7 +469,11 @@ pub(crate) fn std_lib(a: &Args) -> Result<String, InkError> {
         }
         out.push_str(&built_in());
         return Ok(out);
-    };
+    }
+    each(&names, std_section)
+}
+
+fn std_section(name: &str) -> Result<String, InkError> {
     for exact in [true, false] {
         if let Some(s) = std_find(name, exact) {
             return Ok(s);
@@ -425,7 +493,7 @@ pub(crate) fn std_lib(a: &Args) -> Result<String, InkError> {
 
 fn built_in() -> String {
     let reference = crate::reference();
-    let mut out = "## built in (not std's: the language's own; --section NAME reads one's entries)\n".to_string();
+    let mut out = "## built in (see --section NAME)\n".to_string();
     let mut bare = Vec::new();
     for w in ink::lang::builtin_words() {
         match signature(reference, w) {
@@ -486,6 +554,7 @@ mod tests {
     fn names_find_sections() {
         let spec = |n: &str| spec_find(n, true).unwrap().or_else(|| spec_find(n, false).unwrap()).unwrap_or_default();
         assert!(spec("assemblies").starts_with("### Assemblies"));
+        assert!(spec("Held parts").contains("checks.connectivity"));
         assert!(spec("Standard library/Paths and power transmission").starts_with("### Paths and power transmission"));
         assert!(spec("Claims/Results").starts_with("### Results"));
         assert!(spec("top-level").starts_with("## Top-level forms"));
@@ -500,6 +569,27 @@ mod tests {
         assert!(used("interfere").contains("ink interfere"));
         assert!(uses("voronoi").is_none());
         assert!(tour().starts_with("## Tour\n") && !tour().contains("\n## ") && tour().contains("ink require FILE"));
+    }
+
+    #[test]
+    fn bare_words_are_names_and_one_missing_does_not_hide_the_rest() {
+        let args = |a: &[&str]| crate::Args::parse(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(std_lib(&args(&["std", "box"])).unwrap(), std_lib(&args(&["std", "--section", "box"])).unwrap());
+        let some = std_lib(&args(&["std", "box", "zzqq", "cylinder-z"])).unwrap();
+        assert!(some.contains("(fn box ") && some.contains("(fn cylinder-z ") && some.contains("called 'zzqq'"), "{some}");
+        assert!(std_lib(&args(&["std", "zzqq", "qqzz"])).unwrap_err().message.contains("'zzqq'"));
+        assert!(spec(&args(&["spec", "Sheet", "metal"])).unwrap().starts_with("### Sheet metal"));
+        assert!(spec(&args(&["spec", "Assemblies/Drives"])).unwrap().starts_with("#### Drives"), "the end of a heading's path names it");
+        let missing_sub = spec(&args(&["spec", "--section", "Top-level forms/Libraries"])).unwrap_err();
+        let hint = missing_sub.hint.unwrap_or_default();
+        assert!(
+            missing_sub.message.contains("Top-level forms/Libraries") && hint.contains("Top-level forms") && hint.contains("Families") && hint.contains("ink spec --contents"),
+            "{hint}"
+        );
+        let typo_sub = spec(&args(&["spec", "--section", "Top-level forms/Familie"])).unwrap_err();
+        assert!(typo_sub.hint.as_deref().is_some_and(|h| h.contains("Families")), "{typo_sub:?}");
+        let leaf_parent = spec(&args(&["spec", "--section", "Tour/Intro"])).unwrap_err();
+        assert!(leaf_parent.hint.as_deref().is_some_and(|h| h.contains("'Tour' has no subsections")), "{leaf_parent:?}");
     }
 
     #[test]

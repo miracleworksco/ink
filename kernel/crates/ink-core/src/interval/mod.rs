@@ -17,10 +17,12 @@ pub use ops::{DEG, RAD, atan2_branch, bin, select, un};
 pub(crate) use round::mul_o_inline;
 pub use round::{add_dir, add_o, add_up, apart, cross_o, div_o, dot_o, inv_norm_down, mul_dir, mul_o, mul_up, norm, sqrt_up, sub_o, sum_up};
 
+crate::saved! {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct I {
     pub lo: f64,
     pub hi: f64,
+}
 }
 
 impl I {

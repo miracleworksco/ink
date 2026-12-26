@@ -2,6 +2,44 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn a_load_at_or_below_break_needs_a_working_limit() {
+    let s = Scratch::new("require-break");
+    s.model(
+        "limits.json",
+        r#"{
+      "break":{"sizes":true,"reject-above":[{"read":"load"},{"number":2250,"unit":"N"}],"from":"breaking test"},
+      "relation":{"sizes":true,"ordered":[{"read":"load"},{"read":"preload"}],"from":"design"}
+    }"#,
+    );
+    let m = s.model(
+        "load.ink",
+        r#"(import "std")
+(param factor 1)
+(def demand -1800N)
+(body pin (shape (box 1 1 1)) (attr ratings (read-json "limits.json")))
+(assembly root (instance p pin (fact load (* factor (abs demand))) (fact preload 4000N)))
+(require shear (within-ratings root))"#,
+    );
+    for d in [s.ink(["require", &m]).any(), s.ink(["check", &m, "--stage", "proof"]).any()] {
+        let detail = d["blockers"].as_array().unwrap().iter().find(|b| b["check"] == "requirements").unwrap()["detail"].as_str().unwrap();
+        assert!(detail.contains("no working limit") && !detail.contains("Every requirement"), "{d}");
+    }
+    let over = s.ink(["require", &m, "--param", "factor=2"]).any();
+    assert_eq!(over["requirements"][0]["verdict"], "no", "{over}");
+    s.model(
+        "working.json",
+        r#"{
+      "break":{"sizes":true,"reject-above":[{"read":"load"},{"number":2250,"unit":"N"}],"from":"breaking test"},
+      "working":{"sizes":true,"working-limit":[{"read":"load"},{"number":1900,"unit":"N"}],"from":"maker's sheet"}
+    }"#,
+    );
+    let safe = s.model("safe.ink", &std::fs::read_to_string(&m).unwrap().replace("limits.json", "working.json"));
+    let yes = s.ink(["require", &safe]).ok();
+    assert_eq!(yes["requirements"][0]["verdict"], "yes", "{yes}");
+    assert_eq!(yes["requirements"][0]["rests_on"][0]["from"], "maker's sheet", "{yes}");
+}
+
+#[test]
 fn a_proven_dimension_does_not_certify_the_mechanism() {
     let s = Scratch::new("require-scope");
     let m = s.model(
@@ -15,6 +53,82 @@ fn a_proven_dimension_does_not_certify_the_mechanism() {
     assert_eq!(checks["all_proven"], true);
     assert!(checks["verification_scope"].as_str().unwrap().contains("only the requested requirements"));
     assert_eq!(s.ink(["interfere", &m]).ok()["overlapping_pairs"], 1);
+}
+
+#[test]
+fn proof_follow_up_keeps_the_question() {
+    let s = Scratch::new("proof-follow-up");
+    let fit = s.model("fit.ink", "(param stock 12) (param offset 0) (require fits (value (+ stock offset) <= 12.25))");
+    let answer = s.ink(["require", &fit, "--param", "offset=-0.01", "--param", "stock=11.8:12.3", "--require-proven"]).ok();
+    assert_eq!(answer["verdict"], "failed");
+    assert_eq!(answer["next"], format!("ink check {fit} --stage proof --param offset=-0.01 --param stock=11.8:12.3 --require-proven"));
+
+    let moving = s.model(
+        "travel.ink",
+        r#"(import "std")
+(body pin (shape (box 2 2 2)))
+(assembly root (instance a pin (at) (slide x (* (/ t 1s) 40))) (instance b pin (at (move 13 0 0))))"#,
+    );
+    for answer in [s.ink(["interfere", &moving]).ok(), s.ink(["interfere", &moving, "--t-span", "0:1"]).ok()] {
+        let next = answer["next"].as_str().unwrap();
+        assert!(next.contains("t-span") && !next.contains("ink check"), "{next}");
+    }
+}
+
+#[test]
+fn proof_follow_up_preserves_the_build_when_expanding_a_part_check() {
+    let s = Scratch::new("proof-of-build");
+    let model = r#"(import "std")
+(param pitch 4mm)
+(param shift 0mm)
+(body pin (shape (box 4 3 3)))
+(assembly root (instance a pin) (instance b pin (at (move (+ pitch shift) 0 0))))"#;
+    let file = s.model("pins.ink", model);
+    let params = ["--param", "pitch=0.4cm", "--param", "shift=-1mm", "--require-proven"];
+    let args = |stage: &str| s.ink([&["check", &file, "--stage", stage, "--target", "root/a"][..], &params].concat()).any();
+    let edit = args("edit");
+    let part = args("proof");
+    let whole = format!("ink check {file} --stage proof {}", params.join(" "));
+    assert_eq!(edit["next_action"], format!("ink check --target root/a {file} --stage proof {}", params.join(" ")));
+    assert_eq!(part["next_action"], whole);
+    assert!(part["covered"]["note"].as_str().unwrap().ends_with(&whole), "{part}");
+    assert_eq!(s.ink(["check", &file, "--stage", "proof"]).ok()["verdict"], "passed");
+    let full = s.ink([&["check", &file, "--stage", "proof"][..], &params].concat()).any();
+    assert_eq!(full["checks"]["clearance"]["overlapping_pairs"], 1, "{full}");
+
+    let spaced = s.model("two pins.ink", model);
+    let advice = s.ink(["check", &spaced, "--stage", "edit", "--param", "shift=0mm"]).any();
+    let next = advice["next_action"].as_str().unwrap();
+    assert!(!next.contains("ink check") && next.contains("--param"), "{next}");
+}
+
+// The public kernel has no catalog. In the full checkout also check the real part,
+// even if its individual file is missing.
+fn with_catalog(local: String, part: &str) -> Vec<String> {
+    let mut models = vec![local];
+    if std::fs::exists(root("../catalog/parts")).unwrap() {
+        models.push(root(&format!("../catalog/parts/{part}")));
+    }
+    models
+}
+
+/// Two flanges 3.81 mm apart, asked for 3.8: how far each goes tells it at once, and a search by cells does not.
+#[test]
+fn two_parts_whose_boxes_are_far_enough_apart_are_clear() {
+    let s = Scratch::new("flange-gap");
+    let joint = s.model(
+        "joint.ink",
+        r#"(import "std")
+(body flange (shape (revolve-z (polygon (vec (vec 12 0) (vec 20 0) (vec 20 -3) (vec 14 -5) (vec 14 -20) (vec 12 -20))))))
+(body blank (shape (revolve-z (polygon (vec (vec 0 0) (vec 20 0) (vec 20 3) (vec 14 5) (vec 0 5))))))
+(assembly joint (instance a flange) (instance b blank (at (move 0 0 3.81))))
+(require flange-gap (clearance (shape-of joint/a) (shape-of joint/b) 3.8))"#,
+    );
+    for model in with_catalog(joint, "vacuum/KF25WNC.ink") {
+        let checks = ink(["require", &model, "--name", "flange-gap"]);
+        assert_eq!(checks["all_yes"], true, "{}", pretty(&checks));
+        assert_eq!(checks["all_proven"], true, "{}", pretty(&checks));
+    }
 }
 
 /// A box whose field is twice its distance, grown 1 mm: `(offset-shape f d)` says everything within 1 of it, and
@@ -114,6 +228,16 @@ fn a_files_requirements_are_answered_as_rows_and_in_words() {
     assert!(one_wrong["error"]["message"].as_str().unwrap().starts_with("no requirement named 'wid'"), "{one_wrong}");
     let none = ink_err(["require", &m, "--name", "wid"]);
     assert!(none["error"]["message"].as_str().unwrap().starts_with("no requirement named 'wid'"), "{none}");
+    // A star is any run of characters. One that matches nothing is an error, and never an answer that reads as nothing wrong.
+    let names = |d: &Value| d["requirements"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        [names(&ink(["require", &m, "--name", "*ide"])), names(&ink(["require", &m, "--name", "*ar*", "--name", "wide"]))],
+        [vec!["wide"], vec!["apart", "wide", "narrow", "early"]]
+    );
+    let none = &ink_err(["require", &m, "--name", "wiring:*/laid/*"])["error"];
+    assert_eq!(none["message"], "no requirement's name matches 'wiring:*/laid/*', so nothing was checked");
+    let near = &ink_err(["require", &m, "--name", "ap*plain*"])["error"]["hint"];
+    assert_eq!(near, "the nearest: apart, plain");
     let said = Ink::new(["require", &m, "--plain", "--name", "narrow"]).run();
     assert_eq!(rows[2]["detail"], "w = 5, value 5");
     assert_eq!(rows[2]["witness_on_inputs"], false);
@@ -200,6 +324,85 @@ fn an_alternate_lookup_depends_on_the_index_even_before_it_names_the_part() {
     let shadow = s.model("parts/limit.json", "{}");
     let conflict = ink_err(["require", &m]);
     assert!(conflict["case_sources"][&shadow].is_string() && conflict["case_sources"][&index] == pass["case_sources"][&index]);
+}
+
+/// Stall torque approves a load only beside a check, of the same shaft, against a torque the maker says the motor keeps up. A figure
+/// its record holds and nothing checks does not count, and neither does one checked on another shaft.
+#[test]
+fn stall_torque_approves_a_load_only_beside_a_sustained_torque_checked_on_the_same_shaft() {
+    let s = Scratch::new("stall-torque");
+    let on = |shaft: &str, figure: &str| json!({"ordered": [{"read": "torque", "on": shaft}, {"number": {"record": ["motor", figure]}, "unit": "N*m"}], "sizes": true, "from": "a sheet"});
+    let stall = on("out", "stall-torque-Nm");
+    let mut floored = stall.clone();
+    floored["ordered"].as_array_mut().unwrap().insert(0, json!({"number": 0, "unit": "N*m"}));
+    let volts = json!({"voltage-V": 12, "stall-torque-Nm": 2, "rated-torque-Nm": 0.5});
+    let no_volts = json!({"stall-torque-Nm": 2, "rated-torque-Nm": 0.5});
+    let ask = |name: &str, motor: &Value, ratings: Value, torque: f64| {
+        // The record always holds the sustained rating. Only what the part carries is checked.
+        let spec = json!({"motor": motor, "ratings": {"continuous-torque": on("out", "rated-torque-Nm")}});
+        s.model(&format!("{name}-spec.json"), &spec.to_string());
+        s.model(&format!("{name}-ratings.json"), &ratings.to_string());
+        let m = s.model(
+            &format!("{name}.ink"),
+            &format!(
+                r#"(import "std")
+                (body motor (shape (box 5 5 5)) (frame in (at)) (frame out (at (move 5 0 0)))
+                    (attr spec (read-json "{name}-spec.json")) (attr ratings (read-json "{name}-ratings.json")))
+                (assembly root (instance m motor (fact torque in 0.2N*m) (fact torque out {torque}N*m) (fact output-torque out {torque}N*m)))
+                (require ok (within-ratings root/m))"#
+            ),
+        );
+        s.ink(["require", &m]).any()["requirements"][0]["verdict"].as_str().unwrap().to_owned()
+    };
+    let open = "not settled";
+    assert_eq!(ask("alone", &volts, json!({"torque": stall}), 1.0), open);
+    assert_eq!(ask("alone-over", &volts, json!({"torque": stall}), 2.1), "no");
+    assert_eq!(ask("alone-idle", &volts, json!({"torque": stall}), 0.0), "yes");
+    assert_eq!(ask("no-volts", &no_volts, json!({"torque": stall}), 1.0), open);
+    assert_eq!(ask("floored", &volts, json!({"torque": floored}), 1.0), open);
+    assert_eq!(ask("other-shaft", &volts, json!({"torque": stall, "continuous-torque": on("in", "rated-torque-Nm")}), 1.0), open);
+    // Neither another name for the demand nor calling the stall figure a working limit makes it one.
+    let mut renamed = stall.clone();
+    renamed["ordered"][0]["read"] = json!("output-torque");
+    assert_eq!(ask("renamed", &volts, json!({"torque": renamed}), 1.0), open);
+    let working = json!({"working-limit": stall["ordered"], "sizes": true, "from": "a sheet"});
+    assert_eq!(ask("working", &volts, json!({"torque": working}), 1.0), open);
+    // Whatever the rating is called, it is the figure it checks that counts.
+    let kept_up = json!({"torque": stall, "all-day": on("out", "rated-torque-Nm")});
+    assert_eq!(ask("sustained", &volts, kept_up.clone(), 0.4), "yes");
+    assert_eq!(ask("sustained-over", &volts, kept_up, 1.0), "no");
+}
+
+/// A load stated by what is measured on an estimate is one, and so is the rating that reads it. In a design built by such a number every
+/// rating is. A load that has nothing to do with it stays as stated.
+#[test]
+fn a_rating_whose_load_is_measured_on_an_estimate_is_an_estimate() {
+    let s = Scratch::new("guessed-load");
+    s.model("rated.json", r#"{"static": {"ordered": [{"read": "load"}, {"number": 100, "unit": "N"}], "from": "a sheet"}}"#);
+    let ask = |name: &str, part: &str, load: &str, more: &str| {
+        let m = s.model(
+            &format!("{name}.ink"),
+            &format!(
+                r#"(import "std")
+                (body part (shape {part}))
+                (def wide (nth (nth (bounds (shape-of part)) 1) 0)) {more}
+                (body rated (shape (box 5 5 5)) (attr ratings (read-json "rated.json")))
+                (assembly root (instance p part) (instance q rated (at (move 60 0 0)) (fact load {load})))
+                (require ok (within-ratings root/q))"#
+            ),
+        );
+        s.ink(["require", &m]).any()["requirements"][0].clone()
+    };
+    let (sure, guessed) = ("(box 20 20 20)", r#"(tag "estimated: feature guessed" (box 20 20 20))"#);
+    let is = |row: &Value, strength: &str| assert!(row["verdict"] == "yes" && row["strength"] == strength, "{row}");
+    is(&ask("sure", sure, "(* 1N wide)", ""), "as stated");
+    let row = ask("guessed", guessed, "(* 1N wide)", "");
+    is(&row, "estimated");
+    assert!(row.to_string().contains("it is an estimate: feature guessed"), "{row}");
+    is(&ask("beside", guessed, "10N", ""), "as stated");
+    let row = ask("built", guessed, "10N", "(def many (if (> wide 5) 3 1))");
+    is(&row, "estimated");
+    assert!(row.to_string().contains("the design is built by a number measured on an estimate"), "{row}");
 }
 
 #[test]
@@ -312,7 +515,9 @@ fn a_part_that_touches_nothing_is_named_where_the_parts_are_placed() {
 
 /// 65 cubes in a row 0.5 mm apart, the last `gap` mm past its neighbour: over the 60 parts whose clashes `ink require` checks.
 fn row_of_cubes(gap: f64, rated: bool) -> String {
-    let at = |i: usize| if i == 64 { 64.0 * 10.5 - 0.5 + gap } else { i as f64 * 10.5 };
+    let at = |i: usize| {
+        if i == 64 { 64.0 * 10.5 - 0.5 + gap } else { i as f64 * 10.5 }
+    };
     let head = if rated { "(def spec (read-json \"rated.json\"))\n(body rated (shape (box 10 10 10)) (attr ratings (get spec \"ratings\")) (frame shaft (at)))\n" } else { "" };
     let cubes: String =
         (0..65)
@@ -391,4 +596,95 @@ fn timed_out_claims_report_stopped_instead_of_not_settled() {
         "{}",
         said.stdout
     );
+}
+
+#[test]
+fn insert_ratings_read_the_hole_in_the_host() {
+    let s = Scratch::new("insert-ratings");
+    s.model(
+        "sleeve.json",
+        r#"{
+  "family":"heat-set",
+  "geometry":{"outer-d":4.6,"length":5.7,"pilot-d":3.9},
+  "installation":{"hole-diameter":4,"blind-hole-depth-min":6.7,"wall-min":1.6,"boss-od-min":7.2},
+  "ratings":{
+    "mounting-hole":{"from":"test bore","ordered":[
+      {"number":{"record":["installation","hole-diameter"]},"unit":"mm"},
+      {"read":"hole-diameter","on":"insertion"},
+      {"number":{"record":["installation","hole-diameter"]},"unit":"mm"}]},
+    "minimum-hole-depth":{"from":"test depth","ordered":[
+      {"number":{"record":["installation","blind-hole-depth-min"]},"unit":"mm"},{"read":"hole-depth","on":"insertion"}]},
+    "minimum-wall":{"from":"test wall","ordered":[
+      {"number":{"record":["installation","wall-min"]},"unit":"mm"},{"read":"wall-thickness","on":"insertion"}]},
+    "minimum-boss-od":{"from":"test boss","ordered":[
+      {"number":{"record":["installation","boss-od-min"]},"unit":"mm"},{"read":"boss-od","on":"insertion"}]}
+  }
+}"#,
+    );
+    let sleeve = s.model(
+        "sleeve.ink",
+        r#"(import "std")
+(def spec (read-json "sleeve.json"))
+(body part (shape (extrude-z (ring-2d 1.5 2.3) 0 5.7))
+  (attr spec spec) (attr ratings (get spec "ratings")) (frame insertion (at (rot-x 180))))"#,
+    );
+    for insert in with_catalog(sleeve, "insert/RX-M3x5.7.ink") {
+        check_insert_ratings(&s, &insert);
+    }
+}
+
+fn check_insert_ratings(s: &Scratch, insert: &str) {
+    let model = format!(
+        r#"(import "std")
+(import "{insert}" as i)
+(body boss (shape (subtract (box-bounds -8 8 -8 8 -10 0) (extrude-z (circle-2d 2) -8 1))) (attr material "pla") (attr process "fdm"))
+(assembly root (instance boss boss) (instance i i.part (at (move 0 0 -5.7))) (relate i boss (heat-set i.spec)))
+(require rated (within-ratings root))"#
+    );
+    let ask = |src: &str| {
+        let m = s.model("insert.ink", src);
+        s.ink(["require", &m, "--plain"]).run().stdout
+    };
+    let ok = ask(&model);
+    assert!(ok.contains("rated: YES, estimated") && ok.contains("no tolerance"), "{ok}");
+    let metal = ask(&model.replace(r#""pla""#, r#""aluminum-6061""#));
+    assert!(metal.contains("rated: NO") && metal.contains("is metal"), "{metal}");
+    let phenolic = ask(&model.replace(r#""pla""#, r#""phenolic""#));
+    assert!(phenolic.contains("rated: not settled") && phenolic.contains("thermoplastic"), "{phenolic}");
+    let missing = ask(&model.replace(r#"(attr material "pla")"#, ""));
+    assert!(missing.contains("rated: not settled") && missing.contains("attr material"), "{missing}");
+    let almost = ask(&model.replace("-8 1)", "-5.6998 1)"));
+    assert!(almost.contains("rated: not settled") && almost.contains("5.699800"), "{almost}");
+    let through = |t| model.replace("-10 0)", &format!("-{t} 0)"));
+    let thin = ask(&through(5.));
+    assert!(thin.contains("rated: NO") && thin.contains("Through hole in 5."), "{thin}");
+    for t in [5.7, 6.2] {
+        let ok = ask(&through(t));
+        assert!(ok.contains("rated: YES") && ok.contains("Through hole"), "{ok}");
+    }
+    let stated = ask(&model.replace("circle-2d 2", "circle-2d 2.3").replace("-5.7)))", "-5.7)) (fact hole-diameter insertion 4mm))"));
+    assert!(stated.contains("rated: NO") && stated.contains("nothing to grip"), "{stated}");
+    let typed = model
+        .replace("circle-2d 2", "circle-2d 2.3")
+        .replace("(relate i boss (heat-set i.spec))", "")
+        .replace("-5.7)))", "-5.7)) (fact hole-diameter insertion 4mm) (fact hole-depth insertion 8mm) (fact wall-thickness insertion 3mm) (fact boss-od insertion 12mm))");
+    let open = ask(&typed);
+    assert!(open.contains("rated: not settled") && open.contains("relate"), "{open}");
+    for cut in [
+        "(rotate-z (move (cylinder-z 0.3 24) 2.9 0 0) 7.5)",
+        "(rotate-z (box-bounds 1 12 -0.1 0.1 -11 1) 7.5)",
+        "(extrude-z (circle-2d 2.6) -0.6 1)",
+        "(extrude-z (circle-2d 3.5) -3.9 -3.1)",
+        "(box-bounds 2.3 9 -9 9 -0.9 -0.1)",
+        "(box-bounds 1 9 -0.6 0.6 -2.6 -1.6)",
+    ] {
+        let interrupted = ask(&model.replace("-8 1)))", &format!("-8 1) {cut}))")));
+        assert!(interrupted.contains("rated: not settled"), "{interrupted}");
+    }
+    for (edit, replacement, detail) in
+        [("circle-2d 2", "circle-2d 2.1", "4.200 mm"), ("bounds -8", "bounds -2.5", "0.500 mm"), ("-8 1)", "-6 1)", "6.000000 mm"), ("move 0 0", "move 0.5 0", "off the hole axis")]
+    {
+        let open = ask(&model.replace(edit, replacement));
+        assert!(open.contains("rated: not settled") && open.contains(detail), "{open}");
+    }
 }

@@ -1,3 +1,4 @@
+ink_core::saved! {
 #[derive(Clone, Debug)]
 pub struct InkError {
     pub message: String,
@@ -8,12 +9,15 @@ pub struct InkError {
     pub called_from: Vec<(String, String, u32, u32)>,
     pub open: Option<Open>,
 }
+}
 
+ink_core::saved! {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Open {
     Lacks,
     Outside,
     Stopped,
+}
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -95,6 +99,19 @@ impl InkError {
                 .collect();
         }
         v
+    }
+}
+
+/// Where, what, and what to do: `part.ink:4:9: unexpected ')' (hint)`. One in std is told at the line that called it.
+impl std::fmt::Display for InkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self.called_from.iter().find(|(_, file, ..)| file != "std").filter(|_| self.file == "std") {
+            Some((name, file, line, col)) => write!(f, "{file}:{line}:{col}: in ({name} ...): ")?,
+            None if self.line > 0 => write!(f, "{}:{}:{}: ", self.file, self.line, self.col)?,
+            None => {}
+        }
+        f.write_str(&self.message)?;
+        self.hint.iter().try_for_each(|h| write!(f, " ({h})"))
     }
 }
 

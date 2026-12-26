@@ -71,6 +71,8 @@ pub(super) struct Loads {
     pub(super) held_moment: Vec<[f64; 3]>,
     /// Time-varying loads: (load index, node spread per unit total, each fix's share).
     pub(super) timed: Vec<(usize, Vec<f64>, Vec<f64>)>,
+    /// Cell shares before the solver releases the clamp samples.
+    pub(super) fixed: Vec<f64>,
     /// Per load, (cell, share of it) wherever it lands.
     pub(super) landed: Vec<Vec<(usize, f64)>>,
     /// Pressure force no cell took: (load index, lost, all).
@@ -259,6 +261,44 @@ pub(super) fn holds_still(fx: &Fix) -> bool {
     fx.free.is_empty() && fx.film.is_none() && !fx.normal && !matches!(fx.boundary, Boundary::Mirror { .. })
 }
 
+/// A force and a clamp are integrated separately. At a cut face their
+/// quadrature can differ even for identical regions. Ask whether any of
+/// the loaded material lies outside all clamps on the same samples.
+fn reaches_free(model: &Model, sys: &System, region: &RegionSel, landed: &[(usize, f64)]) -> bool {
+    use crate::occupancy::{occupied_parts_with_tangents, region_faces, sets_part};
+    let RegionSel::Field(load) = region else { return true };
+    let Study { s, ctx, ref grid, ref xis, .. } = *model.st;
+    landed.iter().any(|&(i, _)| {
+        let Some(t) = model.holds.tables.get(&model.mesh.classified_of[i]) else { return true };
+        let cell = &sys.cells[i];
+        let (ctr, h) = place(grid, cell);
+        let pts: Vec<_> = xis.iter().map(|&xi| at_xi(ctr, h, xi)).collect();
+        let faces = |field| region_faces(field, ctx, &pts, h, cell.lam.is_none(), false);
+        let fixed: Vec<_> = t
+            .fixes
+            .iter()
+            .filter_map(|&fi| {
+                let fix = &s.fixes[fi];
+                let RegionSel::Field(field) = &fix.region else { return None };
+                (holds_still(fix) && fix.dofs == [true; 3]).then(|| faces(field))
+            })
+            .collect();
+        if fixed.is_empty() {
+            return true;
+        }
+        let (loaded, boundary) = faces(load);
+        let mat = (cell.frac < 1.).then(|| occupied_parts_with_tangents(cell.tape.as_deref().unwrap_or(&s.shape), ctx, &pts, h));
+        (0..pts.len()).any(|k| {
+            if cell.mask >> k & 1 == 0 || loaded[k].0 <= 0. || fixed.iter().any(|(w, _)| w[k].0 >= 1.) {
+                return false;
+            }
+            let mut sets = vec![boundary[k].set(true)];
+            sets.extend(fixed.iter().filter(|(w, _)| w[k].0 > 0.).map(|(_, b)| b[k].set(false)));
+            sets_part(mat.as_ref().map(|(_, g)| &g[k]), &sets, h / K as f64).0 > 0.
+        })
+    })
+}
+
 pub(super) fn loads(
     model: &Model,
     sys: &mut System,
@@ -278,6 +318,7 @@ pub(super) fn loads(
         held_load: vec![[0.0; 3]; s.fixes.len()],
         held_moment: vec![[0.0; 3]; s.fixes.len()],
         timed: Vec::new(),
+        fixed: super::fully_held(model, sys),
         landed: vec![Vec::new(); s.loads.len()],
         pressure_lost: Vec::new(),
         pressure_error: Vec::new(),
@@ -365,6 +406,9 @@ pub(super) fn loads(
             }
             if !supp.is_empty() {
                 exact.source_supports.push(supp);
+                true
+            } else {
+                false
             }
         };
     if let Some((rho, g)) = &s.body {
@@ -379,12 +423,20 @@ pub(super) fn loads(
         super::halt()?;
         src_f.fill(0.0);
         src_micro_abs.fill(0.0);
-        match &l.pressure {
+        let applied = match &l.pressure {
             Some(pt) => pressure_load(model, sys, &mut src_f, &mut src_micro_abs, surf, incomplete, &mut out, li, l, pt)?,
-            None => region_load(model, sys, &mut src_f, &mut src_micro_abs, &mut out, li, l, dropped)?,
-        }
+            None => {
+                region_load(model, sys, &mut src_f, &mut src_micro_abs, &mut out, li, l, dropped)?;
+                src_micro_abs.iter().any(|&x| x > 0.)
+            }
+        };
         let tag = u16::try_from(li + 3).ok().filter(|&t| t < RHS_SOURCE_MULTI).unwrap_or(RHS_SOURCE_MULTI);
-        commit_source(sys, f, f_loads_abs, &mut exact, &mut nonzero_count, &mut src_f, &mut src_micro_abs, tag);
+        // Use the same per-source test as the assembled RHS. A clamp can
+        // take all of a force even in a cell it only partly covers.
+        let acts = commit_source(sys, f, f_loads_abs, &mut exact, &mut nonzero_count, &mut src_f, &mut src_micro_abs, tag);
+        if ndof == 3 && applied && (!acts || !reaches_free(model, sys, &l.region, &out.landed[li])) {
+            incomplete.push(Incomplete::NoFreeLoad { load: li });
+        }
         f_loads.iter_mut().zip(&src_f).for_each(|(l, v)| *l += v);
     }
     if !out.timed.is_empty() && s.transient.is_none() {

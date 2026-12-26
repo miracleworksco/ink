@@ -8,6 +8,8 @@ pub(super) enum Stiffness {
 }
 
 pub struct SolvedStudy {
+    /// Why this study cannot support a static or thermal claim, if nothing drives it.
+    pub unloaded: Option<String>,
     pub sol: crate::Solution,
     pub physics: StudyPhysics,
     /// MPa, where it is one number.
@@ -51,7 +53,7 @@ pub(super) struct Asked {
     moved: bool,
     cuts: usize,
     /// A solve kept by content does not carry names.
-    names: [Vec<String>; 5],
+    names: [Vec<String>; 6],
 }
 
 impl Readings {
@@ -150,6 +152,7 @@ impl SolvedStudy {
 
     pub(super) fn with_solution(&self, sol: crate::Solution, mode_field: bool, reads: std::sync::Arc<Readings>) -> SolvedStudy {
         SolvedStudy {
+            unloaded: self.unloaded.clone(),
             sol,
             physics: self.physics,
             yield_strength: self.yield_strength,
@@ -180,6 +183,7 @@ impl SolvedStudy {
     /// Destructured in full so a new field must be classed as asked or the solve's own.
     fn asked(&self, metric: &str) -> Asked {
         let SolvedStudy {
+            unloaded: _,
             sol,
             // In `Setup::key`.
             physics: _,
@@ -206,6 +210,7 @@ impl SolvedStudy {
             names: [
                 fix_names.clone(),
                 symmetry.clone(),
+                r.warnings.clone(),
                 r.applied.iter().map(|e| e.0.clone()).collect(),
                 r.reactions.iter().map(|e| e.0.clone()).collect(),
                 r.free_motions.iter().map(|e| e.0.clone()).collect(),
@@ -213,7 +218,20 @@ impl SolvedStudy {
         }
     }
 
+    /// A field can be drawn without representing a physical response to a load.
+    pub(crate) fn no_response(&self) -> Option<&str> {
+        if !self.sol.report.modes.is_empty() {
+            return Some("A vibration mode gives a frequency. Its amplitude is for display only, so it gives no physical displacement, stress, safety factor or reaction force.");
+        }
+        self.unloaded.as_deref()
+    }
+
     pub(super) fn measured(&self, metric: &str) -> Option<Measured> {
+        if metric != "min-frequency"
+            && let Some(why) = self.no_response()
+        {
+            return Some(Measured::none(why.to_owned()));
+        }
         let Some(kept) = &self.reads.measured else { return self.measure(metric) };
         Readings::once(kept, self.asked(metric), || self.measure(metric))
     }
@@ -345,12 +363,56 @@ impl SolvedStudy {
                 // and is narrower than `Survey::inside`'s 4.5 judge probes.
                 let f = doc.g.untagged(shape);
                 let corner_shape = std::sync::Arc::new(crate::tape::Tape::new(&doc.g, f));
-                std::sync::Arc::new(crate::Corners::new(corner_shape, ctx.clone(), setup.strength.clone(), judge, within))
+                let corners = crate::Corners::new(corner_shape, ctx.clone(), setup.strength.clone(), judge, within);
+                let mirrors: Vec<(usize, f64)> =
+                    setup.fixes.iter().filter_map(|x| if let crate::Boundary::Mirror { axis, at } = x.boundary { Some((axis, at)) } else { None }).collect();
+                std::sync::Arc::new(if mirrors.is_empty() {
+                    corners
+                } else {
+                    let whole = mirrored(&mut doc.g, f, &mirrors, sol.bounds, judge);
+                    corners.mirrored(std::sync::Arc::new(crate::tape::Tape::new(&doc.g, whole)), mirrors)
+                })
             });
             sol.attach(corners);
         }
-        Ok(SolvedStudy { sol, physics, yield_strength, yield_field, stiffness, symmetry, alternate_low, mode_field: false, shape_field, reads, judge, moved, fix_names, margin })
+        let unloaded = doc.form::<Study>(name).unwrap().unloaded(&sol);
+        Ok(SolvedStudy {
+            unloaded,
+            sol,
+            physics,
+            yield_strength,
+            yield_field,
+            stiffness,
+            symmetry,
+            alternate_low,
+            mode_field: false,
+            shape_field,
+            reads,
+            judge,
+            moved,
+            fix_names,
+            margin,
+        })
     }
+}
+
+/// `shape` and its images across the planes it is cut at: read at the place's image on the half's side.
+fn mirrored(g: &mut crate::graph::Graph, shape: crate::graph::NodeId, mirrors: &[(usize, f64)], (lo, hi): (V3, V3), judge: f64) -> crate::graph::NodeId {
+    use crate::graph::{UnOp, Var};
+    let map: Vec<_> = mirrors
+        .iter()
+        .map(|&(axis, at)| {
+            let var = [Var::X, Var::Y, Var::Z][axis];
+            // The half's own cut reads 0 on the plane. A ten-millionth of a cell in, under what the survey takes for
+            // touching, the two halves are one.
+            let (x, plane, into) = (g.var(var), g.constant(at), g.constant(1e-7 * judge));
+            let off = g.sub(x, plane);
+            let off = g.un(UnOp::Abs, off);
+            let off = g.add(off, into);
+            (var, if lo[axis] + hi[axis] >= 2.0 * at { g.add(plane, off) } else { g.sub(plane, off) })
+        })
+        .collect();
+    g.subst(shape, &map)
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 
 use crate::TopologyDef;
 use ink_lang::InkError;
-use ink_lang::command::{Args, Command, Opt, form_named, inexact_reads, measured, n, solved};
+use ink_lang::command::{Args, Command, Opt, form_named, inexact_reads, measured, n};
 use ink_lang::view::ModelView;
 use serde_json::{Value as J, json};
 
@@ -29,7 +29,6 @@ fn no_layout(name: &str, study: &str, h: f64, r: &ink_sim::Report, why: &str) ->
 }
 
 fn cmd_topology(s: &mut ModelView, a: &Args) -> Result<J, InkError> {
-    solved(s)?;
     let name = form_named::<TopologyDef>(s, "topology", a, "name")?;
     let study = s.doc.form::<TopologyDef>(&name).expect("a named topology").study.clone();
     let l = crate::run(&mut s.doc, &s.ctx.clone(), &name, a.cell("res")?, ink_lang::RunOpts::default().tol)?;

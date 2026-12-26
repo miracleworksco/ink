@@ -14,9 +14,13 @@ fn balanced(name: &str, src: &str) -> (usize, usize) {
     let view = ModelView::load_in(&REGISTRY, &file, &[], 0.0).unwrap_or_else(|e| panic!("{name} failed to load with {}", e.message));
     let view = std::cell::RefCell::new(view);
     let effort = Effort::new(&view, "root").unwrap();
+    assert!(effort.books().is_empty(), "no books before the run");
     assert!(!effort.steps().is_empty(), "the run");
     assert_eq!(effort.books(), Vec::<String>::new());
-    effort.balanced()
+    let (forces, moments) = effort.balanced();
+    assert!(effort.books().is_empty());
+    assert_eq!(effort.balanced(), (2 * forces, 2 * moments));
+    (forces, moments)
 }
 
 #[test]

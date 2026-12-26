@@ -1,4 +1,6 @@
 use super::*;
+use crate::load_reads::Read;
+use ink_core::graph::Node;
 
 fn print_slope(g: &mut Graph, angle: NodeId) -> NodeId {
     let one = g.constant(1.0);
@@ -13,14 +15,56 @@ fn print_slope(g: &mut Graph, angle: NodeId) -> NodeId {
 }
 
 impl Doc {
+    /// How far a warp carries everything, where it is a move: each coordinate read a distance off that no place changes.
+    fn shift(&mut self, map: &[(Var, NodeId)]) -> Option<[NodeId; 3]> {
+        let &[(_, x), (_, y), (_, z)] = map else { return None };
+        let mut along = [self.g.constant(0.0); 3];
+        for (k, (var, read)) in [(Var::X, x), (Var::Y, y), (Var::Z, z)].into_iter().enumerate() {
+            let own = self.g.var(var);
+            match self.g.nodes[read as usize] {
+                _ if read == own => {}
+                Node::Bin(BinOp::Sub, a, by) if a == own && !self.g.depends_on_spatial(by) => along[k] = by,
+                _ => return None,
+            }
+        }
+        Some(along)
+    }
+
+    /// `f` moved. A placed part of it that moves with t is written at the place it is moved to, so what is known of a
+    /// part's motion (the axis it turns about, what rides with it) is known of the part moved too.
+    fn shifted(&mut self, f: NodeId, map: &[(Var, NodeId)], along: [NodeId; 3]) -> NodeId {
+        let moved = self.g.subst(f, map);
+        let (mut by, mut stack) = (HashMap::new(), vec![f]);
+        while let Some(n) = stack.pop() {
+            if let Some(&p) = self.placed.get(&n) {
+                if p.at.r.iter().flatten().chain(&p.at.t).any(|&n| self.g.depends_on_t(n)) {
+                    let at = Xf { r: p.at.r, t: std::array::from_fn(|k| self.g.frame_bin(BinOp::Add, p.at.t[k], along[k])) };
+                    if let Value::Field(world, _) = self.to_world(&Value::Field(p.shape, None), &at) {
+                        by.insert(self.g.subst(n, map), world);
+                    }
+                }
+                continue;
+            }
+            match self.g.nodes[n as usize] {
+                Node::Bin(BinOp::Min, a, b) => stack.extend([a, b]),
+                Node::Tag(_, a) => stack.push(a),
+                _ => {}
+            }
+        }
+        if by.is_empty() { moved } else { self.g.replace(moved, &by) }
+    }
+
     pub(super) fn eval_warp(&mut self, e: &Sexp, args: &[Sexp], env: &mut Env) -> R<Value> {
         if args.len() != 4 && args.len() != 5 {
             return Err(self.err(e, "usage: (warp expr fx fy fz [ft])"));
         }
         let v = self.eval(&args[0], env)?;
         let mut map = Vec::new();
+        let since = self.g.nodes.len();
         for (var, a) in [Var::X, Var::Y, Var::Z, Var::T].into_iter().zip(&args[1..]) {
-            map.push((var, self.field(a, env)?));
+            let to = self.field(a, env)?;
+            self.g.read_as_numbers(&[to], since);
+            map.push((var, to));
         }
         // A warp gives where points are read from; its inverse is unsound under rounding (singular, yet a nonzero rounded determinant).
         if has_point(&v) {
@@ -33,7 +77,11 @@ impl Doc {
         if args.len() == 5 && !self.ext.is_empty() {
             estimate::retime(self, e, &v, &mut map)?;
         }
-        let warped = self.mapped(&v, "warp", e, &mut |d, v| d.warp_value(v, &map))?;
+        let along = self.shift(&map);
+        let warped = self.mapped(&v, "warp", e, &mut |d, v| match (v, along) {
+            (Value::Field(f, said), Some(along)) => Value::Field(d.shifted(*f, &map, along), said.clone()),
+            _ => d.warp_value(v, &map),
+        })?;
         if let (Value::Field(f, _), Value::Field(w, _)) = (&v, &warped)
             && f != w
         {
@@ -65,6 +113,12 @@ impl Doc {
         let v = self.eval(f, env)?;
         let said = if let Value::Field(_, s) = &v { s.clone() } else { None };
         let f = self.as_field(v, f)?;
+        if self.g.as_const(f).is_some()
+            && let Some(why) = crate::inexact::estimate(&name)
+            && self.measures(&[why.to_string()])
+        {
+            return Ok(Value::Field(f, said));
+        }
         let out = if opaque { self.g.tag_opaque(&name, f) } else { self.g.tag(&name, f) };
         self.record_tag(&name, opaque, f, out);
         Ok(Value::Field(out, said))
@@ -74,14 +128,33 @@ impl Doc {
         let usage = "usage: (attr-of PATH NAME): the attribute NAME of the body placed at PATH (or the body PATH), as the body writes it: a record, string or number";
         let [p, k] = args else { return Err(self.err_hint(e, "wrong arguments", Some(usage.into()))) };
         let k = self.name_of(k)?;
+        if k == "color" {
+            self.load_reads.read_color.set(true);
+        }
         let (path, items) = self.scoped_items(&self.name_of(p)?).map_err(|m| self.err(p, m))?;
         let [it] = items.as_slice() else {
             return Err(self.err_hint(p, format!("'{path}' places {} bodies; (attr-of PATH NAME) reads one", items.len()), Some(usage.into())));
         };
         let body = it.instance.as_ref().map_or(path.clone(), |(b, _)| b.clone());
+        self.load_reads.note_set(self.load_reads.attrs.get(&(body.clone(), k.clone())));
+        self.load_reads.note_set(self.load_reads.forms.get(&body));
+        self.read_placement(path.clone());
+        self.note_path(&path);
+        if path.contains('/') {
+            self.load_reads.note([Read::Other]);
+        }
         let attrs = self.placed_attrs(it);
         match attrs.iter().find(|(n, _)| *n == k) {
-            Some((_, v)) => Ok(v.clone()),
+            Some((_, v)) => {
+                if k == "mass" {
+                    self.note_mass(&path);
+                } else if k == "material" {
+                    self.load_reads.note([Read::Material]);
+                } else if k == "density" {
+                    self.load_reads.note([Read::Density]);
+                }
+                Ok(v.clone())
+            }
             None => {
                 let names: Vec<&str> = attrs.iter().map(|(n, _)| n.as_str()).collect();
                 Err(self.err_hint(p, format!("body '{body}' (at '{path}') has no attribute '{k}'"), Some(format!("its attributes: {}", names.join(", ")))))
@@ -94,13 +167,14 @@ impl Doc {
                      integral or mean claim over a body, an assembly or an instance path, e.g. (mean root z (weight (attr density)) < 80)";
         let [k] = args else { return Err(self.err_hint(e, "usage: (attr NAME)", Some(usage.into()))) };
         let k = self.name_of(k)?;
-        let Some((label, attrs)) = self.integrand_of.clone() else { return Err(self.err_hint(e, "(attr NAME) outside an integrand", Some(usage.into()))) };
-        let attrs = match attrs {
+        let Some((label, attrs, target)) = self.integrand_of.clone() else { return Err(self.err_hint(e, "(attr NAME) outside an integrand", Some(usage.into()))) };
+        let (body, attrs) = match attrs {
             Ok(attrs) => attrs,
             Err(why) => return Err(self.err_hint(e, format!("the target {label} {why}"), Some(usage.into()))),
         };
         match materials::required(&mut self.g, &label, &attrs, &k) {
             Ok(f) => {
+                self.note_property(&body, &attrs, &k, &target);
                 self.want(&[f]);
                 Ok(Value::Field(f, None))
             }
@@ -154,6 +228,8 @@ impl Doc {
         };
         let (lo, hi) = (end(0)?, end(1)?);
         let at = if args.len() == 3 { end(2)? } else { lo };
+        let written: Vec<_> =
+            ends.iter().zip([lo, hi, at]).filter_map(|(v, x)| if let Value::Field(f, _) = v { Some((x.to_bits(), self.g.real_value(*f)?.ratio?)) } else { None }).collect();
         if !(lo <= at && at <= hi) {
             return Err(self.err_hint(e, format!("(ranged {lo} {hi} {at}) needs lo <= at <= hi"), Some(usage.into())));
         }
@@ -161,6 +237,10 @@ impl Doc {
         let name = (0..).map(|i| format!("{base} {i}")).find(|n| !self.ranged.iter().any(|r| self.params[r.0].name == *n)).unwrap();
         let said = self.param_given(&name, at, said, e)?;
         self.add_param(Param { name, default: at, tol: None });
+        if written.len() < ends.len() {
+            self.param_rough.insert(self.params.len() - 1);
+        }
+        self.param_exact.insert(self.params.len() - 1, written);
         self.ranged.push((self.params.len() - 1, (lo, hi)));
         if let Some(s) = said.clone() {
             self.param_said.insert(self.params.len() - 1, s);
@@ -169,6 +249,7 @@ impl Doc {
     }
 
     pub(super) fn eval_met_by(&mut self, e: &Sexp, args: &[Sexp]) -> R<Value> {
+        self.load_reads.note([Read::Other]);
         let usage = "usage: (met-by PATH): the name of the frame the instance PATH was placed by (its CFRAME, met face to face with WHERE)";
         let [p] = args else { return Err(self.err_hint(e, "wrong arguments", Some(usage.into()))) };
         let path = self.path_of(p)?;
@@ -184,6 +265,7 @@ impl Doc {
     }
 
     pub(super) fn eval_frame_of(&mut self, e: &Sexp, args: &[Sexp], env: &mut Env) -> R<Value> {
+        self.load_reads.note([Read::Other]);
         let usage = "usage: (frame-of PATH [NAME] [STEP ...]): the frame NAME declared by the body or assembly PATH ends at, placed (NAME omitted: PATH's placement), with optional local (at ...) steps applied in that frame";
         let Some((p, rest)) = args.split_first() else {
             return Err(self.err_hint(e, "wrong arguments", Some(usage.into())));
@@ -193,6 +275,9 @@ impl Doc {
             _ => (None, rest),
         };
         let path = self.name_of(p)?;
+        if self.building.is_none() {
+            self.read_placement(self.resolve(&path).map_err(|m| self.err(p, m))?);
+        }
         let (base, base_on) = self.frame_of(&path, n.as_deref()).map_err(|m| self.err(e, m))?;
         if steps.is_empty() {
             return Ok(Value::Frame(base, base_on));
@@ -220,7 +305,20 @@ impl Doc {
             [p, n] => (p, Some(self.name_of(n)?)),
             _ => return Err(self.err_hint(e, "wrong arguments", Some(usage.into()))),
         };
+        self.load_reads.note([Read::Other]);
         let key = (self.scope, self.name_of(p)?);
+        // A field in the writing file can have the same spelling as an
+        // imported body. Follow its reads even when the shape is cached.
+        if let Some(i) = self.scoped_field(&key.1) {
+            self.load_reads.note_set(self.load_reads.defs.get(&i));
+        } else {
+            let path = self.resolve(&key.1).map_err(|m| self.err(p, m))?;
+            self.note_shape(&path);
+            if except.is_none() {
+                self.read_solid(&path);
+            }
+            self.read_placement(path);
+        }
         if part.is_none()
             && except.is_none()
             && let Some(&f) = self.shape_of.get(&key)
@@ -253,6 +351,12 @@ impl Doc {
                 outs.push(out);
             }
             items.retain(|it| !outs.iter().any(|o| under(&it.label, o)));
+            for it in &items {
+                // Keep each intact assembly's weight provenance, just as if the
+                // caller had named that subtree directly. Never include a cut branch.
+                let kept = it.label.match_indices('/').map(|(i, _)| &it.label[..i]).skip_while(|p| !crate::matches(&path, p)).find(|p| !outs.iter().any(|o| under(o, p)));
+                self.read_solid(kept.unwrap_or(&it.label));
+            }
             if items.is_empty() {
                 return Err(self.err_hint(e, format!("(except ...) leaves no part of '{path}'"), Some("a claim against nothing holds whatever it asks: leave out less".into())));
             }

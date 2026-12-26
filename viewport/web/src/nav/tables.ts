@@ -2,12 +2,14 @@
 // over the instances' world boxes, as deep as the walks have room for, and the looks overrides make.
 // Mirrors viewport/src/{scene/, lit/looks.rs}.
 
-import type { SceneManifest } from '../bundle';
+import type { InstanceMeta, SceneManifest } from '../bundle';
 import type { PartOverride } from './scene';
 
 export const NO_TREE = 0xffffffff;
 const TLAS_DEPTH = 19;
 const BINS = 16;
+/** The most instances a tree holds. */
+export const MOST_PLACED = 1 << (TLAS_DEPTH - 1);
 
 export interface LeafBox {
   inst: number;
@@ -107,9 +109,10 @@ function overrideLook(base: readonly number[], ov: PartOverride, ghostFallback: 
   return look;
 }
 
-/** The packed tables of `m`'s instances at `leaves` (`SceneState.rebuildInstances`), as `overrides` show them. */
+/** The packed tables of `instances` (with the pieces of `m`'s belts: `Belts`) at `leaves` (`SceneState.rebuildInstances`), as `overrides` show them. */
 export function packTables(
   m: SceneManifest,
+  instances: readonly InstanceMeta[],
   leaves: LeafBox[],
   overrides: ReadonlyMap<number, PartOverride>,
   allowClear: boolean,
@@ -136,11 +139,10 @@ export function packTables(
     (b.clear ? clearIds : solidIds).push(i);
   }
 
-  const MOST_PLACED = 1 << (TLAS_DEPTH - 1);
   // Each tree as deep as the walks over it have room for (`stackCapOf`): the solid bodies' of any
   // instance; the clear ones' of the instances clear in the manifest, unless overrides made more clear.
-  const clearMost = m.instances.reduce((n, inst) => n + (inst.clear ? 1 : 0), 0);
-  const solidDepth = stackCapOf(m.instances.length);
+  const clearMost = instances.reduce((n, inst) => n + (inst.clear ? 1 : 0), 0);
+  const solidDepth = stackCapOf(instances.length);
   const clearDepth = clearIds.length <= clearMost ? stackCapOf(clearMost) : solidDepth;
   let maxDepth = solidDepth;
   const leastDepth = (n: number): number => 1 + (n <= 1 ? 0 : Math.ceil(Math.log2(n)));
@@ -325,19 +327,19 @@ export function packTables(
   for (const [idx, ov] of overrides) {
     const ghostFallback = !allowClear && Boolean(ov.ghost);
     if (!ghostFallback && ov.color === undefined && ov.highlight === undefined && ov.dim === undefined && ov.clear === undefined) continue;
-    const inst = m.instances[idx];
+    const inst = instances[idx];
     if (!inst) continue;
     instLookOverride.set(idx, m.looks.length + extraLooks.length);
     extraLooks.push(overrideLook(m.looks[inst.look] ?? [0.5, 0.5, 0.5, 0, 0.5, 0, 0, 0], ov, ghostFallback));
   }
 
   const irecAt = tlasWordLen;
-  const looksAt = irecAt + m.instances.length * 4;
+  const looksAt = irecAt + instances.length * 4;
   const totalLooks = m.looks.length + extraLooks.length;
   const words = new Uint32Array(Math.max(looksAt + totalLooks * 8, 8));
   words.set(tlasU32.subarray(0, tlasWordLen), 0);
-  for (let i = 0; i < m.instances.length; i++) {
-    const inst = m.instances[i];
+  for (let i = 0; i < instances.length; i++) {
+    const inst = instances[i];
     const ov = overrides.get(i);
     const o = irecAt + i * 4;
     words[o + 0] = (clearOf(inst, ov, allowClear) ? 1 : 0) | (allowClear && ov?.ghost ? 2 : 0);
@@ -349,7 +351,7 @@ export function packTables(
   const floats = new Float32Array(words.buffer);
   m.looks.forEach((look, i) => floats.set(look, looksAt + i * 8));
   extraLooks.forEach((look, i) => floats.set(look, looksAt + (m.looks.length + i) * 8));
-  const leafNodeOfInst = new Int32Array(m.instances.length).fill(-1);
+  const leafNodeOfInst = new Int32Array(instances.length).fill(-1);
   let baseInternalSa = 0;
   for (let n = 0; n < nodeCount; n++) {
     const w = n * 8;

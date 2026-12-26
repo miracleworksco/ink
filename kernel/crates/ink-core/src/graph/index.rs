@@ -22,8 +22,65 @@ fn h32(h: u64) -> u64 {
     (h >> 32).max(1)
 }
 
+/// An occupied slot's word.
+#[inline(always)]
+pub(super) fn word(h: u64, id: NodeId) -> u64 {
+    h32(h) << 32 | id as u64
+}
+
+/// The table that holds so many ids, in equal parts that are filled apart (`NodeIndex::of`).
+pub(super) struct Slots {
+    len: usize,
+    each: usize,
+}
+
+impl Slots {
+    pub(super) fn holding(ids: usize) -> Slots {
+        let mut len = 16;
+        while ids * 10 > len * 7 {
+            len *= 2;
+        }
+        Slots { len, each: len / if len < 1 << 12 { 1 } else { 16 } }
+    }
+
+    pub(super) fn parts(&self) -> usize {
+        self.len / self.each
+    }
+
+    #[inline]
+    pub(super) fn part(&self, word: u64) -> usize {
+        ((word >> 32) as usize & (self.len - 1)) / self.each
+    }
+}
+
+/// `word` in the first empty slot from its own to the end: whether there was one.
+#[inline]
+fn put(slots: &mut [u64], from: usize, word: u64) -> bool {
+    let at = slots[from..].iter_mut().find(|s| **s == 0);
+    at.map(|s| *s = word).is_some()
+}
+
 impl NodeIndex {
-    #[cfg(test)]
+    /// The index of these words, no two of one key, each in the list of its part. A search from a word's own slot
+    /// finds it wherever others were put first, so the parts are filled at once, and what runs past the end of its
+    /// own is put in the next after.
+    pub(super) fn of(words: &[Vec<Vec<u64>>], to: &Slots) -> NodeIndex {
+        let mut slots = vec![0; to.len];
+        let next = std::sync::Mutex::new(slots.chunks_mut(to.each).enumerate());
+        let past = crate::save::threads(to.parts(), || {
+            let mut past = Vec::new();
+            loop {
+                let Some((k, part)) = next.lock().unwrap_or_else(|e| e.into_inner()).next() else { return past };
+                let all = words.iter().flat_map(|of| &of[k]).copied();
+                past.extend(all.filter(|&w| !put(part, (w >> 32) as usize & (to.each - 1), w)));
+            }
+        });
+        for w in past.into_iter().flatten() {
+            let _ = put(&mut slots, (w >> 32) as usize & (to.len - 1), w) || put(&mut slots, 0, w);
+        }
+        NodeIndex { slots, len: words.iter().flatten().map(Vec::len).sum() }
+    }
+
     pub(super) fn len(&self) -> usize {
         self.len
     }
@@ -56,7 +113,7 @@ impl NodeIndex {
         loop {
             match self.slots[i] {
                 0 => {
-                    self.slots[i] = t << 32 | id as u64;
+                    self.slots[i] = word(h, id);
                     self.len += 1;
                     return None;
                 }

@@ -43,7 +43,7 @@ const STEPS: usize = 24;
 const EPS: f64 = 1e-6;
 
 /// Why a length did not lay out.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Why {
     /// A lead itself meets an obstacle: no length can help.
     Leads,
@@ -56,7 +56,11 @@ pub enum Why {
     Blocked,
 }
 
-fn rotate(x: V3, w: V3) -> V3 {
+pub(super) fn rotate(x: V3, w: V3) -> V3 {
+    rotation(w)(x)
+}
+
+fn rotation(w: V3) -> impl Fn(V3) -> V3 {
     let th2 = dot(w, w);
     let (s, c) = if th2 < 1e-6 {
         (1. - th2 / 6. * (1. - th2 / 20.), 0.5 - th2 / 24. * (1. - th2 / 30.))
@@ -64,12 +68,15 @@ fn rotate(x: V3, w: V3) -> V3 {
         let th = th2.sqrt();
         (libm::sin(th) / th, (1. - libm::cos(th)) / th2)
     };
-    let wx = cross(w, x);
-    add(x, add(scale(wx, s), scale(cross(w, wx), c)))
+    move |x| {
+        let wx = cross(w, x);
+        add(x, add(scale(wx, s), scale(cross(w, wx), c)))
+    }
 }
 
 /// An arc of length h curving by (a, b) along its frame's (u, v): its
 /// move and the frame at its end, turned about t x (a u + b v).
+#[inline]
 pub(super) fn arc_step(f: Frame, a: f64, b: f64, h: f64) -> (V3, Frame) {
     let [t, u, v] = f;
     let k2 = a * a + b * b;
@@ -81,7 +88,7 @@ pub(super) fn arc_step(f: Frame, a: f64, b: f64, h: f64) -> (V3, Frame) {
         (libm::sin(k * h) / k, (1. - libm::cos(k * h)) / k2)
     };
     let w = scale(sub(scale(v, a), scale(u, b)), h);
-    (add(scale(t, s), scale(add(scale(u, a), scale(v, b)), c)), [rotate(t, w), rotate(u, w), rotate(v, w)])
+    (add(scale(t, s), scale(add(scale(u, a), scale(v, b)), c)), f.map(rotation(w)))
 }
 
 /// Every sample of the rod, SUB to a piece, with its frame.
@@ -101,6 +108,7 @@ pub(super) struct Rod {
 
 impl Rod {
     /// Distance s along a piece of length h turning by (a, b) h in all.
+    #[inline]
     fn step(&self, f: Frame, a: f64, b: f64, h: f64, s: f64) -> (V3, Frame) {
         let bent = (1. - self.straight) * h;
         let q = 1. / (1. - self.straight);
@@ -143,8 +151,12 @@ impl Rod {
                     let c = if i % 2 == 0 { [c[0] + by, c[1]] } else { [c[0], c[1] + by] };
                     self.step(f, c[0], c[1], h, h * j as f64 / SUB as f64)
                 };
-                let own = std::array::from_fn(|j| scale(sub(at(EPS, j + 1).0, at(-EPS, j + 1).0), 0.5 / EPS));
-                let (p, q) = (at(EPS, SUB).1, at(-EPS, SUB).1);
+                let (a, p) = at(EPS, SUB);
+                let (b, q) = at(-EPS, SUB);
+                let own = std::array::from_fn(|j| {
+                    let (x, y) = if j + 1 == SUB { (a, b) } else { (at(EPS, j + 1).0, at(-EPS, j + 1).0) };
+                    scale(sub(x, y), 0.5 / EPS)
+                });
                 let g = walk.frames[(i / 2 + 1) * SUB];
                 let turn = (0..3).fold([0.; 3], |w, a| add(w, scale(cross(g[a], sub(p[a], q[a])), 0.25 / EPS)));
                 Way { own, turn }
@@ -246,14 +258,16 @@ fn solve(mut m: Vec<f64>, n: usize, mut r: Vec<f64>) -> Option<Vec<f64>> {
             }
             r.swap(p, c);
         }
-        let inv = 1. / m[c * n + c];
-        for i in c + 1..n {
-            let f = m[i * n + c] * inv;
+        let (above, below) = m.split_at_mut((c + 1) * n);
+        let pivot = &above[c * n + c..];
+        let inv = 1. / pivot[0];
+        let (now, later) = r.split_at_mut(c + 1);
+        for (row, r) in below.chunks_exact_mut(n).zip(later) {
+            let row = &mut row[c..];
+            let f = row[0] * inv;
             if f != 0. {
-                for k in c..n {
-                    m[i * n + k] -= f * m[c * n + k];
-                }
-                r[i] -= f * r[c];
+                row.iter_mut().zip(pivot).for_each(|(x, p)| *x -= f * p);
+                *r -= f * now[c];
             }
         }
     }
@@ -266,7 +280,7 @@ fn solve(mut m: Vec<f64>, n: usize, mut r: Vec<f64>) -> Option<Vec<f64>> {
 
 /// The least change of curvature that meets the goal: Newton steps of
 /// minimum norm, each cut back until it misses by less.
-fn restore(rod: Rod, mut k: Vec<f64>, goal: &Goal) -> Option<Vec<f64>> {
+pub(super) fn restore(rod: Rod, mut k: Vec<f64>, goal: &Goal) -> Option<Vec<f64>> {
     let size = |c: &[f64; 5]| c.iter().map(|x| x * x).sum::<f64>();
     let mut c = goal.miss(rod.end(&k));
     for _ in 0..20 {
@@ -425,17 +439,16 @@ impl Shape<'_> {
         let h = 1. / n as f64;
         let w = Self::weights(n);
         let base = &vary.walk;
-        let dp: Vec<Vec<V3>> = (0..m).map(|i| (0..base.points.len()).map(|j| vary.moves(i, j)).collect()).collect();
         let mut g = vec![0.; m];
         let mut hm = vec![0.; m * m];
+        // A sample moves with the curvatures before it alone, and what comes of it is the same either side of the diagonal:
+        // it is worked out below that, each piece's own four whole, and laid over at the end.
         let rank = |g: &mut [f64], hm: &mut [f64], row: &[f64], r: f64| {
-            for i in 0..m {
-                if row[i] == 0. {
-                    continue;
-                }
-                g[i] += 2. * r * row[i];
-                for j in 0..m {
-                    hm[i * m + j] += 2. * row[i] * row[j];
+            for (i, &own) in row.iter().enumerate().filter(|(_, x)| **x != 0.) {
+                g[i] += 2. * r * own;
+                let to = i | 1;
+                for (h, x) in hm[i * m..=i * m + to].iter_mut().zip(&row[..=to]) {
+                    *h += 2. * own * x;
                 }
             }
         };
@@ -467,23 +480,21 @@ impl Shape<'_> {
             let [_, gx, gy, gz] = eval::eval_grad(f, &self.router.ctx, add(self.origin, scale(base.points[j], self.length)));
             let s = (self.weight / self.margin * w(j)).sqrt();
             let deep = self.margin - d;
-            for i in 0..m {
-                row[i] = -1.5 * s * deep.sqrt() * dot([gx, gy, gz], dp[i][j]);
-            }
+            row.iter_mut().enumerate().for_each(|(i, x)| *x = -1.5 * s * deep.sqrt() * dot([gx, gy, gz], vary.moves(i, j)));
             rank(&mut g, &mut hm, &row, s * libm::pow(deep, 1.5));
         }
+        // Keep only one sample's derivatives. Curvatures past its piece don't move it.
+        let mut dp = vec![[0.; 3]; m];
         for (j, &x) in base.points.iter().enumerate() {
-            for i in 0..m {
-                g[i] -= LOAD * w(j) * dot(self.load, dp[i][j]);
-            }
+            let moves = &mut dp[..2 * j.div_ceil(SUB)];
+            moves.iter_mut().enumerate().for_each(|(i, d)| *d = vary.moves(i, j));
+            g.iter_mut().zip(moves.iter()).for_each(|(g, d)| *g -= LOAD * w(j) * dot(self.load, *d));
             if let Some(f) = self.formation {
                 let d = f[j].misses(x);
                 for c in 0..3 {
                     let s = (FORMATION[c] * w(j)).sqrt();
-                    for i in 0..m {
-                        row[i] = s * dot(dp[i][j], f[j].axes[c]);
-                    }
-                    rank(&mut g, &mut hm, &row, s * d[c]);
+                    row.iter_mut().zip(moves.iter()).for_each(|(x, d)| *x = s * dot(*d, f[j].axes[c]));
+                    rank(&mut g, &mut hm, &row[..moves.len()], s * d[c]);
                 }
             }
         }
@@ -498,6 +509,11 @@ impl Shape<'_> {
             }
             rank(&mut g, &mut hm, &row, TWIST.sqrt() * rolled([t, u, u], to, near));
         }
+        for i in 0..m {
+            for j in 0..i & !1 {
+                hm[j * m + i] = hm[i * m + j];
+            }
+        }
         (g, hm)
     }
 
@@ -506,7 +522,7 @@ impl Shape<'_> {
     /// S = mu . miss - load . sum of samples. A curvature turns all after
     /// its piece as one, a later curvature's effects with it, so only a
     /// piece's own pair needs differences, of its one arc.
-    fn curvature(&self, k: &[f64], mu: &[f64], goal: &Goal, vary: &Vary) -> Vec<f64> {
+    fn add_curvature(&self, k: &[f64], mu: &[f64], goal: &Goal, vary: &Vary, h: &mut [f64]) {
         const E2: f64 = 1e-4;
         let m = k.len();
         let step = 2. / m as f64;
@@ -516,7 +532,6 @@ impl Shape<'_> {
         let pull = [mu[0], mu[1], mu[2]];
         let bias = add(scale(goal.across[0], mu[3]), scale(goal.across[1], mu[4]));
         let load = scale(self.load, LOAD);
-        let mut h = vec![0.; m * m];
         // The samples past the piece: their weight, and it times where they are.
         let (mut mass, mut moment) = (0., [0.; 3]);
         for p in (0..m / 2).rev() {
@@ -532,8 +547,8 @@ impl Shape<'_> {
                 let couple = sub(add(cross(tip, pull), cross(cross(way.turn, t_end), bias)), cross(sum, load));
                 for i in 0..2 * p {
                     let v = dot(vary.ways[i].turn, couple);
-                    h[i * m + j] = v;
-                    h[j * m + i] = v;
+                    h[i * m + j] += v;
+                    h[j * m + i] += v;
                 }
             }
             let g = frames[end];
@@ -543,22 +558,21 @@ impl Shape<'_> {
                 let to = |j: usize| self.rod.step(frames[at], k[2 * p] + da, k[2 * p + 1] + db, step, step * j as f64 / SUB as f64);
                 let (d, g) = to(SUB);
                 let out = |v: V3| add(scale(g[0], v[0]), add(scale(g[1], v[1]), scale(g[2], v[2])));
-                let own: f64 = (1..=SUB).map(|j| w(at + j) * dot(load, to(j).0)).sum();
+                let own: f64 = (1..=SUB).map(|j| w(at + j) * dot(load, if j == SUB { d } else { to(j).0 })).sum();
                 dot(pull, add(d, out(tip))) + dot(bias, out(tangent)) - own - dot(load, add(scale(d, mass), out(arm)))
             };
             let here = s(0., 0.);
             let twice = |a: f64, b: f64| (s(a, b) - 2. * here + s(-a, -b)) / (E2 * E2);
-            h[2 * p * m + 2 * p] = twice(E2, 0.);
-            h[(2 * p + 1) * m + 2 * p + 1] = twice(0., E2);
+            h[2 * p * m + 2 * p] += twice(E2, 0.);
+            h[(2 * p + 1) * m + 2 * p + 1] += twice(0., E2);
             let v = (s(E2, E2) - s(E2, -E2) - s(-E2, E2) + s(-E2, -E2)) / (4. * E2 * E2);
-            h[2 * p * m + 2 * p + 1] = v;
-            h[(2 * p + 1) * m + 2 * p] = v;
+            h[2 * p * m + 2 * p + 1] += v;
+            h[(2 * p + 1) * m + 2 * p] += v;
             for j in at + 1..=end {
                 mass += w(j);
                 moment = add(moment, scale(points[j], w(j)));
             }
         }
-        h
     }
 
     /// Descend the energy on the rods that meet the goal by Newton steps
@@ -573,9 +587,7 @@ impl Shape<'_> {
         'outer: for _ in 0..100 {
             let vary = self.rod.vary(&k);
             let (g, mut hm) = self.model(&k, &vary);
-            for (h, c) in hm.iter_mut().zip(self.curvature(&k, &mu, goal, &vary)) {
-                *h += c;
-            }
+            self.add_curvature(&k, &mu, goal, &vary, &mut hm);
             let jc = vary.jacobian(goal);
             let c = goal.miss(vary.end());
             loop {

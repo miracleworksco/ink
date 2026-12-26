@@ -1,6 +1,7 @@
 use crate::{Dynamics, model};
+use ink_core::eval::eval_point;
+use ink_core::tape::Tape;
 use ink_lang::Doc;
-use ink_lang::view::ModelView;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -77,8 +78,7 @@ fn a_load_run_while_a_simulation_is_built_loads() {
 fn check_does_not_step_an_effort_or_uncoupled_reaction_motion() {
     for src in [ARM, &format!("{ARM}\n(require up (value (nth (reaction root) 2) > 0))")] {
         let doc = Doc::load_str_in(&REGISTRY, src, "arm.ink", Path::new("."), &[]).unwrap();
-        let (ctx, _) = doc.ctx_at(&[], 0.0).unwrap();
-        let mut v = ModelView::new(doc, ctx);
+        let mut v = doc.pose(&[], 0.0).unwrap().view(doc);
         let before = model::CHOSEN.get();
         assert!(v.mass_checks().is_empty());
         assert_eq!(model::CHOSEN.get(), before, "ink check stepped the motion");
@@ -101,12 +101,30 @@ fn structural_effort_check_agrees_with_full_model_without_building_it() {
         (ARM.replace("(attr density 2.7g/cm3)", "(attr mass 15g)"), false),
     ] {
         let d = Doc::load_str_in(&REGISTRY, &src, "arm.ink", Path::new("."), &[]).unwrap();
-        let (ctx, _) = d.ctx_at(&[], 0.0).unwrap();
+        let ctx = d.pose(&[], 0.0).unwrap().each(&d, &[]).0;
         let e = d.forms::<crate::effort::Effort>().next().unwrap();
         let check = e.feasibility(&ctx.params, 0.0, None).err();
         assert!(e.shared.model.get().is_none());
         assert_eq!(check.is_some(), refused, "{src}: {check:?}");
         assert_eq!(check, e.refusal(&ctx.params, 0.0), "{src}");
         assert!(e.shared.model.get().is_some());
+    }
+}
+
+/// The wires of the design hang the way its gravity points, and not to its -z.
+#[test]
+fn wires_hang_as_gravity_points() {
+    let doc = |gravity: &str| {
+        let src = format!(
+            "(import \"std\") (body end (shape (box-bounds -6 6 0 12 0 12)) (attr material \"brass\") (port s (at (rot-x 90) (move 0 0 6)) (pins a) (lead 4))) {gravity}
+             (assembly root (instance a end (at (rot-z 90) (move -50 0 -6))) (instance b end (at (rot-z -90) (move 50 0 -6))) (wiring loom (wire w a/s b/s (fep-wire 24) (length 130))))"
+        );
+        doc_in(&src, "hung.ink")
+    };
+    for (gravity, way) in [("", [0.0, 0.0, -1.0]), ("(gravity 0 -9.81m/s2 0)", [0.0, -1.0, 0.0]), ("(gravity 0 0 9.81m/s2)", [0.0, 0.0, 1.0])] {
+        let mut d = doc(gravity);
+        let shape = d.items("root/loom/w").unwrap()[0].shape;
+        let (tape, ctx) = (Tape::new(&d.g, shape), d.ctx(&[], 0.0).unwrap());
+        assert!((10..60).any(|mm| eval_point(&tape, &ctx, way.map(|x| x * f64::from(mm))) < 0.0), "{gravity}");
     }
 }

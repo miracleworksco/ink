@@ -5,7 +5,8 @@ use crate::ink_open::cache::Key;
 use ink_core::hash::MixHash;
 use rayon::prelude::*;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 impl BuiltBody {
     /// Intern only within a body, so adding a part never changes another's
@@ -145,12 +146,40 @@ struct Bases {
     ops: usize,
 }
 
+/// A scene's bodies packed for the GPU, each once with its index, and which each other is the same as.
+pub(crate) struct Ready {
+    built: Vec<(usize, BuiltBody)>,
+    dup_of: Vec<Option<usize>>,
+    dir: Option<PathBuf>,
+}
+
+/// The bodies of one `source` and one box only once: the first of each, and which first each other is.
+fn shared<T: std::hash::Hash + Eq>(bodies: &[Body], source: impl Fn(usize) -> Option<T>) -> (Vec<usize>, Vec<Option<usize>>) {
+    let (mut firsts, mut unique, mut dup_of) = (HashMap::new(), Vec::new(), vec![None; bodies.len()]);
+    for (k, body) in bodies.iter().enumerate() {
+        if let Some(source) = source(k) {
+            match firsts.entry((source, body.lo.map(f32::to_bits), body.hi.map(f32::to_bits))) {
+                std::collections::hash_map::Entry::Occupied(first) => {
+                    dup_of[k] = Some(*first.get());
+                    continue;
+                }
+                std::collections::hash_map::Entry::Vacant(v) => _ = v.insert(k),
+            }
+        }
+        unique.push(k);
+    }
+    (unique, dup_of)
+}
+
 impl Scene {
     pub fn build(d: &Dump, stores: &[Option<&Dump>], anchor: Anchor) -> Result<Scene, String> {
-        Self::build_cached(d, stores, anchor, None)
+        let mut s = Self::pack_cached(d, stores, anchor, None)?;
+        s.place_current();
+        Ok(s)
     }
 
-    pub(crate) fn build_cached(d: &Dump, stores: &[Option<&Dump>], anchor: Anchor, cache: Option<(&Path, &[Option<Key>])>) -> Result<Scene, String> {
+    /// Pack the geometry. Place it once, after any formula windows have been added.
+    pub(crate) fn pack_cached(d: &Dump, stores: &[Option<&Dump>], anchor: Anchor, cache: Option<(&Path, &[Option<Key>])>) -> Result<Scene, String> {
         assert_eq!(stores.len(), d.bodies.len(), "a store or none for every body");
         let sources: Vec<(&Dump, Body)> = stores
             .iter()
@@ -160,9 +189,49 @@ impl Scene {
                 Some(s) => (*s, Body { start: 0, count: s.cells.len() as u32, full: 0, lo: body.lo, hi: body.hi }),
             })
             .collect();
+        // Bodies that share the exact same fitted `Dump` pointer (e.g., identical catalog parts
+        // imported under multiple subassemblies) and bounds are packed once.
+        let (mut unique, dup_of) = shared(&d.bodies, |k| stores[k].map(|s| s as *const Dump));
+        // Start the largest reads first, then put bodies back in source order.
+        // A work-stealing split by index can leave the largest until last.
+        unique.sort_unstable_by_key(|&k| std::cmp::Reverse(sources[k].1.count));
+        let dir = cache.map(|(p, _)| p);
+        let built = unique
+            .into_iter()
+            .par_bridge()
+            .map(|k| {
+                let (src, body) = sources[k];
+                BuiltBody::get(dir, src, &body, anchor, true, cache.and_then(|(_, keys)| stores[k].and(keys[k]))).map(|b| (k, b))
+            })
+            .collect::<Result<_, _>>()?;
+        Self::pack_ready(d, Ready { built, dup_of, dir: dir.map(Path::to_owned) })
+    }
+
+    /// The bodies of `d` as a scene before packed them, where `dir` still has every one: each fitted body by its fit's key,
+    /// the digest of what that is (`Dump::geometry_key`) and its boxes, so with no fit read. None too where `stop` is set.
+    pub(crate) fn ready(d: &Dump, dir: &Path, fits: &[Option<(Key, Key, u32)>], anchor: Anchor, stop: &AtomicBool) -> Option<Ready> {
+        let (unique, dup_of) = shared(&d.bodies, |k| fits[k].map(|(fit, ..)| fit));
+        let built = unique
+            .into_par_iter()
+            .map(|k| {
+                let body = &d.bodies[k];
+                let b = match fits[k] {
+                    _ if stop.load(Ordering::Relaxed) => None,
+                    Some((_, digest, 1..)) => BuiltBody::kept(dir, d, body, anchor, digest),
+                    // (Of a fit of no boxes nothing is drawn, as of a body with none.)
+                    _ => BuiltBody::get(None, d, body, anchor, true, None).ok(),
+                };
+                b.map(|b| (k, b))
+            })
+            .collect::<Option<_>>()?;
+        Some(Ready { built, dup_of, dir: Some(dir.to_owned()) })
+    }
+
+    /// As `pack_cached`, with the packed bodies at hand.
+    pub(crate) fn pack_ready(d: &Dump, Ready { mut built, dup_of, dir }: Ready) -> Result<Scene, String> {
         let mut s = Scene {
             reg64: None,
-            gpu_dir: cache.map(|(p, _)| p.to_owned()),
+            gpu_dir: dir,
             tree: Vec::new(),
             meta: Vec::new(),
             meta_aidx: 0,
@@ -179,9 +248,12 @@ impl Scene {
             hi: d.hi,
             boxes: 0,
             refused: 0,
-            placing: Vec::with_capacity(sources.len()),
+            placing: Vec::with_capacity(d.bodies.len()),
             inst_body: d.instances.iter().map(|i| i.body).collect(),
+            piece_of: vec![None; d.instances.len()],
+            hung: Default::default(),
             moves: Vec::new(),
+            turns: Vec::new(),
             bounds: Vec::new(),
             shown: (0..d.bodies.len() as u32).collect(),
             moving: None,
@@ -195,36 +267,9 @@ impl Scene {
             notes: Vec::new(),
             patch_ops: Vec::new(),
         };
-        // Deduplicate bodies that share the exact same fitted `Dump` pointer and bounds
-        // (e.g., identical catalog parts imported under multiple subassemblies).
-        let mut built_store: HashMap<(*const Dump, [u32; 3], [u32; 3]), usize> = HashMap::new();
-        let mut unique_indices: Vec<usize> = Vec::new();
-        let mut dup_of: Vec<Option<usize>> = vec![None; sources.len()];
-        for (k, (src, body)) in sources.iter().enumerate() {
-            if stores[k].is_some() {
-                let key = (*src as *const Dump, body.lo.map(f32::to_bits), body.hi.map(f32::to_bits));
-                if let Some(&first_k) = built_store.get(&key) {
-                    dup_of[k] = Some(first_k);
-                    continue;
-                }
-                built_store.insert(key, k);
-            }
-            unique_indices.push(k);
-        }
         if s.xf.len() > MOST_PLACED {
             return Err(format!("{} placed bodies: more than the {MOST_PLACED} a tree of {TLAS_DEPTH} levels holds (scene.rs TLAS_DEPTH)", s.xf.len()));
         }
-        // Start the largest reads first, then put bodies back in source order.
-        // A work-stealing split by index can leave the largest until last.
-        unique_indices.sort_unstable_by_key(|&k| std::cmp::Reverse(sources[k].1.count));
-        let mut built: Vec<_> = unique_indices
-            .into_iter()
-            .par_bridge()
-            .map(|k| {
-                let (src, body) = sources[k];
-                BuiltBody::get(s.gpu_dir.as_deref(), src, &body, anchor, true, cache.and_then(|(_, keys)| stores[k].and(keys[k]))).map(|b| (k, b))
-            })
-            .collect::<Result<_, _>>()?;
         built.sort_unstable_by_key(|&(k, _)| k);
         // ops addresses are bytes from the beginning of the shared offset table.
         let table: usize = built.iter().map(|(_, b)| b.offsets.len()).sum();
@@ -300,7 +345,6 @@ impl Scene {
         jobs.sort_unstable_by_key(|&(weight, _)| std::cmp::Reverse(weight));
         s.fitted_refused = jobs.into_iter().par_bridge().flat_map_iter(|(_, run)| run()).collect();
         s.fitted_refused.sort_unstable();
-        s.place_current();
         Ok(s)
     }
 }

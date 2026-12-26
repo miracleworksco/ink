@@ -6,11 +6,13 @@ import commonWgsl from '../../src/lit/common.wgsl?raw';
 import eyeWgsl from '../../src/lit/eye.wgsl?raw';
 import sheetsWgsl from '../../src/lit/sheets.wgsl?raw';
 import planSheetsWgsl from '../../src/lit/plan_sheets.wgsl?raw';
+import veilFillWgsl from '../../src/lit/veil_fill.wgsl?raw';
 import lampWgsl from '../../src/lit/lamp.wgsl?raw';
 import aoWgsl from '../../src/lit/ao.wgsl?raw';
 import groundWgsl from '../../src/lit/ground.wgsl?raw';
 import shadeWgsl from '../../src/lit/shade.wgsl?raw';
 import formulaWalkWgsl from '../../src/lit/formula_walk.wgsl?raw';
+import formulaLiveWgsl from '../../src/lit/formula_live.wgsl?raw';
 import formulaMarchWgsl from '../../src/lit/formula_march.wgsl?raw';
 import interpWgslRaw from '../../src/interp.wgsl?raw';
 import preludeWgsl from '../../src/prelude.wgsl?raw';
@@ -165,6 +167,8 @@ export interface ShaderSpec {
 
 /** Between the eye's pass and the clear walls': the tiles to draw (lit/plan_sheets.wgsl; frame.rs `PLAN_SHEETS`). */
 export const PLAN_SHEETS_WGSL = planSheetsWgsl;
+/** A moving picture's ghosts traced a pixel a block, given to the block's others (lit/veil_fill.wgsl; frame.rs `VEIL_FILL`). */
+export const VEIL_FILL_WGSL = veilFillWgsl;
 
 function firstHit(opts: ShaderSpec & { fused: boolean; changing?: boolean; parked?: boolean; ground?: boolean }): string {
   const header =
@@ -193,7 +197,7 @@ function firstHit(opts: ShaderSpec & { fused: boolean; changing?: boolean; parke
   const on: string[] = [opts.fused ? '//F:' : '//D:'];
   if (opts.geoHi) on.push('//H:');
   if (opts.changing) on.push('//K:');
-  if (opts.parked) on.push('//Q:');
+  if (opts.parked) on.push('//Q:', '//LIVE:');
   if (opts.ground) on.push('//GROUND:');
   return header + cut(shaderWgsl, on);
 }
@@ -211,16 +215,32 @@ export function placeStack(code: string): string {
 
 const ALL_MINE = 'fn changing_mine(k: u32) -> bool {\n  return true;\n}\n';
 
+/**
+ * The sizes most machines' formulas fit, and their paints', the least first. One within them is interpreted by theirs:
+ * so the shaders most machines draw a first picture with are the same few texts, made once and ahead (`firstShaders`).
+ */
+export const COMMON_FORMULAS: readonly InterpConfig[] = [
+  { wide: false, slots: 0, slope_slots: 0 },
+  { wide: false, slots: 32, slope_slots: 32 },
+  { wide: true, slots: 80, slope_slots: 80 },
+];
+export const COMMON_PAINTS: readonly InterpConfig[] = [
+  { wide: false, paint_wide: false, paint_regs: 32 },
+  { wide: false, paint_wide: false, paint_regs: F_REGS },
+  { wide: true, paint_wide: true, paint_regs: F_REGS },
+].map((c) => ({ ...c, slots: 0, slope_slots: 0, paint_slots: 0, paint_grids: false }));
+
 /** With `mine`, the interpreter marches those formulas alone (interp.rs `wgsl_mine`), beside compiled groups. */
-export function buildInterpWgsl(cfg: InterpConfig, mine?: number[]): string {
+export function buildInterpWgsl(own: InterpConfig, mine?: number[]): string {
+  const cfg = (mine ? null : COMMON_FORMULAS.find((c) => c.wide === own.wide && c.slots >= own.slots && c.slope_slots >= own.slope_slots)) ?? own;
   const text = interpText(cfg, F_REGS, 64, true);
   if (!mine) return text;
   if (!text.includes(ALL_MINE)) throw new Error("interp.wgsl's changing_mine");
-  const own =
+  const marched =
     mine.length === 0
       ? 'fn changing_mine(k: u32) -> bool {\n  return false;\n}\n'
       : `fn changing_mine(k: u32) -> bool {\n  switch k {\n    case ${mine.map((k) => `${k}u`).join(', ')}: { return true; }\n    default: { return false; }\n  }\n}\n`;
-  return text.replace(ALL_MINE, own);
+  return text.replace(ALL_MINE, marched);
 }
 
 /**
@@ -231,8 +251,11 @@ export function buildInterpWgsl(cfg: InterpConfig, mine?: number[]): string {
  */
 export function buildShadePaintInterpWgsl(cfg: InterpConfig, sharedPaint = false): string {
   const wide = cfg.wide && Boolean(cfg.paint_wide);
-  const regs = Math.min(Math.max(cfg.paint_regs ?? F_REGS, 8), F_REGS);
-  return interpText({ wide, slots: cfg.paint_slots ?? cfg.slots, slope_slots: 0 }, regs, 32, cfg.paint_grids ?? true, sharedPaint);
+  const slots = cfg.paint_slots ?? cfg.slots;
+  const grids = cfg.paint_grids ?? true;
+  const own = Math.min(cfg.paint_regs ?? F_REGS, F_REGS);
+  const common = slots === 0 && !grids ? COMMON_PAINTS.find((c) => c.wide === wide && c.paint_regs! >= own) : undefined;
+  return interpText({ wide, slots, slope_slots: 0 }, common?.paint_regs ?? Math.max(own, 8), 32, grids, sharedPaint);
 }
 
 // (interp.rs `wgsl`.)
@@ -315,6 +338,8 @@ export function buildLitChanging(
  * The clear walls' pass (frame.rs `lit_sheets`): a resting picture's or a moving one's (`//M:`, in
  * singles; as many faces as at rest, so stopping shows no layer moving did not). `marches`: some clear or ghosted body is drawn from formulas
  * `changing` marches (`//X:`); else `changing` is at most a clear part's paint.
+ * `leavePaint`: without either, each pixel that needs them is left to a pass that has them: `sheets_paint`,
+ * or (any part made a ghost) `entry` `sheets_left`, which marches a body only from its first marched box on.
  */
 export function buildLitSheets(
   fused: boolean,
@@ -329,7 +354,8 @@ export function buildLitSheets(
   const marks = [
     ...(moving ? ['//M:'] : []),
     marching ? '//X:' : '//NX:',
-    ...(leavePaint ? ['//Y:'] : []),
+    ...(leavePaint ? ['//Y:', '//L:'] : []),
+    ...(entry === 'sheets_left' ? ['//L:', '//XL:'] : []),
   ];
   const own: ShaderSpec = moving ? { fastF32: true } : {};
   return liveWgsl(
@@ -391,7 +417,7 @@ export function buildLitParked(fused: boolean, own: string, spec: ShaderSpec = {
     placeStack(
       firstHit({ fused, parked: true, ...spec }) +
       commonWgsl +
-      cut(formulaWalkWgsl, ['//Q:']) +
+      cut(formulaWalkWgsl, ['//Q:', '//LIVE:']) +
       cut(own, ['//Q:', ...extraMarks]),
     ),
     entry,
@@ -412,6 +438,93 @@ export function buildLitFormulaMarch(fused: boolean, changing: string, stage = 0
     sanitizeFormulaWgsl(changing) +
     crossSampling(),
   );
+}
+
+/** The formulas (compiled/wgsl.rs) an entry of a march's text reads: a march their values, the normals their slopes. */
+const READS = { fmarch: /^fn changing\d+\(/, fnormal: /^fn changing\d+_slope\(/ };
+const FORMULA = /^fn changing\d+(?:_slope)?\(/;
+
+/**
+ * One entry of a formula march's text, `code`, alone. (A browser reads a text on the thread that draws, some 0.4 ms a
+ * thousand characters: a group's, whole, is up to 1.4 million, of which its march reads 0.4.)
+ */
+export function marchWgsl(code: string, entry: 'fmarch' | 'fnormal'): string {
+  // (Its formulas, most of it, are set aside, each from a line's start to the brace at one: `liveWgsl` looks at every
+  // letter. The first of them stands there for all, by the names they read but their steps'.)
+  let own = '';
+  let first = '';
+  const rest = code.split(/^(?=fn changing)/m).map((f) => {
+    if (!FORMULA.test(f)) return f;
+    const end = f.indexOf('\n}\n') + 3;
+    if (!READS[entry].test(f)) return f.slice(end);
+    own += f.slice(0, end);
+    if (first !== '') return f.slice(end);
+    first = f.slice(0, f.indexOf('(') + 1);
+    return `${first}) { STANDS_FOR_ALL }\n${f.slice(end)}`;
+  }).join('');
+  if (first === '') return liveWgsl(code, entry);
+  const names = [...new Set(own.match(/\b(?![vd]\d)[A-Za-z_]\w*/g))].join('; ');
+  return liveWgsl(rest.replace('STANDS_FOR_ALL', names), entry).replace(`${first}) { ${names} }\n`, () => own);
+}
+
+/** The formulas of a group's text that read a moment: those of the parts that bend as the model plays. */
+export function bendingIds(code: string): number[] {
+  return code.split(/^(?=fn )/m).flatMap((f) => {
+    const id = /^fn changing(\d+)\(/.exec(f);
+    return id && f.includes('changing_moment(') ? [Number(id[1])] : [];
+  });
+}
+
+/** A group's text with the formulas `ids` alone, and marked as marching those. */
+export function formulasOf(code: string, ids: number[]): string {
+  const own = new Set(ids);
+  return code.split(/^(?=fn )/m).filter((f) => {
+    const id = /^fn changing(\d+)(?:_slope)?\(/.exec(f);
+    return !id || own.has(Number(id[1]));
+  }).join('')
+    .replace(/^.*\{ return changing(\d+)(?:_slope)?\(p, pieces\); \}\n/gm, (line, id) => (own.has(Number(id)) ? line : ''))
+    .replace(/case [^:]*: \{ return true; \}/, `case ${ids.map((k) => `${k}u`).join(', ')}: { return true; }`);
+}
+
+/** The most shaders the parts in windows are asked by at a moment: each is a pass more a layer. */
+const LIVE_SHADERS = 3;
+
+/**
+ * The ranges' text (shapes.rs `wgsl_ranges`) as one for each shape of part, LIVE_SHADERS at most, each saying whose cells it
+ * asks (`ranged_mine`): a driver makes them side by side, and one of two shapes in over twice the time of either (an RTX
+ * 3080, a harness's ribbon and its cores: 1.2 to 1.9 s, 0.7 each).
+ */
+export function rangesApart(ranges: string): string[] {
+  const parts = ranges.split(/^(?=fn |const )/m);
+  const shapeOf = (f: string) => /^fn changing(\d+)_ranged\(/.exec(f)?.[1];
+  const shapes = parts.filter((f) => shapeOf(f) !== undefined).sort((a, b) => b.length - a.length);
+  const listed = /while i < (\d+)u/.exec(ranges);
+  if (shapes.length < 2 || !listed) return [ranges];
+  // (The table's first words: a part's formula, its shape, and where its own words begin.)
+  const table = [...ranges.matchAll(/^const RANGED\d+: [^(]*\(([^)]*)\)/gm)].flatMap((m) => m[1].split(', ').map((w) => Number.parseInt(w, 10)));
+  const bins = Array.from({ length: Math.min(LIVE_SHADERS, shapes.length) }, () => ({ size: 0, own: new Set<string>() }));
+  for (const f of shapes) {
+    const least = bins.reduce((a, b) => (b.size < a.size ? b : a));
+    least.size += f.length;
+    least.own.add(shapeOf(f)!);
+  }
+  // (A part asked by none would be drawn nowhere: every one's shape is among the texts, or they are left as one.)
+  const asked = Array.from({ length: Number(listed[1]) / 3 }, (_, i) => ({ id: table[3 * i], shape: String(table[3 * i + 1]) }));
+  if (!asked.every(({ id, shape }) => Number.isInteger(id) && bins.some(({ own }) => own.has(shape)))) return [ranges];
+  return bins.map(({ own }) => {
+    const ids = asked.filter(({ shape }) => own.has(shape)).map(({ id }) => `${id}u`);
+    const mine = `fn ranged_mine(k: u32) -> bool {\n  switch k {\n    case ${ids.join(', ')}: { return true; }\n    default: { return false; }\n  }\n}\n`;
+    return parts.filter((f) => own.has(shapeOf(f) ?? '') || shapeOf(f) === undefined).join('')
+      .replace(/^.*\{ return changing(\d+)_ranged\(.*\n/gm, (line, shape) => (own.has(shape) ? line : '')) + mine;
+  });
+}
+
+/** Which cells of the parts in windows hold any of them at a moment (lit/formula_live.wgsl), by `ranges` (`compiled_ranges`), its `iv_round` in place of theirs. */
+export function buildLitFormulaLive(fused: boolean, ranges: string, entry: 'flive' | 'flive_next', spec: ShaderSpec = {}): string {
+  const at = ranges.indexOf('fn iv_round(');
+  const own = at < 0 ? ranges : ranges.slice(0, at) + ranges.slice(ranges.indexOf('\n}\n', at) + 3);
+  return liveWgsl(placeStack(firstHit({ fused, ...spec }) + commonWgsl + cut(formulaWalkWgsl, ['//LIVE:']) + formulaLiveWgsl + sanitizeFormulaWgsl(own) +
+    (own.includes('fn ranged_mine(') ? '' : 'fn ranged_mine(k: u32) -> bool {\n  return true;\n}\n')), entry);
 }
 
 /** The most groups' shaders a march bins its boxes among (frame.rs `F_MAX_GROUPS`). */
@@ -514,7 +627,7 @@ fn clear_painted() {
 
 /** The binning of a march's boxes by group (frame.rs `lit_formula_bin_with`): `entry` alone, `groups` `formulaGroupWgsl`'s. */
 export function buildLitFormulaBin(fused: boolean, groups: string, entry: 'fbin_count' | 'fbin_scatter', spec: ShaderSpec = {}): string {
-  return liveWgsl(placeStack(firstHit({ fused, parked: true, ...spec }) + commonWgsl + cut(formulaWalkWgsl, ['//Q:', '//J:']) + groups), entry);
+  return liveWgsl(placeStack(firstHit({ fused, parked: true, ...spec }) + commonWgsl + cut(formulaWalkWgsl, ['//Q:', '//J:', '//LIVE:']) + groups), entry);
 }
 
 /**
@@ -525,7 +638,7 @@ export function buildLitFormulaBin(fused: boolean, groups: string, entry: 'fbin_
  */
 export const EYE_WITH_SEEDS = /* @__PURE__ */ cut(eyeWgsl, ['//P:']);
 export const LAMP_WITH_SEEDS = /* @__PURE__ */ cut(lampWgsl, ['//P:']);
-export const REPROJ_SEED_WGSL = reprojSeedWgsl;
+export const REPROJ_SEED_WGSL = /* @__PURE__ */ cut(reprojSeedWgsl, ['//W:']);
 
 export const RAW_PASSES = {
   eye: eyeWgsl,

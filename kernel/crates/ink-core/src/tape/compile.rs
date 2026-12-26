@@ -59,6 +59,12 @@ impl Tape {
     /// Like `Tape::many` for expressions in one graph. Compile their shared nodes once,
     /// keeping outputs in the order requested, including repeats.
     pub fn from_roots(g: &Graph, roots: &[NodeId]) -> Tape {
+        Self::with_nodes(g, roots).0
+    }
+
+    /// The graph node behind each instruction, for what a tape does not keep: a
+    /// constant's real value, a root read as a number.
+    pub fn with_nodes(g: &Graph, roots: &[NodeId]) -> (Tape, Vec<NodeId>) {
         assert!(!roots.is_empty(), "a tape of none");
         let mut idx: rustc_hash::FxHashMap<NodeId, u32> = rustc_hash::FxHashMap::default();
         let mut ids: Vec<NodeId> = Vec::new();
@@ -142,7 +148,7 @@ impl Tape {
         t.forms = forms;
         t.grids = grids.iter().map(|&gi| g.grids[gi as usize].clone()).collect();
         t.opaque = g.opaque.iter().copied().filter(|o| tags.contains(o)).collect();
-        t
+        (t, ids)
     }
 
     /// Built whole from values: written a slice at a time it was read back wider

@@ -57,7 +57,7 @@ impl Viewport {
 
     /// At the time shown; None where no drawn part matches.
     pub fn bounds_of(&mut self, query: &str) -> Option<([f32; 3], [f32; 3])> {
-        self.v.place_now();
+        self.place_now();
         let m = self.v.model.as_ref()?;
         let mut out: Option<([f32; 3], [f32; 3])> = None;
         for (i, b) in m.instance_bounds().into_iter().enumerate() {
@@ -68,6 +68,33 @@ impl Viewport {
             }
         }
         out
+    }
+
+    /// The corners of a box round each part shown at `t`, turned as it is then, whatever moment is shown: its strands where the host
+    /// waits for them.
+    pub fn corners_at(&mut self, t: f64) -> Vec<[f64; 3]> {
+        if self.strands_waited {
+            self.follow_strands(t, None);
+        }
+        self.v.model.as_ref().map_or_else(Vec::new, |m| m.corners_at(t))
+    }
+
+    /// The box round its strands as they are drawn now, whatever the moment: nothing is waited for.
+    #[doc(hidden)]
+    pub fn rods_drawn(&self) -> Option<([f32; 3], [f32; 3])> {
+        self.v.model.as_ref()?.rods_box()
+    }
+
+    /// How large the model is, with where its strands have been: what its floor and light are placed by.
+    pub fn reach(&self) -> Option<([f32; 3], [f32; 3])> {
+        self.v.model.as_ref().map(|m| m.bounds())
+    }
+
+    /// The model as large as `reach` from now on, for its floor to stay where it is while its strands move.
+    pub fn reach_to(&mut self, reach: ([f32; 3], [f32; 3])) {
+        if let Some(m) = &mut self.v.model {
+            m.grow(reach);
+        }
     }
 
     fn frame(&mut self, (lo, hi): ([f32; 3], [f32; 3]), angles: Option<(f64, f64)>) {
@@ -190,7 +217,7 @@ impl Viewport {
 
     pub(super) fn show_opened_model(&mut self, info: &ModelInfo) {
         let previous = self.info.replace(info.clone());
-        self.v.guessed = info.guessed > 0;
+        self.v.provisional = info.provisional();
         self.v.set_sim_overlay_part_paths(info.parts.iter().map(|p| p.path.clone()).collect());
         if !self.selection.is_empty() {
             if let Some(previous) = previous {

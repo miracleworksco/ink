@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-#[ignore = "slow: owed for a change to sweeps or volume integrals"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to sweeps or volume integrals")]
 fn pipe_has_the_right_volume() {
     let v = volume("(body b (shape (pipe (vec (vec 0 0 0) (vec 0 0 50)) 10 2)))", 0.25);
     let exact = PI * (100.0 - 64.0) * 50.0;
@@ -208,7 +208,7 @@ fn patterns_make_copies() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to sweeps or volume integrals"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to sweeps or volume integrals")]
 fn swept_rectangle_has_area_times_length() {
     // Helix (r = 30, pitch = 20, 1 turn): section centroid on path & curvature below self-intersection => V = A * L.
     let v = volume(

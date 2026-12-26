@@ -61,7 +61,12 @@ const FLAG_WRITE_OUT: u32 = 128u;
 // Native HiDPI/5K tile write: copies interior `(pad1.x, pad1.y) + id` from `image_buf` directly
 // into `(pad0.x, pad0.y) + id` of `out_tex` without touching moving TAA history.
 const FLAG_TILE_WRITE: u32 = 256u;
+// The low half of the instance word holds instance + 1. The next frame uses the high half.
+const FLAG_PACKED_HITS: u32 = 512u;
 const INST_FLOOR: i32 = -2;
+// An image word's alpha where the ray ran out of rounds before its answer (lit/shade.wgsl): its colour is of what was
+// found behind. Not a surface to blend or keep: shown only where there is no earlier picture of the place.
+const STAND_IN: u32 = 1u;
 
 fn clamped(p: vec2i) -> u32 {
   let q = clamp(p, vec2i(0), vec2i(i32(disp.src_size.x) - 1, i32(disp.src_size.y) - 1));
@@ -72,40 +77,45 @@ fn decode_rgb(c: u32) -> vec3f {
   return vec3f(f32(c & 255u), f32((c >> 8u) & 255u), f32((c >> 16u) & 255u)) / 255.0;
 }
 
+// What is shown of a place no ray and no earlier picture has an answer for: what lies behind it.
+fn stand_in(p: vec2i) -> vec3f {
+  return decode_rgb(image_buf[clamped(p)]);
+}
+
 fn sample_img_fill(p: vec2i) -> vec4f {
   var sum = vec3f(0.0);
   var cnt = 0.0;
   let c0 = image_buf[clamped(p + vec2i(-1, 0))];
-  if (c0 >> 24u) != 0u { sum += decode_rgb(c0); cnt += 1.0; }
+  if (c0 >> 24u) > STAND_IN { sum += decode_rgb(c0); cnt += 1.0; }
   let c1 = image_buf[clamped(p + vec2i(1, 0))];
-  if (c1 >> 24u) != 0u { sum += decode_rgb(c1); cnt += 1.0; }
+  if (c1 >> 24u) > STAND_IN { sum += decode_rgb(c1); cnt += 1.0; }
   let c2 = image_buf[clamped(p + vec2i(0, -1))];
-  if (c2 >> 24u) != 0u { sum += decode_rgb(c2); cnt += 1.0; }
+  if (c2 >> 24u) > STAND_IN { sum += decode_rgb(c2); cnt += 1.0; }
   let c3 = image_buf[clamped(p + vec2i(0, 1))];
-  if (c3 >> 24u) != 0u { sum += decode_rgb(c3); cnt += 1.0; }
+  if (c3 >> 24u) > STAND_IN { sum += decode_rgb(c3); cnt += 1.0; }
   if cnt > 0.0 {
     return vec4f(sum / cnt, 1.0);
   }
   let d0 = image_buf[clamped(p + vec2i(-1, -1))];
-  if (d0 >> 24u) != 0u { sum += decode_rgb(d0); cnt += 1.0; }
+  if (d0 >> 24u) > STAND_IN { sum += decode_rgb(d0); cnt += 1.0; }
   let d1 = image_buf[clamped(p + vec2i(1, -1))];
-  if (d1 >> 24u) != 0u { sum += decode_rgb(d1); cnt += 1.0; }
+  if (d1 >> 24u) > STAND_IN { sum += decode_rgb(d1); cnt += 1.0; }
   let d2 = image_buf[clamped(p + vec2i(-1, 1))];
-  if (d2 >> 24u) != 0u { sum += decode_rgb(d2); cnt += 1.0; }
+  if (d2 >> 24u) > STAND_IN { sum += decode_rgb(d2); cnt += 1.0; }
   let d3 = image_buf[clamped(p + vec2i(1, 1))];
-  if (d3 >> 24u) != 0u { sum += decode_rgb(d3); cnt += 1.0; }
+  if (d3 >> 24u) > STAND_IN { sum += decode_rgb(d3); cnt += 1.0; }
   if cnt > 0.0 {
     return vec4f(sum / cnt, 1.0);
   }
   return vec4f(0.0, 0.0, 0.0, 0.0);
 }
 
-// (An unfinished pixel's colour, an older picture's, has alpha 0: lit/shade.wgsl.
+// (An unfinished pixel's colour has alpha `STAND_IN` at most: lit/shade.wgsl.
 // Never decode stale RGB bytes from image_buf when alpha is 0 because movingScale changes
 // image_buf's row stride across frames, turning stale reads into horizontal stripes or ghosts.)
 fn sample_img_valid(p: vec2i) -> vec4f {
   let c = image_buf[clamped(p)];
-  if (c >> 24u) != 0u {
+  if (c >> 24u) > STAND_IN {
     return vec4f(decode_rgb(c), 1.0);
   }
   return sample_img_fill(p);
@@ -114,7 +124,7 @@ fn sample_img_valid(p: vec2i) -> vec4f {
 // Lightweight cross-tap color read for variance clipping (falls back to valid footprint RGB).
 fn sample_img_fast(p: vec2i, fallback: vec3f) -> vec3f {
   let c = image_buf[clamped(p)];
-  return select(fallback, decode_rgb(c), (c >> 24u) != 0u);
+  return select(fallback, decode_rgb(c), (c >> 24u) > STAND_IN);
 }
 
 // (A clear body's front face keys a pixel's history only where nothing solid shows through
@@ -125,8 +135,7 @@ const VEIL_KEY_TINT: f32 = 0.5;
 fn hit_of(p: vec2i) -> vec2u {
   let i = clamped(p);
   if (disp.flags & FLAG_FAST_META) != 0u {
-    let b = disp.sum_at + 2u * i;
-    return vec2u(image_buf[b], image_buf[b + 1u]);
+    return hit_fast(p);
   }
   let flags = gbuf[8u * i + 6u];
   if (flags & UNFINISHED) != 0u {
@@ -152,7 +161,8 @@ fn hit_of(p: vec2i) -> vec2u {
 // Lightweight 2-word fast hit read for moving TAA (avoids inlining gbuf+veil fallback).
 fn hit_fast(p: vec2i) -> vec2u {
   let b = disp.sum_at + 2u * clamped(p);
-  return vec2u(image_buf[b], image_buf[b + 1u]);
+  let key = image_buf[b + 1u];
+  return vec2u(image_buf[b], select(key, (key & 65535u) - 1u, (disp.flags & FLAG_PACKED_HITS) != 0u));
 }
 
 // Fast-path source hit metadata (reads the 2-word fast table directly when FLAG_FAST_META is set).
@@ -190,7 +200,13 @@ fn selected_at(p: vec2i) -> bool {
   return false;
 }
 
-fn apply_selection(color: vec3f, nearest_src: vec2i) -> vec3f {
+// The outline is two display pixels wide even when navigation lowers the render
+// resolution. Use the same pixel centres and jitter as the image and picking.
+fn selection_sample(p: vec2f, ratio: vec2f, dx: i32, dy: i32) -> vec2i {
+  return vec2i(floor(p + vec2f(vec2i(dx, dy)) * ratio + 0.5));
+}
+
+fn apply_selection(color: vec3f, nearest_src: vec2i, p: vec2f, ratio: vec2f) -> vec3f {
   if (disp.flags & FLAG_HAS_SEL) == 0u {
     return color;
   }
@@ -205,11 +221,16 @@ fn apply_selection(color: vec3f, nearest_src: vec2i) -> vec3f {
     }
     return color;
   }
-  // Every >=2x2 selected block intersecting [-2..2]^2 must hit at least one even-coordinate probe.
-  let near_sel = is_1d
-    || selected_at(nearest_src + vec2i(-2, -2)) || selected_at(nearest_src + vec2i(0, -2)) || selected_at(nearest_src + vec2i(2, -2))
-    || selected_at(nearest_src + vec2i(-2, 0))  || selected_at(nearest_src + vec2i(2, 0))
-    || selected_at(nearest_src + vec2i(-2, 2))  || selected_at(nearest_src + vec2i(0, 2))  || selected_at(nearest_src + vec2i(2, 2));
+  // Probe every other display pixel before gathering the full mask.
+  var near_sel = is_1d;
+  for (var y = -2; y <= 2 && !near_sel; y += 2) {
+    for (var x = -2; x <= 2; x += 2) {
+      if (x != 0 || y != 0) && selected_at(selection_sample(p, ratio, x, y)) {
+        near_sel = true;
+        break;
+      }
+    }
+  }
   if !near_sel {
     return color;
   }
@@ -219,7 +240,7 @@ fn apply_selection(color: vec3f, nearest_src: vec2i) -> vec3f {
     var sb = 0u;
     var fb = 0u;
     for (var rx = 0; rx < 7; rx++) {
-      let q = nearest_src + vec2i(rx - 3, ry - 3);
+      let q = selection_sample(p, ratio, rx - 3, ry - 3);
       if (gbuf[8u * clamped(q) + 6u] & UNFINISHED) == 0u {
         fb |= 1u << u32(rx);
         if selected_at(q) {
@@ -560,8 +581,8 @@ fn composite(@builtin(global_invocation_id) id: vec3u) {
     let src_p = vec2i(id.xy) + vec2i(i32(disp.pad1 & 0xffffu), i32(disp.pad1 >> 16u));
     let dst_p = vec2i(id.xy) + vec2i(i32(disp.pad0 & 0xffffu), i32(disp.pad0 >> 16u));
     let s = sample_img_valid(src_p);
-    let c = select(vec3f(0.5), s.rgb, s.a > 0.0);
-    textureStore(out_tex, dst_p, vec4f(apply_selection(c, src_p), 1.0));
+    let c = select(stand_in(src_p), s.rgb, s.a > 0.0);
+    textureStore(out_tex, dst_p, vec4f(apply_selection(c, src_p, vec2f(src_p), vec2f(1.0)), 1.0));
     return;
   }
   let ratio = vec2f(disp.src_size) / vec2f(disp.dst_size);
@@ -574,7 +595,7 @@ fn composite(@builtin(global_invocation_id) id: vec3u) {
   // Fast selection-only re-composite from the latest resolved history without altering history.
   if (disp.flags & FLAG_REDISPLAY) != 0u {
     let base = textureLoad(prev_hist, vec2i(id.xy), 0).rgb;
-    textureStore(out_tex, vec2i(id.xy), vec4f(apply_selection(base, nearest_src), 1.0));
+    textureStore(out_tex, vec2i(id.xy), vec4f(apply_selection(base, nearest_src, p_unjit, ratio), 1.0));
     return;
   }
 
@@ -606,14 +627,14 @@ fn composite(@builtin(global_invocation_id) id: vec3u) {
       if (disp.flags & FLAG_HAS_HIST) != 0u {
         c = textureLoad(prev_hist, vec2i(id.xy), 0).rgb;
       } else {
-        c = vec3f(0.5);
+        c = stand_in(nearest_src);
       }
     }
     // (Weight 1, all of MAX_ACCUM: a resting picture is the whole of what the history holds.)
     textureStore(curr_hist, vec2i(id.xy), vec4f(c, select(1.0 / 255.0, 1.0, valid)));
     store_meta(id.xy, surface_at(nearest_src, pixel_ray(id.xy)));
     if (disp.flags & FLAG_WRITE_OUT) != 0u {
-      textureStore(out_tex, vec2i(id.xy), vec4f(apply_selection(c, nearest_src), 1.0));
+      textureStore(out_tex, vec2i(id.xy), vec4f(apply_selection(c, nearest_src, p_unjit, ratio), 1.0));
     }
     return;
   }
@@ -628,13 +649,13 @@ fn composite(@builtin(global_invocation_id) id: vec3u) {
   let s11 = sample_img_valid(i0 + vec2i(1, 1));
   let any_valid = (s00.a + s10.a + s01.a + s11.a) > 0.0;
   if !any_valid {
-    let fallback_hist = select(vec4f(0.5, 0.5, 0.5, 1.0 / 255.0), textureLoad(prev_hist, vec2i(id.xy), 0), (disp.flags & FLAG_HAS_HIST) != 0u);
+    let fallback_hist = select(vec4f(stand_in(nearest_src), 1.0 / 255.0), textureLoad(prev_hist, vec2i(id.xy), 0), (disp.flags & FLAG_HAS_HIST) != 0u);
     let kept_w = clamp(fallback_hist.a * 0.5, 1.0 / 255.0, 1.0);
     textureStore(curr_hist, vec2i(id.xy), vec4f(fallback_hist.rgb, kept_w));
     let kept_meta = select(pack_meta(vec2u(bitcast<u32>(1e30), bitcast<u32>(-1))), textureLoad(prev_meta, vec2i(id.xy), 0).x, (disp.flags & FLAG_HAS_HIST) != 0u);
     textureStore(curr_meta, vec2i(id.xy), vec4u(kept_meta, 0u, 0u, 0u));
     if (disp.flags & FLAG_WRITE_OUT) != 0u {
-      textureStore(out_tex, vec2i(id.xy), vec4f(apply_selection(fallback_hist.rgb, nearest_src), 1.0));
+      textureStore(out_tex, vec2i(id.xy), vec4f(apply_selection(fallback_hist.rgb, nearest_src, p_unjit, ratio), 1.0));
     }
     return;
   }
@@ -852,6 +873,6 @@ fn composite(@builtin(global_invocation_id) id: vec3u) {
   textureStore(curr_hist, vec2i(id.xy), vec4f(kept, clamp(out_w / MAX_ACCUM, 1.0 / 255.0, 1.0)));
   store_meta(id.xy, key);
   if (disp.flags & FLAG_WRITE_OUT) != 0u {
-    textureStore(out_tex, vec2i(id.xy), vec4f(apply_selection(resolved, nearest_src), 1.0));
+    textureStore(out_tex, vec2i(id.xy), vec4f(apply_selection(resolved, nearest_src, p_unjit, ratio), 1.0));
   }
 }

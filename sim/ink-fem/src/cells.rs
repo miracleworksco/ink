@@ -1,3 +1,4 @@
+use crate::gaps::Gap;
 use crate::laminate::Laminate;
 use crate::occupancy::Classified;
 use crate::octree::Grid;
@@ -12,10 +13,11 @@ mod tests;
 
 pub use chords::variation_resolved;
 pub(crate) use chords::{
-    AIR, MATERIAL, PROPERTY, PROPERTY_ROUNDING, PROPERTY_SHRINK, PROPERTY_STEEP, PROPERTY_UNSEEN, SLAB, THIN, sample_chords, sample_chords_with_grads, thin_and_resolved,
+    AIR, MATERIAL, PROPERTY, PROPERTY_ROUNDING, PROPERTY_SHRINK, PROPERTY_STEEP, PROPERTY_UNSEEN, SLAB, THIN, narrow_over, sample_chords, sample_chords_with_grads,
+    thin_and_resolved,
 };
 use numbering::sample_at;
-pub(crate) use numbering::{MAX_DEPTH, Numbering, masked, nearest_piece, number, number_with_barriers, pieces, touch, touching};
+pub(crate) use numbering::{MAX_DEPTH, Numbering, masked, meet_by_an_edge, nearest_piece, number, number_with_barriers, pieces, touch, touching};
 
 /// Samples per axis in a cut cell: K^3 = 64 is one u64 mask and one SIMD batch.
 pub(crate) const K: usize = 4;
@@ -66,19 +68,24 @@ pub(crate) trait Placed {
     fn level(&self) -> u8;
     fn sub(&self) -> [u16; 3];
     fn mask(&self) -> u64;
+    /// What of the material about it a gap holds apart (`gaps`).
+    fn gap(&self) -> &Option<Arc<Gap>> {
+        &None
+    }
 }
 
 macro_rules! placed {
-    ($($t:ty),*) => {$(
+    ($($t:ty $(, $gap:ident)?;)*) => {$(
         impl Placed for $t {
             fn idx(&self) -> [i64; 3] { self.idx }
             fn level(&self) -> u8 { self.level }
             fn sub(&self) -> [u16; 3] { self.sub }
             fn mask(&self) -> u64 { self.mask }
+            $(fn gap(&self) -> &Option<Arc<Gap>> { &self.$gap })?
         }
     )*};
 }
-placed!(SimCell, Classified);
+placed!(SimCell; Classified, gap;);
 
 pub(crate) fn place(grid: &Grid, c: &impl Placed) -> (V3, f64) {
     let size = grid.h / (1u64 << c.level()) as f64;

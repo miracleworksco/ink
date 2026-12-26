@@ -18,7 +18,8 @@ pub(crate) enum FieldMotion {
 
 impl FieldMotion {
     pub(crate) fn of(v: &mut ModelView, f: u32) -> Self {
-        if jumps(v, &Claim::Empty(f), &[f]).is_some() {
+        let tol = crate::interfere::accuracy(v);
+        if jumps(v, &Claim::Empty(f), &[f], tol).is_some() {
             Self::UnboundedSpeed
         } else if v.motion.is_some_and(|span| claims::moves(v, &[f], span)) {
             Self::Moving
@@ -155,7 +156,7 @@ pub(crate) fn boxes_of(v: &mut ModelView, items: &[crate::Item], motions: &[Fiel
             FieldMotion::Moving => {
                 let over = over.as_ref().expect("a moving item spans time");
                 let f = v.doc.placed_field(it);
-                if v.inexact(&[f], &[]).any() {
+                if v.inexact(&[f], &[]).inexact_geometry() {
                     Some((None, false, Vec::new()))
                 } else {
                     // A shape drawn where it stands (a belt, a rope) is its own shape at the identity.
@@ -278,7 +279,7 @@ pub(crate) fn boxes_of(v: &mut ModelView, items: &[crate::Item], motions: &[Fiel
 fn swept_over_band(v: &mut ModelView, it: &crate::Item, f: u32, over: &Ctx) -> Option<Vec<((f64, f64), (V3, V3))>> {
     let span = over.t_span?;
     let (shape, at) = v.doc.placed.get(&f).map(|p| (p.shape, p.at))?;
-    if v.inexact(&[f], &[]).any() {
+    if v.inexact(&[f], &[]).inexact_geometry() {
         return None;
     }
     // Turn bounds read the bands this item ranges: none is another item's.

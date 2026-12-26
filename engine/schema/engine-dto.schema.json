@@ -303,6 +303,14 @@
             "array",
             "null"
           ]
+        },
+        "unfinishedRequirements": {
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "required": [
@@ -875,6 +883,13 @@
           },
           "type": "array"
         },
+        "liveParams": {
+          "description": "Params the engine draws moved as they are dragged (`POST /params/sweep`), though `ink check` may say `rebuild`: it reads\nthe wires between moving parts as they were laid, and here they follow.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "loadMs": {
           "format": "uint64",
           "minimum": 0,
@@ -901,6 +916,10 @@
         },
         "modelName": {
           "type": "string"
+        },
+        "older": {
+          "description": "What is shown is as another version of Ink left it, until this one has built the model.",
+          "type": "boolean"
         },
         "overlays": {
           "items": {
@@ -931,6 +950,13 @@
         "parts": {
           "items": {
             "$ref": "#/$defs/PartDto"
+          },
+          "type": "array"
+        },
+        "pictureNotes": {
+          "description": "What of the picture is not as the model has it, for the viewer to say.",
+          "items": {
+            "type": "string"
           },
           "type": "array"
         },
@@ -1046,11 +1072,12 @@
         "project",
         "file",
         "fileAbs",
+        "refining",
+        "build",
         "sourceFingerprint",
         "caseRevision",
         "target",
         "modelName",
-        "build",
         "bounds",
         "timeSpan",
         "t",
@@ -1077,7 +1104,7 @@
         "loadMs",
         "boxes",
         "bundleRevision",
-        "refining",
+        "older",
         "mcpUrl",
         "showsFile"
       ],
@@ -1266,6 +1293,13 @@
         },
         "group": {
           "type": "string"
+        },
+        "guess": {
+          "description": "Why it is only a guess at where a wire would lie: what the wire was refused for.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "hi": {
           "items": {

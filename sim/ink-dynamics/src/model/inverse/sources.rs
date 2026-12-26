@@ -1,3 +1,4 @@
+use super::super::springs::Give;
 use super::super::{Coupled, M3, Model, Num, ROUNDING, Rides, Strip, V3, Wrench};
 use super::sums::{Posed, Sums, by, known_err};
 use ink_core::eval::Ctx;
@@ -103,18 +104,19 @@ impl Model {
     }
 
     /// What each mass source alone, at the far side of its bounds, changes of what the coordinates and the released
-    /// joints need (the joints at the accelerations `released`), and whether it changes what its body asks of
-    /// whatever carries it (`Source::loads`).
-    pub(crate) fn mass_sources(&self, t: f64, q: &[[f64; 3]], released: &[f64]) -> Result<Vec<Source>, String> {
+    /// joints need (the joints at the gives `released`, each with its speed and acceleration), and whether it changes
+    /// what its body asks of whatever carries it (`Source::loads`).
+    pub(crate) fn mass_sources(&self, t: f64, q: &[[f64; 3]], released: &[[f64; 3]]) -> Result<Vec<Source>, String> {
         let ctx = self.near_ctx(t, q)?;
         let nq = self.coords.len();
         let n = nq + released.len();
         let gv = self.gravity.map(|x| 1000.0 * x);
         let frames = self.spring_frames(&ctx);
         let row = |f: &[f64], scale: &[f64], gm: &[Vec<f64>], k: usize| -> (f64, f64) {
-            let terms = released.iter().enumerate().map(|(j, a)| 1e-6 * gm[k][nq + j] * a);
+            let terms = released.iter().enumerate().map(|(j, [_, _, a])| 1e-6 * gm[k][nq + j] * a);
             (f[k] + terms.clone().sum::<f64>(), ROUNDING * (scale[k] + terms.map(f64::abs).sum::<f64>()))
         };
+        let swings = self.swings(&ctx, &frames);
         let mut out = Vec::new();
         for b in self.bodies.iter().filter(|b| !b.measure.is_empty() || b.unknown != [0.0; 2]) {
             let Placed { r, p, dq, dr, dt2 } = self.placed(b, &ctx, &frames);
@@ -124,7 +126,16 @@ impl Model {
                 let (mut f, mut scale, mut gm) = (vec![0.0; n], vec![0.0; n], vec![vec![0.0; n]; n]);
                 let mut wr = [Wrench { force: [0.0; 3], moment: [0.0; 3], frame: [0.0; 12], noise: (0.0, 0.0) }];
                 Sums { f: &mut f, scale: &mut scale, gm: &mut gm, heft: None, wr: &mut wr, gv }.rigid(&posed, mass, c, inertia, &[0]);
-                ((0..n).map(|k| row(&f, &scale, &gm, k)).collect(), (wr[0].force, wr[0].moment))
+                let mut rows: Vec<(f64, f64)> = (0..n).map(|k| row(&f, &scale, &gm, k)).collect();
+                if !b.released.is_empty() && !released.is_empty() {
+                    let mut give = Give::none(n, released.len());
+                    posed.give(b.at.dp.each_ref().map(|e| e.at(&ctx)), gv, mass, c, inertia, &b.released, &swings, &mut give);
+                    for (k, row) in rows.iter_mut().enumerate() {
+                        let (need, size) = give.needs(k, released.iter().enumerate().map(|(i, [d, v, _])| (i, *d, *v)));
+                        *row = (row.0 + need, row.1 + ROUNDING * size);
+                    }
+                }
+                (rows, (wr[0].force, wr[0].moment))
             };
             let (base, wrench) = alone(b.mass, b.center, &b.inertia);
             let change =

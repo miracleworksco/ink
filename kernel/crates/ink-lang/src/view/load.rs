@@ -67,6 +67,12 @@ impl ModelView {
         Self::load_for(registry, path, overrides, t, false, &[], false)
     }
 
+    /// Only for a query at the load pose. A wire needed at other poses
+    /// requires [Self::load_in] or [Self::load_for_claims].
+    pub fn load_pose(registry: &'static Registry, path: &Path, overrides: &[(String, Given)]) -> Result<ModelView, InkError> {
+        Self::loaded(Doc::load_pose(registry, path, overrides)?, path, 0.)
+    }
+
     pub fn load_with_construction(registry: &'static Registry, path: &Path, overrides: &[(String, Given)], t: f64) -> Result<ModelView, InkError> {
         Self::load_for(registry, path, overrides, t, false, &[], true)
     }
@@ -81,6 +87,19 @@ impl ModelView {
 
     pub fn load_for_claims(registry: &'static Registry, path: &Path, overrides: &[(String, Given)], t: f64) -> Result<ModelView, InkError> {
         Self::load_for(registry, path, overrides, t, true, &[], false)
+    }
+
+    /// Keep the loaded model before running checks. Packages can mutate the
+    /// whole view (including which on-demand providers are wanted). Rebuild
+    /// the claims context only after the check has released its copy.
+    pub fn claims_snapshot(&self) -> impl FnOnce() -> Result<ModelView, InkError> + use<> {
+        let path = self.path.clone();
+        let mut doc = self.doc.clone();
+        move || {
+            let path = path.ok_or_else(|| InkError::msg("claims need a file"))?;
+            doc.claim_materials = true;
+            Self::loaded(doc, &path, 0.)
+        }
     }
 
     fn load_for(
@@ -121,6 +140,15 @@ impl ModelView {
         Ok(view)
     }
 
+    /// [`Doc::laid_for`], of each target asked for.
+    pub fn laid_for<'a>(self, targets: impl IntoIterator<Item = &'a str>) -> Result<ModelView, InkError> {
+        if !targets.into_iter().any(|t| self.doc.lacks_wires(t)) {
+            return Ok(self);
+        }
+        let path = self.path.clone().unwrap_or_default();
+        Ok(ModelView { path: self.path.clone(), ..Self::loaded(self.doc.with_wires()?, &path, self.ctx.t)? })
+    }
+
     pub fn reload(&self, changes: &[(String, Given)]) -> Result<ModelView, InkError> {
         let v = self.reload_at(changes, self.ctx.t)?;
         if let Some((_, e)) = v.unsolved.first() {
@@ -156,21 +184,39 @@ impl ModelView {
     }
 
     pub fn want(&mut self, roots: &[u32]) -> Result<(), InkError> {
+        self.provide(roots, false)
+    }
+
+    /// Get the inputs of a claim or a placed field in dependency order.
+    /// A motion search retries only the solves that read time. Continue
+    /// past those so a later fixed refusal cannot be lost.
+    pub(crate) fn want_for(&mut self, roots: &[u32], retry_t: bool) -> Result<(), InkError> {
+        // A dynamics provider may narrow the inputs it needs for its
+        // own solve. The magnitude checks still read the densities
+        // derived from published masses throughout the claim.
+        let mut fields = roots.to_vec();
+        for i in self.doc.solves_read(roots) {
+            let solve = &self.doc.solves[i];
+            if self.doc.ext[solve.ext].package == "mass" {
+                fields.push(self.doc.g.var(crate::graph::Var::Param(solve.owns[0] as u32)));
+            }
+        }
+        self.provide(&fields, retry_t)?;
+        match self.refusal_for(roots, retry_t) {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    fn provide(&mut self, roots: &[u32], retry_t: bool) -> Result<(), InkError> {
         if self.doc.solves.iter().all(|s| !s.on_demand) {
             return self.doc.check_magnitudes(&self.ctx, self.motion, &self.unsolved_solves(), false, Some(roots));
         }
         self.doc.want(roots);
-        let (mut todo, mut under) = (self.doc.params_read(roots), std::collections::BTreeMap::new());
-        while let Some(k) = todo.pop() {
-            for (i, s) in self.doc.solves.iter().enumerate() {
-                if s.owns.contains(&k) && !under.contains_key(&i) {
-                    let reads = self.doc.ext[s.ext].form.provider(&self.doc).and_then(|p| p.reads()).unwrap_or_else(|| s.reads.clone());
-                    todo.extend(&reads);
-                    under.insert(i, reads);
-                }
-            }
-        }
-        for (i, reads) in under {
+        let behind = self.doc.solves_behind(roots);
+        let ids: Vec<usize> = behind.keys().copied().collect();
+        self.doc.want_solves(&ids);
+        for (i, reads) in behind {
             let s = &self.doc.solves[i];
             if !s.on_demand {
                 continue;
@@ -200,7 +246,9 @@ impl ModelView {
             };
             if let Err(e) = result {
                 self.unsolved.push((i, e.clone()));
-                return Err(e);
+                if !(retry_t && s.on_t) {
+                    return Err(e);
+                }
             }
         }
         self.doc.check_magnitudes(&self.ctx, self.motion, &self.unsolved_solves(), false, Some(roots))
@@ -218,6 +266,7 @@ impl ModelView {
         }
         let reads: Vec<usize> = demand.iter().flat_map(|&i| self.doc.solves[i].reads.clone()).collect();
         self.doc.want_params(&reads);
+        self.doc.settle_masses(&demand);
 
         // Partition `demand` into topological dependency waves (`doc.solves` is already topologically sorted).
         // Only `"mass"` feasibility checks are run in parallel within a wave: non-mass providers (such as
@@ -319,11 +368,15 @@ impl ModelView {
     }
 
     pub fn refusal(&self, roots: &[u32]) -> Option<InkError> {
+        self.refusal_for(roots, false)
+    }
+
+    fn refusal_for(&self, roots: &[u32], retry_t: bool) -> Option<InkError> {
         if self.unsolved.is_empty() {
             return None;
         }
         let solves = self.doc.solves_read(roots);
-        self.unsolved.iter().find(|(i, _)| solves.contains(i)).map(|(_, e)| e.clone())
+        self.unsolved.iter().find(|(i, _)| solves.contains(i) && !(retry_t && self.doc.solves[*i].on_t)).map(|(_, e)| e.clone())
     }
 
     pub fn set_motion(&mut self, span: Option<(f64, f64)>) -> Result<(), InkError> {
@@ -366,8 +419,8 @@ impl ModelView {
             return Ok(());
         }
         self.doc.covers_t(t, None)?;
-        let again: Vec<usize> = (0..self.doc.solves.len()).filter(|&i| self.doc.solves[i].on_t && self.doc.provided_always(i)).collect();
         let guard = |doc: &Doc, i: usize| crate::estimate::Estimate::of(&doc.ext[doc.solves[i].ext]).is_some();
+        let again: Vec<usize> = (0..self.doc.solves.len()).filter(|&i| self.doc.solves[i].on_t && (self.doc.provided_always(i) || guard(&self.doc, i))).collect();
         if !again.is_empty() {
             let (ctx, unsolved) = if self.ctx.p_spans.is_empty() {
                 self.doc.ctx_at(&self.overrides, t)?
@@ -384,7 +437,7 @@ impl ModelView {
                 for &i in &again {
                     let shown = self.doc.show_guard(i, &ctx).expect("a guard");
                     Self::mark_guard(&mut ctx, &self.doc.solves[i].owns, shown.is_ok());
-                    if let Err(m) = shown {
+                    if let (Err(m), true) = (shown, self.doc.provided_always(i)) {
                         unsolved.push((i, self.doc.solve_error(i, m)));
                     }
                 }

@@ -48,20 +48,22 @@ pub fn plan_where(
     }
     v.scope_question()?;
     // Before any part is boxed over it: a span past the range of numbers has no pieces.
-    if let Some(why) = crate::validity::numbers(&v.doc, &crate::validity::scope(v), &[]) {
+    if let Some(why) = v.doc.unfounded.clone().or_else(|| crate::validity::numbers(&v.doc, &crate::validity::scope(v), &[])) {
         return Err(InkError::msg(why));
     }
     // The one param a view adds to itself, when a search first ranges t: added now, so that any other is a change.
     v.t_param();
-    let planned = Numbers::of(v);
     let given = accuracy;
     let accuracy = accuracy.unwrap_or_else(|| super::accuracy(v));
     let stopped = || Ok(Plan { accuracy, planning_incomplete: true, ..Default::default() });
     let (mut items, mut unsolved_items, mut item_motion) = (Vec::new(), Vec::new(), Vec::new());
+    // Each by the field the load had, before its turn is written another way.
+    let mut as_loaded = Vec::new();
     for it in all {
         if reached() {
             return stopped();
         }
+        let loaded = if v.doc.nothing_followed() { it.shape } else { v.doc.placed_field(&it) };
         // One writing of a turn, a joint's or the shape's own: what follows reads a placement.
         let it = match v.motion {
             Some(span) => motion::carried_turn(v, it, span),
@@ -69,11 +71,12 @@ pub fn plan_where(
         };
         let motion = motion::FieldMotion::of_item(v, &it);
         let reads = v.doc.placed_reads(std::slice::from_ref(&it));
-        match v.refusal(&reads).filter(|_| motion == motion::FieldMotion::Still) {
-            Some(e) => unsolved_items.push((it.label.clone(), e)),
-            None => {
+        match v.want_for(&reads, motion != motion::FieldMotion::Still) {
+            Err(e) => unsolved_items.push((it.label.clone(), e)),
+            Ok(()) => {
                 items.push(it);
                 item_motion.push(motion);
+                as_loaded.push(loaded);
             }
         }
     }
@@ -88,11 +91,33 @@ pub fn plan_where(
             .collect()
     };
     let zone = |k: usize| relations[k].zone;
+    // Supply the zones too before fixing the numbers for the plan. A
+    // refusal matters only for a pair that actually uses the zone.
+    for z in relations.iter().filter_map(|r| r.zone) {
+        let _ = v.want_for(&[z], v.motion.is_some());
+    }
+    let planned = Numbers::of(v);
     let certified = v.certified();
     let mut seen: HashMap<u32, bool> = HashMap::new();
     let measured: Vec<bool> = items.iter().map(|it| v.doc.placed_reads(std::slice::from_ref(it)).into_iter().any(|f| reads_inexact(&mut seen, v, &certified, f))).collect();
     let (mut bounds, mut whole, mut over) = (Vec::with_capacity(items.len()), Vec::with_capacity(items.len()), Vec::with_capacity(items.len()));
-    for (b, w, o) in motion::boxes_of(v, &items, &item_motion) {
+    let mut envelopes = vec![None; items.len()];
+    let mut open_features = Vec::new();
+    let mut exact: Vec<bool> = measured.iter().map(|m| !m).collect();
+    for (i, mut bounds_of_item) in motion::boxes_of(v, &items, &item_motion).into_iter().enumerate() {
+        if measured[i]
+            && let Some(envelope) = claims::features::outer(v, &items[i])
+        {
+            let outer = motion::item_boxes(v, std::slice::from_ref(&envelope)).pop().unwrap();
+            if outer.1 {
+                envelopes[i] = Some(envelope.shape);
+                exact[i] = true;
+                bounds_of_item = outer;
+            } else if v.motion.is_none() && bounds_of_item.1 && bounds_of_item.0.is_some() {
+                open_features.push((i, ink_core::tape::Tape::new(&v.doc.g, envelope.shape)));
+            }
+        }
+        let (b, w, o) = bounds_of_item;
         bounds.push(b);
         whole.push(w);
         over.push(o);
@@ -107,8 +132,81 @@ pub fn plan_where(
     let parts: Vec<Vec<Option<(String, f64)>>> = items.iter().map(|it| made_of.entry(it.shape).or_insert_with(|| v.doc.parts_of(it.shape)).clone()).collect();
     let finest = given.or_else(|| parts.iter().flatten().flatten().map(|t| t.1).reduce(f64::min)).map_or(accuracy, |t| t.min(accuracy));
     crate::validity::refuse(&v.doc, &scope, &fields, bounds.iter().flatten().map(|b| (b.0, b.1)), res.unwrap_or(finest).min(finest))?;
-    let exact: Vec<bool> = measured.iter().map(|m| !m).collect();
-    let Some((candidates, boxed_apart, among)) = pairs::candidate_pairs(&bounds, &whole, &over, &[&exact]) else { return stopped() };
+    let Some((mut candidates, mut boxed_apart, mut among)) = pairs::candidate_pairs(&bounds, &whole, &over, &[&exact]) else { return stopped() };
+    // The sweep boxes omit the released joints' extra displacement. Count the
+    // omitted pairs within each rigid frame without building a row per gap.
+    let springs = v.doc.spring_motion_for(items.iter().map(|i| i.label.as_str()));
+    let spring = |i: usize, j: usize| springs.as_ref().is_some_and(|s| s.between(&items[i].label, &items[j].label));
+    let mut spring_unchecked = 0;
+    let mut single_gap = false;
+    if let Some(s) = &springs {
+        let boxed = |i: usize| whole[i] && bounds[i].is_some();
+        let mut counts = HashMap::new();
+        let mut apart = 0;
+        let mut proven = 0;
+        for (i, item) in items.iter().enumerate().filter(|(i, _)| boxed(*i)) {
+            if let Some(frame) = s.frames.get(&item.label) {
+                let (all, certain) = counts.entry(frame).or_insert((0usize, 0usize));
+                apart += *all;
+                *all += 1;
+                if exact[i] {
+                    proven += *certain;
+                    *certain += 1;
+                }
+            }
+        }
+        for &(i, j) in &candidates {
+            if boxed(i) && boxed(j) && !spring(i, j) {
+                apart -= 1;
+                proven -= usize::from(exact[i] && exact[j]);
+            }
+        }
+        spring_unchecked = boxed_apart - apart;
+        boxed_apart = apart;
+        among[0] = proven;
+        // Keep the named answer when the caller asked about one pair.
+        if items.len() == 2 && spring_unchecked == 1 {
+            single_gap = true;
+            candidates.push((0, 1));
+            spring_unchecked = 0;
+        }
+    }
+    // A strip need have no finite box. Where the other part does, ask
+    // whether the entire box is outside the largest possible solid.
+    // Count only formerly estimated pairs. Leave the rest for the search.
+    let mut apart = among[0];
+    for (i, tape) in open_features {
+        let mut cleared = std::collections::HashSet::new();
+        for (j, &b) in bounds.iter().enumerate() {
+            if reached() {
+                return stopped();
+            }
+            if exact[j]
+                && !spring(i, j)
+                && whole[j]
+                && let Some((lo, hi, _)) = b
+            {
+                let region = std::array::from_fn(|k| ink_core::interval::I::new(lo[k], hi[k]));
+                if ink_core::eval::eval_interval_scope(&tape, &scope, region, None).lo > 0.0 {
+                    cleared.insert(j);
+                }
+            }
+        }
+        apart += cleared.len();
+        let before = candidates.len();
+        candidates.retain(|&(a, b)| !(a == i && cleared.contains(&b) || b == i && cleared.contains(&a)));
+        boxed_apart += before - candidates.len();
+    }
+    // Skip internal chain pairs only when spring motion cannot change their clearance.
+    let mut within = Vec::new();
+    for (r, kind) in relations.iter().filter_map(|r| Some((r, r.kind.as_ref().filter(|k| k.unasked)?))) {
+        let before = candidates.len();
+        candidates.retain(|&(i, j)| {
+            let (p, q) = (&items[i].label, &items[j].label);
+            spring(i, j) || !(covers(&r.a, p) && covers(&r.b, q) || covers(&r.a, q) && covers(&r.b, p))
+        });
+        within.push((r.a.clone(), before - candidates.len(), kind.skipped.clone().unwrap_or_default(), kind.claims.clone()));
+    }
     let stopped = || {
         let unplanned = candidates.iter().map(|&(i, j)| [items[i].label.clone(), items[j].label.clone()]).collect();
         Ok(Plan { accuracy, planning_incomplete: true, unplanned, ..Default::default() })
@@ -121,7 +219,6 @@ pub fn plan_where(
         _ => pieces,
     });
     let over = over.map(std::sync::Arc::new).collect();
-    let apart = among[0];
     let open: Vec<u32> = candidates.iter().filter(|&&(i, j)| !whole[i] && !whole[j]).map(|&pair| placed_intersection(v, &items, pair)).collect();
     v.reach_all(&open);
     if reached() {
@@ -154,6 +251,9 @@ pub fn plan_where(
         if reached() {
             return stopped();
         }
+        if single_gap {
+            unsolved[k] = Some(crate::SPRING_WARNING.into());
+        }
         let rs = relating(&items[i].label, &items[j].label);
         let mut zs: Vec<_> = rs.iter().copied().filter(|&k| zone(k).is_some()).collect();
         moving.push(item_motion[i] != motion::FieldMotion::Still || item_motion[j] != motion::FieldMotion::Still);
@@ -178,7 +278,7 @@ pub fn plan_where(
             // A zone that moves may ride the carrier its parts ride. The frame below shows it, or declines:
             // a zone moving any other way leaves the pair to its whole motion.
             moving[k] |= zone_moves;
-            if let Some(e) = v.refusal(&[z]).filter(|_| !zone_moves || riding[k]) {
+            if let Err(e) = v.want_for(&[z], zone_moves && !riding[k]) {
                 let (a, b) = (&relations[zs[0]].a, &relations[zs[0]].b);
                 unsolved[k] = Some(format!("contact zone of '{a}' and '{b}': {}", e.message));
             }
@@ -228,6 +328,7 @@ pub fn plan_where(
                 items: [items[i].label.clone(), items[j].label.clone()],
                 zones: pair_zones[k].clone(),
                 set_aside: set_aside[k],
+                spring: spring(i, j),
                 unread: unread[k],
                 relations: pair_relations[k].clone(),
                 inexact,
@@ -236,6 +337,12 @@ pub fn plan_where(
                 accuracy_by: pair_by[k].take(),
                 world: None,
             }
+        })
+        .collect();
+    let followed = (0..candidates.len())
+        .map(|k| {
+            let (i, j) = candidates[k];
+            unsolved[k].is_none() && crate::followed::shows_apart(v, [as_loaded[i], as_loaded[j]])
         })
         .collect();
     let still: Vec<usize> = (0..candidates.len()).filter(|&k| (!moving[k] || riding[k]) && unsolved[k].is_none()).collect();
@@ -247,6 +354,8 @@ pub fn plan_where(
         unbounded_items: items.iter().zip(&whole).filter(|(_, w)| !**w).map(|(it, _)| it.label.clone()).collect(),
         apart,
         boxed_apart,
+        spring_unchecked,
+        within,
         relations,
         one_moment,
         items,
@@ -258,6 +367,7 @@ pub fn plan_where(
         zones,
         unsolved,
         riding,
+        followed,
         ready: HashMap::new(),
         alone: Vec::new(),
         questions: Vec::new(),
@@ -300,6 +410,16 @@ pub fn plan_where(
         let world = plan.world_question(v, k);
         plan.facts[k].world = Some(world.node);
         let (i, j) = plan.candidates[k];
+        // Reuse the placed envelopes from the broad phase. A failed proof
+        // goes back through world_question on the actual pair.
+        if plan.facts[k].inexact.only_features() && v.motion.is_none() && !banded && plan.zones[k].is_none() && exact[i] && exact[j] {
+            let a = envelopes[i].unwrap_or_else(|| v.doc.placed_field(&plan.items[i]));
+            let b = envelopes[j].unwrap_or_else(|| v.doc.placed_field(&plan.items[j]));
+            let (node, _) = clipped(v, &Claim::Disjoint(a, b), world.region);
+            plan.asks.push((k, plan.questions.len(), None));
+            plan.questions.push(Question { outer: true, node, ..world });
+            continue;
+        }
         let parts: Option<Vec<(u32, &str)>> =
             plan.facts[k].zones.iter().map(|&z| plan.relations[z].local.filter(|l| l.b.is_none() && !less[k]).map(|l| (l.a, plan.relations[z].a.as_str()))).collect();
         let frame =
@@ -331,7 +451,7 @@ pub fn plan_where(
         let (fa, fb) = (fr.items[0].0, fr.items[1].0);
         let claim = claims::pair_claim(&mut v.doc.g, (fa, fb), fr.zone);
         let (node, except) = clipped(v, &claim, fr.region);
-        let question = Question { node, except, region: fr.region, tol: plan.tols[k], framed: true, turn: None, ready: None, thinnest: None };
+        let question = Question { outer: false, node, except, region: fr.region, tol: plan.tols[k], framed: true, turn: None, ready: None, thinnest: None };
         if plan.riding[k] && claims::reads_t(v, &[question.node]) {
             continue;
         }

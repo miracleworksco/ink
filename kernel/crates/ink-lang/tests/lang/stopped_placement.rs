@@ -1,5 +1,4 @@
 use ink_lang::claims::{self, ClaimOptions, Status};
-use ink_lang::view::ModelView;
 use ink_lang::{Doc, Registry};
 use std::path::Path;
 
@@ -16,8 +15,7 @@ fn stopped_placement_certificate_falls_back_without_cache_pollution() {
 
     let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/motion/cad-roller.ink")).unwrap();
     let doc = Doc::load_str_in(&CORE, &src, "cad-roller", Path::new("."), &[]).unwrap_or_else(|e| panic!("{e:?}"));
-    let (ctx, _) = doc.ctx_at(&[], 0.0).unwrap();
-    let mut v = ModelView::new(doc, ctx);
+    let mut v = doc.pose(&[], 0.0).unwrap().view(doc);
     v.set_motion(v.doc.t_span).unwrap();
 
     let (stopped, own) = ink_kernel::stop::within(0.0, || claims::run_asserts(&mut v, Some("clear"), false, ClaimOptions::default()).unwrap());

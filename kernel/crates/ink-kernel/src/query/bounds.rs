@@ -11,6 +11,7 @@ use std::sync::{Arc, OnceLock};
 
 mod extent;
 mod exterior;
+mod sums;
 
 pub(super) use extent::cover_proposal;
 use extent::{Cones, members, value_of, whole};

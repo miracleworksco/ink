@@ -42,7 +42,7 @@ pub fn to_one_tool(dir: &Path, call_on: &mut dyn FnMut(&str, Value) -> (bool, Ve
 }
 
 #[test]
-#[ignore = "slow: owed for a change to ink mcp's tools, their hints, or the command table's options"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to ink mcp's tools, their hints, or the command table's options")]
 fn mcp_every_call_is_one_tools_and_its_hints_say_what_it_does() {
     use ink::lang::command::Writes;
     let s = Scratch::new("mcp-hints");
@@ -206,7 +206,7 @@ fn mcp_declares_a_tool_per_command_its_options_typed() {
     let mut keys: Vec<&str> = require.keys().map(String::as_str).collect();
     keys.sort();
     assert!(
-        keys == ["file", "imports", "keys", "name", "nominal", "param", "plain", "require_proven", "res", "t", "t-span", "timeout_s"]
+        keys == ["all", "file", "imports", "keys", "name", "nominal", "param", "plain", "require_proven", "res", "t", "t-span", "timeout_s"]
             && tool("ink_require")["inputSchema"]["required"] == json!(["file"])
             && require["param"]["type"] == json!(["string", "array"])
             && require["param"]["items"] == json!({"type": "string"})

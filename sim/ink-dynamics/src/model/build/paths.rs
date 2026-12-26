@@ -1,6 +1,8 @@
-use super::super::kinematics::xf_entries;
-use super::super::{ROUNDING, V3};
+use super::super::kinematics::{nums, xf_entries};
+use super::super::{Num, ROUNDING, V3, mul, split, tr, vee};
+use ink_core::eval::Ctx;
 use ink_core::graph::{Graph, Node, NodeId, Var};
+use ink_core::v3::{add, cross, norm, sub};
 use ink_lang::view::ModelView;
 use ink_lang::{Doc, Value};
 use std::cell::RefCell;
@@ -391,4 +393,81 @@ pub(super) fn left_out(label: &str, mass: Option<f64>) -> String {
         Some(m) => format!("{label} ({m:.4} g)"),
         None => format!("{label} (no mass)"),
     }
+}
+
+/// Moments of the motion to read what its parts' motion rests on: this one, and `n` across its span, none at a round share.
+pub(super) fn moments(now: &Ctx, span: Option<(f64, f64)>, n: usize) -> Vec<Ctx> {
+    let across = span.map_or(vec![now.t + 0.2718], |(a, b)| {
+        let at = |k: usize| (k as f64 + 0.2 + 0.6 * (k as f64 * 0.618_033_988_75 + 0.137).fract()) / n as f64;
+        (0..n).map(|k| a + (b - a) * at(k)).collect()
+    });
+    std::iter::once(now.t).chain(across).map(|t| Ctx { t, ..now.clone() }).collect()
+}
+
+/// Which of the moving parts (`moving`, each with the coordinates that move it) move other than as the joints carrying them
+/// do: placed by a formula of a coordinate, at some joint below them or on none. Nothing declared carries what those weigh.
+pub(super) fn adrift(
+    v: &mut ModelView,
+    items: &[ink_lang::Item],
+    target: &str,
+    joints: &[(String, ink_lang::Joint)],
+    moving: &[(String, Vec<usize>)],
+    eps: &[u32],
+) -> Vec<(String, Vec<usize>)> {
+    let paths: Vec<String> = joints.iter().map(|(p, _)| p.clone()).collect();
+    let (sets, _) = carried(items, &paths);
+    let at = moments(&v.ctx, v.doc.t_span, 8);
+    // A motion as its turn and how fast it takes the world's origin, by moment and coordinate, with the size of its terms.
+    type Twist = (V3, V3, f64);
+    let reach = |w: V3, o: V3, p: V3| norm(w) * norm(o) + norm(p);
+    let of_joint = |v: &mut ModelView, (path, j): &(String, ink_lang::Joint)| -> Option<Vec<Twist>> {
+        let frame = path_frame(v, items, target, path)?;
+        let along: Vec<NodeId> = eps.iter().map(|&k| v.doc.derivative(j.drive, Var::Param(k))).collect();
+        let (frame, along): ([Num; 12], Vec<Num>) = (nums(&v.doc.g, &frame), along.iter().map(|&n| Num::of(&v.doc.g, n)).collect());
+        Some(
+            at.iter()
+                .flat_map(|c| {
+                    let (a, o): (V3, V3) = ([j.axis, 3 + j.axis, 6 + j.axis].map(|k| frame[k].at(c)), [9, 10, 11].map(|k| frame[k].at(c)));
+                    along
+                        .iter()
+                        .map(move |d| {
+                            let by = d.at(c);
+                            match j.turn {
+                                true => {
+                                    let w = a.map(|x| x * by.to_radians());
+                                    (w, cross(o, w), reach(w, o, [0.0; 3]))
+                                }
+                                false => ([0.0; 3], a.map(|x| x * by), by.abs()),
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect(),
+        )
+    };
+    let twists: Vec<Option<Vec<Twist>>> = joints.iter().zip(&sets).map(|(j, set)| moving.iter().any(|(l, _)| set.contains(l)).then(|| of_joint(v, j)).flatten()).collect();
+    let mut out = Vec::new();
+    for (label, coords) in moving {
+        let Some(on) = path_frame(v, items, target, label) else { continue };
+        let by: Vec<(usize, [NodeId; 12])> = coords.iter().map(|&k| (k, on.map(|n| v.doc.derivative(n, Var::Param(eps[k]))))).collect();
+        let (on, by): ([Num; 12], Vec<(usize, [Num; 12])>) = (nums(&v.doc.g, &on), by.iter().map(|(k, d)| (*k, nums(&v.doc.g, d))).collect());
+        let vals = |of: &[Num], c: &Ctx| split(&of.iter().map(|n| n.at(c)).collect::<Vec<f64>>());
+        let own = by.iter().any(|(k, d)| {
+            at.iter().enumerate().any(|(i, c)| {
+                let ((r, o), (dr, dp)) = (vals(&on, c), vals(d, c));
+                let w = vee(&mul(&dr, &tr(&r)));
+                let at_origin = add(dp, cross(o, w));
+                let carry = |s: &(V3, V3, f64), t: &Twist| (add(s.0, t.0), add(s.1, t.1), s.2 + t.2);
+                let through = twists.iter().zip(&sets).filter(|(_, set)| set.contains(label)).filter_map(|(t, _)| t.as_ref()).map(|t| &t[i * eps.len() + k]);
+                let sum = through.clone().fold(([0.0; 3], [0.0; 3], reach(w, o, dp)), |s, t| carry(&s, t));
+                let turns = through.fold(norm(w), |s, t| s + norm(t.0));
+                let off = |x: V3, y: V3| norm(sub(x, y));
+                !(off(w, sum.0) <= 1e-6 * turns && off(at_origin, sum.1) <= 1e-6 * sum.2)
+            })
+        });
+        if own {
+            out.push((label.clone(), coords.clone()));
+        }
+    }
+    out
 }

@@ -53,7 +53,7 @@ struct WarmSolution {
 pub(crate) fn solve_kept(doc: &mut lang::Doc, ctx: &Ctx, name: &str, setup: SetupRef<'_>) -> Result<(Solution, Arc<Readings>), InkError> {
     let key = setup.key(ctx);
     let named = |mut sol: Solution, doc: &lang::Doc| {
-        name_report(&mut sol.report, doc.form::<Study>(name).unwrap());
+        name_report(&mut sol.report, doc, ctx, doc.form::<Study>(name).unwrap());
         sol
     };
     if let Some(kept) = solved(doc, setup, ctx) {
@@ -122,12 +122,12 @@ pub fn set_up_study(doc: &mut lang::Doc, ctx: &Ctx, name: &str, res: Option<f64>
     let (setup, physics, _) = study_setup(doc, ctx, name, res, lang::RunOpts::default().tol)?;
     let mut landing = set_up_cached(&setup, ctx).map_err(|e| solve_error(name, e))?;
     let st = doc.form::<Study>(name).expect("a study set up");
-    name_report(&mut landing.report, st);
+    name_report(&mut landing.report, doc, ctx, st);
     // Only a settled solve at exactly this tolerance: it sets how pressure is integrated, so its
     // reactions balance the very loads this landing reports.
     let held = solved(doc, (&setup).into(), ctx).filter(|k| k.tol == setup.tol && k.sol.report.settled()).map(|k| k.sol.report.clone());
     let solved = held.or_else(|| solved_report(&setup, ctx)).map(|mut r| {
-        name_report(&mut r, st);
+        name_report(&mut r, doc, ctx, st);
         r
     });
     Ok((landing, physics, setup.shape.clone(), solved))
@@ -225,10 +225,43 @@ fn solved<'a>(doc: &'a lang::Doc, setup: SetupRef<'_>, ctx: &Ctx) -> Option<&'a 
 
 /// A solve is keyed by content, not names, so a cached report carries the
 /// first solver's names: rename by ordinal.
-fn name_report(r: &mut Report, st: &Study) {
+fn name_report(r: &mut Report, doc: &lang::Doc, ctx: &Ctx, st: &Study) {
     let loads: Vec<&str> = st.loads.iter().map(|l| l.name.as_str()).collect();
     let fixes: Vec<&str> = st.fixes.iter().map(|f| f.name.as_str()).collect();
     r.name(&loads, &fixes);
+    r.warnings.extend(st.material_warning.iter().cloned());
+    let between = r.glued.and_then(|(_, at, width)| parts_beside(doc, ctx, st.shape, at, width));
+    r.name_gap(between);
+}
+
+/// The two placed parts of `shape` a gap `width` wide about `at` lies between: those that hold the point just past it
+/// each way. None where a side is in no part the model places as it stands, or in more than one.
+fn parts_beside(doc: &lang::Doc, ctx: &Ctx, shape: u32, at: V3, width: f64) -> Option<[String; 2]> {
+    use ink_core::v3;
+    if !(width > 0.0) {
+        return None;
+    }
+    // (off the middle, where the two faces are as near and their slopes cancel)
+    let aside = v3::add(at, v3::scale([0.0618, -0.0414, 0.0732], width));
+    let g = eval::eval_grads(&Tape::new(&doc.g, shape), ctx, &[aside])[0];
+    let n = v3::direction([g[1], g[2], g[3]])?;
+    let past = 0.5005 * width;
+    let sides = [v3::add(at, v3::scale(n, past)), v3::sub(at, v3::scale(n, past))];
+    let mut held: [Vec<&String>; 2] = Default::default();
+    for node in doc.g.reachable(&[shape]) {
+        let Some(label) = doc.placed_labels.get(&node) else { continue };
+        let mut f = Vec::new();
+        eval::eval_points(&Tape::new(&doc.g, node), ctx, &sides, &mut f);
+        for (held, f) in held.iter_mut().zip(&f) {
+            if *f < 0.0 && !held.contains(&label) {
+                held.push(label);
+            }
+        }
+    }
+    let [[a], [b]] = [&held[0][..], &held[1][..]] else { return None };
+    let mut two = [a.to_string(), b.to_string()];
+    two.sort();
+    (two[0] != two[1]).then_some(two)
 }
 
 /// The fields a study depends on.
@@ -236,9 +269,11 @@ pub fn study_inputs(doc: &lang::Doc, name: &str) -> Vec<u32> {
     use forms::Region;
     let Some(st) = doc.form::<Study>(name) else { return Vec::new() };
     let mut nodes = vec![st.shape];
-    match st.physics {
-        StudyPhysics::Elastic { e, nu, density, .. } => nodes.extend([e, nu].into_iter().chain(density)),
-        StudyPhysics::Heat { k, density, .. } => nodes.extend(std::iter::once(k).chain(density)),
+    if let Ok(physics) = st.physics {
+        match physics {
+            StudyPhysics::Elastic { e, nu, density, .. } => nodes.extend([e, nu].into_iter().chain(density)),
+            StudyPhysics::Heat { k, density, .. } => nodes.extend(std::iter::once(k).chain(density)),
+        }
     }
     for r in st.fixes.iter().map(|f| &f.region).chain(st.loads.iter().map(|l| &l.region)) {
         if let Region::Field(f) = r {
@@ -258,7 +293,8 @@ pub fn study_inputs(doc: &lang::Doc, name: &str) -> Vec<u32> {
 pub fn study_setup(doc: &mut lang::Doc, ctx: &Ctx, name: &str, res: Option<f64>, tol: f64) -> Result<(RefinedSetup, StudyPhysics, Option<u32>), InkError> {
     let st = doc.pick::<Study>("study", Some(name))?;
     let faces = reads_faces(st);
-    let (shape, physics, res0, gravity, margin, modes, transient) = (st.shape, st.physics, st.res, st.gravity, st.support_margin, st.modes, st.transient);
+    let (shape, physics, res0, gravity, margin, modes, transient) =
+        (st.shape, *st.physics.as_ref().map_err(|m| InkError::msg(m.why.clone()))?, st.res, st.gravity, st.support_margin, st.modes, st.transient);
     let fixes = st.fixes.clone();
     let mut loads = st.loads.clone();
     let refinements = st.refinements.clone();
@@ -448,6 +484,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_study_load_cannot_silently_replace_a_force_or_its_region() {
+        static REGISTRY: ink_lang::Registry = ink_lang::Registry::new(&[&crate::Sim]);
+        let read = |physics: &str, load: &str| {
+            let src = format!("(import \"std\")\n(study s (shape (box 10 10 10)) {physics} {load})");
+            ink_lang::Doc::load_str_in(&REGISTRY, &src, "loads", std::path::Path::new("."), &[]).map(drop)
+        };
+        let bar = "(elastic (E 1000MPa) (nu 0)) (fix wall x)";
+        let kinds = ["(force 0 0 -1000N)", "(torque 0 0 5N*mm)", "(pressure 1MPa)"];
+        for first in kinds {
+            for second in kinds {
+                let e = read(bar, &format!("(load tip {first} (region x)\n{second})")).unwrap_err();
+                assert_eq!(e.line, 3);
+                assert!(e.message.contains("one of") && e.hint.unwrap().contains("separate"), "{}", e.message);
+            }
+        }
+        let e = read(bar, "(load tip (region x) (force 0 0 -1000N) (region y))").unwrap_err();
+        assert!(e.message.contains("one (region"), "{}", e.message);
+        read(bar, "(load tip (force 0 0 -1000N) (region x)) (load twist (region x) (torque 0 0 5N*mm))").unwrap();
+        let hot = "(heat (k 0.2W/m/K)) (temperature base x 20degC)";
+        let e = read(hot, "(source chip (power 5W) (power 1W) (region x))").unwrap_err();
+        assert!(e.message.contains("one (power"), "{}", e.message);
+    }
+
+    #[test]
     fn a_curved_pieces_scale_is_its_gradients_size_near_its_zero() {
         static REGISTRY: ink_lang::Registry = ink_lang::Registry::new(&[&crate::Sim]);
         let src = "(import \"std\")
@@ -483,13 +543,16 @@ mod tests {
         let ctx = doc.ctx(&[], 0.0).unwrap();
         let mut key = |name: &str, res: f64| {
             let (setup, _, _) = study_setup(&mut doc, &ctx, name, Some(res), ink_lang::RunOpts::default().tol).unwrap();
-            warm_key(&mut doc, &ctx, name, (&setup).into())
+            let setup = SetupRef::from(&setup);
+            (warm_key(&mut doc, &ctx, name, setup), setup.cells_mem_key(&ctx).unwrap())
         };
-        let (a2, a1, b2) = (key("a", 2.0), key("a", 1.0), key("b", 2.0));
+        let ((a2, cells), (a1, finer), (b2, other)) = (key("a", 2.0), key("a", 1.0), key("b", 2.0));
         assert!(a2.is_some());
         assert_eq!(a2, a1, "a ladder's grids share one warm key");
         // An untagged shape keyed every face as none: the two studies shared one.
         assert_ne!(a2, b2, "a study holding and loading the other faces has its own");
+        assert_ne!(cells, finer, "a new grid needs new cells");
+        assert_ne!(cells, other, "the face held is part of the cells' key");
     }
 
     #[test]

@@ -54,6 +54,67 @@ fn threads_in_phase_hold_outright_and_out_of_phase_fail() {
     assert!(verdict(&turned) == "fails", "{}", pretty(&turned));
 }
 
+/// A clash in motion says when it first happens, up to when the two are proven clear, how deep it gets and when, and what
+/// parts them there: in JSON, and in the line `check` gives. One that clashes from the start says so.
+#[test]
+fn a_clash_in_motion_says_when_it_first_happens_and_how_deep_it_gets() {
+    let s = Scratch::new("clash-times");
+    let model = |name: &str, drive: &str| {
+        s.model(
+            name,
+            &format!(
+                "(import \"std\")\n(t-span 0 1s)\n(body slab (shape (box 10 10 10)))\n\
+                 (assembly root (instance a slab) (instance b slab (at (move 20 0 0)) (slide x {drive})))"
+            ),
+        )
+    };
+    let near = |x: &Value, want: f64, by: f64| x.as_f64().is_some_and(|x| (x - want).abs() < by);
+    // Out to 2 mm into it at half a second, and back: they touch where 12 sin (180 t) is 10.
+    let m = model("reach.ink", "(* -12 (sin (* 180deg/s t)))");
+    let row = pairs(&s.ink(["interfere", &m]).ok())[0].clone();
+    let (first, touch) = (&row["first_clash"], (10.0f64 / 12.0).asin() / std::f64::consts::PI);
+    assert!(near(&first["t"], touch, 1e-3) && near(&first["proven_clear_until"], touch, 1e-3) && near(&first["depth"], 0.0, 0.01), "{}", pretty(&row));
+    assert!(near(&row["t"], 0.5, 0.02) && near(&row["depth"], 1.0, 0.01), "{}", pretty(&row));
+    assert!(near(&row["parted_by"]["by"], 2.0, 0.02) && row["parted_by"]["move"] == "root/b", "{}", pretty(&row));
+    let said = pretty(&s.ink(["check", &m, "--stage", "proof"]).any());
+    assert!(said.contains("root/a and root/b overlap by at least 0.9999 mm at t = 0.5 s (first at t = 0.31") && said.contains("s, proven clear until 0.31"), "{said}");
+    let m = model("from-start.ink", "(+ -11 (* 5mm/s t))");
+    let row = pairs(&s.ink(["interfere", &m]).ok())[0].clone();
+    assert!(near(&row["first_clash"]["t"], 0.0, 1e-12) && row["first_clash"]["proven_clear_until"].is_null() && near(&row["depth"], 0.5, 0.01), "{}", pretty(&row));
+}
+
+/// How far clashes in motion are looked into is counted, so a busy machine says what an idle one does, and what was not
+/// looked into says so: no row is left without a word.
+#[test]
+fn clashes_past_what_one_call_looks_into_say_so() {
+    let s = Scratch::new("many-clashes");
+    let m = s.model(
+        "many.ink",
+        "(import \"std\")\n(t-span 0 1s)\n(body slab (shape (box 10 10 10)))\n\
+         (assembly root (for i (range 40) (instance a-$i slab (at (move 0 (* 30 i) 0))) (instance b-$i slab (at (move 20 (* 30 i) 0)) (slide x (* -12 (sin (* 180deg/s t)))))))\n",
+    );
+    let rows = pairs(&s.ink(["interfere", &m]).ok()).to_vec();
+    let clashes: Vec<&Value> = rows.iter().filter(|p| verdict(p) == "fails").map(|p| &p["first_clash"]).collect();
+    let (told, left): (Vec<&Value>, Vec<&Value>) = clashes.iter().partition(|c| c["t"].is_number());
+    assert!(clashes.len() == 40 && told.len() >= 11 && !left.is_empty() && left.iter().all(|c| c["not_looked_for"].as_str().unwrap().contains("--target root/a-")), "{clashes:?}");
+}
+
+/// The depth said is no more than the one found, in words and to an agent, and says so wherever it stands.
+#[test]
+fn a_depth_is_never_said_to_be_more_than_was_found() {
+    let s = Scratch::new("depth-down");
+    let cubes = |more: &str| {
+        s.model("cubes.ink", &format!("(import \"std\")\n(body slab (shape (box 10 10 10)))\n(assembly root (instance a slab) (instance b slab (at (move 9.7482 0 0))) {more})"))
+    };
+    let m = cubes("");
+    let row = pairs(&s.ink(["interfere", &m]).ok())[0].clone();
+    assert!((row["depth"].as_f64().unwrap() - 0.1259).abs() < 1e-6 && row["depth_is"] == "at least", "{}", pretty(&row));
+    let said = pretty(&s.ink(["check", &m, "--stage", "proof"]).any());
+    assert!(said.contains("overlap by at least 0.1258 mm"), "{said}");
+    let held = pairs(&s.ink(["interfere", &cubes("(contact a b (box 100 100 100))")]).ok())[0].clone();
+    assert!(held["allowed_overlap"]["depth_is"] == "at least", "{}", pretty(&held));
+}
+
 /// What a contact hides and how deep, a contact that hides nothing, an overlap as deep as the accuracy, and a move that
 /// parts two solids: what a row says besides its verdict.
 #[test]
@@ -68,19 +129,22 @@ fn a_row_says_how_deep_a_contact_hides_an_overlap_and_what_parts_one() {
         run("held", "(instance a slab) (instance b slab (at (move 0 0 5))) (instance c slab (at (move 90 0 0))) (contact a b (box 100 100 100)) (contact a c (box 1 1 1))", &[]);
     assert!(near(&pairs(&held)[0]["allowed_overlap"]["depth"], 2.5), "{}", pretty(&held));
     assert_eq!(held["contacts_holding_nothing"], json!([["root/a", "root/c"]]), "{}", pretty(&held));
+    // The bare overlap also reads the solved input when a contact permits it.
+    let solved = run("solved", r#"(instance a slab) (instance b slab (at (move 0 0 (estimate-when 5 1 "offset")))) (contact a b (box 100 100 100))"#, &[]);
+    assert!(near(&pairs(&solved)[0]["allowed_overlap"]["depth"], 2.5), "{}", pretty(&solved));
     let fit = "(relate a b (lambda (fa fb sa sb) (relation press (zone \"all\" (box 100 100 100)))))";
     let fits = run("fits", &format!("(instance a slab) (instance b slab (at (move 0 0 10))) (instance c slab (at (move 90 0 0))) {fit} {}", fit.replace("a b", "a c")), &[]);
     assert_eq!(fits["contacts_holding_nothing"], json!([["root/a", "root/c"]]), "a stated fit whose parts meet is not idle: {}", pretty(&fits));
     let sunk = pairs(&run("sunk", "(instance a slab) (instance b slab (at (move 0 0 9.5)))", &[]))[0].clone();
     assert!(near(&sunk["depth"], 0.25) && near(&sunk["parted_by"]["by"], 0.5) && sunk["parted_by"]["along"] == json!([0.0, 0.0, 1.0]), "{}", pretty(&sunk));
     let tie = pairs(&run("tie", "(instance a boss) (instance b plug)", &["--accuracy", "0.1"]))[0].clone();
-    assert!(verdict(&tie) == "unknown" && near(&tie["overlap"]["depth"], 0.1) && tie["hint"].as_str().unwrap().contains("overlap by 0.100 mm"), "{}", pretty(&tie));
+    assert!(verdict(&tie) == "unknown" && near(&tie["overlap"]["depth"], 0.1) && tie["hint"].as_str().unwrap().contains("overlap by at least 0.09999 mm"), "{}", pretty(&tie));
     let pin = pairs(&run("pin", "(instance a boss) (instance b plug)", &["--accuracy", "0.05"]))[0].clone();
     assert!(verdict(&pin) == "fails" && pin["parted_by"].is_null(), "no side step clears a plug from its hole: {}", pretty(&pin));
 }
 
 #[test]
-#[ignore = "slow: owed for a change to threads or interfere over tolerances"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to threads or interfere over tolerances")]
 fn a_seated_thread_moved_over_a_tolerance_holds_only_where_every_value_is_clear() {
     let s = Scratch::new("threads-ranged");
     let pair = |tol: f64| {
@@ -95,7 +159,7 @@ fn a_seated_thread_moved_over_a_tolerance_holds_only_where_every_value_is_clear(
 }
 
 #[test]
-#[ignore = "slow: owed for a change to interfere's t-ranged proof of parts on a path (a chain's links)"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to interfere's t-ranged proof of parts on a path (a chain's links)")]
 fn a_chain_of_links_is_proven_clear_over_its_run_with_no_pair_left_to_its_moments() {
     let d = ink(["interfere", &root("examples/chain-drive.ink")]);
     assert!(d["all_pairs_proven_clear"] == true && d["undecided_pairs"] == 0 && d["overlapping_pairs"] == 0, "{}", pretty(&d));
@@ -289,7 +353,9 @@ fn moving_pairs_answer_alike_on_one_thread_and_four() {
     let one = rows("1");
     assert_eq!(one, rows("4"));
     let ab = one.iter().find(|p| p["pair"] == json!(["root/a", "root/b"])).expect("a and b");
-    assert!(verdict(ab) == "fails" && ab["motion"]["how"] == "measured" && ab["t"] == 0.9375, "{}", pretty(ab));
+    assert!(verdict(ab) == "fails" && ab["motion"]["how"] == "measured", "{}", pretty(ab));
+    // At its deepest, at the end; and when the largest cubes, 2.05 mm, met: 10 - 9 t = 2.05.
+    assert!(ab["t"] == 1.0 && (num(&ab["first_clash"]["t"]) - 7.95 / 9.0).abs() < 0.001, "{}", pretty(ab));
     assert!(one.iter().filter(|p| pretty(&p["pair"]).contains("root/c")).all(|p| verdict(p) == "holds estimate"), "{one:?}");
 }
 
@@ -566,8 +632,8 @@ fn no_reported_clashes_still_needs_proof_for_every_pair() {
 
 /// Audit P1-4: an arm turned by its joint, clear of a post at every angle, so only a jump leaves the pair unsettled.
 /// A floor stepping several whole numbers within each of the search's finest pieces, a pulse out and back within
-/// one, and a jump at 0.9 s after more moments where the drive's sides meet than the search follows all used to
-/// pass. A wave that switches on t without jumping still does.
+/// one, a jump at 0.9 s after many moments where the drive's sides meet, and two switches flipping together all used
+/// to pass. A wave that switches on t without jumping still does.
 #[test]
 fn a_joint_that_jumps_between_the_moments_searched_is_not_passed() {
     let s = Scratch::new("interfere-jumps");
@@ -591,7 +657,8 @@ fn a_joint_that_jumps_between_the_moments_searched_is_not_passed() {
     for (drive, said) in [
         ("(* 90 (floor (* 10000 (/ t 1s))))".to_string(), "joint 'root/a' jumps by 180 degrees at t = 0 (from 0 to 180)"),
         ("(select (- (* (- (/ t 1s) 0.3) (- (/ t 1s) 0.3)) 1e-10) 90 0)".into(), "joint 'root/a' is not shown not to jump between t = 0.2998 and 0.3"),
-        (format!("(+ 50 {meets} (select (- t 0.9s) 0 90))"), "may switch at more than 64 moments"),
+        (format!("(+ 50 {meets} (select (- t 0.9s) 0 90))"), "joint 'root/a' jumps by 117.5 degrees at t = 0.9 (from 37.62 to 155.2)"),
+        ("(- (select (- t 0.5s) 0 45) (select (- t 0.5s) 45 0))".into(), "joint 'root/a' jumps by 90 degrees at t = 0.5"),
     ] {
         let (status, note) = pair(&drive);
         assert!(status == "unknown" && note.contains(said), "{drive}: {status}: {note}");
@@ -607,5 +674,108 @@ fn a_clash_of_microns_says_how_deep() {
     let m = s.model("press.ink", "(import \"std\")\n(body cube (shape (box 10 10 10)))\n(assembly root (instance a cube) (instance b cube (at (move 9.992 0 0))))\n");
     let d = ink(["interfere", &m]);
     let said = d["blockers"][0]["detail"].as_str().unwrap();
-    assert!(d["verdict"] == "failed" && said.contains("overlap by 0.004 mm") && said.contains("0.008 mm along"), "{said}");
+    assert!(
+        d["verdict"] == "failed" && (said.contains("overlap by at least 0.004 mm") || said.contains("overlap by at least 0.003999 mm")) && said.contains("0.008 mm along"),
+        "{said}"
+    );
+}
+
+/// Told to stop, a long run answers with what it has, as one out of time does: here the clash that it named first.
+#[cfg(unix)]
+#[test]
+fn a_run_told_to_stop_gives_what_it_has() {
+    let s = Scratch::new("stopped-by-signal");
+    let m = s.model(
+        "slow.ink",
+        "(import \"std\")\n(t-span 0 1s)\n(body ball (shape (sphere 5)))\n\
+         (def wave (+ (* (sin (* x 30deg)) (cos (* y 30deg))) (* (sin (* y 30deg)) (cos (* z 30deg))) (* (sin (* z 30deg)) (cos (* x 30deg)))))\n\
+         (for i (range 12) (body in-$i (shape (max (sphere (+ 30 i)) (- wave 0.0001)))) (body out-$i (shape (max (sphere (+ 30 i)) (- 0.0004 wave)))))\n\
+         (assembly root (instance c ball (at (move 0 0 1000))) (instance d ball (at (move 4 0 1000)))\n\
+           (for i (range 12) (instance in-$i in-$i (at (rot-x (* 20deg (/ t 1s))) (move (* 100 i) 0 0)))\n\
+             (instance out-$i out-$i (at (rot-x (* 20deg (/ (+ t 0.000001s) 1s))) (move (* 100 i) 0 0)))))\n",
+    );
+    let mut run = std::process::Command::new(crate::INK);
+    run.args(["interfere", &m]).env("TMPDIR", s.as_os_str()).env("INK_NO_CACHE", "1").env("INK_NO_PLUGINS", "1");
+    let mut child = run.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert!(child.try_wait().unwrap().is_none(), "it runs long enough to be stopped");
+    // SAFETY: a signal to a child that this test started and has not waited for.
+    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    let out = child.wait_with_output().unwrap();
+    let d: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"));
+    assert!(out.status.code() == Some(3) && d["stopped"] == true && d["stopped_why"].as_str().is_some_and(|w| w.contains("told to stop")), "{:?} {}", out.status, pretty(&d));
+    assert!(d["overlapping_pairs"] == 1 && pairs(&d)[0]["pair"] == json!(["root/c", "root/d"]), "{}", pretty(&d));
+}
+
+/// What an estimate alone answers is summed up in one line, apart from what is undecided, and is never proven.
+#[test]
+fn pairs_that_an_estimate_answers_are_summed_up() {
+    let s = Scratch::new("by-estimate");
+    let m = s.model(
+        "wired.ink",
+        "(import \"std\")\n(body deck (shape (box-bounds -80 80 -50 50 -3 0)))\n\
+         (body unit (shape (box-bounds -8 8 -10 10 0 20)) (port q (at (rot-x 90) (move 0 -10 16)) (pins a b) (pitch 6) (lead 3)))\n\
+         (assembly root (instance deck deck) (instance a unit (at (move -50 30 0))) (instance b unit (at (move 50 30 0)))\n\
+           (wiring loom (wire one a/q/a b/q/a (fep-wire 24)) (wire two a/q/b b/q/b (fep-wire 24))))\n",
+    );
+    let d = ink(["interfere", &m]);
+    let sum = &d["by_estimate"];
+    let all = sum["pairs"].as_u64().unwrap() + sum["apart_by_boxes"].as_u64().unwrap();
+    assert!(all == 7 && sum["overlapping"] == 0 && d["undecided_pairs"] == 0 && d["all_pairs_proven_clear"] == false && d["verdict"] == "incomplete", "{}", pretty(&d));
+    let note = sum["note"].as_str().unwrap();
+    assert!(note.contains("none of them is proven") && note.contains("By it none overlaps"), "{note}");
+    // Two parts beside the wires, one placed by an estimate: the line never says of all what it saw of some.
+    let text = std::fs::read_to_string(&m).unwrap();
+    let beside = |shape: &str, x: &str| {
+        let two = format!("(body bit (shape {shape}))\n(assembly root (instance c bit (at (move 0 0 300))) (instance e bit (at (move (estimate-when {x} 1 \"ok\") 0 300)))");
+        ink(["interfere", &s.model("beside.ink", &text.replace("(assembly root", &two))])["by_estimate"].clone()
+    };
+    let count = |sum: &Value| ["apart_by_boxes", "overlapping", "meet_by_design", "touching", "seen_apart", "not_measured"].map(|k| sum[k].as_u64().unwrap());
+    let alone = count(sum);
+    for (shape, x, kind) in [("(box 10 10 10)", "5", 1), ("(box 10 10 10)", "10", 3), ("(box 10 10 10)", "10.01", 0), ("(sphere 5)", "10.04", 0)] {
+        let sum = beside(shape, x);
+        let now = count(&sum);
+        assert!(now[kind] > alone[kind] && now.iter().sum::<u64>() == sum["pairs"].as_u64().unwrap() + now[0], "{shape} {x}: {sum}");
+    }
+    // A part that is an estimate for what the design leaves out names it.
+    let sum = beside("(tag \"estimated: feature the jack's rear: the panel's thickness is not stated\" (box 10 10 10))", "10");
+    assert!(sum["note"].as_str().unwrap().contains("What is estimated: the jack's rear: the panel's thickness is not stated"), "{sum}");
+    let proof = ink(["check", &m, "--stage", "proof"]);
+    let blocker = proof["blockers"].as_array().unwrap().iter().find(|b| b["check"] == "clearance").unwrap();
+    assert!(blocker["reason"] == "estimated" && blocker["detail"].as_str().is_some_and(|x| x.contains("By it none overlaps")), "{blocker}");
+    assert!(pairs(&proof["checks"]["clearance"]).iter().all(|p| p["status"] != "holds"), "{}", pretty(&proof["checks"]["clearance"]));
+}
+
+/// What counts overlaps says first how many wires it is without. And of a bare wire that lies in the plate it is screwed to, that
+/// the plate is what it ends on.
+#[test]
+fn wires_that_are_not_laid_are_told_before_what_is_counted() {
+    let s = Scratch::new("unlaid");
+    let m = s.model(
+        "wired.ink",
+        "(import \"std\")\n(body plate (shape (box-bounds -8 8 -10 10 -4 0)) (port p (axes (origin -4 0 0) (x 0 -1 0) (z 1 0 0)) (pins a b) (pitch 6) (lead 14)))\n\
+         (assembly root (instance a plate) (instance b plate (at (rot-z 180) (move 90 0 0)))\n\
+           (wiring loom (wire one a/p/a b/p/b (fep-wire 20)) (wire two a/p/b b/p/a (fep-wire 20) (length 30))))\n",
+    );
+    let d = ink(["interfere", &m]);
+    let note = "Ink could not lay all of 1 wire: root/loom/two. These results cover no more than the pieces it laid. Run `ink require FILE --name 'wiring:*/laid/*'` to see why.";
+    assert!(d["wires_not_laid"] == json!({"note": note, "wires": ["root/loom/two"]}), "{}", pretty(&d));
+    assert!(d["by_estimate"]["note"].as_str().unwrap().starts_with(note), "{}", pretty(&d));
+    let one = pairs(&d).iter().find(|p| p["status"] == "fails" && p["pair"] == json!(["root/a", "root/loom/one"])).unwrap_or_else(|| panic!("{}", pretty(&d)));
+    assert!(one["note"].as_str().is_some_and(|x| x.contains("the part the wire ends on") && x.contains("lug")), "{one}");
+    let edit = ink(["check", &m, "--stage", "edit"]);
+    assert!(edit["checks"]["clearance"]["wires_not_laid"]["note"] == note, "{}", pretty(&edit));
+    // Placed twice, it is two everywhere, and in no bill.
+    let twice = s.model("twice.ink", "(import \"std\") (import \"wired.ink\" as w) (assembly root (instance u0 w.root) (instance u1 w.root (at (move 0 0 50))))\n");
+    let two = json!(["root/u0/loom/two", "root/u1/loom/two"]);
+    let (load, edit) = (ink(["check", &twice, "--load"]), ink(["check", &twice, "--stage", "edit"]));
+    for d in [&ink(["interfere", &twice]), &load, &edit["checks"]["clearance"], &edit["checks"]["bom"]] {
+        assert!(d["wires_not_laid"]["wires"] == two, "{}", pretty(d));
+    }
+    // One of the file's own that the machine leaves out is asked for all the same: its load says so, once.
+    let spare = std::fs::read_to_string(&m).unwrap().replace("(assembly root", "(assembly unit") + "(assembly root (instance a plate))\n";
+    let load = ink(["check", &s.model("spare.ink", &spare), "--load"]);
+    assert!(load["wires_not_laid"]["wires"] == json!(["unit/loom/two (in unit, which nothing places here)"]), "{}", pretty(&load));
+    let counted = edit["checks"]["bom"]["quantities"].as_object().unwrap();
+    assert!(counted.keys().any(|k| k.ends_with("loom/one")) && !counted.keys().any(|k| k.ends_with("loom/two")), "{counted:?}");
 }

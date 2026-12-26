@@ -50,6 +50,31 @@ fn moving_cubes(at: f64) -> (ModelView, Result<Plan, InkError>) {
     planned(&src, Some((0.0, 1.0)))
 }
 
+#[test]
+fn a_kept_cover_is_of_its_own_question() {
+    // One cube passes the other: clear of it for part of the motion, through it for the rest.
+    let src = "(import \"std\")\n(t-span 0 1s)\n(body cube (shape (box 2 2 2)))\n\
+         (assembly root (instance a cube) (instance b cube (at (move (- 6 (* 8mm/s t)) 0 0))))";
+    let (mut v, plan) = planned(src, Some((0.0, 1.0)));
+    let plan = plan.unwrap();
+    v.known = looks::known(&mut v, &plan.items, &plan.over);
+    let mut asked = plan.askable(&mut v, &[0], None).pop().flatten().expect("two boxed cubes");
+    let everywhere = ([-10.0; 3], [10.0; 3]);
+    let mut seen = Vec::new();
+    for (span, gap, strict) in [((0.0, 0.4), 0.0, false), ((0.0, 1.0), 0.0, false), ((0.0, 0.4), 1.0, false), ((0.0, 0.5), 0.0, false), ((0.0, 0.5), 0.0, true)] {
+        asked.met = vec![(span, everywhere)];
+        for side in &mut asked.sides {
+            side.grown = Some(side.covered.clone()).filter(|_| gap > 0.0);
+            (side.gap, side.strict) = (gap, strict);
+        }
+        let now = looks::covered_now(&asked);
+        // Worked out, then as it was kept.
+        assert_eq!([looks::covered(&asked), looks::covered(&asked)], [now; 2], "{span:?} {gap} {strict}");
+        seen.push(now);
+    }
+    assert!(seen.contains(&true) && seen.contains(&false), "{seen:?}");
+}
+
 fn check_moving(v: &mut ModelView, plan: &Plan) -> Check {
     let (a, b) = placed_fields(v, &plan.items, (0, 1));
     let proven = plan.proven_box(v, 0, None);
@@ -520,7 +545,7 @@ fn rigid_pairs_are_proved_in_their_carrier_over_axes_and_ranged_joints() {
         let plan = plan.unwrap();
         assert_eq!(plan.candidates.len(), 1);
         assert!(plan.asks.first().is_some_and(|(_, _, fr)| fr.is_some()), "{carrier}");
-        let pairs = plan.run_ranged(&mut v, None, &|_| None).unwrap();
+        let pairs = plan.run(&mut v, None, &|_| None).unwrap();
         let Answer::Still { check, .. } = &pairs[0].answer else { panic!("{carrier}") };
         assert_eq!(check.status, Status::Holds);
         assert!(check.accuracy.is_some());
@@ -541,7 +566,7 @@ fn a_joint_that_jumps_past_a_post_is_not_settled() {
             (assembly root (instance post post (at (rot-z 45))) (instance a arm (at) (turn z {drive})))"#
         );
         let (mut v, plan) = planned(&src, Some((0.0, 1.0)));
-        let pairs = plan.unwrap().run_ranged(&mut v, None, &|_| None).unwrap();
+        let pairs = plan.unwrap().run(&mut v, None, &|_| None).unwrap();
         // No pair asked: their boxes over the motion are apart.
         pairs.first().map(|p| match &p.answer {
             Answer::Moving { check } | Answer::Still { check, .. } => check.clone(),
@@ -554,6 +579,17 @@ fn a_joint_that_jumps_past_a_post_is_not_settled() {
     assert!(why.starts_with("joint 'root/a' jumps by 90 degrees at t = 0.5 (from 0 to 90)"), "{why}");
     assert_eq!(arm("(* 90 (clamp (/ t 1s) 0 1))").unwrap().status, Status::Fails);
     assert!(arm("(select (- t 0.5s) 0 (* 40 (/ (- t 0.5s) 1s)))").is_none_or(|c| c.status == Status::Holds));
+}
+
+/// The plan's first pair, asked by the search over all of t alone: no moment is looked at first.
+fn over_t(v: &mut ModelView, plan: &Plan) -> claims::Check {
+    let fields = placed_fields(v, &plan.items, plan.candidates[0]);
+    let claim = claims::pair_claim(&mut v.doc.g, fields, plan.zones[0]);
+    let span = v.motion.unwrap();
+    match motion::ranged(v, &claim, None, span, ClaimOptions { accuracy: Some(plan.tols[0]), ..Default::default() }, None).unwrap() {
+        motion::Ranged::Decided(c) => c,
+        _ => panic!("not decided over t"),
+    }
 }
 
 #[test]
@@ -570,9 +606,9 @@ fn reflected_carrier_returns_a_world_witness_outside_both_contact_zones() {
     let (mut v, plan) = planned(src, Some((0.0, 1.0)));
     let plan = plan.unwrap();
     let world = plan.world_question(&mut v, 0).node;
-    let pairs = plan.run_ranged(&mut v, None, &|_| None).unwrap();
-    assert_eq!(pairs[0].zones, [0, 1]);
-    let Answer::Moving { check } = &pairs[0].answer else { panic!("the first contact zone moves") };
+    let check = &over_t(&mut v, &plan);
+    let pairs = plan.run(&mut v, None, &|_| None).unwrap();
+    assert!(pairs[0].zones == [0, 1] && pairs[0].overlaps());
     assert_eq!(check.status, Status::Fails);
     assert!(check.accuracy.is_some());
     let claims::Evidence::Empty(p) = &check.evidence else { panic!("{check:?}") };
@@ -602,7 +638,9 @@ fn a_carrier_cannot_hide_motion_inside_it() {
             (assembly root (instance p payload (at) (slide y (* 10mm/s t))))"#
         );
         let (mut v, plan) = planned(&src, Some((0.0, 1.0)));
-        let pairs = plan.unwrap().run_ranged(&mut v, None, &|_| None).unwrap();
+        let plan = plan.unwrap();
+        assert_eq!(over_t(&mut v, &plan).status, Status::Fails, "{src}");
+        let pairs = plan.run(&mut v, None, &|_| None).unwrap();
         assert!(pairs[0].overlaps(), "{src}");
     }
 }
@@ -617,7 +655,7 @@ fn matching_instance_names_do_not_cancel_relative_travel() {
                           (instance right half (at) (slide x (neg dx))))
         (assembly root (instance p payload (at) (slide y (ranged -150 150))))"#;
     let (mut v, plan) = planned(src, None);
-    let pairs = plan.unwrap().run_ranged(&mut v, None, &|_| None).unwrap();
+    let pairs = plan.unwrap().run(&mut v, None, &|_| None).unwrap();
     assert!(pairs[0].overlaps());
 }
 
@@ -642,7 +680,7 @@ fn parts_that_ride_one_ranged_travel_are_proved_where_they_meet() {
         let plan = plan.unwrap();
         assert_eq!(plan.candidates.len(), 1, "{src}");
         let framed = plan.asks.first().is_some_and(|(_, _, fr)| fr.is_some());
-        let pairs = plan.run_ranged(&mut v, None, &|_| None).unwrap();
+        let pairs = plan.run(&mut v, None, &|_| None).unwrap();
         (framed, pairs[0].status())
     };
     for turn in ["", "(rot-x 90)", "(rot-y 30) (rot-z 17)"] {
@@ -666,7 +704,7 @@ fn a_ranged_carrier_preserves_the_contact_exception_and_the_overlap_outside_it()
             (assembly root (instance p payload (at) (slide x (ranged -150 150))))"#
         );
         let (mut v, plan) = planned(&src, None);
-        let pairs = plan.unwrap().run_ranged(&mut v, None, &|_| None).unwrap();
+        let pairs = plan.unwrap().run(&mut v, None, &|_| None).unwrap();
         assert_eq!(pairs[0].zones, [0]);
         assert_eq!(pairs[0].status(), want);
     }
@@ -1055,8 +1093,20 @@ fn a_belt_contact_band_is_proved_in_pieces_where_the_route_changes_with_the_driv
     let (mut v, plan) = belt_pair(&routed(TRACED, "0"));
     let clear = check_moving(&mut v, &plan);
     assert!(clear.holds_guaranteed() && clear.held == Some(claims::Held::Outright) && clear.note.is_some_and(|s| s.contains("contact band")), "{clear:?}");
+    // A second zone set down where the wheel is not allows nothing, and takes nothing from the band.
+    let twice = |wheel: &str| {
+        let one = "(contact wheel belt (band 6.5 7.8 3.5))";
+        let model = routed(wheel, "0");
+        assert!(model.contains(one));
+        model.replace(one, &format!("{one} (contact wheel belt (move (band 6.5 7.8 3.5) 0 0 61))"))
+    };
+    let (mut v, plan) = belt_pair(&twice(TRACED));
+    let clear = check_moving(&mut v, &plan);
+    assert!(clear.held == Some(claims::Held::Outright) && clear.note.is_some_and(|s| s.contains("contact band")), "{clear:?}");
     // A flange inside the belt's width, and a belt that rides up into the flange late in the span.
     let clash = TRACED.replace("(move (cylinder-z 10 1) 0 0 4)", "(move (cylinder-z 10 1) 0 0 4) (move (cylinder-z 10 1) 0 0 2)");
+    let (mut v, plan) = belt_pair(&twice(&clash));
+    assert_eq!(check_moving(&mut v, &plan).status, Status::Fails, "a flange in the belt's width, and a stray zone");
     for (what, wheel, lift) in [("a flange in the belt's width", clash.as_str(), "0"), ("a belt lifted late", TRACED, "(* 2 (clamp (* 10 (- u 0.9)) 0 1))")] {
         let (mut v, plan) = belt_pair(&routed(wheel, lift));
         let c = check_moving(&mut v, &plan);
@@ -1251,8 +1301,9 @@ fn a_moving_wire_can_leave_its_contact_zone_between_clear_ends() {
                 (contact socket wire (rod-z .52 .5 1.1 0 0)))"#
         );
         let (mut v, plan) = planned_to(&source, Some((0., 1.)), Some(0.05));
-        let pairs = plan.unwrap().run_ranged(&mut v, None, &|_| None).unwrap();
-        let Answer::Moving { check } = &pairs[0].answer else { panic!("moving pair") };
+        let plan = plan.unwrap();
+        let check = over_t(&mut v, &plan);
+        assert_eq!(plan.run(&mut v, None, &|_| None).unwrap()[0].status(), want);
         assert_eq!(check.status, want, "{check:?}");
         assert_eq!(check.accuracy, Some(0.05));
         let motion = check.motion.as_ref().unwrap();
@@ -1468,4 +1519,330 @@ fn a_clash_over_a_range_measures_what_overlaps_where_it_was_found() {
     let ink_kernel::query::Verdict::Disproven { params, .. } = &p.verdict else { panic!("{p:?}") };
     let shared = 4.0 * (2.0 - params[0].1);
     assert!((volume.estimate - shared).abs() < 0.03 * shared, "{} at {params:?}", volume.estimate);
+}
+
+#[test]
+fn a_moving_body_checks_its_guard_before_any_pair_is_boxed() {
+    let (_, plan) = planned(
+        r#"(import "std")
+        (t-span 0 1s)
+        (body stop (shape (select (estimate-when 0 0 "stop unavailable") (box 3 2 2) (box 2 2 2))))
+        (body block (shape (box 2 2 2)))
+        (assembly root (instance a stop (at (move (/ t 1s) 0 0))) (instance b block (at (move 8 0 0))))"#,
+        Some((0., 1.)),
+    );
+    let plan = plan.unwrap();
+    assert!(matches!(&plan.unsolved_items[..], [(name, e)] if name == "root/a" && e.message.contains("stop unavailable")));
+}
+
+#[test]
+fn a_guard_reads_the_estimates_it_depends_on_before_boxing_a_part() {
+    for (given, x, over) in [("(t-span 0 1s)", "(+ 10 (/ t 1s))", Some((0., 1.))), ("(param u 10 (tol -1 1))", "u", None)] {
+        let src = format!(
+            r#"(import "std")
+            {given}
+            (def a (estimate-when 2 1 "a"))
+            (def b (estimate-when 2 (> a 0) "b"))
+            (body p (shape (box b 2 2)))
+            (body q (shape (box 2 2 2)))
+            (assembly root (instance p p) (instance q q (at (move {x} 0 0))))"#
+        );
+        let (mut v, plan) = planned(&src, over);
+        let plan = plan.unwrap();
+        assert!(plan.unsolved_items.is_empty(), "{:?}", plan.unsolved_items);
+        let boxed = plan.boxed_apart;
+        let pairs = plan.run(&mut v, None, &|_| None).unwrap();
+        assert_eq!(boxed + pairs.iter().filter(|p| p.status() == Status::Holds).count(), 1);
+    }
+}
+
+#[test]
+fn a_wire_carried_on_a_slide_has_an_estimated_box() {
+    let src = r#"(import "std")
+        (t-span 0 1s)
+        (def u (* 20 (/ t 1s)))
+        (body socket (shape (box-bounds -2 2 -2 2 -4 0)) (port p (at) (pins pin) (lead 4)))
+        (body stop (shape (box 2 2 2)))
+        (assembly root
+          (instance a socket (at (rot-y 90) (move u 0 0)))
+          (instance b socket (at (rot-y -90) (move (+ 100 u) 0 0)))
+          (instance stop stop (at (move 500 0 0)))
+          (wiring loom (wire lead a/p b/p (fep-wire 24) (length 130))))"#;
+    let (_, plan) = planned(src, Some((0., 1.)));
+    let plan = plan.unwrap();
+    assert!(plan.unbounded_items.is_empty(), "{:?}", plan.unbounded_items);
+    assert_eq!(plan.boxed_apart - plan.apart, 1, "the lead and the stop are apart only by estimate");
+    let lead = plan.items.iter().position(|i| i.label.ends_with("/lead")).unwrap();
+    assert!(plan.over[lead].iter().any(|&((a, b), (lo, hi))| a <= 0.5 && b >= 0.5 && lo[0] <= 108. && hi[0] >= 108.), "the last straight crosses x=108 mid-travel");
+
+    // With the plugs moving apart the same cut is too short. The
+    // estimate at load must not clear the stop for the whole motion.
+    let short = src.replace("move u 0 0", "move 0 0 0").replace("100 u", "100 (* 3 u)");
+    let (_, plan) = planned(&short, Some((0., 1.)));
+    let plan = plan.unwrap();
+    assert_eq!(plan.boxed_apart, plan.apart);
+    assert!(plan.unbounded_items.iter().any(|p| p.ends_with("/lead")) || plan.unsolved_items.iter().any(|p| p.0.ends_with("/lead")));
+}
+
+#[test]
+fn a_post_can_stand_anywhere_in_its_strip_but_not_above_it() {
+    let src = r#"(import "std")
+        (body base (shape (max (box 10 10 2) (tag "estimated: feature post location" (cylinder-z .5 2)))))
+        (body pin (shape (sphere .1)))
+        (assembly root (instance a base) (instance b pin (at (move 2 0 0))) (instance c pin (at (move 2 0 3))))"#;
+    let (mut v, plan) = planned(src, None);
+    let plan = plan.unwrap();
+    assert_eq!((plan.boxed_apart, plan.apart), (2, 2));
+    let pairs = plan.run(&mut v, None, &|_| None).unwrap();
+    assert_eq!(pairs.len(), 1);
+    assert!(pairs[0].inexact.only_features());
+}
+
+#[test]
+fn a_known_bore_through_a_post_clears_the_screw_but_the_outer_wall_is_uncertain() {
+    let src = r#"(import "std")
+        (body post (shape (subtract
+          (max (cylinder-z 4 5) (tag "estimated: feature post radius" (cylinder-z 3 5)))
+          (cylinder-z 1 6))))
+        (body pin (shape (cylinder-z .2 7)))
+        (assembly root (instance boss post) (instance screw pin)
+          (instance near pin (at (move 3.5 0 0))) (instance edge pin (at (move 4.19 0 0)))
+          (instance hit pin (at (move 2 0 0))))"#;
+    let (mut v, plan) = planned_to(src, None, Some(0.05));
+    let pairs = plan.unwrap().run(&mut v, None, &|_| None).unwrap();
+    assert_eq!(pairs.len(), 4);
+    let pair = |name: &str| pairs.iter().find(|p| p.items.iter().any(|s| s.ends_with(name))).unwrap();
+    assert!(matches!(&pair("screw").answer, Answer::Still { check, .. } if check.holds_guaranteed()));
+    assert!(!pair("screw").inexact.any());
+    assert_eq!(pair("near").status(), Status::Holds);
+    assert!(pair("near").inexact.only_features());
+    // The pin enters the envelope by 0.01 mm but clears the nominal post by 0.99 mm.
+    assert_eq!(pair("edge").status(), Status::Holds);
+    assert!(pair("edge").inexact.only_features());
+    assert!(matches!(&pair("edge").answer, Answer::Still { check, volume: None } if matches!(check.held, Some(claims::Held::Outright))));
+    assert!(pair("hit").overlaps());
+    assert!(pair("hit").inexact.only_features());
+    let Answer::Still { volume: Some(volume), .. } = &pair("hit").answer else { panic!("expected a measured overlap") };
+    let expected = std::f64::consts::PI * 0.2_f64.powi(2) * 5.0;
+    assert!((volume.estimate - expected).abs() < 0.03 * expected);
+}
+
+#[test]
+fn a_cut_with_an_unknown_position_cannot_prove_void_or_metal_in_its_strip() {
+    let src = r#"(import "std")
+        (body base (shape (subtract (box 10 10 2)
+          (max (slab-x -1 1) (tag "estimated: feature drill location" (cylinder-z .5 4))))))
+        (body pin (shape (sphere .05)))
+        (assembly root (instance plate base) (instance bore pin)
+          (instance web pin (at (move .8 0 0))) (instance far pin (at (move 3 0 0))))"#;
+    let (mut v, _) = planned(src, None);
+    let items = v.doc.items("root").unwrap();
+    let [plate, bore, web, far] = std::array::from_fn(|i| v.doc.placed_field(&items[i]));
+    for (claim, proven) in [(Claim::Disjoint(plate, bore), false), (Claim::Subset(web, plate), false), (Claim::Subset(far, plate), true)] {
+        let answer = claims::check(&mut v, claim, None, Default::default()).unwrap();
+        assert_eq!(answer.status, Status::Holds);
+        assert_eq!(answer.holds_guaranteed(), proven);
+    }
+}
+
+#[test]
+fn four_drawn_posts_do_not_prove_a_board_fits_the_1591ebk() {
+    // Freeze the old base at the board section. The maker's two additional
+    // posts leave 88.2 mm between them, less than the board's 100 mm.
+    let src = r#"(import "std")
+        (def outside (extrude-z (rect-2d 190 111) 0 57))
+        (def shell (subtract outside (extrude-z (rect-2d 184 105) 2 62)))
+        (def four (warp (extrude-z (circle-2d 4) .2 57) (- (abs x) 90) (- (abs y) 50.5) z))
+        (body base (shape (min shell (max outside (tag "estimated: feature lid posts" four)))))
+        (body board (shape (extrude-z (rect-2d 164 100) 10 11.6)))
+        (body stop (shape (move (box 1 1 1) 99 0 10)))
+        (assembly root (instance a base) (instance b board) (instance c stop))"#;
+    let (mut v, _) = planned(src, None);
+    let items = v.doc.items("root").unwrap();
+    let [base, board, stop] = std::array::from_fn(|i| v.doc.placed_field(&items[i]));
+    for (part, proven) in [(board, false), (stop, true)] {
+        let answer = claims::check(&mut v, Claim::Disjoint(base, part), None, Default::default()).unwrap();
+        assert_eq!(answer.status, Status::Holds);
+        assert_eq!(answer.holds_guaranteed(), proven);
+    }
+    let gaps = spacing::keep_apart(&mut v, &items, 1., &|_, _| spacing::Ask::Everywhere, None, None).unwrap();
+    assert_eq!((gaps.apart, gaps.near.len()), (2, 1));
+}
+
+#[test]
+fn only_the_known_floor_can_hold_a_part_next_to_an_estimated_post() {
+    let src = r#"(import "std")
+        (body case (shape (min (extrude-z (rect-2d 20 20) -1 0)
+          (tag "estimated: feature post" (extrude-z (circle-2d 1) 0 6)))))
+        (body pin (shape (box 1 1 1)))
+        (assembly root (instance a case) (instance b pin (at (move 5 0 .5)))
+          (instance c pin (at (move 0 0 6.5))))"#;
+    let (mut v, _) = planned(src, None);
+    let items = v.doc.items("root").unwrap();
+    let found = crate::loose::at_start(&mut v, &items, &[], 1.).unwrap().unwrap();
+    assert!(found.loose.is_empty());
+    assert_eq!(found.open, ["root/c"]);
+}
+
+#[test]
+fn a_strip_with_no_known_length_can_still_miss_a_whole_box() {
+    let src = r#"(import "std")
+        (body base (shape (max (slab-z 0 2) (tag "estimated: feature post" (move (cylinder-z .5 2) 0 0 1)))))
+        (body pin (shape (sphere .1)))
+        (assembly root (instance a base) (instance b pin (at (move 2 0 1)))
+          (instance c pin (at (move 2 0 3))))"#;
+    let (_, plan) = planned(src, None);
+    let plan = plan.unwrap();
+    assert_eq!((plan.boxed_apart, plan.apart), (3, 2));
+}
+
+/// A wire that hangs in a loop between two sockets that slide apart, with `extra` beside it.
+fn loop_with(says: &str, extra: &str, way: &str) -> String {
+    format!(
+        r#"(import "std") (t-span 0 1s) {says}
+        (body socket (shape (box-bounds -2 2 -2 2 -4 0)) (port p (at) (pins pin) (lead 4)))
+        (body post (shape (box-bounds -3 3 -3 3 -3 3)))
+        (body clip (shape (box-bounds -3 3 0.7 4 -3 3)) (hold grip (at) (grip 6)))
+        (assembly rig
+          (instance a socket (at (rot-y 90)))
+          (instance b socket (at (rot-y -90) (move (+ 100 (* 10 (/ t 1s))) 0 0)))
+          {extra}
+          (wiring loom (wire lead a/p b/p (fep-wire 24) {way})))
+        (assembly root (instance rig rig))"#
+    )
+}
+
+const INSIDE: &str = "(instance post post (at (move 50 0 -8)))";
+
+/// Of the pair of the loop and `part`: whether the load answers it, and its status.
+fn told((mut v, plan): (ModelView, Result<Plan, InkError>), part: &str) -> (bool, claims::Status) {
+    let plan = plan.unwrap();
+    let k = plan
+        .facts
+        .iter()
+        .position(|f| f.items.iter().any(|i| i == "root/rig/loom/lead" || i == "root/rig/loom/lead-2") && f.items.iter().any(|i| i == part))
+        .unwrap_or_else(|| panic!("{part} is boxed apart, {:?}: {:?}", v.doc.bodies_not_laid(), plan.facts.iter().map(|f| &f.items).collect::<Vec<_>>()));
+    let by_load = plan.followed[k];
+    let row = plan.run(&mut v, None, &|_| None).unwrap().swap_remove(k);
+    if let Answer::Moving { check } = &row.answer {
+        assert_eq!(by_load, check.note.is_some_and(|n| n.contains("as the wire was laid")), "{:?}", check.note);
+        assert!(row.inexact.any(), "where it hangs is an estimate");
+    }
+    (by_load, row.status())
+}
+
+#[test]
+fn a_loop_is_answered_by_the_proof_it_was_laid_with() {
+    let src = loop_with("", INSIDE, "(length 130)");
+    assert_eq!(told(planned(&src, Some((0., 1.))), "root/rig/post"), (true, claims::Status::Holds));
+    // Over part of that motion it says as much, and over more of it nothing.
+    assert!(told(planned(&src, Some((0.2, 0.7))), "root/rig/post").0);
+    // Asked with no such proof, the answer is the same.
+    let (mut v, _) = planned(&src, Some((0., 1.)));
+    v.doc.followed.clear();
+    let plan = again(&mut v);
+    assert_eq!(told((v, Ok(plan)), "root/rig/post"), (false, claims::Status::Holds));
+}
+
+/// The proof is of the part where it stood: moved into the loop's way since, it is asked and found there.
+#[test]
+fn a_part_pushed_into_the_loop_since_is_asked_and_found_there() {
+    let (mut v, _) = planned(&loop_with("", INSIDE, "(length 130)"), Some((0., 1.)));
+    let (mut items, target) = (v.doc.items("root").unwrap(), v.doc.target("root"));
+    let post = items.iter_mut().find(|i| i.label == "root/rig/post").unwrap();
+    let at = post.instance.as_mut().unwrap();
+    at.1.t[2] = v.doc.g.constant(-35.);
+    let plan = plan(&mut v, items, target.as_ref(), None, None);
+    assert_eq!(told((v, plan), "root/rig/post"), (false, claims::Status::Fails));
+}
+
+/// Room is cut from what a wire is held in and what it ends in, before it is laid: that proves less than a pair asks.
+#[test]
+fn a_loop_in_its_own_hold_or_socket_is_asked() {
+    let clip = "(instance clip clip (at (rot-y 90) (move 12 0 0)))";
+    let held = loop_with("", clip, "clip/grip (stretch 110)");
+    assert_eq!(told(planned(&held, Some((0., 1.))), "root/rig/clip"), (false, claims::Status::Holds));
+    // A lip across the wire's way, a hair past the grip: near enough for it to be laid, and in it.
+    let lip = held.replace("(box-bounds -3 3 0.7 4 -3 3)", "(min (box-bounds -3 3 0.7 4 -3 3) (box-bounds -3 3 0.5 4 3 3.03))");
+    let (v, plan) = planned(&lip, Some((0., 1.)));
+    assert!(v.doc.followed.len() == 1, "it was laid");
+    assert_eq!(told((v, plan), "root/rig/clip"), (false, claims::Status::Fails));
+}
+
+#[test]
+fn a_loop_laid_at_one_setting_answers_for_no_other() {
+    let at = |says: &str| loop_with(says, "(instance post post (at (move 50 0 (- h 8))))", "(length 130)");
+    let slider = at("(param h 0 (limits -30 30))");
+    assert_eq!(told(planned(&slider, Some((0., 1.))), "root/rig/post"), (true, claims::Status::Holds));
+    let answers = |v: &mut ModelView| {
+        let plan = again(v);
+        plan.followed.iter().any(|&f| f)
+    };
+    let (mut v, _) = planned(&slider, Some((0., 1.)));
+    let k = v.doc.param_index("h").unwrap();
+    assert!(answers(&mut v));
+    v.ctx.params[k] = -1.;
+    assert!(!answers(&mut v), "another setting");
+    // Over a range of settings or a tolerance the view itself is refused: the loop was laid at one.
+    let (mut v, _) = planned(&slider, Some((0., 1.)));
+    assert!(v.set_param_spans(&[(k, (-1., 1.))]).is_err());
+    // One that neither the loop nor the part reads takes nothing from the proof.
+    let (mut v, _) = planned(&loop_with("(param other 0 (limits -1 1))", INSIDE, "(length 130)"), Some((0., 1.)));
+    v.set_param_spans(&[(v.doc.param_index("other").unwrap(), (-1., 1.))]).unwrap();
+    assert!(answers(&mut v));
+}
+
+/// Loads again from what the last load of the file kept: a changed file is answered from its own proof, or asked.
+#[test]
+fn a_changed_file_is_not_answered_by_the_proof_of_the_last() {
+    static CORE: crate::Registry = crate::Registry::new(&[]);
+    let dir = std::env::temp_dir().join(format!("ink-followed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("rig.ink");
+    let load = |extra: &str| {
+        std::fs::write(&file, loop_with("", extra, "(length 130)")).unwrap();
+        let doc = crate::Doc::load_file_in(&CORE, &file, &[]).unwrap();
+        let (ctx, _) = doc.ctx_at(&[], 0.).unwrap();
+        let mut v = ModelView::new(doc, ctx);
+        v.set_motion(Some((0., 1.))).unwrap();
+        let plan = again(&mut v);
+        (v, Ok(plan))
+    };
+    let holds = (true, claims::Status::Holds);
+    assert_eq!(told(load(INSIDE), "root/rig/post"), holds);
+    assert_eq!(told(load(INSIDE), "root/rig/post"), holds, "loaded again as it was");
+    // Where the loop hung there is now a part: it was laid anew, round it, and is as clear asked without that proof.
+    let low = "(instance post post (at (move 50 0 -35)))";
+    assert_eq!(told(load(low), "root/rig/post"), holds);
+    let (mut v, _) = load(low);
+    v.doc.followed.clear();
+    let plan = again(&mut v);
+    assert_eq!(told((v, Ok(plan)), "root/rig/post"), (false, claims::Status::Holds));
+    assert_eq!(told(load(INSIDE), "root/rig/post"), holds, "and back");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_guided_lead_answers_only_for_whole_parts_it_was_followed_past() {
+    let src = r#"(import "std") (t-span 0 1s)
+        (body plug (shape (box-bounds -2 2 -2 2 -4 0)) (port p (at) (pins pin) (lead 4)))
+        (body post (shape (box-bounds -3 3 -3 3 -3 3)) (frame under (at (move 0 0 -12))))
+        (assembly cell
+          (instance a plug (at (rot-y 90)))
+          (instance slide post (at (move (+ 20 (* 30 (/ t 1s))) 0 -3)))
+          (instance m post (at (move 50 0 -8)))
+          (instance b plug (at (rot-y -90) (move 100 0 0))))
+        (assembly rig (instance cell cell (at (rot-y (* 30deg/s t))))
+          (instance fixed post (at (move 45 0 -60)))
+          (wiring loom (wire lead cell/a/p cell/b/p (fep-wire 24) cell/m/under (length 115))))
+        (assembly root (instance rig rig))"#;
+    let plan = |s: &str| planned(s, Some((0., 1.)));
+    for name in ["root/rig/cell/m", "root/rig/cell/slide", "root/rig/fixed"] {
+        assert_eq!(told(plan(src), name), (true, claims::Status::Holds), "{name}");
+    }
+    assert!(!told(plan(src), "root/rig/cell/a").0);
+
+    // It starts clear. On the way through the wire the post must stop the proof.
+    let crosses = src.replace("45 0 -60", "50 0 (- (* 80 (/ t 1s)) 90)");
+    assert_eq!(told(plan(&crosses), "root/rig/fixed"), (false, claims::Status::Unknown));
 }

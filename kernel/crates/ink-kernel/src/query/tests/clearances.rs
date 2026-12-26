@@ -182,6 +182,31 @@ fn extrusions_apart_along_their_spans_are_as_far_as_the_gap_and_their_profiles()
     assert!(distance_up(p, q) < 1.42, "{p:?} {q:?}");
 }
 
+/// A strip's end in a slot deeper than high: where the slot's back is far, its two sides alone say how far the wall is, and
+/// what lies between them is between the wall's two halves and in neither.
+#[test]
+fn a_strip_is_clear_between_the_sides_of_a_deep_slot() {
+    use crate::test_fields::B;
+    use ink_core::graph::{BinOp, UnOp};
+    let mut b = B::new();
+    let (block, slot) = (b.cuboid([0.0, 4.0, 5.5], [8.0, 4.0, 5.5]), b.cuboid([0.0, -1.4662, 9.0], [4.31, 2.5338, 0.945]));
+    let beyond = b.un(UnOp::Neg, slot);
+    let wall = b.bin(BinOp::Max, block, beyond);
+    let far = b.cuboid([30.0, -6.0, 10.0], [8.0, 10.0, 10.0]);
+    let wall = b.bin(BinOp::Min, wall, far);
+    let strip = b.cuboid([0.0, -15.0, 9.0], [3.81, 15.0, 0.445]);
+    let (wall, strip) = (Arc::new(b.tape(wall)), Arc::new(b.tape(strip)));
+    let ways = [(wall.clone(), strip.clone(), false), (strip, wall, true)].map(|(grown, covered, swapped)| Way {
+        grown,
+        covered,
+        lo: [-4.31, -30.5, 8.055],
+        hi: [4.31, 0.5, 9.945],
+        swapped,
+    });
+    let (v, _, _, n) = clearance_now(&ways, &Ctx::new(0.0, vec![]), 0.4, 0.0125, BOXES);
+    assert!(matches!(v, Verdict::Proven), "{v:?} after {n} boxes");
+}
+
 #[test]
 fn clearances_of_extrusions_agree_with_their_distances() {
     use crate::test_fields::B;

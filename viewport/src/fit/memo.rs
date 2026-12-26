@@ -1,6 +1,6 @@
 //! Per-body caches of fits of boxes whose formula reads fewer than all three coordinates (every
 //! interior slice of an extruded gear, pulley, belt, plate or tube): keyed on the coordinates the
-//! formula reads, by its program's id where it is a program unshortened, else by its steps.
+//! formula reads and its steps.
 
 use super::Step;
 use super::boxes::{Part, apply_dyadic, can_halve, can_halve_exact, locate_dyadic};
@@ -52,7 +52,7 @@ fn hash_steps(ssa: &[Step], h: &mut Fx<true>) {
     }
 }
 
-pub(super) fn same_steps(a: &[Step], b: &[Step]) -> bool {
+fn same_steps(a: &[Step], b: &[Step]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.op == b.op && a.a == b.a && a.b == b.b && a.c == b.c && a.v.to_bits() == b.v.to_bits())
 }
 
@@ -87,10 +87,7 @@ impl Place {
 
 /// A cell's fitted parts, each kept on the axes its formula does not read as a dyadic piece of the
 /// cell (`locate_dyadic`), so a hit places them bit for bit in another cell of the same `Place`.
-pub struct AxisMemo {
-    by_prog: Shards<CachedProgFit>,
-    by_short: Shards<CachedShortFit>,
-}
+pub struct AxisMemo(Shards<CachedFit>);
 
 pub struct CachedPart {
     lo: [f32; 3],
@@ -100,14 +97,7 @@ pub struct CachedPart {
     hash: u64,
 }
 
-struct CachedProgFit {
-    prog_id: u32,
-    place: Place,
-    max_depth: [u8; 3],
-    parts: Arc<[CachedPart]>,
-}
-
-struct CachedShortFit {
+struct CachedFit {
     ssa: Box<[Step]>,
     place: Place,
     max_depth: [u8; 3],
@@ -118,34 +108,29 @@ const FITS_PER_SHARD: usize = 1024;
 
 impl AxisMemo {
     pub fn new() -> Self {
-        Self { by_prog: Shards::new(), by_short: Shards::new() }
+        Self(Shards::new())
     }
 
-    fn key_prog(prog_id: u32, axes: u8, lo: [f32; 3], hi: [f32; 3]) -> (u64, Place) {
-        let mut h = Fx::<true>::default();
-        prog_id.hash(&mut h);
-        let place = Place::new(axes, lo, hi, &mut h);
-        (h.finish(), place)
-    }
-
-    fn key_short(ssa: &[Step], axes: u8, lo: [f32; 3], hi: [f32; 3]) -> (u64, Place) {
+    fn key(ssa: &[Step], axes: u8, lo: [f32; 3], hi: [f32; 3]) -> (u64, Place) {
         let mut h = Fx::<true>::default();
         let place = Place::new(axes, lo, hi, &mut h);
         hash_steps(ssa, &mut h);
         (h.finish(), place)
     }
 
-    pub(super) fn get_prog(&self, prog_id: u32, axes: u8, lo: [f32; 3], hi: [f32; 3]) -> Option<Arc<[CachedPart]>> {
-        let (hash, place) = Self::key_prog(prog_id, axes, lo, hi);
-        self.by_prog.get(hash, |e| e.prog_id == prog_id && e.place == place, |e| halvable(axes, lo, hi, e.max_depth).then(|| e.parts.clone()))
+    pub(super) fn get(&self, ssa: &[Step], axes: u8, lo: [f32; 3], hi: [f32; 3]) -> Option<Arc<[CachedPart]>> {
+        let (hash, place) = Self::key(ssa, axes, lo, hi);
+        self.0.get(hash, |e| e.place == place && same_steps(&e.ssa, ssa), |e| halvable(axes, lo, hi, e.max_depth).then(|| e.parts.clone()))
     }
 
-    pub(super) fn get_short(&self, ssa: &[Step], axes: u8, lo: [f32; 3], hi: [f32; 3]) -> Option<Arc<[CachedPart]>> {
-        let (hash, place) = Self::key_short(ssa, axes, lo, hi);
-        self.by_short.get(hash, |e| e.place == place && same_steps(&e.ssa, ssa), |e| halvable(axes, lo, hi, e.max_depth).then(|| e.parts.clone()))
+    /// Keeps a cell's parts, where each is a piece of it halved.
+    pub(super) fn put(&self, ssa: &[Step], axes: u8, lo: [f32; 3], hi: [f32; 3], parts: &[Part]) {
+        let Some((max_depth, parts)) = Self::build_cached(axes, lo, hi, parts) else { return };
+        let (hash, place) = Self::key(ssa, axes, lo, hi);
+        self.0.put(hash, FITS_PER_SHARD, |e| e.place == place && e.ssa.len() == ssa.len(), || CachedFit { ssa: ssa.into(), place, max_depth, parts });
     }
 
-    pub(super) fn build_cached(axes: u8, lo: [f32; 3], hi: [f32; 3], parts: &[Part]) -> Option<([u8; 3], Arc<[CachedPart]>)> {
+    fn build_cached(axes: u8, lo: [f32; 3], hi: [f32; 3], parts: &[Part]) -> Option<([u8; 3], Arc<[CachedPart]>)> {
         let mut max_depth = [0u8; 3];
         let mut cached = Vec::with_capacity(parts.len());
         for p in parts {
@@ -161,20 +146,10 @@ impl AxisMemo {
         }
         halvable(axes, lo, hi, max_depth).then(|| (max_depth, Arc::from(cached)))
     }
-
-    pub(super) fn put_prog(&self, prog_id: u32, axes: u8, lo: [f32; 3], hi: [f32; 3], max_depth: [u8; 3], parts: Arc<[CachedPart]>) {
-        let (hash, place) = Self::key_prog(prog_id, axes, lo, hi);
-        self.by_prog.put(hash, FITS_PER_SHARD, |e| e.prog_id == prog_id && e.place == place, || CachedProgFit { prog_id, place, max_depth, parts });
-    }
-
-    pub(super) fn put_short(&self, ssa: &[Step], axes: u8, lo: [f32; 3], hi: [f32; 3], max_depth: [u8; 3], parts: Arc<[CachedPart]>) {
-        let (hash, place) = Self::key_short(ssa, axes, lo, hi);
-        self.by_short.put(hash, FITS_PER_SHARD, |e| e.place == place && e.ssa.len() == ssa.len(), || CachedShortFit { ssa: ssa.into(), place, max_depth, parts });
-    }
 }
 
 /// Each cached part, its inactive axes placed in the box `lo`..`hi`.
-pub(super) fn emit_cached(entries: &[CachedPart], axes: u8, lo: [f32; 3], hi: [f32; 3], on_part: &mut impl FnMut([f32; 3], [f32; 3], &Built, Option<u64>)) {
+pub(super) fn emit_cached(entries: &[CachedPart], axes: u8, lo: [f32; 3], hi: [f32; 3], mut on_part: impl FnMut([f32; 3], [f32; 3], &Built, u64)) {
     for cp in entries {
         let mut plo = cp.lo;
         let mut phi = cp.hi;
@@ -183,16 +158,13 @@ pub(super) fn emit_cached(entries: &[CachedPart], axes: u8, lo: [f32; 3], hi: [f
                 (plo[a], phi[a]) = apply_dyadic(lo[a], hi[a], cp.dyadic[a].0, cp.dyadic[a].1);
             }
         }
-        on_part(plo, phi, &cp.built, Some(cp.hash));
+        on_part(plo, phi, &cp.built, cp.hash);
     }
 }
 
 /// Per-body cache of `fit_exact` above the cell for formulas reading one or two axes: hits,
 /// empties and failures alike (those two keep only their `state`, all the caller reads of them).
-pub struct ExactAxisMemo {
-    by_prog: Shards<CachedProgExact>,
-    by_short: Shards<CachedShortExact>,
-}
+pub struct ExactAxisMemo(Shards<CachedExact>);
 
 enum CachedExactRes {
     Failed,
@@ -238,13 +210,7 @@ impl Level {
     }
 }
 
-struct CachedProgExact {
-    prog_id: u32,
-    at: Level,
-    res: CachedExactRes,
-}
-
-struct CachedShortExact {
+struct CachedExact {
     ssa: Box<[Step]>,
     at: Level,
     res: CachedExactRes,
@@ -254,40 +220,23 @@ const EXACT_PER_SHARD: usize = 512;
 
 impl ExactAxisMemo {
     pub fn new() -> Self {
-        Self { by_prog: Shards::new(), by_short: Shards::new() }
+        Self(Shards::new())
     }
 
-    fn key_prog(prog_id: u32, axes: u8, level: u32, lo: [f32; 3], hi: [f32; 3]) -> (u64, Level) {
-        let mut h = Fx::<true>::default();
-        prog_id.hash(&mut h);
-        let at = Level::new(axes, level, lo, hi, &mut h);
-        (h.finish(), at)
-    }
-
-    fn key_short(ssa: &[Step], axes: u8, level: u32, lo: [f32; 3], hi: [f32; 3]) -> (u64, Level) {
+    fn key(ssa: &[Step], axes: u8, level: u32, lo: [f32; 3], hi: [f32; 3]) -> (u64, Level) {
         let mut h = Fx::<true>::default();
         let at = Level::new(axes, level, lo, hi, &mut h);
         hash_steps(ssa, &mut h);
         (h.finish(), at)
     }
 
-    pub fn get_prog(&self, prog_id: u32, axes: u8, level: u32, lo: [f32; 3], hi: [f32; 3]) -> Option<Built> {
-        let (hash, at) = Self::key_prog(prog_id, axes, level, lo, hi);
-        self.by_prog.get(hash, |e| e.prog_id == prog_id && e.at == at, |e| Some(e.res.to_built()))
-    }
-
-    pub fn put_prog(&self, prog_id: u32, axes: u8, level: u32, lo: [f32; 3], hi: [f32; 3], built: &Built) {
-        let (hash, at) = Self::key_prog(prog_id, axes, level, lo, hi);
-        self.by_prog.put(hash, EXACT_PER_SHARD, |e| e.prog_id == prog_id && e.at == at, || CachedProgExact { prog_id, at, res: CachedExactRes::from_built(built) });
-    }
-
     pub fn get(&self, ssa: &[Step], axes: u8, level: u32, lo: [f32; 3], hi: [f32; 3]) -> Option<Built> {
-        let (hash, at) = Self::key_short(ssa, axes, level, lo, hi);
-        self.by_short.get(hash, |e| e.at == at && same_steps(&e.ssa, ssa), |e| Some(e.res.to_built()))
+        let (hash, at) = Self::key(ssa, axes, level, lo, hi);
+        self.0.get(hash, |e| e.at == at && same_steps(&e.ssa, ssa), |e| Some(e.res.to_built()))
     }
 
     pub fn put(&self, ssa: &[Step], axes: u8, level: u32, lo: [f32; 3], hi: [f32; 3], built: &Built) {
-        let (hash, at) = Self::key_short(ssa, axes, level, lo, hi);
-        self.by_short.put(hash, EXACT_PER_SHARD, |e| e.at == at && e.ssa.len() == ssa.len(), || CachedShortExact { ssa: ssa.into(), at, res: CachedExactRes::from_built(built) });
+        let (hash, at) = Self::key(ssa, axes, level, lo, hi);
+        self.0.put(hash, EXACT_PER_SHARD, |e| e.at == at && e.ssa.len() == ssa.len(), || CachedExact { ssa: ssa.into(), at, res: CachedExactRes::from_built(built) });
     }
 }

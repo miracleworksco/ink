@@ -11,17 +11,21 @@ pub use ink_kernel::motion::{MAX_STEPS, Motion};
 use ink_kernel::rigid::{Isometry, TurnBounds};
 pub use knots::{playback_events, playback_knots};
 
+mod apart;
 mod asked;
 mod belts;
 mod blend;
 mod boxes;
 mod carried_turn;
+mod chains;
+mod clash;
 mod clock;
 mod combined;
 mod drives;
 mod framed;
 mod frames;
 mod knots;
+mod leaps;
 mod over;
 mod pivots;
 pub(crate) mod riding;
@@ -30,7 +34,9 @@ mod sampling;
 mod search;
 mod sockets;
 mod span;
+mod spun;
 mod stair;
+mod stand;
 mod standing;
 mod turning;
 
@@ -38,6 +44,8 @@ pub use asked::*;
 use blend::*;
 pub use boxes::*;
 pub(crate) use carried_turn::carried_turn;
+pub(crate) use chains::{Piece, pieces_of};
+pub use clash::{Clash, Met, clash};
 pub use clock::*;
 pub(crate) use combined::value_range;
 use combined::*;
@@ -51,6 +59,9 @@ pub use riding::{Carried, carried};
 pub use sampling::*;
 pub(crate) use search::*;
 pub(crate) use span::*;
+#[cfg(test)]
+use spun::as_spun;
+pub(crate) use spun::{ROUNDING, round_within};
 use turning::*;
 
 /// A claim held outright over the whole span, by a proof made with t ranged.
@@ -67,6 +78,11 @@ fn proven(span: (f64, f64), note: &'static str) -> Check {
 /// `proven`, by a cover of where and when two shapes' boxes meet.
 pub(crate) fn proven_in_pieces(span: (f64, f64)) -> Check {
     proven(span, "proven clear over every piece of space and time the parts' boxes meet in. Elsewhere the boxes are apart")
+}
+
+/// `proven`, by the walk that laid a free wire over the motion.
+pub(crate) fn proven_as_followed(span: (f64, f64)) -> Check {
+    proven(span, "no overlap anywhere in the motion along the wire's estimated path, shown as the wire was laid")
 }
 
 #[cfg(test)]

@@ -40,16 +40,6 @@ pub(in crate::model) fn compound_sites(sites: &[Site], includes: impl Fn(&Site) 
     compound(sites.chunk_by(|a, b| a.stage == b.stage).filter_map(|stage| stage.iter().filter(|s| includes(s)).map(|s| s.worst).reduce(f64::max)))
 }
 
-pub fn unfed_need(p: &[f64], apart: &[f64], sites: &[Site], friction: Option<&[f64]>) -> f64 {
-    let unfed = |j: usize, s: &Site| match friction {
-        Some(x) if s.shared => x[j],
-        Some(_) => 0.0,
-        None => s.unfed,
-    };
-    let fed: f64 = sites.iter().enumerate().filter(|(_, s)| s.shared).map(|(j, s)| (unfed(j, s) * p.iter().zip(&s.weights).map(|(p, w)| p * w).sum::<f64>()).abs()).sum();
-    p.iter().zip(apart).map(|(p, a)| (p * a).abs()).sum::<f64>() + fed
-}
-
 /// Friction where power enters a site: F = (1 - e) T / (e - (1 - e) g), so T + g F passes e of what enters.
 /// Linear once each site's power direction is fixed: solved again until the directions agree.
 pub fn losses(sites: &[Site], held: &[f64]) -> Result<(Vec<f64>, Vec<f64>), String> {
@@ -65,13 +55,22 @@ pub fn losses(sites: &[Site], held: &[f64]) -> Result<(Vec<f64>, Vec<f64>), Stri
     let others = |j: usize, x: &[f64]| held[j] + sites[j].gain.iter().filter(|g| g.0 != j).map(|&(k, g)| g * x[k]).sum::<f64>();
     let mut x = vec![0.0; n];
     let mut tried: Vec<Vec<bool>> = Vec::new();
+    // Where no directions agree, a part that passes under 1e-12 of the most power any passes is all but idle: its direction is
+    // rounding's, and it loses nothing.
+    let least = 1e-12 * held.iter().zip(sites).fold(0.0f64, |m, (h, s)| m.max((h * s.rate).abs()));
+    let mut idle = 0.0;
     loop {
         let total: Vec<f64> = (0..n).map(|j| others(j, &x)).collect();
-        let on: Vec<bool> = total.iter().enumerate().map(|(j, &t)| enters_at(j, t)).collect();
+        let on: Vec<bool> = total.iter().enumerate().map(|(j, &t)| enters_at(j, t) && (t * sites[j].rate).abs() >= idle).collect();
         if tried.last() == Some(&on) {
             return Ok((x, total));
         }
         if tried.contains(&on) || tried.len() > 2 * n + 4 {
+            if idle == 0.0 && least > 0.0 {
+                (idle, x) = (least, vec![0.0; n]);
+                tried.clear();
+                continue;
+            }
             return Err("the couplings' losses do not settle: which way power passes each coupling rests on the others' losses, and no way tried \
                         gives losses that pass it so"
                 .into());
@@ -112,6 +111,38 @@ pub(crate) fn shares_move(d: f64, total: f64) -> f64 {
 /// x' W' - x W = (x' - x) W' + x sum (s'_i - s_i) (w_i - W), W = sum s_i w_i: bounded by dx most + |x| shares_move off.
 pub(crate) fn shared_move(dx: f64, most: f64, x: f64, pull: f64, total: f64, off: f64) -> f64 {
     add_up(times_up(dx, most), times_up(times_up(x.abs(), shares_move(pull, total)), off))
+}
+
+/// By site, how far each `held` moves the losses x_j = slope_j (held_j + sum g_jk x_k), per unit, their gains as signed:
+/// losses that lower one another settle where `passes_bound`, which takes them all to add, does not. Rounded up past the
+/// solve's own error and what the gains may stray by (`slip`); None where there is no such solve.
+pub(crate) fn loss_moves(slope: &[f64], gain: &[Vec<(usize, f64)>], slip: &[Vec<(usize, f64)>]) -> Option<Vec<Vec<f64>>> {
+    let n = slope.len();
+    let a: Vec<Vec<f64>> = (0..n)
+        .map(|j| {
+            let mut row = vec![0.0; n];
+            row[j] = 1.0;
+            gain[j].iter().filter(|g| g.0 != j).for_each(|&(k, g)| row[k] -= times(slope[j], g));
+            row
+        })
+        .collect();
+    if !a.iter().flatten().all(|v| v.is_finite()) {
+        return None;
+    }
+    let lu = crate::simulate::linalg::Lu::of(a.clone())?;
+    let columns: Vec<Vec<f64>> = (0..n).map(|k| lu.solve(&(0..n).map(|j| if j == k { slope[j] } else { 0.0 }).collect::<Vec<_>>())).collect();
+    // x = a^-1 b, and what the solve leaves of b, passed back through it, is a millionth of it at most.
+    let most = |x: &[f64]| x.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    let inverse =
+        (0..n).map(|k| lu.solve(&(0..n).map(|j| f64::from(u8::from(j == k))).collect::<Vec<_>>())).fold(vec![0.0; n], |s, c| s.iter().zip(&c).map(|(s, c)| s + c.abs()).collect());
+    let exact = columns.iter().enumerate().all(|(k, x)| {
+        let left: Vec<f64> = a.iter().enumerate().map(|(j, row)| row.iter().zip(x).map(|(a, x)| a * x).sum::<f64>() - if j == k { slope[j] } else { 0.0 }).collect();
+        x.iter().all(|v| v.is_finite()) && most(&left) * most(&inverse) <= 1e-9 * most(x)
+    });
+    // What strays from b passes back through it: x = x0 + a^-1 slope (slip x), by its largest row.
+    let stray = (0..n).map(|j| (0..n).map(|k| columns[k][j].abs() * slip[k].iter().map(|s| s.1.abs()).sum::<f64>()).sum::<f64>()).fold(0.0, f64::max);
+    let by = 1e-6 + stray / (1.0 - stray);
+    (exact && stray < 0.5).then(|| (0..n).map(|j| (0..n).map(|k| (columns[k][j].abs() + by * most(&columns[k])) * (1.0 + 1e-9)).collect()).collect())
 }
 
 /// The least fixed point of x = slope (held + |g| x), passed up from 0; infinite where not bounded.
@@ -274,7 +305,7 @@ pub(super) fn settle_kinks(sets: usize, band: impl Fn(&[bool]) -> Vec<f64>, kink
 /// A set's lift is at most its length-weighted pretension over its length-weighted coefficients, plus its
 /// largest over its least coefficient; the least-norm part's alike.
 pub(super) fn linear(
-    reads: &[(Vec<(usize, f64)>, Option<usize>, usize, bool)],
+    reads: &[super::losses::SiteRead],
     written: Vec<Option<Input>>,
     unit_moves: &[crate::couple::Moved],
     lines: &[crate::couple::Line],

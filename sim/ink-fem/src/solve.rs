@@ -4,7 +4,7 @@ use crate::memory;
 use crate::multigrid::Multigrid;
 use crate::numerics::{dot, expansion_sum, max_nonfinite, worse_rhs_pair};
 use crate::report::{
-    Footprint, Incomplete, NamedMessage, Report, Subject, SurfaceMeasure, Warning, cells_of, glued_warning_with, material_left_warning, spread_of, thin_left_warning,
+    Footprint, Incomplete, NamedMessage, Report, Subject, SurfaceMeasure, Warning, cells_of, glued_warning_with, material_left_warning, spread_of, thin_left_warning, told_gap,
 };
 use crate::solution::{Landing, NO_FIX, Solution};
 use crate::surface::Facet;
@@ -156,7 +156,7 @@ pub fn solve_checked<'a>(s: impl Into<SetupRef<'a>>, ctx: &Ctx) -> Result<Soluti
 }
 
 /// Reusable settled cells produced by `sampled()`, kept in memory across studies on the same `Doc`
-/// (e.g. a static study and a modal study on the same shape and resolution).
+/// (e.g. different loads on the same supported part and grid).
 pub struct SampledCells {
     cells: Cells,
     missed_at: Option<(V3, String)>,
@@ -332,7 +332,7 @@ fn solve_with(
         memory::warn(s, h, cached.cells.counted, false);
         (cached.cells.clone(), cached.missed_at.clone())
     } else {
-        match cells_at.and_then(|k| kept(k, &st)) {
+        match kept(cells_at, &st)? {
             Some((cells, missed_at)) => {
                 // Said as `settle` says it.
                 st.budget.check(s, cells.counted)?;
@@ -498,6 +498,7 @@ fn solve_after_sample(
     (loads.rhs_stats.dof_abs, loads.rhs_stats.dof_net) = dof_pair;
     let rhs_source = if s.modes == 0 && s.transient.is_none() { std::mem::take(&mut rhs_exact.rhs_source) } else { Vec::new() };
     rhs_exact.rhs_source = Vec::new();
+
     let mut rhs = Rhs { f, f_held, f_loads };
     let (rigid, rigid_warnings) = rigid(&model, &mut sys, &rhs.f, &mut joined.parent, build_stiffness)?;
     halt()?;
@@ -593,7 +594,7 @@ fn solve_after_sample(
 
     let Supports { near_support, possible_cuts, unstated_holds, cuts, planes } = supports(&model, &sys, &mut surf);
     let near: Vec<bool> = near_support.iter().map(|&f| f != NO_FIX).collect();
-    warnings.extend(setup_warnings(&model, &sys, &mut joined, &loads, &surf, &near, true));
+    warnings.extend(setup_warnings(&model, &mut joined, &loads, &surf, &near, true));
     let Run { iters, res, history, breaks: history_breaks, peak_time, peak, time_levels, .. } = run;
     halt()?;
     // Free the setup samples before the buckling search. A partial surface
@@ -679,6 +680,7 @@ fn solve_after_sample(
         depth: cells.depth,
         node_reliable,
         u,
+        thermal_drive: st.thermal_drive.load(std::sync::atomic::Ordering::Relaxed) || (ndof == 1 && s.transient.is_none() && rhs.f_loads.iter().any(|&v| v != 0.)),
         rhs: if s.modes == 0 && s.transient.is_none() { rhs.f } else { Vec::new() },
         rhs_source,
         rhs_lifted,
@@ -813,13 +815,13 @@ fn landed(
     for (&c, by) in loaded.iter().zip(near_support_at(model, &at, surf)) {
         near[c] = by;
     }
-    warnings.extend(setup_warnings(model, sys, &mut joined, &loads, surf, &near, false));
+    warnings.extend(setup_warnings(model, &mut joined, &loads, surf, &near, false));
     let mut report = setup_report(model, sys, held_edge, joined, loads, surf.measures.clone(), warnings, fix_footprints, t0.elapsed().as_secs_f64() * 1e3);
     report.render_warnings(&names(&s.loads, |l| &l.name), &names(&s.fixes, |f| &f.name));
     Ok(report)
 }
 
-fn setup_warnings(model: &Model, sys: &System, joined: &mut Pieces, loads: &Loads, surf: &Surfaces, near: &[bool], solved: bool) -> Vec<Warning> {
+fn setup_warnings(model: &Model, joined: &mut Pieces, loads: &Loads, surf: &Surfaces, near: &[bool], solved: bool) -> Vec<Warning> {
     let (s, unresolved) = (model.st.s, &model.cells.unresolved);
     let of = &cells_of(model.st.h, model.cells.depth);
     joined.incomplete.extend(joined.duplicate_cut.iter().enumerate().filter(|(_, duplicate)| **duplicate).map(|(fix, _)| Incomplete::DuplicateCut { fix }));
@@ -829,9 +831,9 @@ fn setup_warnings(model: &Model, sys: &System, joined: &mut Pieces, loads: &Load
         .map(|(volume, at)| Warning::Plain(format!("{volume:.4} mm^3 in cells near {at:?} mm has no temperature fix or convection surface and {taken} as insulated")))
         .collect();
     warnings.append(&mut joined.idle);
-    warnings.extend(load_warnings(s, &loads.landed, &fully_held(model, sys), near));
-    warnings.extend(unresolved.glued.map(|(n, at, w)| Warning::Plain(glued_warning_with(n, at, w, model.st.h, of, solved))));
-    warnings.extend(unresolved.thin_left.map(|(n, at)| Warning::Plain(thin_left_warning(n, at, of))));
+    warnings.extend(load_warnings(s, &loads.landed, &loads.fixed, near));
+    warnings.extend(unresolved.glued.map(told_gap).map(|(n, at, w)| Warning::Plain(glued_warning_with(n, at, w, model.st.h, of, solved))));
+    warnings.extend(unresolved.thin_left.map(|(n, at)| Warning::Plain(thin_left_warning(n, at, of, unresolved.thin_gap))));
     warnings.extend(unresolved.material_left.map(|(n, at)| Warning::Plain(material_left_warning(n, at, of))));
     warnings.extend(surf.measures.iter().enumerate().filter(|(_, m)| m.unseen().is_some()).map(|(measure, _)| Warning::UnseenMeasure { measure }));
     warnings.extend(loads.pressure_lost.iter().map(|&(load, lost, all)| Warning::PressureLost { load, lost, all, solved }));
@@ -851,9 +853,30 @@ fn setup_report(
 ) -> Report {
     let Model { st, cells, holds, mesh, .. } = *model;
     let s = st.s;
-    let Unresolved { stepped, glued, thin_left, material_left, interface_shared } = cells.unresolved;
-    let load_spread = s.loads.iter().zip(&loads.landed).map(|(l, cells)| (l.name.clone(), spread_of(cells.iter().map(|&(c, w)| (place(&st.grid, &sys.cells[c]).0, w))))).collect();
-    let Loads { applied, applied_moments, pressure_error, footprints: load_footprints, rhs_stats, .. } = loads;
+    let Unresolved { stepped, glued, thin_left, thin_gap, material_left, interface_shared } = cells.unresolved;
+    let Loads { applied, applied_moments, pressure_error, footprints: mut load_footprints, rhs_stats, .. } = loads;
+    // A body force has a footprint of its own before the named loads.
+    let body = load_footprints.len().saturating_sub(s.loads.len());
+    let load_spread = s
+        .loads
+        .iter()
+        .zip(&loads.landed)
+        .enumerate()
+        .map(|(i, (l, cells))| {
+            let mut largest = 0.0_f64;
+            let spread = spread_of(cells.iter().map(|&(c, w)| {
+                let (at, h) = place(&st.grid, &sys.cells[c]);
+                if w > 0.0 {
+                    largest = largest.max(h);
+                }
+                (at, w)
+            }));
+            if let Some(Some(f)) = load_footprints.get_mut(body + i) {
+                f.load_cell = largest;
+            }
+            (l.name.clone(), spread)
+        })
+        .collect();
     Report {
         memory_estimate: memory::needed(s, cells.counted),
         cells_full: mesh.n_full,
@@ -878,7 +901,9 @@ fn setup_report(
         applied_moments: if st.ndof == 3 { applied_moments } else { Vec::new() },
         warnings_raw,
         glued,
+        glued_between: None,
         thin_left,
+        thin_gap,
         material_left,
         interface_shared,
         interface_stepped: stepped,

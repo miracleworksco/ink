@@ -361,14 +361,60 @@ fn a_material_that_is_not_in_the_library_is_warned_about() {
     let w = &d.load_warnings[0];
     assert!(w.starts_with("test:4: body 'c': material 'ABS nominal; not characterized' is not in std/materials.ink"), "{w}");
     assert!(w.contains("did you mean 'abs-tecaran-stock'?") && w.contains("material-note") && w.len() < 400, "the nearest, not the library: {w}");
-    let refused = |src: &str| ink::load_str(&format!("(import \"std\")\n{src}"), "t", Path::new(ROOT)).err().unwrap_or_else(|| panic!("{src} loads"));
-    for (src, to) in [
-        ("(body a (shape (sphere 1)) (attr material \"Aluminium\"))", "aluminum-6061"),
-        ("(body a (shape (sphere 1)) (attr material \"PETG\"))", "petg"),
-        ("(def m (material delrin))", "pom"),
+}
+
+/// The usual ways to write a material's name are that material; the model's own name comes first; and what is only a
+/// family's name is chosen for no one.
+#[test]
+fn a_materials_name_is_read_however_it_is_written() {
+    for (said, name) in [
+        ("PLA", "pla"),
+        ("PETG", "petg"),
+        ("Abs", "abs"),
+        ("POM", "pom"),
+        ("Delrin", "pom"),
+        ("6061", "aluminum-6061"),
+        ("841-bronze", "bronze-sae841"),
+        ("Aluminium 7075", "aluminum-7075"),
+        ("316L", "stainless-316l"),
+        ("Stainless_304", "stainless-304"),
     ] {
-        let e = refused(src);
-        assert!(e.message.contains(&format!("is spelled '{to}'")) && e.hint.as_deref().is_some_and(|h| h.contains(&format!("write {to}"))), "{src}: {e:?}");
+        let d = doc(&format!("(body b (shape (sphere 1)) (attr material \"{said}\"))\n(def m (material \"{said}\"))"));
+        assert!(d.load_warnings.is_empty(), "{said}: {:?}", d.load_warnings);
+        let attrs = &d.body("b").unwrap().attrs;
+        assert!(matches!(&attrs[0].1, ink::lang::Value::Str(s) if s == name), "{said}: {attrs:?}");
+        let Some(ink::lang::Value::Data(m)) = d.def("m") else { panic!("{said}") };
+        assert_eq!(m.value()["canonical-name"], ink::materials::lookup(name).unwrap()["canonical-name"], "{said}");
+    }
+    // These stock names must reach the parts list intact and still supply the same material properties.
+    for (said, stock) in [("6061-T6", "aluminum-6061"), ("5052 H32", "aluminum-5052"), ("A36", "steel")] {
+        let d = doc(&format!("(body b (shape (sphere 1)) (attr material \"{said}\"))\n(def m (material \"{said}\"))"));
+        assert!(d.load_warnings.is_empty(), "{said}: {:?}", d.load_warnings);
+        let attrs = &d.body("b").unwrap().attrs;
+        assert!(matches!(&attrs[0].1, ink::lang::Value::Str(s) if s == said), "{said}: {attrs:?}");
+        let reference = ink::materials::lookup(stock).unwrap();
+        let Some(ink::lang::Value::Data(m)) = d.def("m") else { panic!("{said}") };
+        assert_eq!(m.value()["canonical-name"], reference["canonical-name"]);
+        for key in ["density", "yield"] {
+            assert_eq!(ink::materials::material_property(attrs, key).unwrap(), reference[key].as_f64().unwrap(), "{said}");
+        }
+        assert_eq!(ink::lang::brake::shop_alloy(said), stock == "aluminum-5052");
+    }
+    for own in ["(def m (material 6061))", "(def m (material PLA))", "(def PLA (data name \"mine\" density 0.001))\n(def m (material PLA))"] {
+        let d = doc(own);
+        let Some(ink::lang::Value::Data(m)) = d.def("m") else { panic!("{own}") };
+        assert_eq!(m.value().get("canonical-name").is_none(), own.contains("mine"), "{own}: {}", m.value());
+    }
+    for bare in ["PLA", "pla", "6061"] {
+        let d = doc(&format!("(body b (shape (sphere 1)) (attr material {bare}))"));
+        let attrs = &d.body("b").unwrap().attrs;
+        assert!(matches!(&attrs[0].1, ink::lang::Value::Str(s) if s == "pla" || s == "aluminum-6061"), "{bare}: {attrs:?}");
+    }
+    let e = ink::load_str("(import \"std\") (body b (shape (sphere 1)) (attr material nylonn))", "t", Path::new(ROOT)).err().unwrap();
+    assert!(e.hint.as_deref().is_some_and(|h| h.contains("nylon")), "{e:?}");
+    for family in ["Aluminium", "stainless steel"] {
+        let d = doc(&format!("(body b (shape (sphere 1)) (attr material \"{family}\"))"));
+        assert!(d.load_warnings.len() == 1 && d.load_warnings[0].contains("did you mean one of"), "{family}: {:?}", d.load_warnings);
     }
 }
 

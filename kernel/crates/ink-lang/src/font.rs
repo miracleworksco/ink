@@ -30,6 +30,23 @@ pub(crate) struct Fonts {
     shapers: HashMap<String, harfrust::Font>,
 }
 
+/// Its files and the glyphs set. The rest is made again of those where it is asked for.
+impl ink_core::save::Save for Fonts {
+    fn save(&self, w: &mut ink_core::save::Saver) {
+        let Fonts { files, glyphs, outlines: _, metrics: _, shapers: _ } = self;
+        files.len().save(w);
+        for (k, v) in files {
+            k.save(w);
+            w.bytes(v);
+        }
+        glyphs.save(w);
+    }
+    fn load(r: &mut ink_core::save::Loader) -> Option<Fonts> {
+        let files = (0..r.count()?).map(|_| Some((String::load(r)?, r.bytes()?.into()))).collect::<Option<_>>()?;
+        Some(Fonts { files, glyphs: ink_core::save::Save::load(r)?, ..Fonts::default() })
+    }
+}
+
 struct Spec {
     key: String,
     axes: Vec<(String, f64)>,
@@ -418,19 +435,24 @@ impl Doc {
         let outer: Vec<bool> = areas.iter().map(|a| *a > 0.0).collect();
         let mut fields: Vec<NodeId> = Vec::new();
         for l in &g.loops {
-            fields.push(self.flat_polygon(l).map_err(|m| format!("{}: {m}", what()))?);
+            let f = self.flat_polygon(l).map_err(|m| format!("{}: {m}", what()))?;
+            self.record_polygon(&l.iter().map(|p| [p[0], p[1], p[2], 0.0]).collect::<Vec<_>>(), None, f);
+            fields.push(f);
         }
         let mut cut: Vec<NodeId> = fields.clone();
         for (h, l) in g.loops.iter().enumerate().filter(|(i, _)| !outer[*i]) {
             let p = interior(l);
             let parent = (0..g.loops.len()).filter(|&o| outer[o] && inside(p, &g.loops[o])).min_by(|&a, &b| areas[a].abs().total_cmp(&areas[b].abs()));
             if let Some(o) = parent {
-                let n = self.g.neg(fields[h]);
-                cut[o] = self.g.max(cut[o], n);
+                let (n, whole) = (self.g.neg(fields[h]), cut[o]);
+                self.record_builtin_neg(fields[h], n);
+                cut[o] = self.g.max(whole, n);
+                self.record_builtin_min_max(BinOp::Max, &[whole, n], cut[o]);
             }
         }
         let outers: Vec<NodeId> = (0..g.loops.len()).filter(|&i| outer[i]).map(|i| cut[i]).collect();
         let f = self.reduce(BinOp::Min, &outers);
+        self.record_union_nodes(&outers, f);
         self.fonts.glyphs.insert(id, f);
         Ok(Value::Field(f, None))
     }

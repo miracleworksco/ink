@@ -87,9 +87,12 @@ fn zone_about(v: &mut ModelView, wheel: Placed, zone: Placed, span: (f64, f64)) 
         let id = v.doc.identity();
         let pa = v.doc.placement_of(a).unwrap_or(Placed { shape: a, at: id });
         let pb = v.doc.placement_of(b).unwrap_or(Placed { shape: b, at: id });
-        let za = zone_about(v, wheel, pa, span)?;
-        let zb = zone_about(v, wheel, pb, span)?;
-        return Some(Placed { shape: v.doc.g.min(za.shape, zb.shape), at: wheel.at });
+        // One of two zones is the whole of what is allowed, and less: what keeps to it keeps to both. A zone set down
+        // away from the wheel (in the wrong part's frame, say) is left out, not a reason to decline.
+        return match (zone_about(v, wheel, pa, span), zone_about(v, wheel, pb, span)) {
+            (Some(a), Some(b)) => Some(Placed { shape: v.doc.g.min(a.shape, b.shape), at: wheel.at }),
+            (a, b) => a.or(b),
+        };
     }
     let ctx = Ctx { t_span: Some(span), ..v.ctx.clone() };
     let mut at = zone;

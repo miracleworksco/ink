@@ -387,6 +387,84 @@ fn a_deviation_past_the_accuracy_asked_is_warned_of_and_the_answer_claims_no_acc
     );
 }
 
+/// How far a mesh lies from its shape is kept with it, for the next export. Whatever changes the shape, the mesh or where
+/// it is placed is measured for itself: each answer from one shared cache, first and found again, is the one no cache gives.
+#[test]
+fn a_kept_deviation_is_only_ever_of_its_own_shape_mesh_and_placement() {
+    let s = Scratch::new("kept-deviation");
+    let part = |r: &str, at: &str| {
+        format!(
+            "(import \"std\")\n(param w 14)\n(body b (shape (subtract (box w 10 6) (cylinder-z {r} 20) (rotate-x (cylinder-z 1 20) 65))))\n(assembly root (instance i b (at {at})))\n"
+        )
+    };
+    let here = "(move 0 0 0)";
+    let base = ["--res", "0.7"];
+    let cases: [(&str, String, &[&str]); 10] = [
+        ("as it is", part("3", here), &base),
+        ("a hair wider bore", part("3.0001", here), &base),
+        ("another size", part("3", here), &["--res", "0.7", "--param", "w=14.25"]),
+        ("a finer mesh", part("3", here), &["--res", "0.5"]),
+        ("a tighter tolerance", part("3", here), &["--res", "0.7", "--accuracy", "0.004"]),
+        ("a looser tolerance", part("3", here), &["--res", "0.7", "--accuracy", "0.09"]),
+        ("no simplifying", part("3", here), &["--res", "0.7", "--accuracy", "0"]),
+        ("moved far", part("3", "(move 5000 0 0)"), &base),
+        ("turned", part("3", "(rot-z 31) (move 40 0 0)"), &base),
+        ("mirrored", part("3", "(mirror-x) (move 40 0 0)"), &base),
+    ];
+    let (cache, log) = (s.path("cache"), s.path("progress"));
+    let mut seen = Vec::new();
+    for round in ["first", "again"] {
+        for (what, src, options) in &cases {
+            let model = s.model("part.ink", src);
+            for file in ["part.stl", "part.3mf"] {
+                let out = s.path(file);
+                let ask = || {
+                    s.ink(["mesh", &model, "--out", &out].into_iter().chain(options.iter().copied()))
+                        .env_remove("INK_NO_CACHE")
+                        .env("INK_CACHE_DIR", &cache)
+                        .env("INK_PROGRESS", &log)
+                };
+                _ = std::fs::remove_file(&log);
+                let (kept, bytes) = (ask().ok(), std::fs::read(&out).unwrap());
+                let found = std::fs::read_to_string(&log).unwrap().contains(r#""status":"cached""#);
+                assert!(found || round == "first", "{what}, {file}: its mesh is found the second time");
+                let (fresh, measured) = (ask().env("INK_NO_CACHE", "1").ok(), std::fs::read(&out).unwrap());
+                let (kept, fresh) = (&kept["objects"][0], &fresh["objects"][0]);
+                assert!(fresh["deviation"]["max"].is_number(), "{what}: {}", pretty(fresh));
+                assert_eq!(kept, fresh, "{what}, {file}, {round}");
+                assert!(bytes == measured, "{what}, {file}, {round}: the file differs");
+                if file == "part.stl" && round == "first" {
+                    seen.push((*what, fresh["deviation"].clone()));
+                }
+            }
+        }
+    }
+    // Were two of these the same, one read back for the other would go unseen here.
+    for (i, (a, x)) in seen.iter().enumerate() {
+        for (b, y) in &seen[..i] {
+            assert_ne!(x, y, "{a} and {b} are told apart");
+        }
+    }
+}
+
+/// `ink print-check` makes the same mesh and measures nothing of it: an export that finds that mesh measures it.
+#[test]
+fn a_mesh_kept_without_its_deviation_is_measured_when_exported() {
+    let s = Scratch::new("unmeasured-mesh");
+    let model = s.model("part.ink", "(import \"std\")\n(body b (shape (subtract (box 14 10 6) (cylinder-z 3 20))))\n");
+    let (cache, log, out) = (s.path("cache"), s.path("progress"), s.path("part.stl"));
+    let kept = |args: &[&str]| s.ink(args).env_remove("INK_NO_CACHE").env("INK_CACHE_DIR", &cache).env("INK_PROGRESS", &log);
+    kept(&["print-check", &model, "--res", "0.7"]).run();
+    std::fs::remove_file(&log).unwrap();
+    let export = ["mesh", &model, "--res", "0.7", "--out", &out];
+    let fresh = s.ink(export).env("INK_NO_CACHE", "1").ok()["objects"][0].clone();
+    for _ in 0..2 {
+        assert_eq!(kept(&export).ok()["objects"][0], fresh);
+    }
+    let log = std::fs::read_to_string(&log).unwrap();
+    assert!(log.matches(r#""status":"cached""#).count() == 2 && !log.contains(r#""status":"made""#), "both exports find print-check's mesh: {log}");
+}
+
 #[test]
 fn a_smooth_union_is_meshed_whole() {
     let s = Scratch::new("smooth-union");
@@ -756,7 +834,7 @@ fn a_face_of_no_thickness_or_a_gap_that_thins_to_nothing_is_not_drawn_finer() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to the mesher's bricks or budget"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to the mesher's bricks or budget")]
 fn a_toothed_belt_looped_round_a_large_box_is_drawn_whole() {
     let s = Scratch::new("glb-belt");
     let belt = s.model(
@@ -782,7 +860,7 @@ fn a_film_thinner_than_the_budget_affords_is_reported_and_its_glb_stays_within_t
 }
 
 #[test]
-#[ignore = "slow: owed for a change to how ink mesh sizes its grid and search to the budget"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to how ink mesh sizes its grid and search to the budget")]
 fn a_res_finer_than_the_budget_pays_for_is_refused_and_reported() {
     let s = Scratch::new("glb-refused");
     let m = s.model("loose.ink", "(import \"std\")\n(body b (shape (min (sphere 0.1) (max (box 1 1 1) (+ 0.000001 (- (* 2 x) (+ x x)))))))\n");

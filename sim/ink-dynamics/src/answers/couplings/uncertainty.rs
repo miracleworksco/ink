@@ -391,9 +391,10 @@ fn a_reaction_carries_what_a_balances_rounding_moves_the_frictions_by() {
     };
     let of = |src: &str| claims_at_moment(src, 0.25).into_iter().filter(|c| c.0 == "rx" || c.0 == "tooth").map(|c| (c.0, c.1)).collect::<Vec<_>>();
     let alone = |rx: &str, tooth: &str| of(&src(false, rx, tooth));
-    assert_eq!(alone("> -2N", "< 1N"), [("tooth".to_string(), Status::Fails), ("rx".to_string(), Status::Fails)]);
-    assert_eq!(alone("> -3N", "< 2N"), [("tooth".to_string(), Status::Holds), ("rx".to_string(), Status::Holds)]);
-    for c in claims_at_moment(&src(true, "> -2N", "< 1N"), 0.25).into_iter().filter(|c| c.0 == "rx" || c.0 == "tooth") {
+    assert_eq!(alone("> -2N", "< 2N"), [("tooth".to_string(), Status::Fails), ("rx".to_string(), Status::Fails)]);
+    // Both of the rack's meshes carry what passes to it, 50 / 10 x 0.5 N along it: 2.66 N on the line of action.
+    assert_eq!(alone("> -3N", "< 3N"), [("tooth".to_string(), Status::Holds), ("rx".to_string(), Status::Holds)]);
+    for c in claims_at_moment(&src(true, "> -2N", "< 2N"), 0.25).into_iter().filter(|c| c.0 == "rx" || c.0 == "tooth") {
         assert!(c.1 == Status::Unknown && c.2.contains("band either way"), "{c:?}");
     }
 }
@@ -498,7 +499,7 @@ fn a_held_pose_with_carried_belts_keeps_its_coordinates_and_tensions() {
         let src = carried_rig("(param p 0)", fixed_profile, "(+ 100 (* e p))", "0");
         let d = doc(&src).reloader().unwrap().with_coordinates("root").unwrap();
         let p_idx = d.param_index("p").unwrap() as u32;
-        let (ctx, _) = d.ctx_at(&[], 0.0).unwrap();
+        let ctx = d.pose(&[], 0.0).unwrap().each(&d, &[]).0;
         let mut view = ink_lang::view::ModelView::new(d, ctx.with_band(p_idx, (-1.0, 1.0)));
         let m = crate::Model::compile(&mut view, "root", [0.0, 0.0, -9.81], &[], false).unwrap();
         assert!(m.coords.is_empty(), "ctx.p_spans ranged-parameter slope 100 + e * p must stay a size");
@@ -507,8 +508,7 @@ fn a_held_pose_with_carried_belts_keeps_its_coordinates_and_tensions() {
     {
         let src = carried_rig("(t-span 0 1s)", fixed_profile, "(+ 100 (* e (max 0 (- (/ t 1s) 1.5))))", "0");
         let d = doc(&src).reloader().unwrap().with_coordinates("root").unwrap();
-        let (ctx, _) = d.ctx_at(&[], 2.0).unwrap();
-        let mut view = ink_lang::view::ModelView::new(d, ctx);
+        let mut view = d.pose(&[], 2.0).unwrap().view(d);
         let m = crate::Model::compile(&mut view, "root", [0.0, 0.0, -9.81], &[], false).unwrap();
         assert!(m.coords.is_empty(), "t = 2s outside (t-span 0 1s) with nonzero slope must stay a size");
         assert!(m.actuators[0].leaves_out[0].starts_with("root/r/b"), "{:?}", m.actuators[0].leaves_out);
@@ -535,7 +535,7 @@ fn a_coupled_nuts_share_carries_its_thrusts_band() {
     };
     let pair = "(load up root/x/block (force 1e15N 0 0)) (load down root/x/block (force -1e15N 0 0))";
     let d = doc(&src(pair));
-    let (ctx, _) = d.ctx_at(&[], 0.25).unwrap();
+    let ctx = d.pose(&[], 0.25).unwrap().each(&d, &[]).0;
     let s = d.solves.iter().find(|s| s.owns.len() == 12).expect("the split");
     let p = d.ext[s.ext].form.provider(&d).unwrap();
     let error = p.error(&ctx.params, 0.25).expect("a band");

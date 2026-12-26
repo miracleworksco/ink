@@ -54,7 +54,19 @@ pub(crate) struct Bypass {
     shared: String,
 }
 
+impl Bypass {
+    pub(crate) fn said(&self) -> String {
+        format!("{} shares {} with actuator {}. There is no demonstrated load path for this motion.", self.load, self.shared, self.drive)
+    }
+}
+
 pub(crate) fn bypasses(doc: &mut Doc, target: &str, items: &[Item]) -> Vec<Bypass> {
+    beside(doc, target, items).0
+}
+
+/// The placements that may bypass a drive, and the first part that moves by its placement alone: in time, past what the frames
+/// it rests on give it.
+pub(crate) fn beside(doc: &mut Doc, target: &str, items: &[Item]) -> (Vec<Bypass>, Option<String>) {
     let drives: Vec<_> = actuators(items)
         .into_iter()
         .map(|(path, j)| {
@@ -64,7 +76,7 @@ pub(crate) fn bypasses(doc: &mut Doc, target: &str, items: &[Item]) -> Vec<Bypas
         })
         .collect();
     if drives.is_empty() {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     let links: HashMap<_, _> = items.iter().flat_map(|i| &i.links).map(|l| (l.path.as_str(), l)).collect();
     // A pin closing a four-bar acts on both the coupler and its crank. Follow
@@ -94,7 +106,7 @@ pub(crate) fn bypasses(doc: &mut Doc, target: &str, items: &[Item]) -> Vec<Bypas
         }
     }
     let mut seen = HashSet::new();
-    let mut out = Vec::new();
+    let (mut out, mut loose) = (Vec::new(), None);
     for l in items.iter().flat_map(|it| &it.links) {
         if !seen.insert(l.path.as_str()) {
             continue;
@@ -128,6 +140,9 @@ pub(crate) fn bypasses(doc: &mut Doc, target: &str, items: &[Item]) -> Vec<Bypas
         }
         let mut moved = Inputs::default();
         moved.read(doc, nodes(at).collect(), inherited);
+        if l.joint.is_none() && moved.clock {
+            loose.get_or_insert_with(|| l.path.clone());
+        }
         let passive = l.joint.as_ref().filter(|_| !powered.contains(l.path.as_str()));
         if let Some(j) = passive {
             moved.read(doc, vec![j.drive], HashSet::new());
@@ -150,21 +165,13 @@ pub(crate) fn bypasses(doc: &mut Doc, target: &str, items: &[Item]) -> Vec<Bypas
             out.push(Bypass { load: l.path.clone(), drive: drive.clone(), shared });
         }
     }
-    out
+    (out, loose)
 }
 
 /// Placements that may bypass the actuator, including when no gravity or time law was supplied.
 pub(crate) fn missing_paths(doc: &mut Doc, target: &str) -> Result<Vec<String>, String> {
     let items = doc.items(target)?;
-    Ok(bypasses(doc, target, &items)
-        .into_iter()
-        .map(|b| {
-            format!(
-                "{} shares {} with actuator {}. There is no demonstrated load path for this motion. Put the load on the moving frame or model the joints and transmission.",
-                b.load, b.shared, b.drive
-            )
-        })
-        .collect())
+    Ok(bypasses(doc, target, &items).into_iter().map(|b| format!("{} Put the load on the moving frame or model the joints and transmission.", b.said())).collect())
 }
 
 #[cfg(test)]

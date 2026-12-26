@@ -297,15 +297,18 @@ fn a_part_with_no_compressed_cell_has_no_buckle_and_needs_no_search() {
     assert_eq!(c[1].1.status, Holds, "{:?}", c[1].1);
 }
 
+/// The search ends short of its tolerance, and the part is shown stable at a hundred times its load all the same: it
+/// stretches 0.625 / 1 of its free 11 mm, 6.875, less what the clamp keeps from thinning, and that no buckle spoils.
 #[test]
-fn a_small_compressed_region_leaves_a_short_search_unresolved() {
+fn a_small_compressed_region_is_answered_though_its_search_ends_short() {
     let src = soft_pull(5.0, 0.3);
     let b = solve(&src, "pull", 0.5).report.buckle.expect("a buckling analysis");
-    assert!(b.iterations > 0 && b.answer().is_none() && b.failure.as_deref().is_some_and(|f| f.contains("did not resolve")), "{b:?}");
+    assert!(b.iterations >= 100 && b.failure.is_none() && b.low == 100.0 && b.factor > 100.0, "{b:?}");
     let c = checks(&src);
-    for (name, c) in &c {
-        assert_eq!(c.status, ink::claims::Status::Unknown, "{name}: {c:?}");
-    }
+    assert_eq!(c[0].1.status, ink::claims::Status::Fails, "{:?}", c[0].1);
+    assert!(measured(&c[0].1).is_ok_and(|v| (6.7..6.875).contains(&v)), "{:?}", c[0].1);
+    // The factor itself it did not find: only that it is over a hundred.
+    assert_eq!(c[1].1.status, ink::claims::Status::Unknown, "{:?}", c[1].1);
 }
 
 #[test]

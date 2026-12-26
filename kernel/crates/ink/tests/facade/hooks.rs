@@ -134,7 +134,7 @@ impl ParamProvider for Reading {
     }
     fn steps(&self, _: &[f64], (a, b): (f64, f64)) -> Option<Result<Steps, ink::lang::Refused>> {
         matches!(self.mode.as_str(), "steps" | "band" | "band-error")
-            .then(|| Ok(Steps { ends: vec![a, 0.5 * (a + b), b], unchecked: Vec::new(), loose: Vec::new(), basis: "the gauge's own steps".into() }))
+            .then(|| Ok(Steps { ends: vec![a, 0.5 * (a + b), b], unchecked: Vec::new(), loose: Vec::new(), strays: Vec::new(), basis: "the gauge's own steps".into() }))
     }
     fn band(&self, _: &[f64], t: f64, _: Option<(f64, f64)>) -> Option<(Vec<f64>, Vec<f64>)> {
         matches!(self.mode.as_str(), "band" | "band-error").then(|| (vec![SPAN_WIDTH], vec![t]))
@@ -222,9 +222,7 @@ static GAUGE: Registry = Registry::new(&[&Gauge, &Cell, &ink::Shape]);
 fn view(src: &str) -> ModelView {
     let d = Doc::load_str_in(&GAUGE, &format!("(import \"std\")\n{src}"), "gauge-test", Path::new("."), &[]).unwrap_or_else(|e| panic!("{e:?}"));
     let span = d.t_span;
-    let (ctx, unsolved) = d.ctx_at(&[], 0.0).unwrap();
-    let mut v = ModelView::new(d, ctx);
-    v.unsolved = unsolved;
+    let mut v = d.pose(&[], 0.0).unwrap().view(d);
     v.set_motion(span).unwrap();
     v
 }

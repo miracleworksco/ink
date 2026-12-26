@@ -402,7 +402,7 @@ fn a_target_path_does_not_change_an_interference_answer() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to how a turn's unchanged parts are placed (motion frames)"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to how a turn's unchanged parts are placed (motion frames)")]
 fn a_turn_shared_by_part_of_a_shape_moves_only_that_part() {
     let s = Scratch::new("motion-pivot-shared");
     let model = |claim: &str| {
@@ -490,7 +490,7 @@ fn a_placement_no_isometry_is_not_swept_forward() {
 }
 
 #[test]
-#[ignore = "slow: owed for a change to which moving parts are asked once (isometries over the span)"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: owed for a change to which moving parts are asked once (isometries over the span)")]
 fn parts_riding_a_translation_infinite_at_a_moment_are_not_asked_once() {
     let s = Scratch::new("motion-nonfinite-riding");
     let pair = |claim: &str, b: &str, at: &str| {

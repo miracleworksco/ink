@@ -63,9 +63,7 @@ impl<'a> Effort<'a> {
     /// For a motion at rest through one span past its end: None where interval bounds prove every drive at
     /// rest for good after b; else where it moves again (by bisection), or that it is not known.
     fn beyond(&self, view: &ModelView, a: f64, b: f64) -> Option<String> {
-        if !view.ctx.p_spans.is_empty() {
-            return None;
-        }
+        // (Over the whole of every ranged param: the bounds are of all its values.)
         let ctx = &view.ctx;
         let rest = |k: usize, from: f64, to: f64| match self.moved[k].0 {
             Some(rate) => {

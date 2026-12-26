@@ -1,20 +1,20 @@
 // What a load compiles before its first picture, and what after: on a mock of WebGPU (no GPU
 // under `bun test`) that counts the shader modules and pipelines it is asked for.
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 import { fitPose, getLensScale, poseAxes, SceneState } from '../src/nav';
 import { readFileSync } from 'fs';
-import { parseBundleAsync, type SceneDelta } from '../src/bundle';
+import { parseBundleAsync, receiveBundle, type SceneDelta } from '../src/bundle';
 import { NO_TREE, SceneState, stackCapOf } from '../src/nav';
 import { BLIT_UNIFORM_BYTES, hiResTileOf } from '../src/display';
 import { movingJitter } from '../src/jitter';
-import { FORMULA_ROUNDS } from '../src/layout';
-import { COMPILE_BATCH, REST_PIPELINE_MAX_MS } from '../src/frame';
-import { baseShaders, shaderPlan } from '../src/shader_plan';
+import { FORMULA_BOXES_PER_SLOT, FORMULA_CTL_WORDS, FORMULA_ROUNDS, MOST_FORMULA_ROUNDS, ROUND_ALL_HERE, formulaScratch } from '../src/layout';
+import { COMPILE_BATCH, cutForRounds, PREVIEW_HELD_MS, REST_PIPELINE_MAX_MS, REST_SAMPLES, AT_REST_MS, LEFT_OLD_MS } from '../src/frame';
+import { baseShaders, firstShaders, shaderPlan } from '../src/shader_plan';
 import { PipelineCache } from '../src/pipelines';
-import { CLEAR_WGSL } from '../src/shaders';
+import { CLEAR_WGSL, REPROJ_SEED_WGSL } from '../src/shaders';
 import { WebGpuPlayer } from '../src/player';
-import { AUTO_SURVIVAL, normalizeQualityTier, parseQualityTier, QUALITY, type ResolvedQualityTier } from '../src/quality';
-import { bindingsOf, buildLitFormulaBin, F_DIRECT_GROUPS, F_MAX_GROUPS, formulaGroupLut, formulaGroupWgsl, formulaMineIds, liveWgsl } from '../src/shaders';
+import { AUTO_SURVIVAL, GhostGrain, normalizeQualityTier, parseQualityTier, QUALITY, type ResolvedQualityTier } from '../src/quality';
+import { bendingIds, bindingsOf, buildLitFormulaBin, buildLitFormulaLive, F_DIRECT_GROUPS, F_MAX_GROUPS, formulaGroupLut, formulaGroupWgsl, formulaMineIds, formulasOf, liveWgsl, marchWgsl, rangesApart } from '../src/shaders';
 
 /** Anything at all: a call, a property, a `new`, each another (never a promise). */
 function stub(): any {
@@ -78,7 +78,7 @@ function recordingEncoder(out: Dispatch[], ops: string[] = []) {
 }
 
 /** A player whose pipelines resolve at once, except those `held` (till `release`). */
-function mockPlayer(held: (label: string) => boolean) {
+function mockPlayer(held: (label: string) => boolean, fails: (label: string) => boolean = () => false) {
   const modules: string[] = [];
   const pipelines: { label: string; entry: string; module?: { code: string } }[] = [];
   const bindGroups: { label?: string; bindings: number[] }[] = [];
@@ -88,6 +88,10 @@ function mockPlayer(held: (label: string) => boolean) {
   const device = new Proxy(
     {
       createCommandEncoder: () => recordingEncoder(dispatches, ops),
+      createBuffer: (d?: { label?: string; size?: number }) => {
+        const meta: Record<string | symbol, unknown> = { label: d?.label, size: d?.size ?? 0, destroy: () => {} };
+        return new Proxy(meta, { get: (t, k) => (k in t ? t[k] : k === 'then' ? undefined : stub()) });
+      },
       createTexture: (d?: { label?: string }) => ({ label: d?.label, createView: () => stub(), destroy: () => {} }),
       createBindGroup: (d: { label?: string; entries: { binding: number; resource: unknown }[] }) => {
         bindGroups.push({ label: d.label, bindings: d.entries.map((e) => e.binding) });
@@ -101,6 +105,7 @@ function mockPlayer(held: (label: string) => boolean) {
       createComputePipelineAsync: (d: { label: string; compute: { entryPoint: string; module: { code: string } } }) => {
         pipelines.push({ label: d.label, entry: d.compute.entryPoint, module: d.compute.module });
         const pipe = { label: d.label, getBindGroupLayout: () => ({}) };
+        if (fails(d.label)) return Promise.reject(new Error('no such pass'));
         return held(d.label) ? new Promise((r) => waiting.push(() => r(pipe))) : Promise.resolve(pipe);
       },
       createRenderPipelineAsync: (d: { label: string }) => {
@@ -115,11 +120,14 @@ function mockPlayer(held: (label: string) => boolean) {
   const made = (label: string) => ({ label, getBindGroupLayout: () => ({}) });
   const p = new Player(canvas, device, stub(), 'rgba8unorm', true, stub(), made('display-composite'), stub(), made('reproj-seed'), new Map()) as WebGpuPlayer &
     Record<string, unknown>;
+  // (Its shaders are read in no time, one straight after another: `readGap` has a test of its own.)
+  const { readGap } = p;
+  p.readGap = () => 0;
   const release = async () => {
     while (waiting.length > 0) waiting.shift()!();
     for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 0));
   };
-  return { p, modules, pipelines, bindGroups, dispatches, ops, release };
+  return { p, modules, pipelines, bindGroups, dispatches, ops, release, readGap: readGap as (tookMs: number) => number };
 }
 
 /** What the player writes to its buffers from here on (`queue.writeBuffer`), each a copy, by buffer. */
@@ -146,6 +154,26 @@ const painted = async () => {
   return b;
 };
 
+/** moving.inkb as an engine on this machine sends it, not gzipped: up to its tree and surface, then those (`rest`), or a failure. */
+async function movingSent() {
+  const b = await moving();
+  const json = new TextEncoder().encode(JSON.stringify(b.manifest));
+  const bin = new Uint8Array(b.buffer, b.binOffset);
+  const at = (16 + json.length + 15) & ~15;
+  const bytes = new Uint8Array(at + bin.length);
+  bytes.set(new TextEncoder().encode('INKB'));
+  new Uint32Array(bytes.buffer, 4, 3).set([2, json.length, bin.length]);
+  bytes.set(json, 16);
+  bytes.set(bin, at);
+  let to!: ReadableStreamDefaultController<Uint8Array>;
+  const body = new ReadableStream<Uint8Array>({ start: (c) => void (to = c) });
+  const tree = at + b.manifest.geo_offset + b.manifest.tree_at * 4;
+  to.enqueue(bytes.slice(0, tree));
+  const read = await receiveBundle(body);
+  if (read instanceof ArrayBuffer) throw new Error('a bundle');
+  return { read, rest: () => (to.enqueue(bytes.slice(tree)), to.close()), fail: () => to.error(new Error('gone')) };
+}
+
 /** `code` without its comments (and the lines its marks left out). */
 const live = (code: string) => code.split('\n').filter((l) => !l.trimStart().startsWith('//')).join('\n');
 
@@ -170,6 +198,167 @@ describe('compiling a load', () => {
     await release();
     await Promise.all([first, warm]);
     expect(pipelines.slice(start).map((p) => p.label)).toEqual(['first', 'visible', 'later']);
+  });
+
+  test('a scene goes to the GPU as it is sent, the same words as one sent whole', async () => {
+    /** What `geo` held after `w`'s writes, and how many of its bytes they were. */
+    const geoOf = (p: WebGpuPlayer, { writes }: ReturnType<typeof recordWrites>) => {
+      const geo = new Uint8Array((p.geoBuf as unknown as { size: number }).size);
+      let n = 0;
+      for (const w of writes) if (w.buf === p.geoBuf) (geo.set(new Uint8Array(w.data), w.at), (n += w.data.byteLength));
+      return { geo, n };
+    };
+    const turns = async () => { for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 0)); };
+    const whole = mockPlayer(() => false).p;
+    const all = recordWrites(whole);
+    const b = await moving();
+    await whole.loadBundle(b);
+    const want = geoOf(whole, all);
+    expect(want.n).toBe(b.manifest.geo_bytes);
+
+    const { p } = mockPlayer(() => false);
+    const w = recordWrites(p);
+    const s = await movingSent();
+    const loaded = p.loadBundle(s.read);
+    await turns();
+    // (It is one piece, which waits for its last byte: `writeGeo`'s own test has more.)
+    expect(p.geoBuf).not.toBeNull();
+    expect(geoOf(p, w).n).toBe(0);
+    expect(p.state).toBeNull();
+    s.rest();
+    await loaded;
+    expect(geoOf(p, w)).toEqual(want);
+    expect(p.state).not.toBeNull();
+
+    // One whose sending fails is refused; one another load takes the place of writes no more.
+    const torn = mockPlayer(() => false).p;
+    const cut = await movingSent();
+    const refused = torn.loadBundle(cut.read);
+    refused.catch(() => {});
+    await turns();
+    cut.fail();
+    await expect(refused).rejects.toThrow('gone');
+    expect(torn.state).toBeNull();
+    const late = await movingSent();
+    const dropped = torn.loadBundle(late.read);
+    await turns();
+    const next = torn.loadBundle(await moving());
+    const after = recordWrites(torn);
+    late.rest();
+    await Promise.all([dropped, next]);
+    expect(geoOf(torn, after)).toEqual(want);
+
+    // One sent while a scene is shown: that scene stays till all of the next is here, and where it never is.
+    const { state, geoBuf } = torn;
+    const lost = await movingSent();
+    const over = torn.loadBundle(lost.read);
+    over.catch(() => {});
+    await turns();
+    expect([torn.state, torn.geoBuf]).toEqual([state, geoBuf]);
+    lost.fail();
+    await expect(over).rejects.toThrow('gone');
+    expect([torn.state, torn.geoBuf]).toEqual([state, geoBuf]);
+    const good = await movingSent();
+    const shown = torn.loadBundle(good.read);
+    good.rest();
+    await shown;
+    expect(torn.state).not.toBe(state);
+  });
+
+  test('background shaders are read one at a time, and one that fails lets the next be', async () => {
+    const { p } = mockPlayer(() => false);
+    const made: string[] = [];
+    const read: (() => void)[] = [];
+    const device = {
+      createShaderModule: ({ code }: { code: string }) => (made.push(code), { code, getCompilationInfo: () => new Promise<void>((r) => read.push(r)) }),
+      createComputePipelineAsync: async ({ compute }: { compute: { module: { code: string } } }) => {
+        if (compute.module.code === 'a') throw new Error('a does not compile');
+        return compute.module.code;
+      },
+    } as unknown as typeof p.device;
+    const pipes = new PipelineCache(device);
+    const all = Promise.allSettled(['a', 'b', 'c'].map((c) => pipes.computeInTurn(c, 'eye', c)));
+    const turn = () => new Promise((r) => setTimeout(r, 0));
+    await turn();
+    expect(made).toEqual(['a']);
+    read[0]();
+    await turn();
+    expect(made).toEqual(['a', 'b']);
+    // (What a picture waits for does not wait its turn.)
+    void pipes.compute('now', 'eye', 'now');
+    expect(made).toEqual(['a', 'b', 'now']);
+    // (Nor, while a picture moves, at once after another's: `readGap`, no longer than it moves.)
+    let gap = 1e6;
+    pipes.readGap = () => gap;
+    read[1]();
+    await new Promise((r) => setTimeout(r, 40));
+    expect(made.at(-1)).toBe('now');
+    gap = 0;
+    await new Promise((r) => setTimeout(r, 40));
+    expect(made.at(-1)).toBe('c');
+    expect((await all).map((r) => r.status)).toEqual(['rejected', 'fulfilled', 'fulfilled']);
+  });
+
+  test('after a long read the page draws once before the next, and what moved by then keeps it waiting', async () => {
+    const made: string[] = [];
+    const read: (() => void)[] = [];
+    const pipes = new PipelineCache({
+      createShaderModule: ({ code }: { code: string }) => (made.push(code), { getCompilationInfo: () => new Promise<void>((r) => read.push(r)) }),
+      createComputePipelineAsync: async () => ({}),
+    } as unknown as GPUDevice);
+    const frames: (() => void)[] = [];
+    const draw = globalThis.requestAnimationFrame;
+    globalThis.requestAnimationFrame = (f) => frames.push(() => f(0));
+    let now = 0;
+    const clock = spyOn(performance, 'now').mockImplementation(() => now);
+    const turn = () => new Promise((r) => setTimeout(r, 0));
+    try {
+      let moving = false;
+      pipes.readGap = () => (moving ? 1e6 : 0);
+      const all = ['a', 'b', 'c'].map((c) => pipes.computeInTurn(c, 'eye', c));
+      await turn();
+      now = 40;
+      read[0]();
+      await turn();
+      expect(made).toEqual(['a', 'b']);
+      now = 130;
+      read[1]();
+      await turn();
+      expect(made).toEqual(['a', 'b']);
+      moving = true;
+      frames[0]();
+      await new Promise((r) => setTimeout(r, 30));
+      expect(made).toEqual(['a', 'b']);
+      moving = false;
+      await Promise.all(all);
+      expect(made).toEqual(['a', 'b', 'c']);
+    } finally {
+      clock.mockRestore();
+      globalThis.requestAnimationFrame = draw;
+    }
+  });
+
+  test('background shaders are read apart while a picture moves, one after another at rest or where each picture is slow', async () => {
+    const { p, release, readGap } = mockPlayer(() => false);
+    await p.loadBundle(await moving());
+    await release();
+    expect(p.pipes.readGap).toBe(p.readGap);
+    const gap = (tookMs = 125) => readGap(tookMs);
+    p.lastMoveAt = -Infinity;
+    expect(gap()).toBe(0);
+    // (Not timed yet by the GPU: a picture's time from its submit holds what the reading kept it waiting.)
+    p.orbit(4, 0);
+    Object.assign(p, { lastGpuFrameMs: null, lastFrameMs: 400 });
+    expect(gap()).toBe(225);
+    p.lastGpuFrameMs = 5;
+    expect(gap()).toBe(225);
+    expect(gap(45)).toBe(0);
+    p.lastGpuFrameMs = 60;
+    expect(gap()).toBe(0);
+    p.lastGpuFrameMs = 5;
+    p.lastMoveAt = -Infinity;
+    p.playing = true;
+    expect(gap()).toBe(225);
   });
 
   test('device warmup covers model switches even after formula groups fill the cache', async () => {
@@ -233,13 +422,18 @@ describe('compiling a load', () => {
     expect(labels).toContain('lamp-fast');
     expect(labels.filter((l) => /^ao|shade-ao|^arrows/.test(l))).toEqual([]);
 
-    // One module a text: the formulas' plan (7 entries) and each group's march and normals (2).
+    // One module a text: the formulas' plan (7 entries).
     const plan = new Set(pipelines.filter((x) => /^f(plan|leave)_/.test(x.entry)).map((x) => x.module));
     expect(pipelines.filter((x) => /^f(plan|leave)_/.test(x.entry)).length).toBe(7);
     expect(plan.size).toBe(1);
     const marches = pipelines.filter((x) => x.entry === 'fmarch' || x.entry === 'fnormal');
     expect(marches.length).toBeGreaterThan(0);
-    expect(new Set(marches.map((x) => x.module)).size).toBe(marches.length / 2);
+    // (A browser draws nothing while it reads one: a march's holds its formulas' values alone, the normals' their slopes.)
+    expect(new Set(marches.map((x) => x.module)).size).toBe(marches.length);
+    for (const { entry, module } of marches) {
+      const [values, slopes] = [/^fn changing\d+\(/m, /^fn changing\d+_slope\(/m].map((f) => f.test(module!.code));
+      expect([values, slopes]).toEqual([entry === 'fmarch', entry === 'fnormal']);
+    }
     expect(new Set(modules).size).toBe(modules.length);
     expect(modules.length).toBeLessThan(pipelines.length);
     // (The plan's module is the walk's header alone: not its 1,300 lines.)
@@ -372,11 +566,11 @@ describe('compiling a load', () => {
     expect(await shadeOfAFrame(p, dispatches)).toEqual(['shade-ao', 'plan-paint', 'shade-paint-ao@80']);
   });
 
-  test("a scene painted by the interpreter: shade_paint's registers its paints', a column of 32 threads", async () => {
+  test("a scene painted by the interpreter: shade_paint's registers the common size its paints fit, a column of 32 threads", async () => {
     // (Without the paint's code, as a model whose paint is too long for it; then from a bundle
     // older than the paints' registers, slots and grids: every register, a grid's read.)
     for (const [interp, regs, grids] of [
-      [{ wide: false, slots: 40, slope_slots: 40, paint_wide: false, paint_regs: 16, paint_slots: 0, paint_grids: false }, 16, false],
+      [{ wide: false, slots: 40, slope_slots: 40, paint_wide: false, paint_regs: 16, paint_slots: 0, paint_grids: false }, 32, false],
       [{ wide: false, slots: 40, slope_slots: 40, paint_wide: false }, 63, true],
     ] as const) {
       const { p, pipelines, release } = mockPlayer(() => false);
@@ -395,6 +589,75 @@ describe('compiling a load', () => {
       expect(code.includes('fn grid_value')).toBe(grids);
       // (No formula's spill slots: a paint has none.)
       expect(code.includes('var<private> fs:')).toBe(false);
+    }
+  });
+
+  test("what is made ahead is the next player's, unless its device is lost", async () => {
+    const devices: { lose: () => void; labels: string[] }[] = [];
+    const requestDevice = async () => {
+      const labels: string[] = [];
+      let lose!: () => void;
+      const lost = new Promise<object>((r) => (lose = () => r({ reason: 'unknown', message: '' })));
+      devices.push({ lose, labels });
+      const own: Record<string | symbol, unknown> = {
+        lost,
+        createBuffer: () => new Proxy({}, { get: (_, k) => (k === 'getMappedRange' ? () => new ArrayBuffer(32) : k === 'then' ? undefined : stub()) }),
+        createComputePipelineAsync: async ({ label }: { label: string }) => (labels.push(label), stub()),
+        createRenderPipelineAsync: async () => stub(),
+        limits: { maxStorageBufferBindingSize: 1 << 30, maxBufferSize: 1 << 30, maxTextureArrayLayers: 256, maxTextureDimension2D: 8192 },
+      };
+      return new Proxy(own, { get: (t, k) => (k in t ? t[k] : k === 'then' ? undefined : stub()) });
+    };
+    const before = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    const gpu = { requestAdapter: async () => ({ limits: {}, features: new Set(), requestDevice }), getPreferredCanvasFormat: () => 'rgba8unorm' };
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { gpu } });
+    const canvas = { width: 64, height: 48, clientWidth: 64, clientHeight: 48, getContext: () => stub() } as unknown as HTMLCanvasElement;
+    try {
+      // (Opened before they are made, its first picture's are made on, though it was touched just now.)
+      const making = WebGpuPlayer.prepare();
+      const early = await WebGpuPlayer.create(canvas);
+      (early as unknown as { lastMoveAt: number }).lastMoveAt = performance.now();
+      for (let i = 0; i < 60; i++) await new Promise((r) => setTimeout(r, 0));
+      expect(devices[0].labels).toContain('fsettle');
+      early.destroy();
+      await making;
+      expect(devices).toHaveLength(1);
+      (await WebGpuPlayer.create(canvas)).destroy();
+      expect(devices).toHaveLength(2);
+      expect(devices[1].labels).not.toContain('shade-paint-no-ao');
+      await WebGpuPlayer.prepare();
+      devices[2].lose();
+      (await WebGpuPlayer.create(canvas)).destroy();
+      expect(devices).toHaveLength(4);
+    } finally {
+      Object.defineProperty(globalThis, 'navigator', before!);
+    }
+  });
+
+  test('a first picture waits for no shader of its own once the common ones are made, whatever sizes its formulas take', async () => {
+    for (const [interp, small] of [
+      { wide: false, slots: 0, slope_slots: 0, paint_wide: false, paint_regs: 16 },
+      { wide: false, slots: 8, slope_slots: 0, paint_wide: false, paint_regs: 40 },
+      { wide: true, slots: 80, slope_slots: 80, paint_wide: true, paint_regs: 63 },
+      { wide: true, slots: 16, slope_slots: 16, paint_wide: false, paint_regs: 24 },
+    ].flatMap((sizes) => [[sizes, false], [sizes, true]] as const)) {
+      let ahead = true;
+      const { p, pipelines, release } = mockPlayer(() => !ahead);
+      await (p.pipes as PipelineCache).warmBase(firstShaders(true, false));
+      const made = pipelines.length;
+      ahead = false;
+      const b = await painted();
+      // (A small group of its own takes the interpreter's place once it is made. Its few clear walls have a `sheets` of their own.)
+      if (small) b.manifest.marched = 1000;
+      else b.manifest.compiled_groups = [];
+      b.manifest.compiled_paint = null;
+      b.manifest.interp = { ...interp, paint_slots: 0, paint_grids: false };
+      const load = p.loadBundle(b);
+      while (!p.state) await new Promise((r) => setTimeout(r, 0));
+      expect(pipelines.slice(made).map((x) => x.label).filter((l) => /^(eye|shade|plan|f)/.test(l) && !/fast/.test(l))).toEqual([]);
+      ahead = true;
+      await release();
+      await load;
     }
   });
 
@@ -517,11 +780,281 @@ describe('compiling a load', () => {
     await p.step(0.016);
     const sheetSteps = dispatches.filter((d) => /sheets|plan-paint/.test(d.pipeline)).map((d) => (d.indirect === undefined ? d.pipeline : `${d.pipeline}@${d.indirect}`));
     expect(sheetSteps.slice(0, 4)).toEqual(['plan-sheets', 'sheets-fast@64', 'plan-paint', 'sheets-fast-paint@80']);
-    // Dynamic part overrides lazily compile the full override-capable sheets pass.
-    expect(pipelines.filter((x) => x.label === 'sheets-override')).toEqual([]);
-    p.setPartOverrides({ 0: { mode: 'ghost' } });
+    // Dynamic part overrides lazily compile a pass for what has to be marched among them, and only that.
+    const left = () => pipelines.filter((x) => x.label.startsWith('sheets-left')).map((x) => x.label);
+    expect(left()).toEqual([]);
+    p.setPartOverrides({ 0: { ghost: true } });
     await release();
-    expect(pipelines.filter((x) => x.label === 'sheets-override').length).toBe(1);
+    await release();
+    expect(left()).toEqual(['sheets-left', 'sheets-left-fast']);
+    // Their tiles are drawn as fitted, 64 a group, and only the pixels that met a formula's box by the
+    // march (all of them were, by `instance`: a robot's ghosts took an M4 316 ms a moving frame). A
+    // moving picture's in singles, a resting one's exact.
+    const code = live(of('sheets-left').module!.code);
+    expect(of('sheets-left').entry).toBe('sheets_left');
+    expect(code).toContain('f_spill_tid = group * 16u + lane;');
+    // The window's text, which has no such pass, holds nothing of it (frame.rs cuts with neither mark).
+    expect(readFileSync(new URL('../../src/lit/sheets.wgsl', import.meta.url), 'utf8')).not.toMatch(/^(?!\/\/(L|XL|Y):).*(left_most|cross_film|cross_spent|sheet_film)/m);
+    const drawn = async (moving: boolean) => {
+      dispatches.length = 0;
+      if (!moving) (p as any).lastMoveAt = 0;
+      p.markDirty(moving);
+      await p.step(0.016);
+      return [...new Set(dispatches.filter((d) => d.pipeline?.startsWith('sheets')).map((d) => `${d.pipeline}@${d.indirect}`))];
+    };
+    expect(await drawn(true)).toEqual(['sheets-fast@64', 'sheets-left-fast@80']);
+    expect(await drawn(false)).toEqual(['sheets@64', 'sheets-left@80']);
+    // Traced a pixel a block while it turns (`GhostGrain`), the rest filled in last; never at rest, nor where something clear is what is looked at.
+    const inOrder = async (moving: boolean) => {
+      dispatches.length = 0;
+      if (!moving) (p as any).lastMoveAt = 0;
+      p.markDirty(moving);
+      await p.step(0.016);
+      return dispatches.map((d) => d.pipeline).filter((x) => /sheets|veil/.test(x));
+    };
+    // (By what the last such picture cost, though a slow rest came between: `pacedBands`.)
+    Object.assign(p as any, { bandPxMs: 1, pacedBands: true, watchdogBand: false, fcap: 65536, moved: { rest: 1e-6, ghosts: 1e-6 } });
+    // (A canvas this small has no room past the picture for what is put by.)
+    Object.assign(p.canvas, { width: 256, height: 192 });
+    (p as any).grain.log = 1;
+    p.movingScale = 0.75;
+    expect(await inOrder(true)).toEqual(['veil-plan-coarse', 'sheets-fast', 'sheets-left-fast', 'veil-plan-fill', 'veil-gather', 'veil-fill']);
+    // A one-row canvas has room for the blocks, but a second-row sample would miss every ghost.
+    Object.assign(p.canvas, { height: 1 });
+    (p as any).grain.log = 1;
+    p.movingScale = 0.5;
+    expect((await inOrder(true)).filter((x) => x.startsWith('veil'))).toEqual([]);
+    Object.assign(p.canvas, { height: 192 });
+    (p as any).grain.log = 1;
+    p.movingScale = 0.75;
+    // (Nor where they would not fit one submission: then a pixel each, of no more pixels than that had.)
+    (p as any).moved = { rest: 1, ghosts: 1 };
+    expect((await inOrder(true)).filter((x) => x.startsWith('veil'))).toEqual([]);
+    expect((p as any).renderW).toBe(256 * QUALITY.performance.floor | 0);
+    (p as any).moved = { rest: 1e-6, ghosts: 1e-6 };
+    expect((await inOrder(false)).filter((x) => x.startsWith('veil'))).toEqual([]);
+    // A rest after such pictures is cut into bands by what it costs with its ghosts a pixel each, not by what they did.
+    const restSheets = async (eachDearer: number) => {
+      Object.assign(p as any, { bandPxMs: 100 / (256 * 192), eachDearer, restBands: { px: 1e-6, paced: false }, pacedBands: false });
+      return (await inOrder(false)).filter((x) => x === 'sheets').length;
+    };
+    expect(await restSheets(1)).toBe(1);
+    expect(await restSheets(6)).toBeGreaterThan(1);
+    Object.assign(p as any, { bandPxMs: 1e-6, eachDearer: 1 });
+    (p as any).state.ghostsAloneClear = false;
+    expect((await inOrder(true)).filter((x) => x.startsWith('veil'))).toEqual([]);
+    expect(live(of('sheets-left-fast').module!.code)).toContain('const FAST_F32: bool = true;');
+  });
+
+  test('a first picture waits for no pass it is right without: a clear wall\'s own paint, a lamp that casts nothing', async () => {
+    const b = await painted();
+    b.manifest.compiled_paint = null;
+    b.manifest.clear_has_formulas = false;
+    b.manifest.instances[0].clear = true;
+    b.manifest.looks[0][5] = 0.8;
+    b.manifest.interp = { wide: false, slots: 0, slope_slots: 0, paint_regs: 63 };
+    const lates = ['sheets-paint', 'lamp', 'lamp_again'];
+    const { p, pipelines, dispatches, release } = mockPlayer((label) => lates.includes(label));
+    const q = p as any;
+    q.setQuality('performance');
+    await p.loadBundle(b);
+    const asked = () => pipelines.map((x) => x.label).filter((x) => lates.includes(x)).sort();
+    expect(asked()).toEqual([]);
+    const { u32 } = recordWrites(p);
+    const drawn = async () => {
+      dispatches.length = 0;
+      const from = u32(q.roundBuf).length;
+      p.markDirty(false);
+      await p.step(0.016);
+      const plain = u32(q.roundBuf).slice(from).map((w) => (w[10] & ROUND_ALL_HERE) !== 0);
+      expect(new Set(plain).size).toBe(1);
+      return { plain: plain[0], labels: dispatches.map((d) => d.pipeline) };
+    };
+    // (The clear walls stand in for themselves whole: none is left to a pass that is not there.)
+    const first = await drawn();
+    expect(first.plain).toBe(true);
+    expect(first.labels).toContain('sheets');
+    // (Its own shape in place of the box round it, and nothing of it left for later.)
+    expect(live(pipelines.find((x) => x.label === 'sheets')!.module!.code).match(/!?all_here\(\) (\|\||&&)/g)).toEqual(['all_here() ||', '!all_here() &&']);
+    for (const label of lates) expect(first.labels).not.toContain(label);
+    // (A click then reads a row traced again: of a plain clear wall too, not of what is behind it.)
+    const from = u32(q.roundBuf).length;
+    q.retraceRow(p.device.createCommandEncoder(), q.geoBuf, 0, 8);
+    expect(u32(q.roundBuf).slice(from).map((w) => w[10] & ROUND_ALL_HERE)).toEqual([ROUND_ALL_HERE]);
+    for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 0));
+    expect(asked()).toEqual([...lates].sort());
+    // A quality that casts shadows casts none till its passes are in, and judges nothing by it.
+    const judged: boolean[] = [];
+    const plan = q.planFrame.bind(q);
+    q.planFrame = (...a: unknown[]) => {
+      const frame = plan(...a);
+      judged.push(frame.judgeTier);
+      return frame;
+    };
+    q.bgUpgrading = false;
+    await drawn();
+    q.setQuality('standard');
+    expect((await drawn()).labels).not.toContain('lamp');
+    expect(new Set(judged)).toEqual(new Set([false]));
+    // A picture asked for as a file waits for what it draws with; the one on the screen is drawn again, unasked.
+    let filed = false;
+    const inUse = q.latesUsed().then(() => (filed = true));
+    q.dirty = false;
+    for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 0));
+    expect(filed).toBe(false);
+    await release();
+    await inUse;
+    await p.compileReady;
+    expect(q.dirty).toBe(true);
+    const whole = await drawn();
+    expect(whole.plain).toBe(false);
+    for (const label of ['sheets-paint', 'lamp']) expect(whole.labels).toContain(label);
+    for (const pass of [q.passes.sheetsPaint, q.passes.lamp]) expect(pass.group).not.toBeNull();
+    expect(judged.at(-1)).toBe(true);
+    // A quality that casts them from the start waits for them.
+    const lit = mockPlayer((label) => label === 'lamp');
+    (lit.p as any).setQuality('standard');
+    let loaded = false;
+    const load = lit.p.loadBundle(await moving()).then(() => (loaded = true));
+    for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 0));
+    expect(loaded).toBe(false);
+    await lit.release();
+    await load;
+    expect(lit.p.passes.lamp).not.toBeNull();
+  });
+
+  test('a late pass that cannot be made is said, and no picture without it is taken for whole', async () => {
+    const b = await painted();
+    b.manifest.instances[0].clear = true;
+    b.manifest.looks[0][5] = 0.8;
+    for (const [quality, bad] of [['performance', 'sheets-paint'], ['standard', 'lamp']] as const) {
+      const { p } = mockPlayer(() => false, (label) => label === bad);
+      const q = p as any;
+      q.setQuality('performance');
+      const said: string[] = [];
+      q.onErrorCb = (msg: string) => void said.push(msg);
+      await p.loadBundle(b);
+      await p.compileReady;
+      expect(said).toEqual([`${bad}: no such pass`]);
+      q.setQuality(quality);
+      await expect(p.capturePng()).rejects.toThrow('no such pass');
+      // (No more of it is to come: `auto` judges what is drawn.)
+      expect(q.passesLate).toBe(false);
+    }
+  });
+
+  test('a scene is drawn only once the display is made, and the shaders of scenes to come are begun after its own', async () => {
+    const { p, pipelines } = mockPlayer(() => false);
+    const q = p as any;
+    let made!: () => void;
+    q.display.made = new Promise<void>((r) => (made = r));
+    const before: string[][] = [];
+    q.warmLibrary = () => before.push(pipelines.map((x) => x.label));
+    let loaded = false;
+    const load = p.loadBundle(await moving()).then(() => (loaded = true));
+    for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 0));
+    expect(pipelines.map((x) => x.label)).toContain('eye');
+    expect(loaded).toBe(false);
+    made();
+    await load;
+    expect(before).toEqual([]);
+    await p.compileReady;
+    // (Once: another scene finds them begun.)
+    await p.loadBundle(await moving());
+    await p.compileReady;
+    expect(before).toHaveLength(1);
+    expect(before[0]).toContain('eye-fast');
+  });
+
+  test('a scene still shown has its late passes whatever becomes of a load begun after it', async () => {
+    const b = await painted();
+    b.manifest.instances[0].clear = true;
+    b.manifest.looks[0][5] = 0.8;
+    const { p, release } = mockPlayer((label) => label === 'sheets-paint');
+    const q = p as any;
+    q.setQuality('performance');
+    await p.loadBundle(b);
+    let filed = false;
+    const inUse = q.latesUsed().then(() => (filed = true));
+    for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 0));
+    const torn = Promise.reject<typeof b>(new Error('torn'));
+    torn.catch(() => {});
+    await expect(p.loadBundle({ manifest: b.manifest, bundle: torn }, { preserveCamera: true })).rejects.toThrow('torn');
+    expect(filed).toBe(false);
+    await release();
+    await inUse;
+    expect(q.sheetsLate || q.passesLate).toBe(false);
+    expect(q.passes.sheetsPaint.group).not.toBeNull();
+  });
+
+  test('parts made ghosts while their scene still loads draw whole, and leave its paint its own plan', async () => {
+    for (const bundle of [await moving(), await painted()]) {
+      // (The ghosts' passes are made before the scene's first ones are all in, and the scene is put to use after.)
+      const { p, dispatches, release } = mockPlayer((label) => label === 'shade-no-ao');
+      const load = p.loadBundle(bundle);
+      while (!(p as any).sheetsOverrideJobs) await new Promise((r) => setTimeout(r, 0));
+      p.setPartOverrides({ 0: { ghost: true } });
+      for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 0));
+      expect((p as any).passes.sheetsOverrideFast).not.toBeNull();
+      expect((p as any).passes.eye).toBeNull();
+      await release();
+      await load;
+      await release();
+      for (const moves of [true, false]) {
+        dispatches.length = 0;
+        if (!moves) (p as any).lastMoveAt = 0;
+        p.markDirty(moves);
+        await p.step(0.016);
+        const drawn = dispatches.map((d) => d.pipeline);
+        expect(drawn).toContain(moves ? 'sheets-left-fast' : 'sheets-left');
+        expect(drawn.includes('shade-paint-no-ao')).toBe(bundle.manifest.looks[0][7] !== 0);
+      }
+    }
+  });
+
+  test('a resting picture drawn in bands is left where the user begins to move it, but not a capture', async () => {
+    const { p, dispatches, release } = mockPlayer(() => false);
+    await p.loadBundle(await moving());
+    await release();
+    await p.compileReady;
+    const q = p as any;
+    const bands = (): number => dispatches.filter((d) => d.pipeline === 'eye').length;
+    // (The last resting picture took a second a band, and the moving ones since a millisecond.)
+    const draw = async (hold: boolean, onBand: () => void) => {
+      Object.assign(q, { lastMoveAt: 0, holdFrame: hold, pacedBands: false, watchdogBand: false, bandPxMs: 1e-6, restBands: { px: 1, paced: true } });
+      p.markDirty(false);
+      dispatches.length = 0;
+      const { device } = q;
+      const queue = new Proxy({ onSubmittedWorkDone: async () => onBand() } as Record<string | symbol, unknown>, { get: (t, k) => (k in t ? t[k] : stub()) });
+      q.device = new Proxy(device, { get: (t, k) => (k === 'queue' ? queue : t[k]) });
+      const drawn = await p.step(0.016);
+      Object.assign(q, { device, holdFrame: false });
+      return drawn;
+    };
+    const turn = () => p.orbit(1, 0);
+    for (const [hold, move] of [[false, () => {}], [true, turn]] as const) {
+      q.fcap = 64 * 16; // (rows of 16 at most)
+      expect((await draw(hold, move))?.moving).toBe(false);
+      expect(bands()).toBeGreaterThan(1);
+    }
+    expect(await draw(false, turn)).toBeNull();
+    expect(bands()).toBe(1);
+    expect(q.gbufState).toBeNull();
+    // (The background passes may be waiting for it to end, to be put to use.)
+    let next = null;
+    for (let i = 0; i < 10 && !next; i++) next = await p.step(0.016);
+    expect(next?.moving).toBe(true);
+    expect(q.gbufState).toBe(q.state);
+    // An interpreter's is left as well where something waits for the frame to end; a compiled one is not.
+    const wait = () => {
+      q.idlePending = 1;
+    };
+    for (const upgrading of [true, false]) {
+      Object.assign(q, { bgUpgrading: upgrading, idlePending: 0 });
+      const drawn = await draw(false, wait);
+      expect([drawn === null, bands() === 1]).toEqual([upgrading, upgrading]);
+    }
+    q.idlePending = 0;
   });
 
   test('large assemblies (>= 128 solids) enable temporal shadow-blocker reuse in lamp and lamp-fast', async () => {
@@ -583,6 +1116,43 @@ describe('compiling a load', () => {
     expect(count(roots[0])).toBe(n);
     expect(depth(roots[0])).toBeLessThanOrEqual(stackCapOf(n));
     expect(depth(roots[0])).toBeGreaterThan(Math.ceil(Math.log2(n)));
+  });
+
+  test('large scenes scatter both halves of a moving eye and refresh all words after placements change', async () => {
+    const { p, dispatches, release } = mockPlayer((label) => label === 'update-eye');
+    const b = await moving();
+    const n = 32_769;
+    const part = b.manifest.instances[0];
+    while (b.manifest.instances.length < n) b.manifest.instances.push(part);
+    await p.loadBundle(b);
+    const { writes, u32 } = recordWrites(p);
+    const frame = async () => {
+      writes.length = dispatches.length = 0;
+      p.markDirty(true);
+      await p.step(0.016);
+      await p.idle();
+      return u32(p.instBuf).length;
+    };
+    expect(await frame()).toBe(1); // Pipeline still compiling.
+    await release();
+    await p.compileReady;
+    p.pose.eye = [1e9 + 0.125, -2.3, 7.125];
+    expect(await frame()).toBe(0);
+    const scatter = dispatches.find((d) => d.pipeline === 'update-eye')!;
+    const origins = u32(scatter.bindGroup!.entries.get(0).buffer)[0];
+    expect(origins.length).toBe(6 * n);
+    expect(scatter.bindGroup!.entries.get(1).buffer).toBe(p.instBuf);
+    const ref = new SceneState(b);
+    ref.setEye(p.pose.eye);
+    for (const i of [0, n - 1]) {
+      expect(Array.from(origins.subarray(6 * i, 6 * i + 6))).toEqual([3, 27, 7, 31, 11, 35].map((k) => ref.instWords[i * 44 + k]));
+    }
+    expect(await frame()).toBe(0);
+    expect(dispatches.some((d) => d.pipeline === 'update-eye')).toBe(false);
+    p.setTime(0.5);
+    expect(await frame()).toBe(1);
+    p.setPartOverrides(new Map([[0, { offset: [0, 0, 1] }]]));
+    expect(await frame()).toBe(1);
   });
 
   test('moving frames refresh changed floor shadows immediately and still size the next frame', async () => {
@@ -778,11 +1348,11 @@ describe('compiling a load', () => {
       await p.step(0.016);
       await p.flushPendingWork();
     };
-    // (Copied after the frame's one compute pass, never awaited by it: the frame is done before the map.)
+    // (Copied after the eye's rounds and after the frame's last pass, never awaited: the frame is done before the map.)
     await frame();
     expect(ops).toEqual([
       'pass:ground-cast', 'pass:ground-gather', 'pass:ground-smooth', 'finish',
-      'pass:frame-compute', 'copyBufferToBuffer', 'beginRenderPass', 'finish',
+      'pass:frame-compute', 'copyBufferToBuffer', 'pass:frame-compute', 'copyBufferToBuffer', 'copyBufferToBuffer', 'beginRenderPass', 'finish',
     ]);
     expect(p.movingStatBusy).toBe(true);
     // (While one is mapped, none is copied in.)
@@ -801,6 +1371,74 @@ describe('compiling a load', () => {
     expect([unmapped, p.movingOverflowHold]).toEqual([2, 29]);
   });
 
+
+  test('the boxes of a part in windows are asked once a moment which hold any of it, from when the pass that asks is made', async () => {
+    const { p, dispatches, release } = mockPlayer((l) => l === 'flive');
+    const rec = recordWrites(p);
+    const b = await moving();
+    const [part] = b.manifest.moving_parts;
+    // (An older bundle: nothing asked.)
+    expect(new SceneState(b).live).toEqual({ parts: [], places: 0, cells: 0, room: 0 });
+    b.manifest.compiled_ranges = 'fn changing_range(k: u32, ax: vec2f, ay: vec2f, az: vec2f, pieces: u32) -> vec2f {\n  return vec2f(1.0);\n}\n';
+    part.ranged = 5;
+    await p.loadBundle(b);
+    await p.step(0);
+    const inst = b.manifest.instances.findIndex((i) => i.body === part.body);
+    const places = 64 ** 3 + 16 ** 3 + 4 ** 3 + 1;
+    expect(p.state!.live).toEqual({ parts: [{ body: part.body, inst, formula: 5, at: 0 }], places, cells: 64 ** 3, room: 2 * places + 64 ** 3 + 16 ** 3 });
+    expect(p.state!.instFloats[inst * 44 + 43]).toBe(2);
+    const frame = async (t: number) => {
+      p.setTime(t);
+      dispatches.length = 0;
+      p.markDirty(true);
+      await p.step(0.016);
+      await p.flushPendingWork();
+      return dispatches.filter((d) => d.pipeline.startsWith('flive')).map((d) => (d.indirect === undefined ? d.pipeline : `${d.pipeline}@${d.indirect}`));
+    };
+    // Till it is made every box is held: `live_at` 0, and nothing dispatched.
+    const flay = () => rec.u32(p.flayBuf);
+    expect(await frame(0.1)).toEqual([]);
+    expect(flay().every((w) => (w[8] ?? w[0]) === 0)).toBe(true);
+    // (And a moving picture runs the rounds that takes: the resting one's, at least a moving one's; twice as many where rays
+    // were still on their way, no more for what no round finishes, and as many as were used after.)
+    const eyeRounds = () => dispatches.slice(0, dispatches.findIndex((d) => /^(fleave_eye|shade)/.test(d.pipeline))).filter((d) => d.pipeline === 'fplan_march').length;
+    const told = async (unfinished: number, used: number) => {
+      const { mapWords } = p;
+      p.mapWords = async () => new Uint32Array([unfinished, 0, used, 0]);
+      p.movingStatBusy = false;
+      await frame(0.2);
+      p.mapWords = mapWords;
+      return eyeRounds();
+    };
+    await frame(0.2);
+    await p.compileReady;
+    p.eyeRounds = 1;
+    expect(await told(0, 1)).toBe(2);
+    p.eyeRounds = 20;
+    p.unasked.eye = 0;
+    expect([await told(9, 21), await told(9, 41), await told(9, 45), await told(1, 3), await told(1, 3)]).toEqual([20, 40, 80, 46, 4]);
+    await release();
+    await p.compileReady;
+    // (Held still till a frame has asked: a pick may walk first.)
+    expect([...flay().at(-1)!]).toEqual([0, 0, 0]);
+    // The top of its grid, then what each layer left; again only at another moment.
+    const asked = ['flive', 'flive_next', 'flive@1136', 'flive_next', 'flive@1136', 'flive_next', 'flive@1136'];
+    expect(await frame(0.1)).toEqual(asked);
+    expect(eyeRounds()).toBeLessThanOrEqual(FORMULA_ROUNDS);
+    // One formula shader (unbinned): `live` begins directly at `bin_at` with no unused `fbin` run.
+    const at = flay()[0][7];
+    expect([...flay().at(-1)!]).toEqual([at, at + 2 * places, at + 2 * places + 64 ** 3]);
+    expect(await frame(0.1)).toEqual([]);
+    expect(await frame(0.5)).toEqual(asked);
+    expect(await frame(0.1)).toEqual(asked);
+    // (One that cannot be made is waited for no longer.)
+    const failing = mockPlayer(() => false);
+    const make = failing.p.device.createComputePipelineAsync;
+    (failing.p.device as any).createComputePipelineAsync = (d: any) => (d.label === 'flive' ? Promise.reject(new Error('flive does not compile')) : make(d));
+    await failing.p.loadBundle(b);
+    await failing.release();
+    expect([failing.p.unasked, failing.p.passes.formula!.live]).toEqual([null, undefined]);
+  });
 
   test('a few groups\' shaders march boxes the walk binned as it parked them; more, binned by `fbin_*`; one shader every box', async () => {
     // moving.inkb with `n` groups' shaders, group g marking formula g (its one group marks formula 0).
@@ -856,17 +1494,32 @@ describe('compiling a load', () => {
     expect(two.p.passes.formula!.marches.length).toBe(2);
     expect(two.p.passes.formula!.directBin).toBe(true);
     expect(two.p.passes.formula!.bin).toBeNull();
-    // No binning passes: one plan, each group's march, the settling, each group's normals on its own count.
-    expect(await round(two.p, two.dispatches)).toEqual([
-      'fplan_direct',
-      'fmarch-fast-0@112',
-      'fmarch-fast-1@128',
-      'fsettle-fast@48',
-      'fnormal-fast-0@624',
-      'fnormal-fast-1@640',
-      'fplan_walk',
-      'eye_again-fast@0',
-    ]);
+    // No binning passes: one plan, each group's march, the settling, the normals.
+    const direct = (...normals: string[]) => ['fplan_direct', 'fmarch-fast-0@112', 'fmarch-fast-1@128', 'fsettle-fast@48', ...normals, 'fplan_walk', 'eye_again-fast@0'];
+    expect(await round(two.p, two.dispatches)).toEqual(direct('fnormal-0@48'));
+    // A round past those that lately had boxes to march is one pass over any there are, the interpreter's, of the eye's and the lamp's.
+    {
+      const steps = two.dispatches.map((d) => (d.indirect === undefined ? d.pipeline : `${d.pipeline}@${d.indirect}`)).join(' ');
+      expect(two.p.eyeBusy).toBeLessThan(steps.split('fplan_walk').length - 1);
+      expect(steps).toContain('eye_again-fast@0 fplan_march fmarch-0@16 fsettle-fast@48 fnormal-0@48 fplan_walk');
+      expect(steps.match(/fmarch-fast-0@/g)!.length).toBe(two.p.eyeBusy + (steps.includes('lamp') ? two.p.lampBusy : 0));
+    }
+    // (A first picture counts as more of the model come in: the next may be on its way.)
+    expect(two.p.lastAddedAt).toBeGreaterThan(0);
+    // The groups' own normals are made once nothing has moved for a while, not before; each on its own count.
+    const later = async (p: Record<string, unknown>, playing: boolean, adding = false) => {
+      Object.assign(p, { playing, lastMoveAt: -Infinity, lastAddedAt: adding ? performance.now() : -Infinity });
+      await new Promise((r) => setTimeout(r, AT_REST_MS / 3));
+    };
+    const normals = () => two.pipelines.filter((x) => x.label.startsWith('fnormal-fast-')).length;
+    await later(two.p, true);
+    expect(normals()).toBe(0);
+    // (Nor while more of the model comes in.)
+    await later(two.p, false, true);
+    expect(normals()).toBe(0);
+    await later(two.p, false);
+    expect(normals()).toBe(2);
+    expect(await round(two.p, two.dispatches)).toEqual(direct('fnormal-fast-0@624', 'fnormal-fast-1@640'));
     expect(two.dispatches.some((d) => /^fbin_|fplan_settle|fplan_bin|fplan_groups/.test(d.pipeline))).toBe(false);
     expect(two.pipelines.filter((x) => /fbin_|fplan_settle/.test(x.label))).toEqual([]);
     // (Told now: two formulas, as many as the bytes say, the bytes where they were.)
@@ -896,6 +1549,7 @@ describe('compiling a load', () => {
     b.manifest.hybrid = { ...b.manifest.interp!, ids: [1], moving: b.manifest.compiled_groups!.pop() };
     await hybrid.p.loadBundle(b);
     await hybrid.p.compileReady;
+    await later(hybrid.p, false);
     const movingRound = await round(hybrid.p, hybrid.dispatches);
     expect(movingRound).toContain('fmarch-fast-0@112');
     expect(movingRound).toContain('fmarch-moving-1@128');
@@ -914,6 +1568,7 @@ describe('compiling a load', () => {
     const nine = await load(9);
     await nine.release();
     await nine.p.compileReady;
+    await later(nine.p, false);
     expect(nine.p.passes.formula!.directBin).toBe(false);
     expect(nine.p.passes.formula!.bin).not.toBeNull();
     expect(lutOf(nine.p, nine.rec)).toEqual({ tail: [], bytes: [] });
@@ -926,6 +1581,85 @@ describe('compiling a load', () => {
     expect(bin).toContain('case 0u: { return 0u; }');
     expect(bin).toContain('case 8u: { return 8u; }');
     expect(bin).not.toContain('fn try_box');
+  });
+
+  test("the parts that bend are marched by a small shader of their own till their group's is made", async () => {
+    // moving.inkb's formula 0, made to read a moment, in one group with formula 1, which does not and is most of its text.
+    const b = await moving();
+    const g0 = b.manifest.compiled_groups![0].replace(/^(fn changing0(?:_slope)?\(.*\n)/gm, '$1  let m = changing_moment(0u);\n');
+    const still = (name: string, of: string) => `fn ${name}(p: vec3f, pieces: u32) -> ${of} {\n${'  let still = p.x;\n'.repeat(8000)}  return ${of}(p.x);\n}\n`;
+    const text = g0
+      .replace(/^fn changing0\(/m, `${still('changing1', 'f32')}${still('changing1_slope', 'vec4f')}fn changing0(`)
+      .replace(/^(.*case )0u(: \{ return changing)0((?:_slope)?\(p, pieces\); \}\n)/gm, '$&$11u$21$3')
+      .replace('case 0u: { return true; }', 'case 0u, 1u: { return true; }');
+    b.manifest.compiled_groups = [text];
+    expect(formulaMineIds(text)).toEqual([0, 1]);
+    expect(bendingIds(text)).toEqual([0]);
+    const small = formulasOf(text, [0]);
+    expect(formulaMineIds(small)).toEqual([0]);
+    expect(small).not.toContain('changing1');
+    expect(small.length).toBeLessThan(text.length / 10);
+    expect(small.replace(/\s/g, '')).toBe(g0.replace(/\s/g, ''));
+
+    const { p, dispatches, pipelines, release } = mockPlayer((label) => /-(first|fast)/.test(label));
+    await p.loadBundle(b);
+    p.bandPxMs = 1e-6;
+    p.pacedBands = false;
+    p.fcap = 65536;
+    const marches = async () => {
+      dispatches.length = 0;
+      p.markDirty(true);
+      await p.step(0.016);
+      await p.flushPendingWork();
+      return [...new Set(dispatches.map((d) => d.pipeline).filter((x) => /^fmarch/.test(x)))];
+    };
+    expect(await marches()).toEqual(['fmarch-0']);
+    // The bending parts' and the interpreter's, each formula marched by one of them.
+    const firsts = pipelines.filter((x) => /^fmarch-first/.test(x.label)).map((x) => formulaMineIds(x.module!.code));
+    expect(firsts).toEqual([[0], [1]]);
+    expect(pipelines.some((x) => /^fmarch-fast/.test(x.label))).toBe(false);
+    await release();
+    expect(await marches()).toContain('fmarch-first-0');
+    while (p.bgUpgrading) await release();
+    expect(await marches()).toEqual(['fmarch-fast-0']);
+  });
+
+  test('parts in windows are asked by a shader for each shape, three at most, every part by one of them', async () => {
+    // As shapes.rs `wgsl_ranges` writes it: a text a shape, and a table of each part's formula, its shape and its own words.
+    const text = (shapes: number[], table: number[]) => [
+      'fn changing_moment(i: u32) -> f32 {\n  return 1.0;\n}\n',
+      ...shapes.map((n, k) => `fn changing${k}_ranged(ax: vec2f, ay: vec2f, az: vec2f, at: u32) -> vec2f {\n${'  let a = ax.x;\n'.repeat(n)}  return ax;\n}\n`),
+      `const RANGED0: array<u32, ${table.length}> = array<u32, ${table.length}>(${table.map((w) => `${w}u`).join(', ')});\n`,
+      'fn ranged_word(i: u32) -> u32 {\n  return RANGED0[i - 0u];\n}\n',
+      `fn changing_ranged(k: u32, ax: vec2f, ay: vec2f, az: vec2f, pieces: u32) -> vec2f {\n  switch k {\n${shapes.map((_, k) => `    case ${k}u: { return changing${k}_ranged(ax, ay, az, pieces); }\n`).join('')}    default: { return vec2f(1.0); }\n  }\n}\n`,
+      `fn changing_range(k: u32, ax: vec2f, ay: vec2f, az: vec2f, pieces: u32) -> vec2f {\n  var i = 0u;\n  while i < ${shapes.length > 0 ? 3 * (table.length / 3) : 0}u && ranged_word(i) != k {\n    i += 3u;\n  }\n  return changing_ranged(ranged_word(i + 1u), ax, ay, az, ranged_word(i + 2u));\n}\n`,
+    ].join('');
+    const asks = (t: string) => [
+      [...t.matchAll(/^fn changing(\d+)_ranged\(/gm)].map((m) => Number(m[1])),
+      [...t.matchAll(/return changing(\d+)_ranged\(/g)].map((m) => Number(m[1])),
+      /fn ranged_mine[^]*?case ([^:]*):/.exec(t)?.[1],
+    ];
+    const four = text([1, 9, 5, 2], [40, 0, 0, 41, 1, 0, 42, 1, 0, 43, 2, 0, 44, 3, 0]);
+    expect(rangesApart(four).map(asks)).toEqual([[[1], [1], '41u, 42u'], [[2], [2], '43u'], [[0, 3], [0, 3], '40u, 44u']]);
+    for (const t of rangesApart(four)) expect(t).toContain('const RANGED0');
+    // One shape, a part of a shape that is not there, and an older bundle's: as they are, and asking of every part.
+    for (const one of [text([3], [7, 0, 0]), text([1, 2], [7, 0, 0, 8, 5, 0]), 'fn changing5_range() {\n}\n']) expect(rangesApart(one)).toEqual([one]);
+    expect(buildLitFormulaLive(true, text([3], [7, 0, 0]), 'flive')).toMatch(/fn ranged_mine\(k: u32\) -> bool \{\n  return true;/);
+
+    const { p, dispatches, release } = mockPlayer(() => false);
+    const b = await moving();
+    b.manifest.compiled_ranges = four;
+    b.manifest.moving_parts[0].ranged = 41;
+    await p.loadBundle(b);
+    await release();
+    await p.compileReady;
+    dispatches.length = 0;
+    p.setTime(0.3);
+    p.markDirty(true);
+    await p.step(0.016);
+    const layer = ['flive_next', 'flive@1136', 'flive@1136', 'flive@1136'];
+    expect(dispatches.filter((d) => d.pipeline.startsWith('flive')).map((d) => (d.indirect === undefined ? d.pipeline : `${d.pipeline}@${d.indirect}`)))
+      .toEqual(['flive', 'flive', 'flive', ...layer, ...layer, ...layer]);
   });
 
   test('the group bytes: a formula a byte, its group, 0xff none; null where binning as parked cannot tell', () => {
@@ -1197,6 +1931,7 @@ describe('compiling a load', () => {
       motionGroupXf: null,
       motionMemberRel: null,
       motionMoments: null,
+      strands: [],
     };
     const state = new SceneState(bundle);
     const [lo, hi] = state.sweptBounds();
@@ -1284,6 +2019,7 @@ describe('compiling a load', () => {
       motionGroupXf: null,
       motionMemberRel: null,
       motionMoments: null,
+      strands: [],
     };
     const state = new SceneState(bundle);
     state.buildTables(state.rebuildInstances());
@@ -1531,6 +2267,59 @@ describe('compiling a load', () => {
     expect(background().length).toBe(begun);
   });
 
+  test('an interpreter\'s picture whose compiled passes are long in coming is sharpened at rest, once, and theirs drawn when they come', async () => {
+    const { p, release } = mockPlayer((l) => l.startsWith('fmarch-fast-'));
+    p.canvas.width = 1600;
+    p.canvas.height = 1000;
+    const b = await moving();
+    const mine = (k: number) => `fn changing_mine(k: u32) -> bool {\n  switch k {\n    case ${k}u: { return true; }\n    default: { return false; }\n  }\n}\n// long-${k}\n`;
+    b.manifest.compiled_groups = [mine(0), mine(1)];
+    b.manifest.compiled_empty = 'fn changing_mine(k: u32) -> bool { return false; }\n// long\n';
+    const real = globalThis.setTimeout;
+    const later: (() => void)[] = [];
+    globalThis.setTimeout = ((f: () => void, ms?: number) => (ms === PREVIEW_HELD_MS ? later.push(f) : real(f, ms))) as typeof setTimeout;
+    try {
+      await p.loadBundle(b);
+      await new Promise((r) => setTimeout(r, 0));
+      p.lastMoveAt = 0;
+      // The first picture small and unsampled, and left so.
+      const first = await p.step(0.016);
+      expect(first!.sample).toBe(0);
+      expect(first!.width).toBeLessThan(1600);
+      await new Promise((r) => setTimeout(r, 0));
+      expect(await p.step(0.016)).toBeNull();
+      expect(later.length).toBe(1);
+      // (A picture of more than half a second counts as settled, and one is on the GPU as the wait ends: small, it is not what is left.)
+      const end = p.endFrame as (f: unknown) => unknown;
+      p.endFrame = (f: unknown) => {
+        p.lastFrameMs = 800;
+        return end.call(p, f);
+      };
+      p.markDirty(false);
+      const drawing = p.step(0.016);
+      later[0]();
+      expect((await drawing)!.width).toBeLessThan(1600);
+      delete p.endFrame;
+    } finally {
+      globalThis.setTimeout = real;
+    }
+    expect(p.bgUpgrading).toBe(true);
+    const samples: number[] = [];
+    for (let st = await p.step(0.016); st; st = await p.step(0.016)) {
+      expect(st.width).toBe(1600);
+      samples.push(st.sample);
+    }
+    expect(samples).toEqual(Array.from({ length: REST_SAMPLES }, (_, i) => i + 1));
+    // (Moved, it is small again while it moves.)
+    p.markDirty(true);
+    expect((await p.step(0.016))!.width).toBeLessThan(1600);
+    p.lastMoveAt = 0;
+    for (let i = 0; i < 6; i++) await release();
+    await p.compileReady;
+    expect(p.bgUpgrading).toBe(false);
+    expect((await p.step(0.016))!.sample).toBe(1);
+  });
+
   test('compiled passes that fail to compile leave the interpreter\'s picture drawn as it was: a late floor map still shows', async () => {
     const { p } = mockPlayer(() => false);
     const b = await moving();
@@ -1704,8 +2493,8 @@ describe('compiling a load', () => {
       await release();
       await p.compileReady;
       const flay = rec.u32(p.flayBuf);
-      const [cap, , boxCap, , , , boxAt, binAt] = flay[flay.length - 1];
-      return { cap, boxCap, bytes: (binAt + (binAt - boxAt) / 8) * 4 };
+      const [cap, , boxCap] = flay[flay.length - 1];
+      return { cap, boxCap, bytes: (p.fmemBuf as { size: number }).size };
     };
     const vulkan = await room(1 << 30);
     expect([vulkan.cap, vulkan.boxCap]).toEqual([1920 * 1080, 1920 * 1080]);
@@ -1714,6 +2503,49 @@ describe('compiling a load', () => {
     expect(metal.boxCap).toBeGreaterThanOrEqual(900_000);
     expect(metal.boxCap).toBeLessThan(1920 * 1080);
     expect(metal.bytes).toBeLessThanOrEqual(128 << 20);
+  });
+
+  test('formula scratch allocates at most F_KMOST boxes per slot and omits unused fbin on single-shader scenes', () => {
+    const walk = readFileSync(new URL('../../src/lit/formula_walk.wgsl', import.meta.url), 'utf8');
+    expect(walk).toContain(`const F_KMOST: u32 = ${FORMULA_BOXES_PER_SLOT}u;`);
+
+    const pixels = 64 * 40;
+    const boxes = pixels * FORMULA_BOXES_PER_SLOT;
+    const single = formulaScratch(pixels, 128 << 20, null);
+    expect(single.boxes).toBe(boxes);
+    expect(single.flay[2]).toBe(900_000);
+    expect(single.layout.liveAt).toBe(single.layout.binAt);
+    expect(single.fatomBytes).toBe((FORMULA_CTL_WORDS + boxes * 4) * 4);
+    expect(single.layout.bytes + single.fatomBytes).toBeLessThan(4 << 20);
+
+    // Direct bins use the logical pool as their stride. Packed bins need only one entry per reachable box.
+    const direct = formulaScratch(pixels, 128 << 20, { groups: 8, words: new Uint32Array(2) });
+    expect(direct.flay[2]).toBe(single.flay[2]);
+    expect(direct.layout.lutAt).toBe(direct.layout.binAt + 8 * direct.flay[2]);
+    const packed = formulaScratch(pixels, 128 << 20, null, 0, true);
+    expect(packed.layout.liveAt).toBe(packed.layout.binAt + boxes);
+
+    // Live cells without a group table leave two zero words for f_direct_bin.
+    const live = formulaScratch(pixels, 128 << 20, null, 1_000_000);
+    expect(live.layout.bytes / 4).toBe(live.layout.binAt + 1_000_000 + 2);
+
+    // Omitting bins at the Metal binding limit must not change the walk's budget.
+    const hd = formulaScratch(1920 * 1080, 128 << 20, null);
+    const withBins = formulaScratch(1920 * 1080, 128 << 20, null, 0, true);
+    expect(hd.flay).toEqual(withBins.flay);
+    expect(withBins.layout.bytes - hd.layout.bytes).toBe(hd.boxes * 4);
+  });
+
+  test('loading a small canvas sizes fmem and fatom to reachable boxes and skips fbin for one shader group', async () => {
+    const { p, release } = mockPlayer(() => false);
+    await p.loadBundle(await moving());
+    await release();
+    await p.compileReady;
+    const alloc = 64 * 48;
+    const expected = formulaScratch(alloc, 1 << 30, null, 0, false);
+    expect((p.fmemBuf as { size: number }).size).toBe(expected.layout.bytes);
+    expect((p.fatomBuf as { size: number }).size).toBe(expected.fatomBytes);
+    expect((p.fmemBuf as { size: number }).size + (p.fatomBuf as { size: number }).size).toBeLessThan(5 * 1024 * 1024);
   });
 
   test("a moving lamp's quads park their formula boxes as the resting lamp's rays do, and settle the quad", async () => {
@@ -1788,9 +2620,10 @@ describe('compiling a load', () => {
     expect(tile).not.toContain('gbuf[2u * q_idx]');
     const second = ao.slice(ao.indexOf('fn filter_to_gbuf('), ao.indexOf('fn filter_fast('));
     expect(second.indexOf('workgroupUniformLoad(&s2_flag) == 0u')).toBeLessThan(second.indexOf('gbuf['));
-    // The seeds: 16-byte rows, a pixel's depth read only where it shows a body; bindings as ever.
+    // The native pass reads 16-byte rows. The web pass can also read the display hits.
     const seed = live(readFileSync(new URL('../../src/lit/reproj_seed.wgsl', import.meta.url), 'utf8'));
     expect(bindingsOf(seed)).toEqual([0, 1, 2, 3]);
+    expect(bindingsOf(REPROJ_SEED_WGSL)).toEqual([0, 1, 2, 3, 4]);
     expect(seed).toContain('@group(0) @binding(2) var<storage, read> gbuf: array<vec4u>;');
     expect(seed).toContain('fn seed(');
     expect(seed).not.toContain('struct G {');
@@ -1976,6 +2809,45 @@ describe('compiling a load', () => {
     expect([p.getQuality(), p.getResolvedQuality()]).toEqual(['auto', 'performance']);
     expect(seen.slice(5)).toEqual(['studio:studio', 'auto:performance']);
     expect(() => p.setQuality('extreme' as never)).toThrow();
+  });
+
+  test('ghosts are traced coarser only where they hold the solid parts back, and `auto` never climbs on what that saves', () => {
+    // A GPU whose ghosts cost `ghosts` ms and all else `rest` ms a full picture, a pixel each: where it settles, and its changes of block.
+    const settled = (ghosts: number, rest: number, measured = true, log = 0, frames = 400) => {
+      const { p } = mockPlayer(() => false);
+      const at = p as unknown as { grain: GhostGrain; quality: string; adaptMovingScale: (...a: unknown[]) => void };
+      at.grain.log = log;
+      const logs: number[] = [log];
+      for (let i = 0; i < frames; i++) {
+        const { log } = at.grain;
+        const s = Math.min(p.movingScale, GhostGrain.MOST[log]);
+        // (A 4 x 4 block's one pixel costs more than a sixteenth: 71 -> 11 ms on an M4.)
+        const [g, r] = [(ghosts * [1, 0.35, 0.15][log] * s * s), rest * s * s + 1.2];
+        const quality = at.quality !== 'auto' || p.getResolvedQuality() === 'performance';
+        at.adaptMovingScale(g + r, s, p.getResolvedQuality(), true, true, quality ? log : null, quality && measured ? g / (g + r) : null);
+        if (logs.at(-1) !== at.grain.log) logs.push(at.grain.log);
+      }
+      return { logs, scale: p.movingScale, tier: p.getResolvedQuality() };
+    };
+    // Light, or not the ghosts' doing: a pixel each.
+    expect(settled(10, 4).logs).toEqual([0]);
+    expect(settled(8, 40).logs).toEqual([0]);
+    // Heavy: coarser, the solid parts larger for it, and it stays there (the M4's Voron close up: 0.4 before).
+    const heavy = settled(90, 13);
+    expect(heavy.logs).toEqual([0, 1, 2]);
+    expect(heavy.scale).toBeGreaterThan(0.6);
+    // (Not where a GPU tells no times: nothing says it is the ghosts.)
+    expect(settled(90, 13, false).logs).toEqual([0]);
+    // Come to a view with next to none of them: a pixel each again, and `auto` up as it ever was.
+    expect(settled(0, 6, true, 2)).toMatchObject({ logs: [2, 1, 0], tier: 'studio' });
+    // Far too heavy a pixel each, light in blocks: still the look it had, moving and at rest.
+    expect(settled(60, 2).tier).toBe('performance');
+    // Room again: a finer grain a step at a time.
+    const grain = new GhostGrain();
+    grain.log = 2;
+    const steps: number[] = [];
+    for (let i = 0; i < 60; i++) if (grain.judge(QUALITY.performance, 0.95, 3, 0.4) !== null) steps.push(grain.log);
+    expect(steps).toEqual([1, 0]);
   });
 
   test('auto goes below performance on a GPU too slow for it, and back once the frames are light', () => {
@@ -2291,12 +3163,18 @@ describe('compiling a load', () => {
       return dispatches.filter((d) => d.pipeline === 'reproj-seed').length;
     };
 
-    // Moving frame seeds the initial resting settle once on sample 1, then reuses on samples 2–3.
+    // The first moving frame has no guesses. The next can pack the display hits for
+    // sample 1 to read. Rest samples reuse the guesses, reclaiming that space for the sum.
+    const writes = recordWrites(p);
     p.markDirty(true);
     await stepAndCountSeeds();
+    p.markDirty(true);
+    expect(await stepAndCountSeeds()).toBe(1);
+    expect(writes.f32(p.seedCamBuf).at(-1)![7]).toBe(0);
     p.lastMoveAt = -Infinity;
     p.markDirty(false);
     expect(await stepAndCountSeeds()).toBe(1);
+    expect(writes.f32(p.seedCamBuf).at(-1)![7]).toBe(p.roomPixels);
     expect(await stepAndCountSeeds()).toBe(0);
     expect(await stepAndCountSeeds()).toBe(0);
 
@@ -2305,6 +3183,7 @@ describe('compiling a load', () => {
     p.lastMoveAt = -Infinity;
     expect(await stepAndCountSeeds()).toBe(0);
     expect(await stepAndCountSeeds()).toBe(1);
+    expect(writes.f32(p.seedCamBuf).at(-1)![7]).toBe(0);
     expect(await stepAndCountSeeds()).toBe(0);
 
     // A 90° un-animated camera jump rejects the old view on sample 1, seeds once on sample 2, then reuses.
@@ -2405,10 +3284,20 @@ describe('compiling a load', () => {
       motionGroupXf: b.motionGroupXf,
       motionMemberRel: b.motionMemberRel,
       motionMoments: b.motionMoments,
+      strands: b.strands,
     };
     bindGroups.length = 0;
     expect(await p.applyDelta(delta)).toBe(true);
     expect(p.bundleRevision).toBe(8);
+    // Shaders no picture waits for wait till no more of the model comes in; another scene waits only while it is moved.
+    p.lastMoveAt = -Infinity;
+    let begun = false;
+    let gone = false;
+    const later = p.allIn(() => gone).then((go: boolean) => (begun = go));
+    expect(await p.atRest(() => false)).toBe(true);
+    expect(begun).toBe(false);
+    gone = true;
+    await later;
     expect(p.getInstanceCount()).toBe(1000);
     expect(bindGroups.some((g) => g.label === 'lamp' && g.bindings.includes(32))).toBe(true);
     const initialLampSeedView = (p.passes.lamp as { group: RecordedBindGroup }).group.entries.get(32);
@@ -2433,6 +3322,45 @@ describe('compiling a load', () => {
     // Sample 2 reuses the same seed texture without re-running reproj-seed.
     expect(await stepAndCountSeeds()).toBe(0);
     expect(dispatches.find((d) => d.pipeline === 'lamp')?.bindGroup?.entries.get(32)).toBe(writtenSeedView);
+  });
+
+  test('a still picture is refined after one slow sample; one whose samples are all slow is left at its second', async () => {
+    const { p, release } = mockPlayer(() => false);
+    await p.loadBundle(await moving());
+    await release();
+    await p.compileReady;
+    p.nativeHiRes = false;
+    p.fcap = 65536;
+    p.mapWords = async (_: unknown, bytes: number) => new Uint32Array(bytes / 4); // (No pixel left unfinished.)
+    const { now } = performance;
+    let late = 0;
+    let slow = (_sample: number) => 0;
+    const trace = p.traceBand as (f: { sample: number }, ...a: unknown[]) => unknown;
+    p.traceBand = (f: { sample: number }, ...rest: unknown[]) => {
+      queueMicrotask(() => (late += slow(f.sample))); // (Once it is sent.)
+      return trace.call(p, f, ...rest);
+    };
+    performance.now = () => now.call(performance) + late;
+    try {
+      const samples = async (ms: (sample: number) => number) => {
+        slow = ms;
+        p.markDirty(false);
+        p.lastMoveAt = -Infinity;
+        let most = 0;
+        for (let i = 0; i < 40; i++) {
+          most = Math.max(most, (await p.step(0.016))?.sample ?? 0);
+          await p.flushPendingWork();
+        }
+        return most;
+      };
+      expect(await samples((sample) => (sample === 1 ? 900 : 0))).toBe(REST_SAMPLES);
+      expect(await samples((sample) => (sample === 9 ? 900 : 0))).toBe(REST_SAMPLES);
+      expect(await samples(() => 900)).toBe(2);
+      expect(await samples(() => 300)).toBe(8);
+      expect(await samples(() => 0)).toBe(REST_SAMPLES);
+    } finally {
+      performance.now = now;
+    }
   });
 
   test('resting samples 2..16 fuse into one compute pass, pipeline adaptively (<40 ms vs >=40 ms), and preempt cleanly on drag', async () => {
@@ -2523,6 +3451,197 @@ describe('compiling a load', () => {
     await p.flushPendingWork();
   });
 
+  test('the scene shown is drawn, and moved, till the first passes of the one that takes its place are made', async () => {
+    let hold = false;
+    const { p, release } = mockPlayer(() => hold);
+    await p.loadBundle(await moving());
+    await p.compileReady;
+    await release();
+    const { state } = p;
+    hold = true;
+    const next = p.loadBundle(await painted(), { preserveCamera: true });
+    for (let i = 0; i < 3; i++) {
+      await new Promise((r) => setTimeout(r, 0));
+      p.orbit(3, 0);
+      expect((await p.step(0.016))?.moving).toBe(true);
+      expect(p.state).toBe(state);
+    }
+    // A resting frame waits between two of its bands as that one goes: it is left there.
+    p.lastMoveAt = -Infinity;
+    p.markDirty(false);
+    Object.assign(p, { rowsPerBand: 16, pacedBands: true });
+    const { device } = p as unknown as { device: { queue: object } };
+    const { queue } = device;
+    let drained = () => {};
+    device.queue = new Proxy(queue, { get: (q, k) => (k === 'onSubmittedWorkDone' ? () => new Promise<void>((r) => (drained = r)) : Reflect.get(q, k)) });
+    const resting = p.step(0.016);
+    await new Promise((r) => setTimeout(r, 0));
+    hold = false;
+    await release();
+    device.queue = queue;
+    drained();
+    expect(await resting).toBeNull();
+    await next;
+    expect(p.state).not.toBe(state);
+    expect(p.passes.shadePaint).not.toBeNull();
+  });
+
+  test('an entry of a march is all of its text that entry reaches', () => {
+    const fns = '// One.\nfn help(a: f32) -> f32 {\n  return a;\n}\nfn help_slope(a: f32) -> f32 {\n  return a;\n}\nfn unread() {\n}\nconst K: f32 = 2.0;\n';
+    const formula = (k: number) => `fn changing${k}(p: vec3f) -> f32 {\n  return help(p.x) * K;\n}\nfn changing${k}_slope(p: vec3f) -> vec4f {\n  return vec4f(help_slope(p.x));\n}\n`;
+    const all = (of: string) => `fn changing_${of}(p: vec3f) {\n  _ = changing1${of === 'slope' ? '_slope' : ''}(p);\n  _ = changing2${of === 'slope' ? '_slope' : ''}(p);\n}\n`;
+    const code = `${fns}${formula(1)}${formula(2)}${all('value')}${all('slope')}@compute @workgroup_size(1)\nfn fmarch() {\n  changing_value(vec3f());\n}\n@compute @workgroup_size(1)\nfn fnormal() {\n  changing_slope(vec3f());\n}\n`;
+    const sorted = (text: string) => text.split(/^(?=fn |@|const )/m).map((f) => f.trim()).sort();
+    for (const entry of ['fmarch', 'fnormal'] as const) {
+      expect(sorted(marchWgsl(code, entry))).toEqual(sorted(liveWgsl(code, entry)));
+      expect(marchWgsl(code, entry)).not.toContain('unread');
+    }
+  });
+
+  test('a scene that takes the place of one turned by hand waits till it is let go of; of one that plays, for its compiled passes', async () => {
+    for (const plays of [false, true]) {
+      let hold = false;
+      const { p, pipelines, release } = mockPlayer((l) => hold && l.startsWith('fmarch-fast-'));
+      await p.loadBundle(await moving());
+      await p.compileReady;
+      const { state } = p;
+      const made = pipelines.length;
+      const b = await moving();
+      const mine = (k: number) => `fn changing_mine(k: u32) -> bool {\n  switch k {\n    case ${k}u: { return true; }\n    default: { return false; }\n  }\n}\n// turned-${k}\n`;
+      b.manifest.compiled_groups = [mine(0), mine(1)];
+      b.manifest.compiled_empty = 'fn changing_mine(k: u32) -> bool { return false; }\n// turned\n';
+      hold = true;
+      if (plays) p.playing = true;
+      else p.orbit(3, 0);
+      const next = p.loadBundle(b, { preserveCamera: true });
+      for (let i = 0; i < 5; i++) {
+        await new Promise((r) => setTimeout(r, 0));
+        if (!plays) p.orbit(3, 0);
+        expect((await p.step(0.016))?.moving).toBe(true);
+        expect(p.state).toBe(state);
+      }
+      expect(pipelines.length > made).toBe(plays);
+      if (plays) await release();
+      else p.lastMoveAt = -Infinity;
+      await next;
+      expect(p.state).not.toBe(state);
+      expect(p.bgUpgrading).toBe(!plays);
+      await release();
+    }
+  });
+
+  test('a scene takes the place of one that never stands still: played by the clock of the page, or turned on and on by hand', async () => {
+    for (const byHand of [false, true]) {
+      const { p } = mockPlayer(() => false);
+      await p.loadBundle(await moving());
+      await p.compileReady;
+      const { state } = p;
+      let t = 0.5;
+      const move = () => (byHand ? p.orbit(1, 0) : p.setTime((t += 0.016) % 1));
+      move();
+      expect(performance.now() - p.lastMoveAt).toBeLessThan(AT_REST_MS);
+      const moves = setInterval(move, 4);
+      const now = performance.now.bind(performance);
+      let ahead = 0;
+      const clock = spyOn(performance, 'now').mockImplementation(() => now() + ahead);
+      try {
+        const b = await moving();
+        b.manifest.compiled_empty = `fn changing_mine(k: u32) -> bool { return false; }\n// moved ${byHand}\n`;
+        const next = p.loadBundle(b, { preserveCamera: true });
+        if (byHand) {
+          await new Promise((r) => setTimeout(r, 20));
+          expect(p.state).toBe(state);
+          ahead = LEFT_OLD_MS;
+        }
+        await next;
+        expect(p.state).not.toBe(state);
+      } finally {
+        clock.mockRestore();
+        clearInterval(moves);
+      }
+    }
+  });
+
+  test('a resting picture runs the rounds its rays need, and no more for those that are refused', async () => {
+    // Rays through a thicket of boxes that take 24 rounds; some refused, whatever the rounds; and some always on their way.
+    const cases = [
+      { waits: (n: number) => (n < 24 ? 19_521 : 0), used: (n: number) => Math.min(n + 1, 24), runs: [3, 8, 16, 32], stuck: false, then: 25 },
+      { waits: () => 40, used: () => 2, runs: [3], stuck: true, then: 3 },
+      { waits: () => 40, used: (n: number) => n + 1, runs: [3, 8, 16, 32, 64, 128], stuck: true, then: 8 },
+    ];
+    for (const { waits, used, runs, stuck, then } of cases) {
+      const { p, release } = mockPlayer(() => false);
+      await p.loadBundle(await moving());
+      await release();
+      await p.compileReady;
+      p.setQuality('performance'); // (no lamp)
+      await release();
+      Object.assign(p, { bandPxMs: 1e-6, pacedBands: false, fcap: 65536, lastMoveAt: -Infinity });
+      const ran: number[] = [];
+      const trace = p.traceBand as (f: { eyeRounds: number }, ...a: unknown[]) => unknown;
+      p.traceBand = (f: { eyeRounds: number }, ...rest: unknown[]) => {
+        ran.push(f.eyeRounds);
+        return trace.call(p, f, ...rest);
+      };
+      // (Read back where a view was given up on: a pixel that is whole, whatever its look, and two that wait on part 1.)
+      const pixel = (look: number, flags: number) => [0, 0, 0, 0, 0, look, flags, 0];
+      const said: string[][] = [];
+      p.onUndrawnCb = (paths: string[]) => said.push(paths);
+      p.mapWords = async (_: unknown, bytes: number) => {
+        if (bytes > 16) return Uint32Array.from([...pixel(0x80000000, 0), ...pixel(0x80000001, 4), ...pixel(0x80000001, 5)]);
+        const n = waits(ran.at(-1)!);
+        // (`left`'s count alone for a later sample; else a band's eye and lamp waiting, and the rounds each used.)
+        return bytes === 4 ? Uint32Array.of(n) : Uint32Array.of(n, n, used(ran.at(-1)!), 0);
+      };
+      p.markDirty(false);
+      p.lastMoveAt = -Infinity;
+      expect((await p.step(0.016))!.sample).toBe(1);
+      expect(ran).toEqual(runs);
+      expect([p.restStuck, p.eyeRounds]).toEqual([stuck, then]);
+      // Its other samples are drawn, and then nothing: whatever has no answer keeps no GPU at it.
+      let steps = 0;
+      while (await p.step(0.016)) if (++steps > 40) break;
+      await p.flushPendingWork();
+      expect(await p.step(0.016)).toBeNull();
+      expect(steps).toBe(15);
+      expect(ran.slice(runs.length)).toEqual(Array(15).fill(then));
+      // The part it waits on is said, once; and that none is, once a view is whole.
+      const { path } = p.state.bundle.manifest.instances[1];
+      expect(said).toEqual(stuck ? [[path]] : []);
+      p.setUndrawn([]);
+      expect(said).toEqual(stuck ? [[path], []] : []);
+    }
+  });
+
+  test('rays that need many rounds hold up no drag, and no submission is long for them', async () => {
+    const { p, release } = mockPlayer(() => false);
+    await p.loadBundle(await moving());
+    await release();
+    await p.compileReady;
+    p.setQuality('performance');
+    await release();
+    Object.assign(p, { bandPxMs: 1e-6, pacedBands: false, fcap: 65536 });
+    const ran: number[] = [];
+    const trace = p.traceBand as (f: { eyeRounds: number }, ...a: unknown[]) => unknown;
+    p.traceBand = (f: { eyeRounds: number }, ...rest: unknown[]) => {
+      ran.push(f.eyeRounds);
+      return trace.call(p, f, ...rest);
+    };
+    p.mapWords = async (_: unknown, bytes: number) => {
+      if (ran.at(-1) === 16) p.orbit(3, 0);
+      return Uint32Array.from({ length: bytes / 4 }, (_, i) => [40, 40, ran.at(-1)! + 1, 0][i % 4]);
+    };
+    p.markDirty(false);
+    p.lastMoveAt = -Infinity;
+    expect(await p.step(0.016)).toBeNull();
+    expect(ran).toEqual([3, 8, 16]);
+    expect((await p.step(0.016))!.moving).toBe(true);
+    // Rows that took 10 ms each with half the rounds: 8 of them are a third of a second, but no band is under 16.
+    expect(cutForRounds([[0, 40], [100, 9]], 10)).toEqual([[0, 16], [16, 16], [32, 8], [100, 9]]);
+    expect(cutForRounds([[0, 800]], 0.1)).toEqual([[0, 800]]);
+    expect(cutForRounds([[0, 800]], 1).map((b) => b[1])).toEqual([87, 87, 87, 87, 87, 87, 87, 87, 87, 17]);
+  });
+
   test('async rest unfinished-pixel check bumps rounds, holds floor across restarted settle, and never clobbers user moves', async () => {
     const { p, release } = mockPlayer(() => false);
     await p.loadBundle(await moving());
@@ -2552,7 +3671,7 @@ describe('compiling a load', () => {
     p.restSample = 0;
     await p.step(0.016);
     p.eyeRounds = 3;
-    p.lampRounds = FORMULA_ROUNDS;
+    p.lampRounds = MOST_FORMULA_ROUNDS;
     reportedUnfin = 5;
     const s2 = await p.step(0.016);
     expect(s2?.sample).toBe(2);
@@ -2571,25 +3690,26 @@ describe('compiling a load', () => {
     reportedUnfin = 2;
     await p.step(0.016);
     await p.flushPendingWork();
-    expect(p.restEyeFloor).toBe(FORMULA_ROUNDS);
+    // (Which of the two left them is not told: both take more, the eye's twice what it ran.)
+    expect(p.restEyeFloor).toBe(2 * FORMULA_ROUNDS);
     expect(p.restLampFloor).toBe(FORMULA_ROUNDS);
     reportedUnfin = 0;
     await p.step(0.016);
-    expect(p.eyeRounds).toBe(FORMULA_ROUNDS);
+    expect(p.eyeRounds).toBe(2 * FORMULA_ROUNDS);
     expect(p.lampRounds).toBe(FORMULA_ROUNDS);
     // Moving the camera clears the per-view floors so new views adapt down normally.
     p.orbit(1, 0);
     expect(p.restEyeFloor).toBe(0);
     expect(p.restLampFloor).toBe(0);
 
-    // At performance quality (shadows off), eyeRounds == FORMULA_ROUNDS already caps rounds so unfinished
+    // At performance quality (shadows off), eyeRounds == MOST_FORMULA_ROUNDS already caps rounds so unfinished
     // pixels on sample 2 halve overflowBandRows even when lampRounds < FORMULA_ROUNDS.
     p.setQuality('performance');
     await release();
     p.lastMoveAt = -Infinity;
     reportedUnfin = 0;
     await p.step(0.016);
-    p.eyeRounds = FORMULA_ROUNDS;
+    p.eyeRounds = MOST_FORMULA_ROUNDS;
     p.lampRounds = 3;
     p.overflowBandRows = 0;
     reportedUnfin = 3;
@@ -2900,6 +4020,40 @@ describe('compiling a load', () => {
     pipes.resumeWarm();
     await warm;
     expect(pipelines.slice(start).map((x) => x.label).sort()).toEqual(['w0', 'w1']);
+  });
+
+  test('shaders for other models that waited for nothing to move wait for a load begun meanwhile too', async () => {
+    const { p, pipelines } = mockPlayer(() => false);
+    const pipes = new PipelineCache(p.device);
+    const job = (label: string) => ({ label, entry: 'eye', code: label });
+    const made = () => pipelines.map((x) => x.label).filter((l) => l.startsWith('w'));
+    let still!: () => void;
+    const rest = new Promise<void>((r) => (still = r));
+    const warm = pipes.warmBase(['w0', 'w1', 'w2'].map(job), () => rest);
+    for (let i = 0; i < 10; i++) await new Promise((r) => setTimeout(r, 0));
+    expect(made()).toEqual(['w0']);
+    pipes.pauseWarm();
+    still();
+    for (let i = 0; i < 10; i++) await new Promise((r) => setTimeout(r, 0));
+    expect(made()).toEqual(['w0']);
+    pipes.resumeWarm();
+    await warm;
+    expect(made().sort()).toEqual(['w0', 'w1', 'w2']);
+  });
+
+  test('shaders for other models are made only while nothing moves', async () => {
+    const { p, pipelines } = mockPlayer(() => false);
+    const pipes = new PipelineCache(p.device);
+    const job = (label: string) => ({ label, entry: 'eye', code: label });
+    const made = () => pipelines.map((x) => x.label).filter((l) => l.startsWith('w'));
+    p.playing = true;
+    // (The first is begun whatever moves: nothing does before a model is open.)
+    const warm = pipes.warmBase(['w0', 'w1', 'w2'].map(job), () => p.atRest(() => false));
+    await new Promise((r) => setTimeout(r, AT_REST_MS / 3));
+    expect(made()).toEqual(['w0']);
+    p.playing = false;
+    await warm;
+    expect(made().sort()).toEqual(['w0', 'w1', 'w2']);
   });
 
   test('compiled formula upgrade installs ahead of held moving passes', async () => {

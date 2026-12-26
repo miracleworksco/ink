@@ -106,6 +106,15 @@ pub(super) fn measured(v: &mut ModelView, claim: Claim, bound: Option<u32>, span
     }
     let mut moments = claims::samples(span);
     moments.dedup();
+    let step = (moments.len() > 1).then(|| (span.1 - span.0) / (moments.len() - 1) as f64);
+    // What was settled only where the model loads is answered there, if the motion goes through it.
+    let settled_at_load = |i: usize| v.doc.solves[i].on_t && crate::estimate::Estimate::of(&v.doc.ext[v.doc.solves[i].ext]).is_some();
+    if v.doc.solves_read(&roots).into_iter().any(settled_at_load)
+        && let Err(at) = moments.binary_search_by(|t| t.total_cmp(&0.0))
+        && (1..moments.len()).contains(&at)
+    {
+        moments.insert(at, 0.0);
+    }
     let mut m = Motion::none(S::Proven, span);
     let mut deciding: Option<Check> = None;
     let ahead = !v.doc.solves_read(&roots).iter().any(|&i| v.doc.solves[i].on_t);
@@ -157,7 +166,6 @@ pub(super) fn measured(v: &mut ModelView, claim: Claim, bound: Option<u32>, span
         m.undecided.push(span);
         deciding = None;
     }
-    let step = (moments.len() > 1).then(|| (span.1 - span.0) / (moments.len() - 1) as f64);
     finish(deciding, m, false, step)
 }
 
@@ -178,6 +186,14 @@ fn past_limit(m: &mut Motion, s: (f64, f64)) {
 }
 
 pub const MODEL_GAP: &str = "what the model works out changes faster than its steps follow, or jumps";
+
+/// [`MODEL_GAP`], and what it is that does.
+pub fn model_gap(strays: &[String]) -> String {
+    match strays {
+        [] => MODEL_GAP.into(),
+        _ => format!("{MODEL_GAP}: {}", strays.join(", ")),
+    }
+}
 
 pub fn not_followed(why: &str, gaps: &[(f64, f64)]) -> Option<String> {
     not_followed_joined(why, &join_gaps(gaps.iter().copied()))
@@ -221,7 +237,10 @@ pub(crate) fn merged(mut all: Vec<crate::Steps>) -> Option<crate::Steps> {
             bases.push(b);
         }
     }
-    Some(crate::Steps { ends, unchecked, loose, basis: bases.join("; and at the steps of what else it reads: ") })
+    let mut strays: Vec<String> = all.iter().flat_map(|s| s.strays.iter().cloned()).collect();
+    strays.sort();
+    strays.dedup();
+    Some(crate::Steps { ends, unchecked, loose, strays, basis: bases.join("; and at the steps of what else it reads: ") })
 }
 
 fn measured_at(v: &mut ModelView, claim: &Claim, bound: Option<u32>, roots: &[u32], steps: crate::Steps, span: (f64, f64), opts: ClaimOptions) -> Check {
@@ -320,7 +339,7 @@ fn measured_at(v: &mut ModelView, claim: &Claim, bound: Option<u32>, roots: &[u3
                         Over::Not => own.push(s),
                         Over::Fails(c) => {
                             (m.status, m.t) = (ink_kernel::ranged::Status::Disproven, c.ranged.iter().find_map(|r| witness_t(&c.evidence, r.0)).or(Some(t)));
-                            return Check { motion: Some(Stepped { basis: Some(steps.basis.clone()), ..Stepped::of(m, false, None) }), ..*c };
+                            return Check { motion: Some(Stepped { basis: Some(steps.basis.clone()), strays: steps.strays.clone(), ..Stepped::of(m, false, None) }), ..*c };
                         }
                     }
                 }
@@ -335,7 +354,7 @@ fn measured_at(v: &mut ModelView, claim: &Claim, bound: Option<u32>, roots: &[u3
         m.undecided.truncate(before);
         (m.status, m.t) = (ink_kernel::ranged::Status::Disproven, Some(t));
         let c = certified(v, claim, bound, c, opts);
-        return Check { motion: Some(Stepped { basis: Some(steps.basis.clone()), ..Stepped::of(m, false, None) }), ..c };
+        return Check { motion: Some(Stepped { basis: Some(steps.basis.clone()), strays: steps.strays.clone(), ..Stepped::of(m, false, None) }), ..c };
     }
     let between = not_followed("besides what its steps follow, it reads t itself, and that is not shown to keep it over the step", &own);
     m.loose.extend(own);
@@ -343,7 +362,7 @@ fn measured_at(v: &mut ModelView, claim: &Claim, bound: Option<u32>, roots: &[u3
         m.status = ink_kernel::ranged::Status::Unknown;
     }
     let c = finish(deciding, m, false, None);
-    Check { motion: c.motion.map(|s| Stepped { basis: Some(steps.basis), between: between.filter(|_| c.status == Status::Unknown), ..s }), ..c }
+    Check { motion: c.motion.map(|s| Stepped { basis: Some(steps.basis), strays: steps.strays, between: between.filter(|_| c.status == Status::Unknown), ..s }), ..c }
 }
 
 #[cfg(test)]

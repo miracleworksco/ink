@@ -1,4 +1,4 @@
-use super::{Model, Moment, Num, PathStep, Placement};
+use super::{Coordinate, Model, Moment, Num, PathStep, Placement};
 use ink_core::eval::{Ctx, eval_point};
 use ink_core::graph::{Graph, NodeId, Var};
 use ink_core::interval::I;
@@ -256,6 +256,25 @@ impl Model {
                 Num::T(tape) => !ink_core::eval::continuous_in_time(tape, &Ctx::new(0.0, self.params.clone()), [I::point(0.0); 3], s),
                 _ => true,
             }
+    }
+
+    /// `may_jump` of a coordinate's speed, by more than the rounding of its `peak`: a cosine held from where it comes to rest is
+    /// held at a sine that rounds to 1e-16 there, not to 0, and is no blow. Only where its acceleration is bounded: a speed may
+    /// also rise without a jump and faster than any bound, by as little in so short a time.
+    pub(super) fn speed_may_jump(&self, c: &Coordinate, peak: f64, s: (f64, f64)) -> bool {
+        self.may_jump(&c.dq, s) && {
+            let at = self.jumps(&[&c.dq], s);
+            let over = |n: &Num, s: &(f64, f64)| match n {
+                Num::T(tape) => ink_core::eval::eval_interval(tape, &self.step_ctx(*s), [I::point(0.0); 3], None),
+                Num::C(x) => I::point(*x),
+                _ => I { lo: f64::NEG_INFINITY, hi: f64::INFINITY },
+            };
+            let small = |s: &(f64, f64)| {
+                let (speed, faster) = (over(&c.dq, s), over(&c.ddq, s));
+                faster.lo.is_finite() && faster.hi.is_finite() && ink_core::interval::sub_o(I::point(speed.hi), I::point(speed.lo)).hi <= super::ROUNDING * peak
+            };
+            at.len() >= crate::steps::MAX_STEPS / 8 || !at.iter().all(small)
+        }
     }
 
     /// A jump keeps its height however short the span; an unbounded slope (√t at 0) does not,

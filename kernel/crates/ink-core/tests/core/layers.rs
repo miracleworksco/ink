@@ -17,7 +17,8 @@ const LAYERS: &[(&str, &[&str])] = &[
     ("ink-claims", &[]),
     ("ink-formula", &["ink-claims"]),
     ("ink-ratings", &["ink-claims", "ink-formula", "ink-lang"]),
-    ("ink-cli", &["ink", "ink-claims", "ink-ratings"]),
+    ("ink-wiring", &["ink-claims"]),
+    ("ink-cli", &["ink", "ink-claims", "ink-ratings", "ink-wiring"]),
 ];
 
 fn uncommented(line: &str) -> &str {

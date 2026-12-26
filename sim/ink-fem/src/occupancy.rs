@@ -2,6 +2,7 @@
 
 use crate::cells::K;
 use crate::eval::{Ctx, eval_interval, eval_interval_sign, eval_points};
+use crate::gaps::Gap;
 use crate::laminate::Laminate;
 use crate::octree::{Cell, Grid};
 use crate::tape::Tape;
@@ -17,7 +18,7 @@ mod tests;
 pub(crate) use faces::{Faces, read_offset, region_faces, region_faces_from_tangent, tangent_near, tangent_near_with_raw, tangent_offsets};
 use faces::{ReadInfo, read_points, sample_faces_indexed};
 use parts::two_plane_occupancy;
-pub(crate) use parts::{SECANT_STEPS, clipped_cov, glued_gap, planes_part, sets_part, surface_cell, surface_normals};
+pub(crate) use parts::{SECANT_STEPS, clipped_cov, planes_part, sets_part, surface_cell, surface_normals};
 #[cfg(test)]
 use planes::bend;
 use planes::{NONE, a_distance, all, back_to_back, cell_bend, faces_fit, faces_part, plane_part, rim_faces, thin_axis_skin};
@@ -59,6 +60,8 @@ pub(crate) struct Classified {
     pub(crate) sub: [u16; 3],
     pub(crate) thinnest: Option<f64>,
     pub(crate) lam: Option<Box<Laminate>>,
+    /// Where the material about the cell is not one piece.
+    pub(crate) gap: Option<Arc<Gap>>,
 }
 
 pub(crate) fn occupied(tape: &Tape, ctx: &Ctx, pts: &[V3], xis: &[V3], h: f64) -> Vec<(f64, V3)> {

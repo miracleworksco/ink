@@ -257,13 +257,26 @@ impl Solution {
     }
 
     pub fn cell_scalar_percentiles(&self, qs: &[f64]) -> Result<Vec<f64>, String> {
+        self.percentiles(qs, None)
+    }
+
+    /// Of the scalar at each cell's centre over `scale` there, of the cells of one material.
+    pub fn cell_ratio_percentiles(&self, qs: &[f64], scale: &dyn Fn(&[V3]) -> Vec<f64>, mixed: Mixed) -> Result<Vec<f64>, String> {
+        self.percentiles(qs, Some((scale, mixed)))
+    }
+
+    fn percentiles(&self, qs: &[f64], over: Option<(&dyn Fn(&[V3]) -> Vec<f64>, Mixed)>) -> Result<Vec<f64>, String> {
         // Each cell weighs as its volume, so splitting cells moves no percentile.
         let mask = self.left_mask();
-        let mut v: Vec<(f64, f64)> = self
-            .reliable_cells(&mask)?
-            .into_iter()
-            .filter(|&i| mask.reads(i, self.cell_center(i)))
-            .map(|i| (cell_scalar(self.physics, &self.cell_field[i]), 0.125f64.powi(self.cells[i].level as i32)))
+        let mut cells: Vec<usize> = self.reliable_cells(&mask)?.into_iter().filter(|&i| mask.reads(i, self.cell_center(i))).collect();
+        let scale = over.map(|(scale, mixed)| {
+            cells = self.of_one_material(&cells, mixed);
+            scale(&cells.iter().map(|&i| self.cell_center(i)).collect::<Vec<V3>>())
+        });
+        let mut v: Vec<(f64, f64)> = cells
+            .iter()
+            .enumerate()
+            .map(|(k, &i)| (cell_scalar(self.physics, &self.cell_field[i]) / scale.as_ref().map_or(1.0, |s| s[k]), 0.125f64.powi(self.cells[i].level as i32)))
             .collect();
         if v.is_empty() {
             return Err(format!("no cell's centre lies beyond {} mm of the sharp inside corners load passes: refine res", self.crease_margin().unwrap_or(0.0)));

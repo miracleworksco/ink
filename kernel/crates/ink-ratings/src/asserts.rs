@@ -36,6 +36,7 @@ pub fn fact(params: &[String], a: &AssertResult) -> Fact {
     }
     fact.terms.extend(check.accuracy.map(|x| ("accuracy".into(), x)));
     let inexact = &check.inexact;
+    fact.left_out.clone_from(&inexact.left_out);
     if !inexact.samples.is_empty() || !inexact.solved.is_empty() {
         fact.notes.push(format!("it reads inexact inputs: {} sampled fields, {} solved values not certified", inexact.samples.len(), inexact.solved.len()));
     }
@@ -45,6 +46,7 @@ pub fn fact(params: &[String], a: &AssertResult) -> Fact {
             inexact.typical.join(", ")
         ));
     }
+    fact.notes.extend(crate::estimated(inexact));
     fact.notes.extend(inexact.unsettled.iter().map(|(k, why)| format!("'{}' falls short of its accuracy: {why}", params[*k as usize])));
     fact.notes.extend(inexact.offsets.iter().cloned());
     fact.notes.extend(check.motion.as_ref().and_then(|s| s.unsettled()));
@@ -59,6 +61,8 @@ pub fn fact(params: &[String], a: &AssertResult) -> Fact {
         }
     });
     fact.strength = Some(match (check.accuracy, &check.held) {
+        // (What falls short of its accuracy is proven of nothing.)
+        _ if !inexact.unsettled.is_empty() => Strength::Estimated,
         (None, _) => Strength::Estimated,
         (Some(_), Some(Held::Outright)) => Strength::Proven,
         (Some(0.0), None) => Strength::Proven,

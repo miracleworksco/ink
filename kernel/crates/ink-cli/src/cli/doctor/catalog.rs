@@ -67,7 +67,11 @@ pub(super) fn check_catalog(env: &DoctorEnv, exe_dir: Option<&Path>) -> CheckRes
         }
     } else if let Some(server) = env.catalog_server.as_ref().filter(|_| ink::lang::catalog_server_asked_for() || ink::lang::catalog_above(&env.cwd).is_none()) {
         details["server"] = json!(server);
-        (CheckStatus::Pass, format!("none installed: each part is asked of {server} when a model or a search first names it, then kept"), None)
+        (
+            CheckStatus::Pass,
+            format!("none installed: each part is asked of {server} (catalog {}) when a model or a search first names it, then kept", ink::lang::SERVED_CATALOG),
+            None,
+        )
     } else if let Some((dir, reach)) = unreachable_catalog(env) {
         let summary = format!("a catalog at {} is not on INK_PATH: `ink parts` cannot search it{reach}", dir.display());
         (CheckStatus::Warn, summary, Some(export_ink_path(env, &[dirs.as_slice(), &[dir]].concat())))

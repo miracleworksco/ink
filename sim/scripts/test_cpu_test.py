@@ -181,9 +181,9 @@ class Threads(unittest.TestCase):
         b = c.budget(16, False, {"TEST_THREADS": "3", "RAYON_NUM_THREADS": "5", "SIM_JOBS": "1"})
         self.assertEqual((b.jobs, b.plan("sim"), b.plan("cli")), (1, (3, 5), (3, 5)))
 
-    def test_the_slow_set_runs_alone_two_tests_at_a_time(self):
+    def test_the_slow_set_runs_one_test_at_a_time(self):
         b = c.budget(16, True, {})
-        self.assertEqual((b.jobs, b.plan("sim")), (1, (2, 16)))
+        self.assertEqual((b.jobs, b.plan("sim")), (1, (1, 16)))
 
 
 def program(dir, name, body):

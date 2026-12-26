@@ -39,6 +39,7 @@ pub(crate) struct Engine {
     pub(crate) events: broadcast::Sender<EngineEvent>,
     pub(crate) build_notify: Arc<Notify>,
     pub(crate) watch_notify: Arc<Notify>,
+    pub(crate) evidence_notify: Arc<Notify>,
     pub(crate) shutdown: tokio::sync::watch::Sender<bool>,
 }
 
@@ -76,8 +77,13 @@ impl Engine {
 
     pub(crate) fn with_cache(project: PathBuf, ink_cli: Option<PathBuf>, body_cache: Arc<BodyCache>) -> Self {
         let (events, _) = broadcast::channel(64);
+        let mut inner = EngineInner::new(project, ink_cli);
+        let evidence_notify = inner.model_checks.ready.clone();
+        inner.model_mass.ready = evidence_notify.clone();
+        inner.requirements.ready = evidence_notify.clone();
         Self {
-            inner: Arc::new(Mutex::new(EngineInner::new(project, ink_cli))),
+            evidence_notify,
+            inner: Arc::new(Mutex::new(inner)),
             body_cache,
             events,
             build_notify: Arc::new(Notify::new()),
@@ -169,10 +175,22 @@ impl Engine {
         Some(pose)
     }
 
-    /// Returns true while deferred checks/mass or active CLI evidence jobs need periodic polling.
-    pub(crate) fn has_active_evidence(&self) -> bool {
-        let g = self.inner.lock().unwrap();
-        !g.loading && (g.deferred_evidence.is_some() || g.checks_state == EvidenceState::Pending || matches!(g.mass_status, MassStatus::Weighing))
+    /// A permit survives a wake between checking the deadline and waiting. Every wake
+    /// drains all three queues, so simultaneous finishes need only one permit.
+    pub(crate) async fn run_evidence(self) {
+        loop {
+            let due = self.inner.lock().unwrap().deferred_evidence.as_ref().map(|(_, due, _)| *due);
+            if let Some(due) = due {
+                tokio::select! {
+                    _ = self.evidence_notify.notified() => {}
+                    _ = tokio::time::sleep_until(due.into()) => {}
+                }
+            } else {
+                self.evidence_notify.notified().await;
+            }
+            let engine = self.clone();
+            let _ = tokio::task::spawn_blocking(move || engine.poll_evidence()).await;
+        }
     }
 
     /// Refreshes the project model catalog off the engine mutex.
@@ -362,19 +380,35 @@ impl Engine {
                 // Retry an unverified answer once in case files raced the CLI.
                 // A process error (including a timeout) has no answer to retry.
                 let answered = done.result.is_ok();
-                let result = done.result.and_then(|run| model_checks::verify(run, sources));
+                let mut process = None;
+                let result = done.result.and_then(|(run, next)| {
+                    process = next;
+                    model_checks::verify(run, sources)
+                });
                 if answered && result.is_err() && !g.checks_retried {
                     g.checks_retried = true;
                     g.start_checks(done.asked);
                     changed |= g.checks_meta.is_some();
                 } else {
+                    let watched = g.watched.clone();
                     g.checks_state = match &result {
                         Ok(run) if run.reported_error => EvidenceState::Failed,
-                        Ok(run) if g.requirements.start_for(run, &assembly) => EvidenceState::Pending,
+                        Ok(run) if g.requirements.start_for(run, &assembly, process.take(), watched.clone()) => EvidenceState::Pending,
                         Ok(_) => EvidenceState::Ready,
                         Err(_) => EvidenceState::Failed,
                     };
                     g.checks = model_checks::results(&result, &g.assembly);
+                    // A first open can time out even when later edits finish.
+                    // A stopped inventory from a short retry is still incomplete.
+                    if g.mass_after_check || g.reload_timed_out {
+                        g.reload_timed_out = match &result {
+                            Ok(run) => run.stopped,
+                            Err(error) => g.reload_timed_out || error.contains("timed out"),
+                        };
+                    }
+                    if std::mem::take(&mut g.mass_after_check) {
+                        g.start_mass();
+                    }
                     changed = true;
                 }
                 g.set_check_metadata(result.ok().filter(|run| !run.reported_error));
@@ -389,6 +423,7 @@ impl Engine {
                     && let Some(meta) = &mut g.checks_meta
                 {
                     meta.stopped |= run.stopped;
+                    meta.unfinished_requirements = run.unfinished_requirements;
                 }
                 g.checks.extend(model_checks::results(&result, &assembly));
                 changed = true;

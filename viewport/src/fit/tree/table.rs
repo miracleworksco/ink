@@ -1,6 +1,7 @@
 //! A build's scratch, kept between builds: a thread's `Table`, lent from a body's `Tables` while
 //! a fit lasts and given back after, so a long formula's grown lists are made once.
 
+use super::super::Step;
 use super::super::algebra::{Form, Poly, deg_of};
 use super::{Dec, Fac, NO_Q, Node, One, Piece, Pp};
 use std::cell::{Cell, RefCell};
@@ -10,10 +11,11 @@ pub struct Table {
     pub(super) pp: Pp,
     pub(super) cur: Vec<Piece>,
     pub(super) spare: Lists,
-    /// The boxes of this cell whose jets no point served (boxes.rs `FUTILE`).
-    pub(in crate::fit) futile: u32,
     /// The cell is a stand-in's (`Options::rough`).
     pub(in crate::fit) rough: bool,
+    pub(in crate::fit) bounds: crate::fit::shorten::Bounds,
+    /// Formulas done with, for their room.
+    pub(in crate::fit) formulas: Vec<Vec<Step>>,
 }
 #[derive(Default)]
 pub(super) struct Lists {
@@ -156,36 +158,41 @@ impl Lists {
         id
     }
 }
+/// (Boxed: a table is some kilobytes, and every thread's cut asks for one, one at a time.)
 #[derive(Default)]
-pub struct Tables(pub(super) std::sync::Mutex<Vec<Table>>);
+#[allow(clippy::vec_box)]
+pub struct Tables(pub(super) std::sync::Mutex<Vec<Box<Table>>>);
 
 impl Tables {
     pub fn lend(&self) -> Lent<'_> {
-        let t = self.0.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default();
-        Lent { tables: self, t }
+        let kept = self.0.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        Lent { tables: self, t: Some(kept.unwrap_or_default()) }
     }
 }
 
 pub struct Lent<'a> {
     tables: &'a Tables,
-    t: Table,
+    /// (None once given back.)
+    t: Option<Box<Table>>,
 }
 
 impl std::ops::Deref for Lent<'_> {
     type Target = Table;
     fn deref(&self) -> &Table {
-        &self.t
+        self.t.as_ref().expect("lent")
     }
 }
 
 impl std::ops::DerefMut for Lent<'_> {
     fn deref_mut(&mut self) -> &mut Table {
-        &mut self.t
+        self.t.as_mut().expect("lent")
     }
 }
 
 impl Drop for Lent<'_> {
     fn drop(&mut self) {
-        self.tables.0.lock().unwrap_or_else(|e| e.into_inner()).push(std::mem::take(&mut self.t));
+        if let Some(t) = self.t.take() {
+            self.tables.0.lock().unwrap_or_else(|e| e.into_inner()).push(t);
+        }
     }
 }

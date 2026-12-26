@@ -43,11 +43,11 @@ fn a_malformed_form_says_what_to_write() {
         ("(require (value 1 < 2))", "a requirement needs a name before what it asks: (require NAME (value 1 < 2))"),
         (
             "(body b (shape (box 1 1 1)) (material \"steel\"))",
-            "'material' is not a body clause: body clauses are (shape expr), (attr key value), (frame name F) or (mark name (vec g r) ...) | an attribute is (attr material \"steel\")",
+            "'material' is not a body clause: body clauses are (shape expr), (attr key value), (frame name F), (port name F (pins ...)) and its facts, (hold name F (grip MM) ...) or (mark name (vec g r) ...) | an attribute is (attr material \"steel\")",
         ),
         (
             "(body b (shape (box 1 1 1)) (shap (box 1 1 1)))",
-            "'shap' is not a body clause: body clauses are (shape expr), (attr key value), (frame name F) or (mark name (vec g r) ...) | did you mean 'shape'?",
+            "'shap' is not a body clause: body clauses are (shape expr), (attr key value), (frame name F), (port name F (pins ...)) and its facts, (hold name F (grip MM) ...) or (mark name (vec g r) ...) | did you mean 'shape'?",
         ),
         ("(body b (shape (box 1 1 3mmm)))", "unknown unit 'mmm' in '3mmm': did you mean 'mm'? | "),
     ] {

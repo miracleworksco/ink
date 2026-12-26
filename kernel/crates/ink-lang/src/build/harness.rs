@@ -7,23 +7,25 @@ const USAGE: &str = "usage: (harness NAME CABLE ... [(attr KEY VALUE)]): NAME th
                      ribbon-cable gives, by name or in a list, and attributes for every wire. `ink spec --section Harness`";
 
 /// What a wire was laid as, that its bill is read from.
-const FACTS: [&str; 8] = ["harness", "cut-length-mm", "section-mm", "description", "from", "to", "also", "stretch-of"];
+const FACTS: [&str; 10] = ["manufacturer", "mpn", "harness", "cut-length-mm", "section-mm", "description", "from", "to", "also", "stretch-of"];
 
 /// One part of a harness: its instance, its solid and colours, and what else it says.
-struct Made {
-    name: String,
-    at: Option<[[f64; 3]; 4]>,
-    shape: Value,
-    attrs: Vec<(&'static str, Value)>,
+pub(super) struct Made {
+    pub(super) name: String,
+    pub(super) at: Option<[[f64; 3]; 4]>,
+    /// How what it rides has moved since the model loaded, which is where it is laid.
+    pub(super) on: Option<Xf>,
+    pub(super) shape: Value,
+    pub(super) attrs: Vec<(&'static str, Value)>,
     /// A loose wire, that says itself what it is.
-    loose: bool,
+    pub(super) loose: bool,
 }
 
 impl Doc {
     pub(super) fn harness(&mut self, c: &Sexp, parts: &[Sexp]) -> R<()> {
         let [_, name, rest @ ..] = parts else { return Err(self.err_hint(c, "bad harness", Some(USAGE.into()))) };
         let name = self.name_of(name)?;
-        if name.contains('/') || self.building.as_ref().unwrap().asm.instances.iter().any(|i| i.name == name) {
+        if name.contains('/') || self.building.as_ref().unwrap().instance(&name).is_some() {
             return Err(self.err(&parts[1], format!("a harness's NAME is its instance: '{name}' is invalid or duplicated")));
         }
         let (own, given): (Vec<&Sexp>, Vec<&Sexp>) = rest.iter().partition(|p| matches!(p.head_args(), Some(("attr", _))));
@@ -38,11 +40,17 @@ impl Doc {
         if let Some(twice) = (0..made.len()).find(|&i| made[..i].iter().any(|m| m.name == made[i].name)) {
             return Err(self.err_hint(c, format!("harness '{name}' has two parts called '{}'", made[twice].name), Some("name each wire apart: (called NAME)".into())));
         }
+        let own: Vec<Sexp> = own.into_iter().cloned().collect();
+        self.harness_made(c, &name, made, &own, Vec::new())
+    }
+
+    /// The instance `name`, an assembly of these and of what is `placed` with them. `own` are the attributes given to every wire.
+    pub(super) fn harness_made(&mut self, c: &Sexp, name: &str, made: Vec<Made>, own: &[Sexp], placed: Vec<Instance>) -> R<()> {
         let asm = format!("{}/{name}", self.building.as_ref().unwrap().asm.name);
-        let sym = |k: &str| Sexp { k: SK::Sym(k.to_string()), line: c.line, col: c.col };
-        let list = |items: Vec<Sexp>| Sexp { k: SK::List(items.into()), line: c.line, col: c.col };
-        let mut instances = Vec::new();
-        for Made { name, at, shape, attrs, loose } in made {
+        let sym = |k: &str| Sexp::new(SK::Sym(k.to_string()), c.line, c.col);
+        let list = |items: Vec<Sexp>| Sexp::new(SK::List(items.into()), c.line, c.col);
+        let mut instances = placed;
+        for Made { name, at, on, shape, attrs, loose } in made {
             let body = format!("{asm}/{name}");
             let wire = at.is_none();
             let mut clauses = vec![list(vec![sym("shape"), sym("harness.shape")])];
@@ -71,7 +79,7 @@ impl Doc {
                 given.push((format!("harness.{key}"), value));
             }
             if wire {
-                clauses.extend(own.iter().map(|a| (*a).clone()));
+                clauses.extend(own.iter().cloned());
             }
             let built = self.made_body(&body, given, &clauses, c)?;
             self.made_kept(built);
@@ -83,28 +91,14 @@ impl Doc {
                     Xf { r: std::array::from_fn(|i| [x[i], y[i], z[i]].map(&mut number)), t: t.map(&mut number) }
                 }
             };
+            let at = on.map_or(at, |on| self.compose(&at, &on));
             instances.push(Instance::of(name, body, at));
         }
-        let (file, scope) = (self.file.clone(), self.scope);
-        self.assembly_index.insert(asm.clone(), self.assemblies.len());
-        self.assemblies.push(Assembly {
-            name: asm.clone(),
-            params: Vec::new(),
-            of: None,
-            instances,
-            coordinate_inputs: Vec::new(),
-            frames: Vec::new(),
-            frame_on: Vec::new(),
-            mixed_frames: Vec::new(),
-            mixed_placements: HashSet::new(),
-            relations: Vec::new(),
-            clauses: Vec::new(),
-            file,
-            mass: None,
-            scope,
-        });
         let at = self.identity();
-        self.made_instance(&name, &asm, at);
+        if let Some(rec) = &mut self.construction {
+            rec.harnesses.insert(asm);
+        }
+        self.made_assembly(name, instances, at, None);
         Ok(())
     }
 
@@ -169,7 +163,7 @@ impl Doc {
                     None
                 }
             };
-            made.push(Made { name, at: frame, shape: shape.clone(), attrs, loose });
+            made.push(Made { name, at: frame, on: None, shape: shape.clone(), attrs, loose });
         }
         debug_assert!(made.len() > before);
         Ok(())

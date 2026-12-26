@@ -93,14 +93,13 @@ impl TreeBuilder<'_> {
         g.k += 0.0;
         let gb = g.bits();
         let (eb0, gb0) = (eb[0], gb[0]);
-        let no_q = e.k == 0.0;
         let mut j = 0;
         while j < self.l.out_bits.len() {
             let have = &self.l.out_bits[j];
-            if have[0] == eb0 && (if no_q { have[10] == 0 && have[..10] == eb[..10] } else { *have == eb }) {
+            if have[0] == eb0 && *have == eb {
                 break;
             }
-            if have[0] == gb0 && (if no_q { have[10] == 0 && have[..10] == gb[..10] } else { *have == gb }) {
+            if have[0] == gb0 && *have == gb {
                 let s = self.mk(2, j as i32, 0);
                 return self.mk(5, s, 0);
             }
