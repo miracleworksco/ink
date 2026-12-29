@@ -271,6 +271,7 @@ pub(super) fn compile_couplings(
             end.meets = lines.collect::<Option<_>>();
         }
         let ends: [End; 2] = ends.try_into().unwrap_or_else(|_| unreachable!("a relation's two ends"));
+        let holds = carried_paths.iter().map(|s| ends.each_ref().map(|e| e.chain().map(|i| s.contains(&i.joint)).collect())).collect();
         let g = &v.doc.g;
         let name = format!("{}~{} ({})", r.a, r.b, r.kind.as_ref().map_or("", |k| k.name.as_str()));
         let efficiency = c.efficiency.map(|(e, b)| (Num::of(g, e), Num::of(g, b)));
@@ -285,7 +286,7 @@ pub(super) fn compile_couplings(
             let dh = d.derivative(l.pitch, Var::T);
             line_rates.push((nums(&d.g, &dp), nums(&d.g, &du), Num::of(&d.g, dh)));
         }
-        model.couplings.push(Coupled { name, lines, torque, link, line_rates, first, pretension, held: c.held, efficiency, share, side, carries, ends });
+        model.couplings.push(Coupled { name, lines, torque, link, line_rates, first, pretension, held: c.held, efficiency, share, side, carries, holds, ends });
     }
     for (k, ends) in strip_ends.iter().enumerate() {
         let at: Vec<[V3; 2]> = ends.iter().map(|e| e.map(|p| p.map(|n| v.doc.scalar(n, &v.ctx)))).collect();

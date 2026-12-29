@@ -1007,6 +1007,17 @@ fn thin_parts_keep_both_faces_in_a_large_scene() {
 }
 
 #[test]
+fn stopping_the_default_field_search_does_not_select_an_earlier_shape() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ink");
+    let mut doc = ink::load_str(include_str!("../../tests/ink/defs.ink"), "defs.ink", &dir).unwrap();
+    // Start with the unbounded ground. A stop in its proof or before the next field ends selection.
+    let started = AtomicBool::new(false);
+    let result = bodies::items_until(&mut doc, None, &|| started.swap(true, Ordering::Relaxed));
+    assert!(matches!(result, Err(e) if e == "cancelled"));
+    assert_eq!(items(&mut doc).unwrap().1, "definition ring");
+}
+
+#[test]
 fn a_body_past_the_window_is_opened_again_once_however_late_its_proof() {
     // A rail to 0.8 m, its formula too long to be proved as it is bounded: taken to end within the kernel's window, then
     // proved not to. Opened again for that, it is to be the last time, though no proof is ever back in time.
@@ -1226,6 +1237,7 @@ fn keys_tell_apart_tapes_lowered_alike_but_promising_otherwise() {
         cache: None,
         generation: None,
         cancel: None,
+        abandoned: Arc::default(),
         on_progress: None,
         phase: Phases::new(Instant::now()),
     };

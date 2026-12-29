@@ -202,6 +202,8 @@ pub(crate) struct EngineStateDto {
     pub(crate) load_ms: Option<u64>,
     pub(crate) boxes: usize,
     pub(crate) bundle_revision: u64,
+    /// True when the scene belongs to the requested file, even if its latest build failed.
+    pub(crate) scene_for_file: bool,
     /// What is shown is as another version of Ink left it, until this one has built the model.
     pub(crate) older: bool,
     #[serde(skip_serializing_if = "Option::is_none")]

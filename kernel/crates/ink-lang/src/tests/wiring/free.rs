@@ -683,6 +683,27 @@ fn a_guided_stretch_on_a_tilting_link_is_known_only_at_load() {
 }
 
 #[test]
+fn a_guided_wire_on_a_tilting_link_meets_the_post_that_goes_by() {
+    let src = r#"(import "std")
+        (t-span 0 1s)
+        (body plug (shape (box-bounds -2 2 -2 2 -4 0)) (port p (at) (pins pin) (lead 4)))
+        (body peg (shape (box-bounds -1 1 -1 1 -1 1)) (frame under (at (move 0 60 -20))))
+        (body post (shape (box-bounds -3 3 -3 3 -30 0)))
+        (assembly cell
+          (instance a plug (at (rot-y 90)))
+          (instance m peg (at (move 50 -60 0)))
+          (instance b plug (at (rot-y -90) (move 100 0 0))))
+        (assembly root
+          (instance cell cell (at (rot-x (* 60 (/ t 1s)))))
+          (instance post post (at (move 50 0 (+ -80 (* 70 (/ t 1s))))))
+          (wiring loom (wire lead cell/a/p cell/b/p (fep-wire 24) cell/m/under (length 115))))"#;
+    let mut d = Doc::load_str_in(&CORE, src, "t", Path::new("."), &[]).unwrap();
+    let wire = d.items("root/loom/lead").unwrap()[0].shape;
+    let why = d.estimates_apply_over(&[wire], &d.load_ctx().params, (0., 1.)).unwrap_err();
+    assert!(why.contains("clearance of wire 'lead' against 'post'"), "{why}");
+}
+
+#[test]
 fn a_guided_lead_follows_gravity_until_it_flops_over() {
     let src = r#"(import "std")
         (t-span 0 1s)
@@ -1037,6 +1058,47 @@ fn a_still_wire_keeps_clear_of_what_goes_by_and_of_nothing_else() {
             assert!(eval_point(&lead, &ctx, [50., 0.5 * f64::from(y) - 8., 0.5 * f64::from(z)]) > 0.);
         }
     }
+}
+
+/// The arm moves away from the wall, but the lock of the tie would stand in it at load.
+#[test]
+fn the_lock_of_a_tie_must_clear_a_wall_the_arm_moves_away_from() {
+    let src = r#"(import "std")
+        (t-span 0 1s)
+        (body plug (shape (box-bounds -2 2 -2 2 -4 0)) (attr material "brass") (port p (at) (pins pin) (lead 4)))
+        (body post (shape (box-bounds -3 3 -3 0 -1 1)) (hold clip (at) (grip 2) (face 0.6) (tie 3) (wide 6)))
+        (body wall (shape (box 2 2 2)))
+        (assembly arm (instance a plug (at (move 0 0.6 -60))) (instance post post) (instance b plug (at (rot-x 180) (move 0 0.6 60))))
+        (assembly root
+          (instance arm arm (at (move (* -40 (/ t 1s)) 0 0)))
+          (instance wall wall (at (move 4 0.5 0)))
+          (wiring loom (clearance 0.2) (ties "Panduit" "PLT1M-M")
+            (wire lead arm/a/p arm/b/p (wire-make 0.6 5 10 100 200) arm/post/clip (length 124))))"#;
+    let d = Doc::load_str_in(&CORE, src, "t", Path::new("."), &[]).unwrap();
+    let no = d.asserts.iter().find(|a| a.name == "wiring:root/loom/laid/lead").expect("the tie is in the wall");
+    assert!(no.text.contains("root/wall"), "{}", no.text);
+}
+
+/// The post is well clear at load. Halfway through the swing the wire passes over its top.
+#[test]
+fn a_wire_that_rides_an_arm_keeps_its_gap_from_a_post_it_passes_later() {
+    let src = r#"(import "std")
+        (t-span 0 1s)
+        (body plug (shape (box-bounds -2 2 -2 2 -4 0)) (port p (at) (pins pin) (lead 4)))
+        (body post (shape (box-bounds -3 3 -3 3 -40 -21)))
+        (assembly arm (instance a plug (at (rot-y 90))) (instance b plug (at (rot-y -90) (move 100 0 0))))
+        (assembly root
+          (instance arm arm (at (rot-z (* 60 (/ t 1s)))))
+          (instance post post (at (move 43.3013 25 0)))
+          (wiring loom (clearance 3) (wire lead arm/a/p arm/b/p (fep-wire 24) (length 110))))"#;
+    let mut d = Doc::load_str_in(&CORE, src, "t", Path::new("."), &[]).unwrap();
+    let lead = d.items("root/loom/lead").unwrap().remove(0);
+    let wire = d.placed_field(&lead);
+    let wire = Tape::new(&d.g, wire);
+    let mut ctx = d.load_ctx();
+    ctx.t = 0.5;
+    let gap = eval_point(&wire, &ctx, [43.3013, 25., -21.]);
+    assert!(gap >= 3., "the wire passes only {gap} mm above the post");
 }
 
 /// Two wires a blade does not come near, and one it does: what each comes to is kept, and for that motion alone.
@@ -1829,6 +1891,32 @@ fn a_moving_wire_keeps_only_the_same_surroundings() {
     // Without surrounding fields a drawing and a model share the same placement.
     std::fs::write(&model, r#"(import "unit.ink" as u) (assembly root (instance head u.root))"#).unwrap();
     assert_eq!(load(true, 1).0, load(false, 0).0);
+}
+
+/// The load that finds what is round an assembly lays none of its wires: with nothing round them they lie as nobody asks.
+#[test]
+fn what_is_round_a_moving_wire_is_found_before_it_is_laid() {
+    use crate::services::route::FOUND;
+    let _alone = crate::HoldAhead::new();
+    let dir = Scratch::new("found-before-laid");
+    let (unit, model) = (dir.join("unit.ink"), dir.join("machine.ink"));
+    std::fs::write(&unit, span_source("(param u 100 (limits 98 102))", &format!("(length {})", 130. + crate::tests::loose::new_mm()))).unwrap();
+    let post = "(body post (shape (box-bounds -2 2 -2 2 -4 0)))";
+    std::fs::write(&model, format!("(import \"std\") (import \"unit.ink\" as u) {post} (assembly root (instance head u.root) (instance beside post (at (move 50 12 0))))"))
+        .unwrap();
+    let found = |file: &std::path::Path| {
+        let before = FOUND.get();
+        let d = Doc::load_drawing(&CORE, file, &[]).unwrap();
+        assert!(d.has_wires());
+        FOUND.get() - before
+    };
+    assert!(found(&model) > 0);
+    // A moving neighbour must be found as moving, or the wire will be laid twice.
+    let moving = std::fs::read_to_string(&model).unwrap().replace("(body post", "(t-span 0 1s) (body post").replace("50 12 0", "50 (+ 14 (/ t 1s)) 0");
+    std::fs::write(&model, moving).unwrap();
+    assert_eq!(found(&model), 1);
+    // Alone it has nothing round it, and so is still to lay.
+    assert_eq!((found(&unit), found(&unit)), (1, 0), "it was laid as if nothing were round it, before");
 }
 
 /// The slack wire was laid with nothing nearby, and still lay well when the crossing

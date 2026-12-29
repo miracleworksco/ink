@@ -1002,6 +1002,7 @@ pub(crate) fn cmd_mesh(s: &mut Session, a: &Args) -> Result<J, InkError> {
             print::advice(s, &items, meshes, opts, format, made.as_ref(), &mut warnings, &folds)
         });
         let mut r = file_report(&items, a, path, len, (!pair).then_some(mesh_ms), meshes, warnings, &mut cache)?;
+        r["sources"] = json!(format!("{:032x}", s.doc.sources()));
         if let Some(advice) = advice {
             r["print_check"] = advice;
         }

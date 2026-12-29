@@ -1,6 +1,6 @@
 //! Past the deadline every search stops and no answer is cached: it would hold what the stop left undecided.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 static AT: AtomicU64 = AtomicU64::new(0);
 static PASSED: AtomicBool = AtomicBool::new(false);
@@ -12,20 +12,54 @@ static TOLD: AtomicBool = AtomicBool::new(false);
 static CLEARED: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy)]
-pub struct Limit(Option<u64>);
+pub struct Limit<'a>(End<'a>);
 
-impl Limit {
-    pub const NEVER: Self = Self(None);
+#[derive(Clone, Copy)]
+enum End<'a> {
+    Never,
+    Process(u64),
+    Search(&'a Search<'a>),
+}
+
+struct Search<'a> {
+    started: u64,
+    stop: &'a (dyn Fn() -> bool + Sync),
+    stopped: AtomicBool,
+}
+
+impl Limit<'_> {
+    pub const NEVER: Self = Self(End::Never);
     /// Reached from the first: what is asked with it is answered from what is kept, or not at all.
-    pub const PASSED: Self = Self(Some(u64::MAX));
+    pub const PASSED: Self = Self(End::Process(u64::MAX));
 
     pub fn current() -> Self {
-        Self(Some(CLEARED.load(Ordering::Acquire)))
+        Self(End::Process(CLEARED.load(Ordering::Acquire)))
     }
 
     pub fn reached(self) -> bool {
-        self.0.is_some_and(|started| reached() || CLEARED.load(Ordering::Acquire) != started)
+        let started = match self.0 {
+            End::Never => return false,
+            End::Process(started) => started,
+            End::Search(s) => {
+                if s.stopped.load(Ordering::Relaxed) {
+                    return true;
+                }
+                if (s.stop)() {
+                    s.stopped.store(true, Ordering::Relaxed);
+                    return true;
+                }
+                s.started
+            }
+        };
+        reached() || CLEARED.load(Ordering::Acquire) != started
     }
+}
+
+/// The current limit with a stop for just this search, shared with its parallel workers. A single
+/// stop must stick through the last check that decides whether the answer can be kept.
+pub fn until<R>(stop: &(dyn Fn() -> bool + Sync), search: impl FnOnce(Limit) -> R) -> R {
+    let local = Search { started: CLEARED.load(Ordering::Acquire), stop, stopped: AtomicBool::new(false) };
+    search(Limit(End::Search(&local)))
 }
 
 /// Whether the process answers one question at a time, so what one may take is its own to say (`within_seconds`).
@@ -101,10 +135,27 @@ fn seconds_now() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
 
+/// How many are asked beside each other under one limit ([`beside`]).
+static BESIDE: AtomicUsize = AtomicUsize::new(0);
+
+/// `f`, that asks several questions beside each other: there is one limit in the process, so what each would take a share of
+/// is all of theirs, and meanwhile none does.
+pub fn beside<T>(f: impl FnOnce() -> T) -> T {
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            BESIDE.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    BESIDE.fetch_add(1, Ordering::Relaxed);
+    let _done = Done;
+    f()
+}
+
 /// `f` with this share of the time left, where there is a limit, and whether that is what stopped it.
 pub fn within<T>(share: f64, f: impl FnOnce() -> T) -> (T, bool) {
     let limit = f64::from_bits(AT.load(Ordering::Relaxed));
-    if !(limit > 0.0) || reached() {
+    if !(limit > 0.0) || BESIDE.load(Ordering::Relaxed) > 0 || reached() {
         return (f(), false);
     }
     before(seconds_now() + share * (limit - seconds_now()).max(0.0), limit, f)
@@ -114,7 +165,7 @@ pub fn within<T>(share: f64, f: impl FnOnce() -> T) -> (T, bool) {
 /// (`alone`), as the limit is all of its.
 pub fn within_seconds<T>(share: f64, seconds: f64, f: impl FnOnce() -> T) -> (T, bool) {
     let limit = f64::from_bits(AT.load(Ordering::Relaxed));
-    if reached() || !(limit > 0.0 || ALONE.load(Ordering::Relaxed)) {
+    if reached() || BESIDE.load(Ordering::Relaxed) > 0 || !(limit > 0.0 || ALONE.load(Ordering::Relaxed)) {
         return (f(), false);
     }
     let left = if limit > 0.0 { share * (limit - seconds_now()).max(0.0) } else { f64::INFINITY };

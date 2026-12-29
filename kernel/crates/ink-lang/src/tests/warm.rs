@@ -222,12 +222,23 @@ fn loads_on_many_threads_at_once_make_what_one_cold_load_makes() {
 
 #[test]
 fn only_so_many_copies_are_kept() {
+    // This test evicts every file in the process. Other tests need to reload their own copies.
+    const CHILD: &str = "INK_TEST_WARM_CAPACITY";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", std::thread::current().name().unwrap()]).env(CHILD, "1").output().unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(result.status.success() && stdout.contains("1 passed"), "{stdout}{}", String::from_utf8_lossy(&result.stderr));
+        return;
+    }
     let dir = Scratch::new("warm-most");
     for i in 0..crate::warm::MOST + 3 {
         write(&dir, &format!("m{i}.ink"), "(import \"std\")\n(def a 1)\n");
         load(&dir.join(format!("m{i}.ink")), &[], &[]).unwrap();
         assert!(crate::warm::kept().len() <= crate::warm::MOST);
     }
+    let kept = crate::warm::kept();
+    assert_eq!(kept.len(), crate::warm::MOST);
+    assert!(!kept.iter().any(|k| k.path() == dir.join("m0.ink")));
 }
 
 /// Loaded again after `change`: what a cold load makes, a failure as it fails.
@@ -638,6 +649,7 @@ fn a_single_command_keeps_only_the_imports_for_its_coordinate_reload() {
     assert_eq!(warm.as_ref().unwrap().resumed, 2);
     assert_eq!(made_with_coordinates(&warm), made_with_coordinates(&cold));
     assert_eq!(copies(), 0);
+    crate::warm::ONE_SHOT.set(None);
 }
 
 #[test]
@@ -980,4 +992,168 @@ fn a_design_built_by_a_number_measured_on_an_estimate_loads_and_is_an_estimate()
     assert!(whys(&d).is_empty() && d.load_warnings.is_empty(), "it is placed by it: {:?} {:?}", whys(&d), d.load_warnings);
     write("main.ink", &format!("{counts}(def wrong (nth hi 9))\n"));
     assert!(!load(&main, &[], &[]).err().expect("it has another fault").message.contains("estimate"));
+}
+
+const PAINTED: &str = r##"(import "std")
+(import "part.ink" as p)
+(param reach 100 (limits 98 102))
+(body socket (shape (box-bounds -2 2 -2 2 -4 0)) (port p (at) (pins pin) (lead 4))
+  (attr color "#123456") (attr transmission 0.5) (attr glow 2))
+(assembly pair (instance a socket (at (rot-y 90))) (instance b socket (at (rot-y -90) (move reach 0 0)))
+  (wiring loom (wire lead a/p b/p (fep-wire 24) (length 130))))
+(assembly root (instance pair pair) (instance side p.post (at (move 50 100 0))))
+(require length (value reach <= 100))
+"##;
+
+fn painted(file: &Path, src: &str, reuse: bool) -> Doc {
+    std::fs::write(file, src).unwrap();
+    let read = || Doc::load_live_drawing(&CORE, file, &[], &[], None, None).map_err(|(e, _)| e);
+    let d = on_disk(read);
+    crate::warm::COLD.set(true);
+    let cold = read();
+    crate::warm::COLD.set(false);
+    assert_eq!(made(&d), made(&cold));
+    let (d, cold) = (d.unwrap(), cold.unwrap());
+    assert_eq!(d.resumed == d.root_forms, reuse, "{src}");
+    assert_eq!(d.source.as_ref().unwrap().src, src);
+    let look = |d: &Doc| d.bodies.iter().map(|b| crate::look::Look::of(&b.attrs)).collect::<Vec<_>>();
+    assert_eq!(look(&d), look(&cold));
+    d
+}
+
+#[test]
+fn a_wired_check_can_share_its_model_but_never_a_skipped_limit() {
+    let dir = Scratch::new("warm-check");
+    let file = dir.join("machine.ink");
+    write(&dir, "part.ink", "(body post (shape 1))");
+    let source = PAINTED
+        .replace("(assembly pair", "(t-span 0 1s)\n(assembly (pair (u 100))")
+        .replace("move reach", "move u")
+        .replace("instance pair pair", "instance pair (pair (+ reach (* 7 (/ t 1s))))");
+    let check = |text: &str, reuse: bool| {
+        std::fs::write(&file, text).unwrap();
+        let d = elsewhere(&file).unwrap();
+        assert_eq!(d.resumed == d.root_forms, reuse, "{text}");
+        let (joints, cold) = on_disk(|| coordinates(&d, "root", false));
+        assert_eq!(made_with_coordinates(&joints), made_with_coordinates(&cold));
+        let with = joints.unwrap();
+        assert!(!with.coords.is_empty());
+        assert_eq!(with.resumed == with.root_forms, reuse);
+        d
+    };
+    crate::single_command(true);
+    check(&source, false);
+    check(&format!("{source}; note\n"), true);
+    let red = source.replace("#123456", "#ff0000");
+    let d = check(&red, true);
+    assert_eq!(d.g.as_const(crate::look::Look::of(&d.body("socket").unwrap().attrs).color.unwrap()[0]), Some(1.));
+    let strict = red.replace("<= 100", "<= 99");
+    let d = check(&strict, false);
+    assert_eq!(d.asserts.iter().find(|a| a.name == "length").unwrap().text, "(value reach <= 99)");
+    same_time(&dir.join("part.ink"), || write(&dir, "part.ink", "(body post (shape 2))"));
+    check(&strict, false);
+    let by_paint = source.replace("reach <=", "(nth (attr-of socket color) 0) <=");
+    check(&by_paint, false);
+    let changed = by_paint.replace("#123456", "#ff0000");
+    check(&changed, false);
+    check(&format!("; moved lines\n{changed}"), false);
+    crate::warm::ONE_SHOT.set(None);
+}
+
+#[test]
+fn a_settled_drawing_takes_new_paint_but_the_check_reads_the_new_claim() {
+    let dir = Scratch::new("warm-paint");
+    let file = dir.join("machine.ink");
+    write(&dir, "part.ink", "(body post (shape 1))");
+    painted(&file, PAINTED, false);
+    let red = PAINTED.replace("#123456", "#ff0000");
+    let d = painted(&file, &red, true);
+    assert_eq!(d.g.as_const(crate::look::Look::of(&d.body("socket").unwrap().attrs).color.unwrap()[0]), Some(1.0));
+    let still = on_disk(|| Doc::load_drawing(&CORE, &file, &[])).unwrap();
+    assert_ne!(still.resumed, still.root_forms);
+    let edited = red.replace("<= 100", "<= 101") + "; finish\n";
+    painted(&file, &edited, true);
+    let checked = load(&file, &[], &[]).unwrap();
+    assert!(checked.drawing.is_none());
+    assert_eq!(checked.asserts.iter().find(|a| a.name == "length").unwrap().text, "(value reach <= 101)");
+    painted(&file, PAINTED, true);
+    painted(&file, &format!("; line numbers change\n{red}"), false);
+}
+
+#[test]
+fn a_drawing_does_not_repaint_a_changed_part_or_a_color_that_moves_one() {
+    let dir = Scratch::new("warm-paint-read");
+    let file = dir.join("machine.ink");
+    write(&dir, "part.ink", "(body post (shape 1))");
+    painted(&file, PAINTED, false);
+    let red = PAINTED.replace("#123456", "#ff0000");
+    write(&dir, "part.ink", "(body post (shape 2))");
+    painted(&file, &red, false);
+    let moved = on_disk(|| Doc::load_live_drawing(&CORE, &file, &[], &[("reach".into(), Given::from(101.))], None, None)).unwrap();
+    assert_ne!(moved.resumed, moved.root_forms);
+    let claim = PAINTED.replace("reach <=", "(nth (attr-of socket color) 0) <=");
+    painted(&file, &claim, false);
+    painted(&file, &claim.replace("#123456", "#ff0000"), false);
+    let by_color = PAINTED.replace("50 100 0", "50 (select (- (nth (attr-of socket color) 0) 0.5) 100 110) 0");
+    painted(&file, &by_color, false);
+    // A second viewer may have saved how the new file stands while this one still
+    // has the old drawing. The old drawing itself must remember it read the colour.
+    let moved = by_color.replace("#123456", "#ffffff");
+    std::fs::write(&file, &moved).unwrap();
+    crate::warm::COLD.set(true);
+    on_disk(|| Doc::load_live_drawing(&CORE, &file, &[], &[], None, None)).unwrap();
+    crate::warm::COLD.set(false);
+    painted(&file, &moved, false);
+
+    // The pair makes this a placed, settled drawing. Its own paint can change, whereas
+    // the chain copies the link's paint when it makes each of its bodies.
+    let pair = PAINTED.split_once("(param reach").unwrap().1.split_once("(assembly root").unwrap().0;
+    let chain = super::guided::in_chain("(cable-chain link 18) (clamp low chain) (clamp high (at (rot-x 90) (rot-x 180)))", "(instance pair pair (at (move 0 500 0)))")
+        .replace("(assembly root", &format!("(param reach{pair}(assembly root"))
+        .replace("(body link ", r##"(body link (attr color "#abcdef") "##);
+    painted(&file, &chain, false);
+    painted(&file, &chain.replace("#123456", "#ffffff"), true);
+    painted(&file, &chain.replace("#abcdef", "#ffffff"), false);
+
+    // This drawing had to read a requirement to discover a file.
+    write(&dir, "limit.json", r#"{"k": 120}"#);
+    let read = PAINTED.to_string() + r#"(require from (value reach <= (get (read-json "limit.json") "k")))"#;
+    painted(&file, &read, false);
+    painted(&file, &read.replace("#123456", "#ffffff"), true);
+    painted(&file, &read.replace("<= 100", "<= 101"), false);
+}
+
+#[test]
+fn an_unfinished_or_guessed_drawing_cannot_supply_a_later_edit() {
+    struct Fails;
+    impl Package for Fails {
+        fn name(&self) -> &'static str {
+            "fails"
+        }
+        fn forms(&self) -> &'static [&'static str] {
+            &[]
+        }
+        fn read(&self, _: &mut Reader, _: &Sexp, _: &str, _: &[Sexp]) -> R<Arc<dyn Form>> {
+            unreachable!()
+        }
+        fn finish(&self, _: &mut Reader) -> R<()> {
+            Err(InkError::msg("did not finish"))
+        }
+    }
+    static WITH: Registry = Registry::new(&[&Fails]);
+    let dir = Scratch::new("warm-unfinished");
+    write(&dir, "part.ink", "(body post (shape 1))");
+    let file = dir.join("machine.ink");
+    let text = PAINTED.replace("length 130", &format!("length {}", 130. + super::loose::new_mm()));
+    std::fs::write(&file, &text).unwrap();
+    let kept = || crate::warm::kept().iter().any(|k| k.path() == file && k.laid());
+    let guess = Doc::load_guess(&CORE, &file, &[], &[], None, None, None, false).unwrap();
+    assert!(guess.guessed() > 0 && !kept());
+    let Err((e, _)) = Doc::load_live_drawing(&WITH, &file, &[], &[], None, None) else { panic!() };
+    assert_eq!(e.message, "did not finish");
+    assert!(!kept());
+    let short = PAINTED.replace("length 130", "length 40");
+    let refused = painted(&file, &short, false);
+    assert!(!refused.bodies_not_laid().is_empty());
+    painted(&file, &short.replace("#123456", "#ffffff"), false);
 }

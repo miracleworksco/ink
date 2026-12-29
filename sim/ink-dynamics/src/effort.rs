@@ -8,9 +8,11 @@ pub(super) const RMS_USAGE: &str = "(effort-rms PATH): the RMS over the file's (
     its unit said, e.g. (value (effort-rms root/arm/s/output) < (* 1N*m (get (get m.spec \"gearing\") \"rated-torque-Nm\")))";
 
 impl Shared {
-    fn friction(&self, actuator: usize) -> Option<String> {
+    fn omits(&self, actuator: usize) -> Option<String> {
         let (model, index) = self.model.get()?.as_ref().ok()?;
-        model.effort_friction(index[actuator])
+        let a = index[actuator];
+        let omitted: Vec<_> = model.effort_friction(a).into_iter().chain(model.effort_wires_off(a)).collect();
+        (!omitted.is_empty()).then(|| omitted.join("; "))
     }
 
     // The rigid model alone does not read the stiffness used by the spring simulation.
@@ -98,12 +100,23 @@ impl ParamProvider for Effort {
 
     fn provide(&self, params: &mut [f64], t: f64) -> Result<Option<String>, Refused> {
         if let Sprung::Spring { sim, i, k } = self.shared.sprung(self.actuator)? {
-            params[self.owns[0]] = spring_effort(&sim, i, k, t)?.0;
-            return Ok(self.shared.model().ok().and_then(|(model, index)| model.effort_wires(index[self.actuator])));
+            let (model, index) = self.shared.model()?;
+            let a = index[self.actuator];
+            let (e, error) = spring_effort(&sim, i, k, t)?;
+            if let Some(why) = model.wire_omission(a) {
+                let m = model.read(t);
+                // Direct contact would change the spring history. A rigid
+                // weight allowance cannot settle that simulation.
+                if e + error >= m.lo[a] - self.tol && e - error <= m.hi[a] + self.tol {
+                    return Err(format!("Wire contact is absent from the spring simulation. {why}").into());
+                }
+            }
+            params[self.owns[0]] = e;
+            return Ok(model.effort_wires(a));
         }
         let (model, index) = self.shared.model()?;
         params[self.owns[0]] = model.point_effort(index[self.actuator], t, self.tol)?.effort;
-        Ok(unmeasured(&model.unsettled, model.effort_wires(index[self.actuator])))
+        Ok(unmeasured(&model.unsettled, model.wire_omission(index[self.actuator])))
     }
 
     fn error(&self, _params: &[f64], t: f64) -> Option<Vec<f64>> {
@@ -120,7 +133,7 @@ impl ParamProvider for Effort {
     }
 
     fn left_out(&self) -> Option<String> {
-        self.shared.friction(self.actuator)
+        self.shared.omits(self.actuator)
     }
 
     fn note(&self) -> Option<String> {
@@ -142,7 +155,8 @@ impl ParamProvider for Effort {
                 model.unseparated.join(", ")
             )
         });
-        let notes: Vec<String> = loss.into_iter().chain(model.assumes(index[self.actuator])).chain(model.moved_by_t_note()).collect();
+        let hub = model.effort_bearing_open(index[self.actuator]).then(|| crate::reactions::BEARING_OPEN.to_string());
+        let notes: Vec<String> = loss.into_iter().chain(hub).chain(model.assumes(index[self.actuator])).chain(model.moved_by_t_note()).collect();
         (!notes.is_empty()).then(|| notes.join("; "))
     }
 
@@ -164,6 +178,9 @@ impl ParamProvider for Effort {
                     s
                 }
             };
+            if m.effort_wires_off(a).is_some() {
+                s.basis.push_str(". Any interval bounds apply to the declared loads alone. The wire weight allowance is estimated at the sampled poses.");
+            }
             let middles = s.ends.windows(2).map(|w| ink_core::eval::span_mid((w[0], w[1])));
             let most = [span.0, span.1].into_iter().chain(middles).map(|t| m.read(t).bound[a]).fold(0.0, f64::max);
             if most > 0.0 {
@@ -225,7 +242,16 @@ fn estimated(m: &model::Model, a: usize, tol: f64, span: (f64, f64), s: &mut Ste
         .enumerate()
         .map(|(i, w)| {
             let at = [ink_core::eval::span_mid((w[0], w[1]))].into_iter().chain((i == 0).then_some(span.0)).chain((i + 2 == s.ends.len()).then_some(span.1));
-            ((w[0], w[1]), at.map(|t| m.read(t)).flat_map(|r| [r.effort[a].abs(), r.eased_margin(a, tol)]).collect())
+            let read = |t| {
+                let r = m.read(t);
+                let ([least, most], margin) = (m.effort_ends(a, &r), m.eased_margin(a, &r, tol));
+                let spare = match m.wire_margin(a, &r, tol) {
+                    Some((left, extra)) if margin >= 0.0 => (left - extra).max(0.0),
+                    _ => margin,
+                };
+                [least.abs().max(most.abs()), spare]
+            };
+            ((w[0], w[1]), at.flat_map(read).collect())
         })
         .collect();
     let between = model::OFF_LINE * reads.iter().flat_map(|r| r.1.iter().step_by(2)).fold(0.0f64, |p, &x| p.max(x));
@@ -255,6 +281,12 @@ pub(super) struct Rmsing {
 }
 
 impl Form for Rmsing {
+    fn checks_clock(&self, source: &dyn Form, f: ink_core::graph::NodeId) -> bool {
+        // check_loads checks the actual forces and torques on the whole
+        // duty, even when the caller asked about one pose.
+        (source as &dyn std::any::Any).downcast_ref::<crate::Load>().is_some_and(|l| l.run && (l.force.contains(&f) || l.torque.contains(&f)))
+    }
+
     fn name(&self) -> &str {
         "effort-rms"
     }
@@ -311,11 +343,14 @@ impl ParamProvider for Rmsing {
         }
         let span = model.span.ok_or_else(|| format!("an RMS effort is over the file's span: it declares no (t-span A B) ({RMS_USAGE})"))?;
         if let Sprung::Spring { sim, i, k } = self.shared.sprung(self.actuator)? {
+            if let Some(why) = model.wire_omission(a) {
+                return Err(format!("Wire contact is absent from the spring simulation. {why}").into());
+            }
             params[self.owns[0]] = k * sim.rms(i, span)?;
             return Ok(model.effort_wires(a));
         }
         params[self.owns[0]] = model.rms(a, span)?.0;
-        Ok(unmeasured(&model.unsettled, model.effort_wires(a)))
+        Ok(unmeasured(&model.unsettled, model.wire_omission(a)))
     }
 
     fn reads(&self) -> Option<Vec<usize>> {
@@ -326,20 +361,41 @@ impl ParamProvider for Rmsing {
         self.shared.effort_reads(sim)
     }
 
-    fn error(&self, _: &[f64], _t: f64) -> Option<Vec<f64>> {
-        if let Ok(Sprung::Spring { sim, i, k }) = self.shared.sprung(self.actuator) {
-            return Some(vec![k * sim.rms_band(i, self.shared.model().ok()?.0.span?)]);
-        }
+    fn error(&self, params: &[f64], t: f64) -> Option<Vec<f64>> {
+        Some(self.error_intervals(params, t)?.into_iter().map(ink_core::interval::mag).collect())
+    }
+
+    fn error_intervals(&self, _: &[f64], _: f64) -> Option<Vec<ink_core::interval::I>> {
         let (model, index) = self.shared.model().ok()?;
-        let band = model.rms(index[self.actuator], model.span?).ok()?.1;
-        (band > 0.0).then(|| vec![band])
+        if let Ok(Sprung::Spring { sim, i, k }) = self.shared.sprung(self.actuator) {
+            let w = k * sim.rms_band(i, model.span?);
+            return Some(vec![ink_core::interval::I::new(-w, w)]);
+        }
+        let band = model.rms_interval(index[self.actuator], model.span?).ok()?.1;
+        (band.lo < 0.0 || band.hi > 0.0).then(|| vec![band])
     }
 
     fn left_out(&self) -> Option<String> {
-        self.shared.friction(self.actuator)
+        self.shared.omits(self.actuator)
     }
 
     fn note(&self) -> Option<String> {
+        let method = self.integration_note()?;
+        let Some(Ok((model, index))) = self.shared.model.get() else { return Some(method) };
+        let drive = &model.actuators[index[self.actuator]];
+        let mut notes = vec![method];
+        if !drive.estimated_inputs.is_empty() {
+            notes.push(format!("Estimated inputs include {}.", drive.estimated_inputs.join(", ")));
+        }
+        if drive.estimated_join && matches!(self.shared.sprung(self.actuator), Ok(Sprung::No)) {
+            notes.push(format!("RMS includes an allowance of {}% of peak effort for changes between samples.", model::OFF_LINE * 100.0));
+        }
+        Some(notes.join(" "))
+    }
+}
+
+impl Rmsing {
+    fn integration_note(&self) -> Option<String> {
         if let Ok(Sprung::Spring { .. }) = self.shared.sprung(self.actuator) {
             return Some(
                 "its joint is released for the springs of the file's simulation: its RMS effort is its spring's force's, its stiffness times its \
@@ -350,8 +406,8 @@ impl ParamProvider for Rmsing {
             );
         }
         Some(
-            "an RMS effort is an estimate: the effort at the middles of the efforts' steps over the file's span (the midpoint rule), each step \
-              keeping it within 4% of its peak of the line through its neighbours"
+            "RMS is estimated by integrating the square of the curve through each step's middle sample and its two neighbours, using only the middle sample on loose steps. \
+             A direct upper limit must accommodate the whole estimate (ink effort's rms + rms_band)."
                 .into(),
         )
     }

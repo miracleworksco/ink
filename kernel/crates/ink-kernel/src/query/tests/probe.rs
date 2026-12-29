@@ -89,3 +89,21 @@ fn a_probe_that_ends_on_its_own_gives_the_full_budgets_answer_bit_for_bit() {
     }
     assert!(answered_early && gave_up, "the pairs should both answer within small probes and outgrow the smallest ones");
 }
+
+/// A short search and its probe share a cache key. They must start from the same bounds
+/// even if the full search for this particular pair has a smaller budget than BOXES.
+#[test]
+fn a_probe_of_a_short_search_starts_from_its_own_bounds() {
+    use crate::ranged::ProofOptions;
+
+    let ctx = Ctx::new(0., vec![]);
+    let opts = ProofOptions { res: None, finest: 0.005, depth: 8, tol: 0.01, boxes: 4096 };
+    let mut answered = false;
+    for (name, tape, lo, hi) in pairs() {
+        if let Some(p) = prove_budgeted(&tape, None, &ctx, lo, hi, &opts, Some(1024)) {
+            assert_eq!(Some(p), prove_budgeted(&tape, None, &ctx, lo, hi, &opts, None), "{name}");
+            answered = true;
+        }
+    }
+    assert!(answered);
+}

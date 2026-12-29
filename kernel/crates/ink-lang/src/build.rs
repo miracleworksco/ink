@@ -337,6 +337,13 @@ impl Doc {
                             ));
                         }
                     }
+                    // A root body's hex paint can change between loads. Give all its possible
+                    // channels the same nodes, so even the numbering of later fields is unchanged.
+                    if k == "color" && self.scope.file == warm::ROOT && matches!(e.k, SK::Str(_)) {
+                        for i in 0..=255 {
+                            self.g.constant(f64::from(i) / 255.);
+                        }
+                    }
                     let v = look::read(&mut self.g, &k, v).map_err(|e| self.err(c, format!("attr {k}: {e}")))?;
                     match (k.as_str(), &v) {
                         ("density", Value::Field(f, _)) => density = Some((c, *f)),
@@ -701,7 +708,10 @@ impl Doc {
                     self.building.as_mut().unwrap().asm.unlaid = true;
                 } else {
                     clauses.iter().try_for_each(|c| self.none_placed_inside(c))?;
-                    self.wirings(&wirings, &holds, &passed)?;
+                    let was = self.load_reads.wiring.replace(true);
+                    let made = self.wirings(&wirings, &holds, &passed);
+                    self.load_reads.wiring.set(was);
+                    made?;
                 }
                 continue;
             };

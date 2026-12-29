@@ -7,6 +7,25 @@ fn extent_work(tape: &Tape) -> (Extent, (usize, usize)) {
 }
 
 #[test]
+fn stopping_one_extent_mid_search_leaves_the_other_running() {
+    use crate::stop::{Limit, until};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut b = crate::test_fields::B::new();
+    let part = b.cuboid([14.0, 9.0, 7.0], [1.0; 3]);
+    let tape = Arc::new(b.tape(part));
+    let ctx = Ctx::new(0.0, vec![]);
+    let window = ([-1.0; 3], [1.0; 3]);
+    let other = Limit::current();
+    // The stop is seen just once, after the first read. The final check must still reject the answer.
+    WORK.with(|w| w.set((0, 0)));
+    let sent = AtomicBool::new(false);
+    let stop = || WORK.with(|w| w.get().0 > 0) && !sent.swap(true, Ordering::Relaxed);
+    assert_eq!(until(&stop, |limit| extent_now(&tape, &ctx, window, limit)), Extent::Stopped);
+    assert!(matches!(extent_now(&tape, &ctx, window, other), Extent::Bounded(..)));
+}
+
+#[test]
 fn a_larger_extent_budget_resumes_both_covers() {
     let mut b = crate::test_fields::B::new();
     let part = b.cuboid([14.0, 9.0, 7.0], [1.0; 3]);

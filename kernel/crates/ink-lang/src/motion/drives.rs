@@ -508,11 +508,26 @@ pub(super) fn sweeps_far(v: &mut ModelView, roots: &[u32], span: (f64, f64)) -> 
 
 pub(super) fn sweeps(v: &mut ModelView, roots: &[u32], span: (f64, f64), far: f64) -> Option<(f64, f64)> {
     let within: Vec<u32> = v.doc.g.reachable(roots).into_iter().filter(|n| v.doc.placed.contains_key(n)).collect();
-    let placed: Vec<(u32, Xf)> =
-        within.iter().filter(|&&n| !within.iter().any(|&o| o != n && v.doc.g.reachable(&[o]).contains(&n))).filter_map(|n| v.doc.placed.get(n).map(|p| (p.shape, p.at))).collect();
+    let placed: Vec<(u32, u32, Xf)> = within
+        .iter()
+        .filter(|&&n| !within.iter().any(|&o| o != n && v.doc.g.reachable(&[o]).contains(&n)))
+        .filter_map(|n| v.doc.placed.get(n).map(|p| (*n, p.shape, p.at)))
+        .collect();
     let size = |(lo, hi): (V3, V3)| (0..3).map(|k| hi[k] - lo[k]).fold(0.0, f64::max);
-    for (shape, at) in placed {
+    for (n, shape, at) in placed {
         if !claims::reads_t(v, &at.r.iter().flatten().chain(&at.t).copied().collect::<Vec<u32>>()) {
+            continue;
+        }
+        // Where its boxes over the motion are known, the least of them is about its size: finding that may take longer than
+        // the search this may spare.
+        if let Some(pieces) = v.known.get(&n) {
+            let met = || pieces.iter().filter(|p| p.0.0 <= span.1 && span.0 <= p.0.1).map(|p| p.1);
+            if let (Some(own), Some(hull)) = (met().map(size).reduce(f64::min), met().reduce(ink_core::v3::box_union))
+                && own > 0.0
+                && size(hull) > far * own
+            {
+                return Some((size(hull), own));
+            }
             continue;
         }
         // Travel divided by size is a shortcut for a rigid part. Bounding a

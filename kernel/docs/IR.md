@@ -1632,8 +1632,14 @@ holds it to LINK's radius there too.
 
 A bend is drawn as a half-circle between two level runs. When the runs are
 more than twice the minimum bend radius apart, the links can also take
-two tighter turns with a straight between them. Reach and clearance cover
-only the drawn course. Check how the chain actually turns and recheck
+two tighter turns with a straight between them. `closure` holds where the
+drawn course reaches, and fails where no course could: with its end links
+straight and every joint turned as far as the minimum radius lets it, the
+chain still does not span its clamps (`best` is a limit on what any course
+leaves over at each: below zero none reaches, above it one need not).
+Where that could happen in the motion, `span` asks it alone, at every
+moment. Between the two `closure` is not settled. Clearance covers only
+the drawn course. Check how the chain actually turns and recheck
 clearance through travel after adding links. A longer chain can reach both
 clamps and still hit the frame. It pulls nothing, so it
 takes no `(tension ...)`; its attributes are its LINK's. Refused when the
@@ -2275,7 +2281,31 @@ answers beside the wirings' own claims:
   resistance. Where amps are stated for a voltage range, use both ends to bound
   the load resistance. A voltage entirely outside the stated range fails.
   With only a nominal voltage, a shortfall or excess stays conditional unless
-  even a load that held its voltage would be overdriven or get only a trickle. A supply that gives `(when (powered ...))` with
+  even a load that held its voltage would be overdriven or get only a trickle.
+  At light load, a board can see the full supply voltage through a series
+  resistance, including the `(ohms ...)` of a cable. Give the board's working
+  **range** in `takes`. If the supply can exceed that range, Ink flags a
+  fault even when the board draws enough at full load to stay in range.
+  A voltage still too high at full draw gives a `no`.
+
+  A single nominal voltage behind a resistor that limits current can also
+  describe an LED. In this case Ink may report no fault and put the voltage
+  at light load in a note. That result alone cannot establish that a board
+  stays in range. Omit volts only for a load driven by current.
+
+  Two DC supplies can share a return. If currents flow in opposite directions,
+  one load can raise the voltage on another. Ink reports a `no` if the
+  voltage still exceeds the rating with all loads at full draw. Otherwise
+  it flags the conditions that could take the load outside its range.
+  A board's motor input counts against loads on its 5 V if the 5 V names
+  another input in its `(when (powered ...))`. If nothing states an opposing
+  draw and the supply could give enough to matter, through any resistor in its
+  way, Ink asks for it.
+  A converter's input current depends on what its loads draw, so Ink does not
+  judge its effect on them, nor theirs on it. If that could matter, the answer
+  names it as left out. If the output names no input, this covers every input.
+
+  A supply that gives `(when (powered ...))` with
   nothing on that input, or without those pins, leaves what it feeds `not available`: one
   question names the supply, what waits for it and what to write. It is a `no` only
   where the input is said to be `(unused ...)`; an `earth` with no way to a building's earth, or one
@@ -2296,7 +2326,17 @@ answers beside the wirings' own claims:
   Check voltage tolerance, chemistry, cell balance, temperature, termination and the voltage at other loads while charging separately.
 - `wiring:cutout/...`: both leads of a charger or load reach the cell even with the protection contact open.
   This checks the disconnect only. It cannot check current sensing on a shared return or the balance taps;
-- `wiring:current/...`: a wire, contact or source that carries more than it is good for;
+- `wiring:current/...`: a wire, contact or source that carries more than it is good for.
+  Where currents run against each other, as on a shared return, it carries more while one
+  of the loads is idle. That is `a fault unless` they always draw enough, with the most it
+  could carry. This can also lower the rating of nearby wires in a bundle.
+  Ink counts a powered `(load resistive)` or `(load coil)` as steady unless
+  its draw is only typical. A board's input takes at least the power required
+  by the loads on the outputs that name it. A shared limit can include AC
+  contacts on other phases. For a line feeding loads between two different
+  pairs of phases, Ink includes their vector sum at full draw, with one peak
+  at a time. Check idle currents separately where different phases oppose
+  each other on the same conductor;
 - `wiring:protected/...`: a wire that gets too hot before anything opens its loop, such
   as a thin one behind a board's big fuse. Nothing is wrong with it as the machine runs,
   only once something shorts or draws too much; so it is `a fault unless` what is on the
@@ -2382,7 +2422,10 @@ as near as parts are placed, and where the end stands in a hole of the body: tha
 it, no more than 3 mm from the wire. (The widest in the catalog is a contactor's well, 2.9 mm
 from a thin wire: its clamp is not drawn.) A gap in that by which its copper could leave makes
 it none: between the prongs of a fork a wire is in the air till it touches one, so a port in a
-clamp that closes goes on a face of it. Farther off than the body is drawn to it says no, and
+clamp that closes goes on a face of it. What is taken for metal is to be all round it in one
+piece, as a barrel, a plated hole or a solder cup is, slit or not: between a bar and the spring
+over it, drawn as two, a wire is in no hole of metal, however near both are, and is on it only
+where it touches one. Farther off than the body is drawn to it says no, and
 `off-mm` how far the farthest is; up to that it is not settled. Nor is it in a clamp that is
 drawn open for the thickest wire its port says it takes (`takes-wire`), where the wire is no
 farther off than that leaves. A body is drawn to its `(attr tolerance x)`, or where it states
@@ -2959,10 +3002,13 @@ claim. If nothing supports a part, fix the design.
 #### Interference
 
 `ink interfere` claims that no two instances overlap outside declared or
-automatic contact zones, each pair a `disjoint` claim to a micron at
-rest and over a motion, or finer where its parts ask for it, or to
-`--accuracy x`: the answer's `accuracy`. `overlap_passed`, twice that, is
-how far one flat face may be pushed into another and still pass. A pair
+automatic contact zones, at rest or over a motion. Each pair uses the
+finest tolerance of its parts, counting an unstated tolerance as 0.001 mm
+(`disjoint` in a requirement counts it as 0.05 mm). Two parts that both
+declare 0.02 mm are checked to 0.02 mm. `--accuracy x` overrides all pairs.
+The top-level `accuracy` and `overlap_passed` give the run's default depth
+and twice that. Read each pair's `accuracy` for its actual allowance. One
+flat face may enter another by twice that much and still pass. A pair
 passing only by that allowance says how deep it came (`held`, `near`). Without root it checks every body, unless an
 assembly places one: then it refuses; name one with `--target`.
 
@@ -4749,6 +4795,10 @@ The glyph forms, in ems:
   saying it reads a shape built within an allowance. An integral, a
   mean, a metric, or what reads the shape through a solve (a motion's
   efforts) is an estimate and does not carry it.
+  One number read at load time (an `if`, a count, a form's setting) cannot
+  carry it. Where it could change that number, or a choice a wire is laid
+  by, the model is drawn by one of the two, with a warning, and nothing
+  that rests on it is proven or clear.
 - `(polygon pts drafts z0 z1)`: a moulded or drafted wall. pts is the
   profile at z = 0; each edge's wall leans outward by its draft (degrees;
   one for all, or one per edge) as z rises; rounds keep their radius;

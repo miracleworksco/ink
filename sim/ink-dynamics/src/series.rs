@@ -150,7 +150,7 @@ fn extremes(run: &Read, series: &[J]) -> Vec<J> {
             Some(r) => Err(format!("refused at t {}", r["t"])),
             None if spring => Err("the effort comes from a spring simulation, without interval bounds".into()),
             None if !act.estimated_inputs.is_empty() => Err(format!("the motion uses estimates ({})", act.estimated_inputs.join(", "))),
-            None => model.bounded(k),
+            None => model.wire_omission(k).map_or_else(|| model.bounded(k), Err),
         };
         let effort = |s| model.effort_range(plan.as_ref().ok()?, s);
         let rate = |s| model.rate_range(k, s);

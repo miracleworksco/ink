@@ -202,6 +202,11 @@ impl ModelView {
             }
         }
         self.provide(&fields, retry_t)?;
+        if let Some(why) = &self.doc.either
+            && roots.iter().any(|&r| self.doc.is_estimate(r))
+        {
+            return Err(InkError::msg(format!("it is an estimate, and {why}")));
+        }
         match self.refusal_for(roots, retry_t) {
             Some(e) => Err(e),
             None => Ok(()),

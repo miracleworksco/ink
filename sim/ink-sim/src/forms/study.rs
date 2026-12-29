@@ -274,18 +274,28 @@ impl Sim {
         Some((sf, 1.0 / sf, eu, how))
     }
 
-    /// The least that a tenth of the part's volume carries (`Measured::widely`), by its grids: of the stress, or with
-    /// `factor` of the stress over the yield.
+    /// Lower bound on peak stress (or stress divided by yield). Use the larger valid bound
+    /// from the loaded volume and the region clear of all three grids' support margins.
     fn carried(&self, grids: &[&Measured; 3], factor: bool) -> Option<f64> {
-        let mut read = Vec::with_capacity(3);
-        for g in grids {
-            // (a peak read over a band of loads has an end for each, this one read at one load alone)
-            let w = g.widely.filter(|w| *w > 0.0 && g.band.is_none())?;
-            read.push(Measured { value: Ok(if factor { 1.0 / w } else { w }), resolves: 0.0, unbounded: None, extent: None, ..(*g).clone() });
-        }
-        let (e, _) = ink_lang::claims::grids_error(&read.iter().collect::<Vec<_>>(), self.metric_order("max-stress")).ok()?;
-        let least = *read[0].value.as_ref().ok()? - e;
-        (least > 0.0).then_some(least)
+        let least = |of: &dyn Fn(&Measured) -> Option<crate::lang::ClearPeak>| -> Option<f64> {
+            let mut read = Vec::with_capacity(3);
+            for g in grids {
+                // (a peak read over a band of loads has an end for each, this one read at one load alone)
+                let w = of(g).filter(|w| w.value > 0.0 && g.band.is_none())?;
+                read.push(Measured { value: Ok(if factor { 1.0 / w.value } else { w.value }), resolves: 0.0, unbounded: w.unbounded, extent: None, ..(*g).clone() });
+            }
+            let (e, _) = ink_lang::claims::grids_error(&read.iter().collect::<Vec<_>>(), self.metric_order("max-stress")).ok()?;
+            let least = *read[0].value.as_ref().ok()? - e;
+            (least > 0.0).then_some(least)
+        };
+        let clear = least(&|g: &Measured| match grids[2].res? / g.res? {
+            1.0 => g.clear[0].clone(),
+            2.0 => g.clear[1].clone(),
+            4.0 => g.clear[2].clone(),
+            _ => None,
+        });
+        let widely = least(&|g: &Measured| g.widely.map(|value| crate::lang::ClearPeak { value, unbounded: None }));
+        widely.into_iter().chain(clear).reduce(f64::max)
     }
 }
 
@@ -712,6 +722,7 @@ mod own_run_tests {
             unbounded: None,
             extent: None,
             widely: None,
+            clear: [None, None, None],
             round: None,
             read_error: None,
             proven: false,
@@ -732,6 +743,23 @@ mod own_run_tests {
         let swing = [grid(0.5, 1.2), grid(1.0, 1.0), grid(2.0, 1.1)];
         let under = Sim.metric_grid_error_under("min-safety-factor", swing.each_ref()).unwrap();
         assert!((42.5 - under - 51.0 / 1.8).abs() < 1e-6, "{under}");
+    }
+
+    /// A cantilever's three reads outside its own margins (2, 4 and 8 mm) move apart; outside 8 mm on every grid they
+    /// agree, and refute a bound its peak is over. They say nothing of how far over them the peak lies.
+    #[test]
+    fn a_peak_read_alike_clear_of_the_supports_bounds_the_peak_from_below_alone() {
+        use super::{Measured, Package, Sim};
+        let clear = |value: f64, unbounded: Option<&str>| Some(crate::lang::ClearPeak { value, unbounded: unbounded.map(Into::into) });
+        let grids = |edge: Option<&str>| {
+            let grid =
+                |res: f64, value: f64, clear| Measured { value: Ok(value), res: Some(res), clear, unbounded: Some("the hold's edge".into()), ..Measured::none(String::new()) };
+            [grid(1.0, 56.32, [None, None, clear(54.91, edge)]), grid(2.0, 56.02, [None, clear(54.11, edge), None]), grid(4.0, 54.01, [clear(54.01, edge), None, None])]
+        };
+        let under = |g: [Measured; 3]| Sim.metric_grid_error_under("max-stress", g.each_ref());
+        assert!((56.32 - under(grids(None)).unwrap() - (54.91 - 3.0 * (54.91 - 54.11))).abs() < 1e-9);
+        assert_eq!(Sim.metric_grid_error("max-stress", grids(None).each_ref()), None, "it bounds the peak from below alone");
+        assert_eq!(under(grids(Some("a point load"))), None, "a peak with no bound there refutes nothing");
     }
 
     /// A peak at a bonded edge grows as the cells shrink and bounds nothing; half the bar over its yield does.
@@ -771,6 +799,7 @@ mod own_run_tests {
             unbounded: None,
             extent: None,
             widely: None,
+            clear: [None, None, None],
             round: None,
             read_error,
             proven: false,

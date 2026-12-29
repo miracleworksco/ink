@@ -13,7 +13,7 @@ use crate::ink_open::program::Program;
 use ink::eval::Ctx;
 use ink::tape::Tape;
 use std::sync::Arc;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 type V = [f32; 3];
 
@@ -280,17 +280,23 @@ fn halves(lo: V, hi: V, axis: usize, mid: f32) -> [Box3; 2] {
 
 pub struct Late<'a> {
     at: Option<std::time::Instant>,
-    cancel: Option<&'a std::sync::atomic::AtomicBool>,
-    stopped: std::sync::atomic::AtomicBool,
+    cancel: Option<&'a AtomicBool>,
+    abandoned: Option<&'a AtomicBool>,
+    stopped: AtomicBool,
 }
 
 impl<'a> Late<'a> {
     pub fn new(at: Option<std::time::Instant>) -> Late<'a> {
-        Late { at, cancel: None, stopped: Default::default() }
+        Late { at, cancel: None, abandoned: None, stopped: Default::default() }
     }
 
-    pub fn or_cancelled(self, cancel: Option<&'a std::sync::atomic::AtomicBool>) -> Late<'a> {
+    pub fn or_cancelled(self, cancel: Option<&'a AtomicBool>) -> Late<'a> {
         Late { cancel, ..self }
+    }
+
+    // A rejected preview stops its own fits even when a sibling shares the caller's flag.
+    pub(crate) fn or_abandoned(self, abandoned: &'a AtomicBool) -> Self {
+        Self { abandoned: Some(abandoned), ..self }
     }
 
     pub fn stop(&self) {
@@ -301,7 +307,7 @@ impl<'a> Late<'a> {
         if self.stopped.load(Relaxed) {
             return true;
         }
-        let late = self.at.is_some_and(|t| std::time::Instant::now() >= t) || self.cancel.is_some_and(|c| c.load(Relaxed));
+        let late = self.at.is_some_and(|t| std::time::Instant::now() >= t) || self.cancel.is_some_and(|c| c.load(Relaxed)) || self.abandoned.is_some_and(|c| c.load(Relaxed));
         if late {
             self.stopped.store(true, Relaxed);
         }

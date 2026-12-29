@@ -359,6 +359,7 @@ pub(super) fn field_of(st: &Study, sys: &System, c: &SimCell, u: &[f64]) -> [f64
 /// Each cell's nearest non-plane fix within the support margin (`NO_FIX`: none), and which fixes are planes or cuts.
 pub(super) struct Supports {
     pub(super) near_support: Vec<u16>,
+    pub(super) clear: Vec<u8>,
     pub(super) possible_cuts: Vec<(usize, usize, f64)>,
     pub(super) unstated_holds: Vec<usize>,
     pub(super) cuts: Vec<usize>,
@@ -416,14 +417,22 @@ pub(super) fn supports(model: &Model, sys: &System, surf: &mut Surfaces) -> Supp
             })
             .collect()
     };
+    let mut clear = vec![2u8; if s.physics.ndof() == 3 { centers.len() } else { 0 }];
     for (k, fx) in s.fixes.iter().enumerate().filter(|(k, _)| s.physics.ndof() == 3 && !planes[*k]) {
         for (flag, near) in near_support.iter_mut().zip(fx.region.near(ctx, &centers, s.support_margin.max(2.0 * h))) {
             if near && *flag == NO_FIX {
                 *flag = k.min(NO_FIX as usize - 1) as u16;
             }
         }
+        for (level, cells) in [(1, 8.0), (0, 4.0)] {
+            for (clear, near) in clear.iter_mut().zip(fx.region.near(ctx, &centers, s.support_margin.max(cells * h))) {
+                if near {
+                    *clear = level.min(*clear);
+                }
+            }
+        }
     }
-    Supports { near_support, possible_cuts, unstated_holds, cuts, planes }
+    Supports { near_support, clear, possible_cuts, unstated_holds, cuts, planes }
 }
 
 /// `near_support` for `at` alone: a fix's plane-ness (which reads the part's surface) is asked only of

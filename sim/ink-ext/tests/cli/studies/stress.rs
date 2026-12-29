@@ -330,7 +330,23 @@ fn a_band_turned_off_the_planes_holds_no_stress_its_bar_does_not_have() {
     let d = ink(["require", &fixture("stress-reads/band-turned.ink")]);
     let a = by(&d["requirements"], "name");
     for x in a.values() {
-        assert!(x["status"] == "unknown" && has(&x["undecided"], "not flat along the cells"), "{}", pretty(x));
+        assert!(x["status"] == "unknown" && has(&x["undecided"], "not flat along the cells") && has(&x["hint"], "turn the part"), "{}", pretty(x));
+    }
+    let d = ink(["solve", &fixture("stress-reads/band-turned.ink")]);
+    assert!(any_has(&d["warnings"], "not flat along the cells"), "{}", pretty(&d["warnings"]));
+}
+
+#[test]
+fn a_solve_tells_a_face_off_its_planes_where_stiffness_changes_and_not_where_yield_alone_does() {
+    let s = Scratch::new("face-off-plane");
+    // A coat between the two stiffnesses, 0.002 mm thick, keeps the cell from being taken as the two in layers.
+    for (name, e, told) in [("coated", "(select (- x 2.03) 2000 (select (- x 2.032) 20000 200000))", true), ("yield", "2000", false)] {
+        let src = format!(
+            "(import \"std\")\n(def part (move (box 4 2 2) 2 0 0))\n(study s (shape part) (elastic (E (* 1MPa {e})) (nu 0) (yield (* 1MPa (select (- x 2.03) 100 250))))
+ (fix a (- x 0.001) (move 0 0 0)) (fix b (- 3.999 x) (move 0.002 0 0)) (res 0.2))"
+        );
+        let d = s.ink(["solve", &s.model(&format!("{name}.ink"), &src)]).ok();
+        assert_eq!(any_has(&d["warnings"], "off a plane of cells"), told, "{name}: {}", pretty(&d["warnings"]));
     }
 }
 

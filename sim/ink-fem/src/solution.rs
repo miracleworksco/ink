@@ -55,6 +55,10 @@ pub struct Solution {
     /// stress within the support margin is reported apart from the peak.
     #[serde(with = "crate::packed::vec")]
     pub(crate) near_support: Vec<u16>,
+    /// How many times the support margin's cells may be doubled (0 to 2) and still leave the cell out of it: a
+    /// grid twice or four times as coarse reads no nearer the fixes than these.
+    #[serde(default, with = "crate::packed::vec")]
+    pub(crate) clear: Vec<u8>,
     #[serde(default, with = "crate::packed::vec")]
     pub plane_holds: Vec<bool>,
     // The document keeps both the solve and a warm start. All copies read the
@@ -310,6 +314,13 @@ pub struct Extreme {
 }
 
 pub type Mixed<'a> = &'a dyn Fn(&[(V3, V3)]) -> Vec<Option<MixedCell>>;
+
+/// The part's own E, nu and yield: the range of each over a box, and their values at points, the yield infinite outside it.
+#[derive(Clone, Copy)]
+pub struct Own<'a> {
+    pub over: &'a (dyn Fn(V3, V3) -> [(f64, f64); 3] + Sync),
+    pub at: &'a (dyn Fn(&[V3]) -> Vec<[f64; 3]> + Sync),
+}
 
 #[derive(Clone, Copy)]
 enum Readout<'a> {

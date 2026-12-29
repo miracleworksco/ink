@@ -119,6 +119,8 @@ export interface ViewportOptions {
   keyboard?: boolean;
   /** Advance host animation before each frame, even while a previous step or capture is in progress. */
   onFrame?: FrameRequestCallback;
+  /** Opt into stopping the clock after the picture settles. A change to the player wakes it. */
+  canSleep?: () => boolean;
   /** Called whenever a user clicks a part (or null on background). */
   onPick?: (hit: PickResult | null) => void;
   /** Called when studio preset changes (useful for syncing host theme). */
@@ -280,9 +282,15 @@ export async function createViewport(
     throw e;
   }
   let alive = true;
-  // Every frame polls the device. Only applied motion or a view change
-  // invalidates the picture, so idle HID reports cannot restart a settle.
-  const spaceMouse = new SpaceMouse();
+  let rafId: number | null = null;
+  let prev = 0;
+  const wake = () => {
+    if (!alive || rafId !== null) return;
+    prev = performance.now();
+    rafId = requestAnimationFrame(loop);
+  };
+  // Native and HID reports wake the clock. A gamepad needs polling for as long as it is present.
+  const spaceMouse = new SpaceMouse(wake);
   const colorbar = new ColorbarHud(canvas);
   let activeScalar: { title: string; scalar: ScalarFieldOverlay } | null = null;
   player.setOnScalarOverlayChange((next) => {
@@ -425,9 +433,7 @@ export async function createViewport(
     window.addEventListener('keydown', onKeyDown);
   }
 
-  let rafId = 0;
   let stepBusy = false;
-  let prev = performance.now();
   let wasSpaceMouseMoving = false;
   const loop = (timestamp: number) => {
     if (!alive) return;
@@ -442,7 +448,7 @@ export async function createViewport(
       if (syncSize()) {
         player.markDirty(true);
       }
-      const { axes, actions } = spaceMouse.poll();
+      const { axes, actions, gamepad } = spaceMouse.poll();
       player.applySpaceMouse(axes, actions, dt);
       const movingNow = player.isSpaceMouseMoving;
       if (movingNow) {
@@ -453,13 +459,22 @@ export async function createViewport(
         options.onSpaceMouseInput?.('action');
       }
       wasSpaceMouseMoving = movingNow;
+      if (!gamepad && !movingNow && options.canSleep?.() && !player.needsFrame()) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+        return;
+      }
       stepBusy = true;
       void player.step(dt).finally(() => {
         stepBusy = false;
       });
     }
   };
-  rafId = requestAnimationFrame(loop);
+  if (options.canSleep) {
+    player.requestFrame = wake;
+    window.addEventListener('gamepadconnected', wake);
+  }
+  wake();
 
   return {
     player,
@@ -717,7 +732,9 @@ export async function createViewport(
     },
     destroy() {
       alive = false;
-      cancelAnimationFrame(rafId);
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      player.requestFrame = undefined;
+      window.removeEventListener('gamepadconnected', wake);
       ro?.disconnect();
       window.removeEventListener('resize', onContainerResize);
       window.removeEventListener('keydown', onKeyDown);

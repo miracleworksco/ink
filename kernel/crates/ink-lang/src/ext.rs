@@ -121,7 +121,7 @@ impl Doc {
                 name: "requirements".into(),
                 file: self.file.clone(),
                 line: 1,
-                reason: "a number with no value chose something as the file loaded, as its warning says: a requirement of the file may not be made",
+                reason: "a number with no value, or that may be another, chose something as the file loaded, as its warning says: a requirement of the file may not be made",
                 claim: "(require ...)",
                 declared_at: None,
             });

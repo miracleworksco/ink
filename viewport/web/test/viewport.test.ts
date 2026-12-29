@@ -4,6 +4,7 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { createViewport, type ViewportOptions } from '../src/index';
 import { WebGpuPlayer } from '../src/player';
+import { recordingPlayer } from './recording_gpu';
 
 const g = globalThis as Record<string, unknown>;
 const realCreate = WebGpuPlayer.create;
@@ -26,7 +27,7 @@ afterEach(() => {
 });
 
 /** A viewport on a player that logs each call made of it, and the canvas it listens on. */
-async function viewport(options: ViewportOptions = {}) {
+async function viewport(options: ViewportOptions = {}, real?: WebGpuPlayer) {
   calls = [];
   const player = new Proxy({ presetIndex: 0, autoLoop: false, playing: false } as Record<string | symbol, unknown>, {
     get: (o, k) =>
@@ -38,7 +39,7 @@ async function viewport(options: ViewportOptions = {}) {
             return k === 'pick' ? Promise.resolve(null) : undefined;
           },
   });
-  WebGpuPlayer.create = (async () => player) as unknown as typeof WebGpuPlayer.create;
+  WebGpuPlayer.create = (async () => real ?? player) as unknown as typeof WebGpuPlayer.create;
   const canvas = Object.assign(new EventTarget(), {
     width: 64,
     height: 48,
@@ -81,6 +82,42 @@ test('the host clock ticks before each step and keeps ticking while a step is bu
   vp.destroy();
   frame(50);
   expect(ticks).toEqual([10, 20, 30, 40]);
+});
+
+test('a settled host stops requesting frames and wakes for playback, resize and device input', async () => {
+  let next: FrameRequestCallback | null = null;
+  g.requestAnimationFrame = (cb: FrameRequestCallback) => {
+    expect(next).toBeNull();
+    next = cb;
+    return 1;
+  };
+  g.cancelAnimationFrame = () => { next = null; };
+  const tick = async () => {
+    const frame = next!;
+    next = null;
+    frame(performance.now());
+    await Promise.resolve();
+  };
+  let playing = false;
+  const { vp } = await viewport({ canSleep: () => !playing }, recordingPlayer().p);
+  await tick();
+  expect(next).toBeNull();
+  playing = true;
+  vp.setPlaying(false); // The host takes the clock and advances time itself.
+  await tick();
+  playing = false;
+  await tick();
+  expect(next).toBeNull();
+  win.dispatchEvent(new Event('resize'));
+  win.dispatchEvent(new Event('resize'));
+  await tick();
+  expect(next).toBeNull();
+  vp.spaceMouse.pushExternalInput([]);
+  await tick();
+  expect(next).toBeNull();
+  vp.destroy();
+  win.dispatchEvent(new Event('gamepadconnected'));
+  expect(next).toBeNull();
 });
 
 /** A pointer event; a finger down beside another's is not primary. */

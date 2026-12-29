@@ -362,7 +362,8 @@ pub fn flows(world: &World) -> Flows {
         if let Some(table) = &pin.loading
             && pin.port == table.wire_port
             && !all.at[p].is_empty()
-            && crate::current::at_pin(&all, p).known() != Some((0., 0.))
+            // Equal loads can cancel here until one of them is idle.
+            && (crate::current::at_pin(&all, p).known() != Some((0., 0.)) || crate::idle::through(world, &all, &crate::current::ways(&all, p)) > 0.)
         {
             *all.loaded.entry(pin.port.clone()).or_default() += 1;
         }

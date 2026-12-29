@@ -37,6 +37,7 @@ pub(super) struct MovingItem<'a> {
 }
 
 pub(super) struct CompiledBodies {
+    pub(super) without_inertia: Vec<String>,
     pub(super) unverified: Vec<(String, Vec<usize>)>,
     pub(super) body_labels: Vec<String>,
     pub(super) strip_labels: Vec<String>,
@@ -47,10 +48,11 @@ pub(super) struct CompiledBodies {
 type WeighKey = (NodeId, Option<NodeId>, bool);
 type WeighResult = Result<Option<ink_kernel::query::Measured>, ink_kernel::stop::Stopped>;
 
-fn batch_weigh(v: &mut ModelView, to_weigh: &[WeighKey]) -> HashMap<WeighKey, WeighResult> {
-    let mut preweighed = HashMap::new();
-    if to_weigh.len() <= 1 {
-        return preweighed;
+/// Reuse the tight integration boxes for wire moment arms. The search
+/// region alone may reach far past a short lever.
+fn batch_weigh(v: &mut ModelView, to_weigh: &[WeighKey]) -> (HashMap<WeighKey, WeighResult>, HashMap<NodeId, [V3; 2]>) {
+    if to_weigh.len() <= 1 && !v.doc.assemblies.iter().any(|a| !a.wirings.is_empty()) {
+        return (HashMap::new(), HashMap::new());
     }
     use rayon::prelude::*;
     let shapes: Vec<NodeId> = to_weigh.iter().map(|&(s, _, _)| s).collect();
@@ -71,19 +73,19 @@ fn batch_weigh(v: &mut ModelView, to_weigh: &[WeighKey]) -> HashMap<WeighKey, We
     // Longest Processing Time First: launch largest CSG tapes first to minimize parallel tail latency.
     jobs.sort_by_key(|a| std::cmp::Reverse(a.2.code.len()));
     let ctx = &v.ctx;
-    let results: Vec<_> = jobs
+    let (preweighed, boxes): (HashMap<_, _>, Vec<_>) = jobs
         .into_par_iter()
         .map(|(key, r, t, rt)| {
             let accuracy = ink_kernel::query::ACCURACY;
             let until = if key.2 { ink_kernel::query::Until::Moments(accuracy) } else { ink_kernel::query::Until::Accuracy(accuracy) };
-            let res =
-                ink_kernel::query::bounds_with_limit(&t, ctx, r.lo, r.hi, limit).map(|b| b.map(|(lo, hi, _)| ink_lang::materials::weighed(&t, rt.as_ref(), ctx, lo, hi, until)));
+            let bounds = ink_kernel::query::bounds_with_limit(&t, ctx, r.lo, r.hi, limit);
+            let boxed = bounds.as_ref().ok().copied().flatten().map(|(lo, hi, _)| (key.0, [lo, hi]));
+            let res = bounds.map(|b| b.map(|(lo, hi, _)| ink_lang::materials::weighed(&t, rt.as_ref(), ctx, lo, hi, until)));
             let res = if limit.reached() { Err(ink_kernel::stop::Stopped) } else { res };
-            (key, res)
+            ((key, res), boxed)
         })
         .collect();
-    preweighed.extend(results);
-    preweighed
+    (preweighed, boxes.into_iter().flatten().collect())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -103,6 +105,7 @@ pub(super) fn compile_bodies(
     model: &mut Model,
 ) -> Result<CompiledBodies, InkError> {
     let mut unverified = Vec::new();
+    let mut without_inertia = Vec::new();
     let mut turns: Vec<Arc<Turn>> = Vec::new();
     let (mut body_labels, mut strip_labels): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
     let mut strip_ends: Vec<Vec<[[NodeId; 3]; 2]>> = Vec::new();
@@ -178,7 +181,7 @@ pub(super) fn compile_bodies(
         let shapes: Vec<_> = moving.iter().zip(&strip_cuts).filter_map(|(m, cut)| cut.map(|(_, f, _)| f).or_else(|| (!m.deforms).then_some(m.it.shape))).collect();
         v.reach_all(&shapes);
     }
-    let preweighed = batch_weigh(v, &to_weigh);
+    let (preweighed, boxes) = batch_weigh(v, &to_weigh);
     type OwnRoundKey = (NodeId, Option<NodeId>, usize, [u64; 2]);
     type OwnRoundVal = Option<(V3, M3, f64, f64, bool, bool, V3, V3)>;
     let mut own_round_cache: HashMap<OwnRoundKey, OwnRoundVal> = HashMap::new();
@@ -302,7 +305,11 @@ pub(super) fn compile_bodies(
         let to = own.map_or(1.0, |mass| mass / m.sums[0]);
         let moments = ink_kernel::rigid::Moments { about: m.about, m: std::array::from_fn(|j| to * m.sums[j]) };
         let error = |j: usize| to * m.error(j);
-        let Some(p) = ink_kernel::rigid::mass_props(&moments) else { continue };
+        let Some(p) = ink_kernel::rigid::mass_props(&moments) else {
+            // A mass accounted for by the parent can still leave a long lever.
+            without_inertia.push(it.label.clone());
+            continue;
+        };
         // Own published mass: e0 / (s0 - e0) = c / (1 - c), so 1 + common = 1 / (1 - c).
         let (first, common) = match own {
             Some(_) => {
@@ -542,11 +549,12 @@ pub(super) fn compile_bodies(
             unknown,
             measure_pivot,
             measure,
+            reach: boxes.get(&it.shape).copied().unwrap_or([reach.lo, reach.hi]),
             of,
             apart: false,
             released: Vec::new(),
         });
         body_labels.push(it.label.clone());
     }
-    Ok(CompiledBodies { unverified, body_labels, strip_labels, strip_ends, deforming })
+    Ok(CompiledBodies { without_inertia, unverified, body_labels, strip_labels, strip_ends, deforming })
 }

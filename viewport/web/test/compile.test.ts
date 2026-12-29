@@ -1794,6 +1794,7 @@ describe('compiling a load', () => {
 
   test('redrawCompositeOnly defers while pipelined moving work is in flight and flushes when done', async () => {
     const resolvers: (() => void)[] = [];
+    const displayFlags: number[] = [];
     let submits = 0;
     const { p, release, ops } = mockPlayer(() => false);
     await p.loadBundle(await moving());
@@ -1802,6 +1803,9 @@ describe('compiling a load', () => {
     const dev = p.device as Record<string, unknown>;
     dev.queue = new Proxy(
       {
+        writeBuffer: (buf: GPUBuffer, _at: number, data: ArrayBuffer) => {
+          if (buf.label === 'disp') displayFlags.push(new Uint32Array(data)[5]);
+        },
         submit: () => { submits++; },
         onSubmittedWorkDone: () => new Promise<void>((r) => resolvers.push(r)),
       } as Record<string | symbol, unknown>,
@@ -1828,6 +1832,8 @@ describe('compiling a load', () => {
     await Promise.resolve();
     await Promise.resolve();
     expect(submits).toBe(3);
+    // The same jittered outline as the moving frame, even when selection alone changed.
+    expect(displayFlags.map((flags) => flags & (1 | 8))).toEqual([1, 1 | 8]);
   });
 
   test('display.wgsl never decodes stale cross-stride image_buf RGB for unfinished pixels', async () => {
@@ -2267,7 +2273,7 @@ describe('compiling a load', () => {
     expect(background().length).toBe(begun);
   });
 
-  test('an interpreter\'s picture whose compiled passes are long in coming is sharpened at rest, once, and theirs drawn when they come', async () => {
+  async function previewScene() {
     const { p, release } = mockPlayer((l) => l.startsWith('fmarch-fast-'));
     p.canvas.width = 1600;
     p.canvas.height = 1000;
@@ -2275,6 +2281,28 @@ describe('compiling a load', () => {
     const mine = (k: number) => `fn changing_mine(k: u32) -> bool {\n  switch k {\n    case ${k}u: { return true; }\n    default: { return false; }\n  }\n}\n// long-${k}\n`;
     b.manifest.compiled_groups = [mine(0), mine(1)];
     b.manifest.compiled_empty = 'fn changing_mine(k: u32) -> bool { return false; }\n// long\n';
+    return { p, release, b };
+  }
+
+  test('a refresh wakes the held preview so it sharpens even if the refresh fails', async () => {
+    const refresh = await movingSent();
+    const { p, b } = await previewScene();
+    await p.loadBundle(b);
+    p.lastMoveAt = -Infinity;
+    expect((await p.step(0.016))!.width).toBeLessThan(1600);
+    expect(p.needsFrame()).toBe(false);
+
+    let awake = false;
+    p.requestFrame = () => void (awake = true);
+    const load = p.loadBundle(refresh.read, { preserveCamera: true });
+    expect(awake).toBe(true);
+    refresh.fail();
+    await expect(load).rejects.toThrow('gone');
+    expect((await p.step(0.016))!.width).toBe(1600);
+  });
+
+  test('an interpreter\'s picture whose compiled passes are long in coming is sharpened at rest, once, and theirs drawn when they come', async () => {
+    const { p, release, b } = await previewScene();
     const real = globalThis.setTimeout;
     const later: (() => void)[] = [];
     globalThis.setTimeout = ((f: () => void, ms?: number) => (ms === PREVIEW_HELD_MS ? later.push(f) : real(f, ms))) as typeof setTimeout;

@@ -59,6 +59,9 @@ pub fn gap_accuracy(v: &ModelView) -> f64 {
 /// overlap is, but [`gap_accuracy`]: finer proves no more in practice, and took ten times as long.
 pub fn keep_apart(v: &mut ModelView, items: &[Item], gap: f64, asked: &dyn Fn(usize, usize) -> Ask, res: Option<f64>, accuracy: Option<f64>) -> Result<Spacing, InkError> {
     v.scope_question()?;
+    if let Some(why) = v.doc.unfounded.clone() {
+        return Err(InkError::msg(why));
+    }
     let accuracy = accuracy.or_else(|| Some(if gap > 0.0 { gap_accuracy(v) } else { super::accuracy(v) }));
     let certified = v.certified();
     let half = 0.5 * gap;
@@ -71,10 +74,7 @@ pub fn keep_apart(v: &mut ModelView, items: &[Item], gap: f64, asked: &dyn Fn(us
         let outer = if certain { None } else { claims::features::outer(v, item).and_then(|outer| motion::item_boxes(v, &[outer]).pop().filter(|b| b.1)) };
         exact.push(certain || outer.is_some());
         let (b, w, pieces) = outer.unwrap_or(nominal);
-        held.push(Arc::new(match b {
-            Some((lo, hi, _)) if w && pieces.is_empty() => vec![((f64::NEG_INFINITY, f64::INFINITY), (lo, hi))],
-            _ => pieces.clone(),
-        }));
+        held.push(lies(&(b, w, pieces.clone())));
         bounds.push(b.map(|(lo, hi, cell)| {
             let (lo, hi) = grown((lo, hi));
             (lo, hi, cell)
@@ -121,6 +121,24 @@ pub fn keep_apart(v: &mut ModelView, items: &[Item], gap: f64, asked: &dyn Fn(us
     Ok(out)
 }
 
+/// Where an item is known to lie over the motion, by its boxes.
+fn lies((b, whole, pieces): &motion::ItemBox) -> Arc<crate::view::Pieces> {
+    Arc::new(match b {
+        Some((lo, hi, _)) if *whole && pieces.is_empty() => vec![((f64::NEG_INFINITY, f64::INFINITY), (*lo, *hi))],
+        _ => pieces.clone(),
+    })
+}
+
+/// `ask` where each of `items` is known to lie over the motion: none it asks of has its size searched for at each moment.
+pub fn knowing<T>(v: &mut ModelView, items: &[Item], ask: impl FnOnce(&mut ModelView) -> T) -> T {
+    let held: Vec<_> = motion::item_boxes(v, items).iter().map(lies).collect();
+    let before = std::mem::take(&mut v.known);
+    v.known = looks::known(v, items, &held);
+    let found = ask(v);
+    v.known = before;
+    found
+}
+
 /// The pairs `near`, each with its answer.
 fn settle(v: &mut ModelView, items: &[Item], gap: f64, near: &[(usize, usize)], asked: &dyn Fn(usize, usize) -> Ask, opts: ClaimOptions) -> Result<Vec<Near>, InkError> {
     use rayon::prelude::*;
@@ -148,7 +166,7 @@ fn settle(v: &mut ModelView, items: &[Item], gap: f64, near: &[(usize, usize)], 
             let ready = Prepared::of(v, claims.clone(), opts, None).filter(|_| !reached())?;
             // Two parts that ride one carrier are as far apart at every moment as at one.
             let once = !ready.moves(v) || !meet && planning::rides(v, items, &groups, (i, j));
-            Some((looks::Draft { ready, boxes }, if once { (span.0, span.0) } else { span }))
+            Some((looks::Draft { ready, boxes, rigid: None }, if once { (span.0, span.0) } else { span }))
         })();
         claimed.push(claims);
         drafts.push(draft);
@@ -161,8 +179,11 @@ fn settle(v: &mut ModelView, items: &[Item], gap: f64, near: &[(usize, usize)], 
     };
     let looked: Vec<Option<(Found, f64)>> = questions.par_iter().map(|q| timed(&|| q.as_ref()?.look(g))).collect();
     // A pair a look settles is covered no further: the rest are, beside each other.
-    let answered: Vec<Option<(Found, f64)>> =
-        looked.into_par_iter().zip(&questions).map(|(l, q)| l.or_else(|| timed(&|| q.as_ref().filter(|q| looks::covered(&q.asked)).map(|_| Found::Apart)))).collect();
+    let answered: Vec<Option<(Found, f64)>> = looked
+        .into_par_iter()
+        .zip(&questions)
+        .map(|(l, q)| l.or_else(|| timed(&|| q.as_ref().filter(|q| looks::covered_alone(&q.asked) == super::posed::Clear::Outright).map(|_| Found::Apart))))
+        .collect();
     let mut left = Vec::new();
     for (k, answer) in answered.into_iter().enumerate() {
         let settled = match (answer, &questions[k]) {

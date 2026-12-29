@@ -431,10 +431,9 @@ pub fn check_json(c: &Check, all: &[String]) -> J {
                 if let Some((p, at)) = at {
                     r["near"]["at"] = v3(*p);
                     let mut params = params_json(names, &at.params);
-                    if c.motion.as_ref().is_some_and(|m| m.ranged)
-                        && let Some((_, t)) = at.params.iter().find(|(k, _)| all.get(*k as usize).is_some_and(|name| name == "t"))
-                    {
-                        params["t"] = n(*t);
+                    if c.motion.as_ref().is_some_and(|m| m.ranged) {
+                        // (Ranged as a param where the proof wrote it as one.)
+                        params["t"] = n(at.params.iter().find(|(k, _)| all.get(*k as usize).is_some_and(|name| name == "t")).map_or(at.t, |x| x.1));
                     }
                     if params.as_object().is_some_and(|p| !p.is_empty()) {
                         r["near"]["params"] = params;

@@ -399,7 +399,7 @@ impl Model {
         let reach = self.through(&m, &c.rest, step);
         let mut m = m.passing_within(&reach);
         let coupled = reach.f;
-        let joints = !self.drives.is_empty();
+        let joints = m.joints.iter().any(|j| !j.is_empty());
         if !joints && c.bounds[j].iter().chain(&coupled).all(|b| *b == 0.0) {
             return m;
         }
@@ -422,19 +422,39 @@ impl Model {
 
     /// The same of the moments read, however far a loose step may stray from them: what `ink effort` shows, its motion `partial`.
     pub(crate) fn rms_read(&self, a: usize, span: (f64, f64)) -> Result<(f64, f64), String> {
+        let (rms, error) = self.rms_interval(a, span)?;
+        Ok((rms, ink_core::interval::mag(error)))
+    }
+
+    pub(crate) fn rms_interval(&self, a: usize, span: (f64, f64)) -> Result<(f64, I), String> {
         let steps = self.steps(span);
         if let Some(&(x, y)) = steps.unchecked.first() {
             return Err(format!("its effort over [{x}, {y}] is not measured (a coordinate's position or speed may jump there: an impulse), so its RMS over the span is not found"));
         }
         let mut at = Vec::with_capacity(steps.ends.len() + 1);
-        let mut band = 0.0f64;
+        let (mut lower, mut upper, mut open) = (0.0f64, 0.0f64, Vec::new());
         for t in std::iter::once(span.0).chain(steps.ends.windows(2).map(|w| span_mid((w[0], w[1])))).chain([span.1]) {
             let m = self.over(span, t);
             if let Some(why) = self.refusal(a, &m) {
                 return Err(why);
             }
-            band = band.max(self.effort_band(a, &m));
+            // A direct RMS limit needs the same allowance as the peak and
+            // point checks, even when the caller selected only one pose.
+            let [less, more] = self.wire_effect(a, &m).unwrap_or_default();
+            let wires = less.max(more);
+            if !wires.is_finite() {
+                return Err(format!("No RMS allowance is available for omitted wire weight. {}", self.effort_wires_off(a).unwrap_or_default()));
+            }
+            // A wire pressing down on a lift cannot bring its RMS below
+            // the unladen demand. An opposing torque may do so.
+            let base = self.effort_band(a, &m);
+            let opposing = if m.effort[a] >= 0.0 { less } else { more };
+            lower = lower.max(base + opposing);
+            upper = upper.max(base + wires);
             at.push((t, m.effort[a]));
+            // How much smaller and larger it may be where a loss is.
+            let ([least, most], size) = (self.effort_ends(a, &m), m.effort[a].abs());
+            open.push([size - least.max(-most).max(0.0), most.max(-least) - size]);
         }
         // Over each step, the square of the parabola through its middle and the moments to either side; of its middle alone
         // where it is loose, no curve through moments it is not followed at being nearer.
@@ -454,7 +474,21 @@ impl Model {
         };
         let sum: f64 = steps.ends.windows(2).zip(at.windows(3)).map(square).sum();
         let time = span.1 - span.0;
-        Ok(((sum / time).sqrt(), band))
+        // That lasts as long as the steps it is in, and those beside them, for where between their middles it ends is not read. An RMS
+        // changes by no more than the RMS of a change.
+        for (bound, k) in [(&mut lower, 0), (&mut upper, 1)] {
+            let most = |(w, x): (&[f64], &[[f64; 2]])| (w[1] - w[0]) * x.iter().fold(0.0f64, |m, x| m.max(x[k])).powi(2);
+            *bound += (steps.ends.windows(2).zip(open.windows(3)).map(most).sum::<f64>() / time).sqrt();
+        }
+        // An estimated join can have a finite jump in acceleration.
+        // Carry the same between-sample allowance as the estimated peak.
+        // RMS changes by at most the size of a uniform effort error.
+        if self.actuators[a].estimated_join {
+            let between = OFF_LINE * at.iter().map(|(_, f)| f.abs()).fold(0.0f64, f64::max);
+            lower += between;
+            upper += between;
+        }
+        Ok(((sum / time).sqrt(), I::new(-lower, upper)))
     }
 
     pub fn read(&self, t: f64) -> Arc<Moment> {
@@ -787,7 +821,10 @@ impl Model {
                     return None;
                 }
                 let m = self.moment(span_mid(s), &c.rest);
-                (m.eased_margin(a, tol) >= 0.0 && self.rating_dip(a, s, m.effort[a], tol)).then_some(s)
+                let ([less, more], [least, most]) = (self.wire_effect(a, &m).unwrap_or_default(), self.effort_ends(a, &m));
+                let (least, most) = (least - less, most + more);
+                let dips = |e| self.rating_dip(a, s, e, tol);
+                (self.eased_margin(a, &m, tol) >= 0.0 && (dips(least) || least < most && dips(most))).then_some(s)
             })
             .collect()
     }

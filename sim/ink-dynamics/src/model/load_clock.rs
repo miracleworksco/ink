@@ -32,7 +32,7 @@ impl Model {
             for f in components.into_iter().flatten().chain(at.into_iter().flat_map(|xf| xf.t)) {
                 let f = if restore.is_empty() { f } else { v.doc.g.subst(f, &restore) };
                 let Err(e) = check_local_clock(&v.doc, &v.ctx, f, span) else { continue };
-                let estimate = !matches!(clock, LoadClock::Rms) && estimated_join(&mut v.doc, &v.ctx, f, span);
+                let estimate = estimated_join(&mut v.doc, &v.ctx, f, span);
                 if matches!(clock, LoadClock::Simulation) {
                     if !estimate && (!load.released.is_empty() || self.simulated.iter().any(|&(k, _)| affected(&[k]))) {
                         // Find a checked prefix at the resolution of the clock check.
@@ -61,7 +61,7 @@ impl Model {
                         _ => affected(&self.actuators[a].coupled),
                     })
                     .collect();
-                if matches!(clock, LoadClock::Rms) {
+                if matches!(clock, LoadClock::Rms) && !estimate {
                     for a in drives {
                         self.actuators[a].rms_refusal.get_or_insert_with(|| why.clone());
                     }
@@ -71,7 +71,11 @@ impl Model {
                     let note = format!("the load on {path} appears to join without a speed jump within time resolution");
                     self.estimated_inputs.push(note.clone());
                     for a in drives {
-                        self.actuators[a].estimated_inputs.push(note.clone());
+                        let drive = &mut self.actuators[a];
+                        drive.estimated_join = true;
+                        if !drive.estimated_inputs.contains(&note) {
+                            drive.estimated_inputs.push(note.clone());
+                        }
                     }
                     continue;
                 }

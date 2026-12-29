@@ -287,7 +287,16 @@ fn study_summary(sv: &SolvedStudy, study: &Study) -> J {
                     json!({"value": n(b.value), "at": v3(b.at),
                         "note": "the least the factor can be in the cells not of one material: each one's least yield over the stress's bound over it; refine res to close it"})
                 };
-                res["min_safety_factor"] = match sv.min_safety_factor() {
+                let (sig, at) = (crate::lang::claims::sig, |p: crate::V3| format!("{:?}", p.map(|v| (v * 1e3).round() / 1e3)));
+                let read = sv.min_safety_factor().and_then(|e| match sv.factor_unread(e.value) {
+                    Some(b) => Err(format!(
+                        "the least factor read, {} at {}, may not be the part's: the cell near {} holds a layer thinner than it, a stiffness that grades or a face oblique to it, so no stress there is any one material's, \
+                         and by its bound the factor there can be as low as {}. Refine (res r) under a quarter of a layer's thickness, or lay a flat face along the cells",
+                        sig(e.value), at(e.at), at(b.at), sig(b.value)
+                    )),
+                    None => Ok(e),
+                });
+                res["min_safety_factor"] = match read {
                     Ok(e) => {
                         let mut o = json!({"value": n(e.value), "at": v3(e.at), "yield_mpa": y});
                         if let Some(s) = surface(e.at) {

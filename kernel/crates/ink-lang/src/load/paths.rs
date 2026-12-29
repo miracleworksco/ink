@@ -1,10 +1,25 @@
 use super::*;
 
 thread_local! {
-    static GIVEN: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+    static LOCAL_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Within a load (`ImportDirs`): its `import_dirs`, read once, and each real path found
     /// (`canonical`), so its every import asks the file system for neither again.
     static LOADING: std::cell::RefCell<Option<Loading>> = const { std::cell::RefCell::new(None) };
+}
+
+impl Doc {
+    /// A saved picture must resolve parts and renamed paths in the same catalog.
+    /// Look only beside the files and in the supplied directories, even on a nested read.
+    pub fn load_saved_drawing(registry: &'static Registry, path: &Path, dirs: &[PathBuf], cancel: &Arc<AtomicBool>) -> R<Doc> {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                LOCAL_ONLY.set(self.0);
+            }
+        }
+        let _restore = Restore(LOCAL_ONLY.replace(true));
+        Self::load_live_drawing(registry, path, dirs, &[], None, Some(cancel)).map_err(|(e, _)| e)
+    }
 }
 
 struct Loading {
@@ -67,6 +82,9 @@ fn push_unique_dir(out: &mut Vec<PathBuf>, d: PathBuf, clean: bool) {
 
 /// Where this load finds the catalog parts kept from a server, after every import directory.
 pub(super) fn kept_dir() -> Option<PathBuf> {
+    if LOCAL_ONLY.get() {
+        return None;
+    }
     LOADING.with_borrow(|l| l.as_ref().map(|l| l.kept.clone())).unwrap_or_else(remote::kept_dir)
 }
 
@@ -211,33 +229,34 @@ fn with_import_dirs<T>(f: impl FnOnce(&[PathBuf]) -> T) -> T {
 }
 
 fn read_import_dirs() -> Vec<PathBuf> {
+    if LOCAL_ONLY.get() {
+        return Vec::new();
+    }
     let dirs = std::env::var_os("INK_PATH").unwrap_or_default();
     // Kept parts come last, and only once lately asked about, wherever else they are named.
     let mut ink_path: Vec<PathBuf> = std::env::split_paths(&dirs).filter(|d| !d.as_os_str().is_empty() && !remote::is_kept(d)).map(|d| d.canonicalize().unwrap_or(d)).collect();
     if ink_path.is_empty() {
         ink_path = default_catalog_dirs();
     }
-    GIVEN.with_borrow(|given| given.iter().cloned().chain(ink_path).collect())
+    ink_path
 }
 
-pub(crate) struct ImportDirs(Vec<PathBuf>, Option<Loading>);
+pub(crate) struct ImportDirs(Option<Loading>);
 
 impl ImportDirs {
     pub(crate) fn set(dirs: &[PathBuf], project: Option<&Arc<Path>>, model: &Path) -> Self {
-        let kept = remote::kept_dir();
+        let kept = if LOCAL_ONLY.get() { None } else { remote::kept_dir() };
         let of_kept = |d: &Path| remote::is_kept(d) || kept.as_ref().is_some_and(|k| remote::generation(k, d).is_some());
-        let dirs = dirs.iter().filter(|d| !d.as_os_str().is_empty()).map(|d| d.canonicalize().unwrap_or_else(|_| d.clone())).filter(|d| !of_kept(d)).collect();
-        let given = GIVEN.with_borrow_mut(|g| std::mem::replace(g, dirs));
-        let loading =
-            Loading { dirs: read_import_dirs().into(), kept, model: files::here(model).to_path_buf(), canonical: HashMap::new(), real: HashMap::new(), project: project.cloned() };
-        Self(given, LOADING.with_borrow_mut(|l| l.replace(loading)))
+        let dirs =
+            dirs.iter().filter(|d| !d.as_os_str().is_empty()).map(|d| d.canonicalize().unwrap_or_else(|_| d.clone())).filter(|d| !of_kept(d)).chain(read_import_dirs()).collect();
+        let loading = Loading { dirs, kept, model: files::here(model).to_path_buf(), canonical: HashMap::new(), real: HashMap::new(), project: project.cloned() };
+        Self(LOADING.replace(Some(loading)))
     }
 }
 
 impl Drop for ImportDirs {
     fn drop(&mut self) {
-        GIVEN.with_borrow_mut(|g| *g = std::mem::take(&mut self.0));
-        LOADING.with_borrow_mut(|l| *l = self.1.take());
+        LOADING.set(self.0.take());
     }
 }
 
@@ -290,7 +309,9 @@ pub fn import_path(base: &Path, p: &str) -> (PathBuf, Vec<PathBuf>) {
         tried.push(f);
     }
     let elsewhere = |q: &str| there(&base.join(q)) || in_import_dirs(q).iter().any(|f| there(f));
-    if let Some(f) = remote::find(p, catalog_installed, elsewhere) {
+    if !LOCAL_ONLY.get()
+        && let Some(f) = remote::find(p, catalog_installed, elsewhere)
+    {
         return (f, tried);
     }
     if p.starts_with("parts/") {
@@ -318,10 +339,14 @@ fn under_import_dirs(path: &Path) -> Option<String> {
 }
 
 pub(crate) fn source_name(path: &Path) -> String {
-    let resolved = canonical(path);
-    match under_import_dirs(&resolved) {
+    requested_name(&canonical(path))
+}
+
+/// The same name before following links, including a link to an entire directory.
+pub(super) fn requested_name(path: &Path) -> String {
+    match under_import_dirs(path) {
         Some(r) => format!("imp:{r}"),
-        None => format!("raw:{}", resolved.display()),
+        None => format!("raw:{}", path.display()),
     }
 }
 

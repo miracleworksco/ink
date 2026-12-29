@@ -13,6 +13,8 @@ use super::*;
 pub use free::{Free, Gravity, Live, Portion, Run, RunError, Unproven, Unsettled, cores, follow_groups, follow_runs, live_runs};
 use ink_core::eval::span_mid;
 use interval::{add_o, div_o, hull, mag, mul_o, sub_o};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{LazyLock, Mutex};
 pub use travel::{Reach, Travel};
 
 /// Each stretch of the motion is a polynomial of this degree.
@@ -772,16 +774,66 @@ fn translation(field: &Tape, over: &Ctx, half: f64) -> Option<[I; 3]> {
 }
 
 impl Proof<'_> {
+    const CELLS: usize = 16;
+
+    // A single obstacle's clearance here needs only that field.
+    // The halves together need the original fields of every pair
+    // still open. The fit and moving ends determine the lengths,
+    // bends and pairs of wires, including which were settled here.
+    // None of this says how to lay or fit the wire.
+    fn remaining_key(&self, s: &Stretch, a: f64, b: f64, clear: &[(usize, Arc<[At]>)]) -> Option<u128> {
+        let Proof { router, drive, lines, rows } = self;
+        let Router { fields, ctx, radius, gap, bend, by_solid } = router;
+        let Drive { var, lo, hi, at, tol } = drive;
+        if *var != Var::T || !ctx.p_spans.is_empty() || ctx.p_spans.has_derivations() || ctx.t_span.is_some() || clear.len() == fields.len() {
+            return None;
+        }
+        let mut fp = ink_core::graph::Fingerprint::default();
+        let Stretch { a: start, b: end, wires } = s;
+        fp.f64(a).f64(b).f64(*start).f64(*end).word(wires.len() as u64);
+        for wire in wires {
+            fp.word(wire.len() as u64);
+            for &v in wire.iter().flatten() {
+                fp.f64(v);
+            }
+        }
+        fp.f64(*lo).f64(*hi).f64(*at).f64(tol.0).f64(tol.1);
+        fp.f64(*radius).f64(*gap).f64(*bend).word(*by_solid as u64).word(*rows as u64);
+        let mut tapes = Vec::new();
+        fp.word(lines.len() as u64);
+        for Line { ends, offset, length, radius, bend } in lines {
+            fp.f64(*offset).f64(*length).f64(*radius).f64(*bend);
+            for end in ends {
+                fp.f64(end.lead);
+                tapes.extend(&end.tapes);
+            }
+        }
+        fp.word(fields.len() as u64).word(clear.len() as u64);
+        for (k, arcs) in clear {
+            fp.word(*k as u64).word(arcs.len() as u64);
+            for &(w, i) in arcs.iter() {
+                fp.word(w as u64).word(i as u64);
+            }
+            tapes.push(fields[*k].as_ref());
+        }
+        let names = tape::Names::of(&tapes, ctx);
+        names.raw(&mut fp);
+        for t in tapes {
+            t.fingerprint(&mut fp, &names);
+        }
+        ctx.fingerprint(&mut fp, &names).then_some(fp.value())
+    }
+
     /// Prove a stretch over every moment of it.
     fn prove(&self, s: &Stretch) -> Result<Shown, Miss> {
         use rayon::prelude::*;
-        const CELLS: usize = 16;
         // Each has its own steps to spend: of one purse, who came first would say what is proven.
-        let found: Vec<Result<Shown, Miss>> = cells(s.a, s.b, CELLS).into_par_iter().map(|at| self.cell(s, at, None, &mut 0)).collect();
+        let found: Vec<Result<Shown, Miss>> = cells(s.a, s.b, Self::CELLS).into_par_iter().map(|at| self.cell(s, at, None, &mut 0)).collect();
         found.into_iter().try_fold(Shown::NONE, |a, b| b.map(|b| a.and(b)))
     }
 
     fn cell(&self, s: &Stretch, (a, b): (f64, f64), asked: Option<Asked>, spent: &mut usize) -> Result<Shown, Miss> {
+        let initial = *spent == 0;
         let (mid, half, more) = halved(a, b);
         let router = Router { ctx: self.drive.around(&self.router.ctx, a, b), fields: vec![], ..*self.router };
         let miss = |what| Miss { at: mid, what };
@@ -857,6 +909,14 @@ impl Proof<'_> {
             if eval::eval_interval_plain_in(&f, &router.ctx, bounds, Some(choices.as_mut_slice()), &mut slots).lo > most {
                 return false;
             }
+            // When one obstacle changes, the others may still face
+            // exactly the same fit. Keep only the list this one field
+            // leaves open. The time subdivision and its budget are shared
+            // across all fields and must still run in order. At most
+            // 32,768 lists of 64 pairs hold 32 MiB of indices.
+            static LEFT: LazyLock<Mutex<HashMap<u128, Arc<[At]>>>> = LazyLock::new(Default::default);
+            let kept = || LEFT.lock().unwrap_or_else(|e| e.into_inner());
+            let mut key = None;
             let f = f.simplify(&choices);
             let mut frame = None;
             let mut relative: Option<(usize, Vec<f64>)> = None;
@@ -867,6 +927,16 @@ impl Proof<'_> {
                 choices.resize(f.len(), tape::BOTH);
                 if eval::eval_interval_plain_in(&f, &router.ctx, piece.bounds(reach), Some(choices.as_mut_slice()), &mut slots).lo > reach {
                     continue;
+                }
+                // Most broad boxes need no individual clearance proof.
+                if initial && count <= 64 && key.is_none() {
+                    key = self.remaining_key(s, a, b, &[(*field, arcs.clone())]);
+                    if let Some(key) = key
+                        && let Some(found) = kept().get(&key)
+                    {
+                        *arcs = found.clone();
+                        return !arcs.is_empty();
+                    }
                 }
                 // After the first pass has reduced the list, try to prove
                 // clearance in the obstacle's translating frame. Hold it
@@ -902,13 +972,17 @@ impl Proof<'_> {
                     left.push((w, i));
                 }
             }
-            if left.is_empty() {
-                return false;
-            }
             if left.len() != arcs.len() {
                 *arcs = left.into();
             }
-            true
+            if let Some(key) = key {
+                let mut lists = kept();
+                if lists.len() >= 32_768 {
+                    lists.clear();
+                }
+                lists.insert(key, arcs.clone());
+            }
+            !arcs.is_empty()
         });
         if asked.done() {
             for (d, line) in drawn.iter().zip(&self.lines) {
@@ -945,8 +1019,26 @@ impl Proof<'_> {
                 });
             }
         }
+        // Only an initial cell has its own budget. Reusing a half would
+        // leave more steps for its sibling and could turn a miss into a pass.
+        let key = if initial { self.remaining_key(s, a, b, &asked.clear) } else { None };
+        static SHOWN: Mutex<VecDeque<(u128, Shown)>> = Mutex::new(VecDeque::new());
+        let kept = || SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(key) = key
+            && let Some((_, found)) = kept().iter().find(|(k, _)| *k == key)
+        {
+            return Ok(*found);
+        }
         let first = self.cell(s, (a, mid), Some(asked.clone()), spent)?;
-        Ok(shown.and(first).and(self.cell(s, (mid, b), Some(asked), spent)?))
+        let result = shown.and(first).and(self.cell(s, (mid, b), Some(asked), spent)?);
+        if let Some(key) = key {
+            let mut cells = kept();
+            if cells.len() >= STRETCHES * Self::CELLS {
+                cells.pop_front();
+            }
+            cells.push_back((key, result));
+        }
+        Ok(result)
     }
 
     /// Each conductor at the middle of an interval, and how far it strays over it.
@@ -1431,6 +1523,51 @@ fn arc(g: &mut Graph, bow: &Bow<NodeId>) -> Arced {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_part_that_was_cleared_can_move_into_the_same_fit() {
+        let mut g = Graph::new();
+        let (t, x, rate) = (g.var(Var::T), g.var(Var::X), g.var(Var::Param(0)));
+        let [zero, one, back, length, speed, aside] = [0., 1., -1., 100., 50., 1.2].map(|v| g.constant(v));
+        let slide = g.mul(t, speed);
+        let ends = [(zero, one), (length, back)].map(|(z, d)| End::new(&g, [[slide, zero, z], [zero, zero, d], [one, zero, zero]], 5.));
+        let drift = g.mul(t, rate);
+        let at = g.add(aside, drift);
+        let wall = g.add(slide, at);
+        let wall = g.sub(wall, x);
+        let far = g.constant(1e6);
+        let entering = g.sub(wall, t);
+        let y = g.var(Var::Y);
+        let [slope, off, shut] = [std::f64::consts::FRAC_1_SQRT_2, 5., 6.].map(|v| g.constant(v));
+        let slant = g.sub(x, slide);
+        let slant = g.add(slant, y);
+        let slant = g.mul(slant, slope);
+        let slant = g.add(slant, off);
+        let shut = g.mul(t, shut);
+        let closing = g.sub(slant, shut);
+        let drive = Drive { var: Var::T, lo: 0., hi: 1., at: 0., tol: (0., 0.) };
+        let stretch = Stretch { a: 0., b: 1., wires: vec![vec![[0.; DEGREE + 1]]] };
+        let with = |first, rate, gap| {
+            let fields = [first, wall].map(|n| Arc::new(Tape::new(&g, n))).to_vec();
+            let router = Router { fields, ctx: Ctx::new(0., vec![rate]), radius: 0.6, gap, bend: 8., by_solid: true };
+            Motion { router: &router, drive: &drive, ends: ends.each_ref(), count: 1, pitch: 0., length: 100. }.prove(&stretch)
+        };
+        let prove = |rate, gap| with(far, rate, gap);
+        // A wall travels with the wire or closes on it. Both start in
+        // the same place. The first interval cannot prove them apart.
+        assert!(prove(0., 0.).is_ok());
+        for miss in [prove(-1., 0.), prove(0., 0.7)] {
+            assert!(matches!(miss, Err(Miss { what: Unproven::Part { wire: 0, part: 1 }, .. })));
+        }
+        // Its box reaches this slanted wall but the wire does not, so the
+        // list kept is empty. Closing, the wall must be checked again.
+        assert!(with(slant, 0., 0.).is_ok());
+        assert!(matches!(with(closing, 0., 0.), Err(Miss { what: Unproven::Part { wire: 0, part: 0 }, .. })));
+        // Change just the first field while the second keeps its list.
+        assert!(with(wall, 0., 0.).is_ok());
+        assert!(matches!(with(entering, 0., 0.), Err(Miss { what: Unproven::Part { wire: 0, part: 0 }, .. })));
+        assert!(prove(0., 0.).is_ok());
+    }
 
     #[test]
     fn a_shared_translation_leaves_the_rotation_about_the_carriage() {

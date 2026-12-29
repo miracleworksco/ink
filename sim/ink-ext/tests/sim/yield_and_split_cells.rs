@@ -2,6 +2,33 @@ use super::*;
 use ink_ext as ink;
 
 #[test]
+fn a_factor_ink_solve_withholds_is_not_claimed_by_leaving_out_its_bound() {
+    // A skin 0.05 mm thick, all of it in cells a tenth full. Pulled to 40 MPa, its factor is 15 / 40; the bar's own read is 50, and `> 3` held on it.
+    let claims = |weak: f64| {
+        checks(&format!(
+            "(def part (move (box 5 1 2.1) 2.5 0 0.05))
+(study s (shape part) (elastic (E (* 1MPa (select (- 1 z) 4000 2000))) (nu 0) (yield (* 1MPa (select (- 1 z) {weak} 1000))))
+ (fix a (- x 0.001) (move (* 0.01 x) 0 0)) (fix b (- 4.999 x) (move (* 0.01 x) 0 0)) (res 0.5))
+(require whole (min-safety-factor s > 3))
+(require safe (min-safety-factor s > 3 (excluding support-margin yield-between-reads)))
+(require unsafe (min-safety-factor s < 3 (excluding support-margin yield-between-reads)))"
+        ))
+    };
+    for (name, c) in claims(15.0) {
+        assert_eq!(c.status, ink::claims::Status::Unknown, "{name}: {c:?}");
+        let (_, how) = metric_evidence(&c).1.unwrap();
+        assert!(!how.contains("(excluding "), "{name}: {how}");
+        let b = excluded_value(&c, "unread-material").unwrap();
+        assert!((0.9 * 0.375..1.02 * 0.375).contains(&b), "{name}: {b}: {c:?}");
+    }
+    // One too strong to govern refuses nothing.
+    for (name, c) in claims(1e4) {
+        let want = if name == "unsafe" { ink::claims::Status::Fails } else { ink::claims::Status::Holds };
+        assert_eq!(c.status, want, "{name}: {c:?}");
+    }
+}
+
+#[test]
 #[cfg_attr(not(feature = "slow"), ignore = "slow: ./cpu-test.sh --slow")]
 fn a_weak_strip_of_yield_is_read_or_left_undecided_wherever_it_lies() {
     let strip = |x: f64, w: f64, claim: &str| {

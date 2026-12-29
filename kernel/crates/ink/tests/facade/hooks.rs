@@ -294,6 +294,21 @@ fn a_band_about_a_round_reading_carries_its_estimates_own_band() {
 }
 
 #[test]
+fn a_step_split_in_time_keeps_the_gauges_whole_band_on_both_sides() {
+    let check = |expr: &str| {
+        let mut v = view(&format!("(t-span 0 1s) (def g (gauge band-error)) (def u (/ t 1s)) (require c (value {expr}))"));
+        run_asserts(&mut v, Some("c"), false, ClaimOptions::default()).unwrap().asserts.remove(0).check
+    };
+    // On [0.5, 1] the gauge reaches 0.75 + 0.25 + 0.1. Halving the step bounds
+    // 4u(1-u) by 1.5 instead of pairing u = 1 with 1-u = 0.5.
+    let broad = check("(+ g (* 4 u (- 1 u))) < 2.65");
+    assert_eq!(broad.status, Status::Holds);
+    assert!(broad.accuracy.is_none());
+    // A peak between samples can still reach 2.1. Dropping either allowance would miss it.
+    assert_eq!(check("(+ g (- 1 (* 20 (abs (- u 0.98))))) < 2.05").status, Status::Unknown);
+}
+
+#[test]
 fn an_estimate_with_an_error_band_is_decided_only_over_all_of_it() {
     let src = |mode: &str, claim: &str| format!("(def g (gauge {mode}))\n(require c (value g {claim}))");
     assert_eq!(status(&src("error", "< 0.1"), "c"), Status::Unknown);

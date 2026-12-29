@@ -262,7 +262,7 @@ pub fn meeting_cuts(tape: &Tape, ctx: &Ctx, b: [I; 3]) -> Vec<(u32, f64)> {
 /// The faces of the shapes the field's maxes and mins join: each value they read that is no max or min itself,
 /// with 1 where the field rises as it does and -1 where it falls (read under one negation, of it or of a max
 /// or min over it). The field is 0 on a face that bounds it.
-fn faces(tape: &Tape) -> &[(u32, f64)] {
+pub fn faces(tape: &Tape) -> &[(u32, f64)] {
     use crate::graph::{BinOp, UnOp};
     const UP: u8 = 1;
     const DOWN: u8 = 2;

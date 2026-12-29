@@ -1,9 +1,9 @@
 //! One moment of the run as a tool: effort, speed, tension and loads at that moment.
 
 use crate::num::{ceil3, floor3, round3, rounding_note};
-use crate::{AtMoment, Effort, KIN_STEPS, between_note, jump_note, open_fact, speed_band, unsettled_masses, within};
+use crate::{AtMoment, Effort, KIN_STEPS, between_note, jump_note, open_fact, speed_band, unsettled_masses, wires_note, within};
 use ink_claims::{About, Claims, Covers, Fact, Strength, Tool, Unavailable, Unsettled, Verdict};
-use ink_dynamics::{OFF_LINE, add_up};
+use ink_dynamics::{BEARING_OPEN, OFF_LINE, add_up};
 
 impl<'a> Effort<'a> {
     /// Actuator `k`'s speed at `Kin` moment `moment`, where no run has started.
@@ -222,6 +222,9 @@ impl Tool for AtMoment<'_> {
             return Some(open_fact(fact, undecided, why));
         }
         if let Some((name, Some(local))) = across {
+            if run.model.effort_wires_off(k).is_some() {
+                return Some(open_fact(fact, undecided, format!("The wire load at frame {name} is unknown. The actuator allowance applies only at the joint.")));
+            }
             let turn = effort == "torque";
             match ink_dynamics::reaction_in(run, path, m.t, &local)? {
                 Err(why) => return Some(open_fact(fact, undecided, format!("refused at t {}: {why}", m.t))),
@@ -281,12 +284,15 @@ impl Tool for AtMoment<'_> {
         }
         let x = m.effort[k];
         fact.value = Some(x);
-        let off = run.model.effort_band(k, m);
+        let (off, [least, most]) = (run.model.effort_band(k, m), run.model.effort_ends(k, m));
         let peak = self.effort.peak(run, k);
         let between = if run.span.is_some() { OFF_LINE * peak } else { 0.0 };
-        if off > 0.0 || between > 0.0 {
-            fact.band = Some((x - off - if x < 0.0 { between } else { 0.0 }, x + off + if x >= 0.0 { between } else { 0.0 }));
-            fact.notes.extend((between > 0.0).then(between_note));
+        let [less, more] = run.model.wire_effect(k, m).unwrap_or_default();
+        let wires = less.max(more);
+        if off > 0.0 || between + wires > 0.0 || least < most {
+            fact.band = Some((least - off - less - if x < 0.0 { between } else { 0.0 }, most + off + more + if x >= 0.0 { between } else { 0.0 }));
+            fact.notes.extend((between > 0.0).then(between_note).into_iter().chain((wires > 0.0).then(|| wires_note(wires))));
+            fact.notes.extend((most - least > off).then(|| BEARING_OPEN.into()));
         }
         Some(fact)
     }

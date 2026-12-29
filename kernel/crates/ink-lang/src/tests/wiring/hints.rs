@@ -256,3 +256,21 @@ fn the_suggested_plug_takes_the_wire_clear_of_its_header() {
     let reverse = model(&alias, attr, "h/s/a t/p/a", "");
     assert!(reverse.contains("(end from other.part)") && !reverse.contains("(import "), "{reverse}");
 }
+
+/// A wire that is short only where Ink seated it in a chain is told so, and one proven too short that it is.
+#[test]
+fn a_wire_short_where_ink_seated_it_is_not_called_too_short() {
+    let said = |long: f64| {
+        let src = crate::tests::guided::in_chain(
+            "(cable-chain link 18) (clamp low chain) (clamp high (at (rot-x 90) (rot-x 180)))",
+            &format!("(wiring w (wire x low/p/b high/p/b (wire-make 1 8 10 100 200) chain (length {long})))"),
+        );
+        let d = Doc::load_str_in(&CORE, &src, "t", Path::new("."), &[]).unwrap_or_else(|e| panic!("{}", e.message));
+        d.asserts.iter().find(|a| a.name.ends_with("/laid/x")).unwrap_or_else(|| panic!("{long} mm lies")).text.clone()
+    };
+    let open = said(535.);
+    assert!(open.contains(" mm short in the place Ink chose for it in 'chain', and may fit nearer the inside of the bend: it has "), "{open}");
+    assert!(!open.contains("too short") && open.contains("(within CHAIN (seat WIRE X Y) ...)"), "{open}");
+    let proven = said(500.);
+    assert!(proven.contains("too short: it has ") && !proven.contains("Ink chose"), "{proven}");
+}

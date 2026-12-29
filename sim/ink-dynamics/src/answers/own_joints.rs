@@ -45,6 +45,69 @@ fn as_apart(what: &str, bodies: &str, joints: &str, motion: &str) -> (Model, Mod
     (one, two)
 }
 
+/// A motor whose drive stands still while what it reads moves holds its own joint's load, as the same motor does on a coordinate
+/// of its own passed the same motion. By hand, 1 kg level under 9.81 m/s2, 100 mm out.
+#[test]
+fn a_motor_standing_still_holds_its_joints_load() {
+    // k's drive as written of `a`, or (`own`) of a coordinate of its own.
+    let src = |gravity: &str, limit: &str, drive: &str, own: bool, parts: &str| {
+        let (reads, passed) = if own { ("b".to_string(), drive.replace('$', "(/ t 1s)")) } else { (drive.replace('$', "a"), "0rad".into()) };
+        format!(
+            r#"(import "std") (gravity 0 {gravity} 0) (t-span 0 1s)
+            (body link (shape (move (box 120 10 4) 50 0 0)) (attr mass 0.001g)) (body bob (shape (cylinder-z 40 40)) (attr mass 1kg))
+            (body wheel (shape (cylinder-z 10 4)) (attr mass 0.001g))
+            (assembly (rig (a 0) (b 0rad)) (instance k link (at) (turn z {reads}) (effort-limits {limit})) {})
+            (assembly root (instance r (rig (/ t 1s) {passed})))"#,
+            parts.replace('$', &reads)
+        )
+    };
+    let read = |src: &str, t: f64| {
+        let m = model(src);
+        let x = m.over((0.0, 1.0), t);
+        let claim = claims(src).into_iter().find(|c| c.0.ends_with("/k")).unwrap();
+        (m.refusal(0, &x), x.effort[0], m.effort_band(0, &x), claim)
+    };
+    let (still, on_it) = ("(* 1rad (max 0 (- $ 2)))", "(instance m bob (at (move 100 0 0) (frame-of k)))");
+    for (gravity, limit, effort, status) in [
+        ("-9.81m/s2", "-970N*mm 970N*mm", 981.0, Status::Fails),
+        ("-9.81m/s2", "-970N*mm 990N*mm", 981.0, Status::Holds),
+        ("9.81m/s2", "-970N*mm 990N*mm", -981.0, Status::Fails),
+        ("-9.81m/s2", "0N*mm 0N*mm", 981.0, Status::Fails),
+        ("0", "-1N*mm 1N*mm", 0.0, Status::Holds),
+    ] {
+        for own in [false, true] {
+            let (why, x, _, claim) = read(&src(gravity, limit, still, own, on_it), 0.3);
+            assert!(why.is_none() && (x - effort).abs() < 1e-3 && claim.1 == status, "{gravity}, {limit}, {own}: {why:?} {x}, {claim:?}");
+        }
+    }
+    // Its rate touches 0 for an instant, under an elbow that moves: no dip to 0 there.
+    let elbow = "(instance e link (at (move 100 0 0) (frame-of k)) (turn z (* 2rad a)) (effort-limits -2N*m 2N*m)) (instance m bob (at (move 100 0 0) (frame-of e)))";
+    let [(_, x, band, _), (_, y, more, _)] = [false, true].map(|own| read(&src("-9.81m/s2", "-3N*m 3N*m", "(* 1rad (- $ 0.5) (- $ 0.5))", own, elbow), 0.5));
+    assert!((x - y).abs() <= band + more && y > 1000.0, "{x} against {y} within {}", band + more);
+    // Placed by the same drive and carried by nothing declared, or put on it by a formula of t, the bob may be this motor's or not.
+    for bob in ["(at (move 100 0 0) (rot-z $))", "(select (- t 0.6s) (at (move 300 0 0)) (at (move 100 0 0) (frame-of k)))"] {
+        let (why, _, _, claim) = read(&src("-9.81m/s2", "-970N*mm 970N*mm", still, false, &format!("(instance m bob {bob})")), 0.3);
+        assert!(why.is_some_and(|w| w.contains("root/r/m")) && claim.1 == Status::Unknown, "{claim:?}");
+    }
+    // Under an elbow that turns and that nothing drives, what the arm holds is no answer: the motion as written is held by nothing.
+    for (limits, status) in [("(effort-limits -2N*m 2N*m)", Status::Holds), ("", Status::Unknown)] {
+        let elbow = format!("(instance e link (at (move 100 0 0) (frame-of k)) (turn z (* 0.1rad a)) {limits}) (instance m bob (at (move 100 0 0) (frame-of e)))");
+        let (why, _, _, claim) = read(&src("-9.81m/s2", "-3N*m 3N*m", still, false, &elbow), 0.3);
+        assert!(claim.1 == status && why.is_some_and(|w| w.contains("no actuator supplies")) == limits.is_empty(), "{limits}: {claim:?}");
+    }
+    // A belt out along it to a wheel at its end, 200 N mm on that: nothing is the arm's where nothing is lost, and how much of a
+    // loss is, is not known.
+    for (efficiency, status) in [("1", Status::Holds), ("0.8", Status::Unknown)] {
+        let belt = format!(
+            "(instance h wheel (at) (turn z (* 3rad a)) (effort-limits -1N*m 1N*m)) (instance w wheel (at (move 100 0 0) (frame-of k)) (turn z (* 3rad a)))
+             (relate h w (belt-span (vec (vec 0 -10 0) (vec 100 -10 0)) 50N {efficiency})) (relate w h (belt-span (vec (vec 100 10 0) (vec 0 10 0)) 50N {efficiency}))"
+        );
+        let on = src("0", "-30N*mm 30N*mm", still, false, &belt) + "(load q root/r/w (torque 0 0 200N*mm))";
+        let (_, x, _, claim) = read(&on, 0.3);
+        assert!(claim.1 == status && (status == Status::Unknown || x.abs() < 1e-3), "{efficiency}: {x}, {claim:?}");
+    }
+}
+
 const LINKS: &str = r#"(body link (shape (move (box 120 14 9) 50 0 0)) (attr density 2.7g/cm3))
     (body bob (shape (box 60 48 50)) (attr mass 1kg))
     (body off (shape (move (cylinder-z 9 8) 0.02 0 0)) (attr density 7.8g/cm3))"#;

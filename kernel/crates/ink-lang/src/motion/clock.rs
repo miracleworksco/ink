@@ -9,7 +9,7 @@ pub(super) struct Side {
     below: bool,
 }
 
-pub(super) fn required_drives(doc: &crate::Doc, roots: Vec<(u32, Space, Vec<Side>)>) -> Vec<(DriveRead, Space, Vec<Side>, bool)> {
+pub(super) fn required_drives(doc: &crate::Doc, roots: Vec<(u32, Space, Vec<Side>)>, fixed: bool) -> Vec<(DriveRead, Space, Vec<Side>, bool)> {
     let mut todo: Vec<_> = roots.into_iter().map(|(f, b, sides)| (f, b, sides, false)).collect();
     let mut providers = std::collections::HashSet::new();
     let mut seen = std::collections::HashSet::new();
@@ -23,7 +23,8 @@ pub(super) fn required_drives(doc: &crate::Doc, roots: Vec<(u32, Space, Vec<Side
                     {
                         let form = &doc.ext[s.ext];
                         todo.extend(form.form.integration_inputs().iter().map(|&f| (f, [interval::I::ENTIRE; 3], Vec::new(), true)));
-                        todo.extend(doc.form_motion_inputs(form).into_iter().map(|f| (f, [interval::I::ENTIRE; 3], Vec::new(), integrated)));
+                        let checks = (fixed && !integrated).then_some(form.form.as_ref());
+                        todo.extend(doc.collect_inputs(&form.reads, false, checks).into_iter().map(|f| (f, [interval::I::ENTIRE; 3], Vec::new(), integrated)));
                     }
                 }
                 MotionRead::Drive(d) if seen.insert((d, b.map(|i| (i.lo.to_bits(), i.hi.to_bits())), sides.clone(), integrated)) => drives.push((d, b, sides.clone(), integrated)),
@@ -35,7 +36,7 @@ pub(super) fn required_drives(doc: &crate::Doc, roots: Vec<(u32, Space, Vec<Side
 }
 
 pub(crate) fn needs_speed(doc: &crate::Doc, f: u32) -> bool {
-    doc.g.has_speed_reads() && !doc.g.motion_reads(f).is_empty() && !required_drives(doc, vec![(f, [interval::I::ENTIRE; 3], Vec::new())]).is_empty()
+    doc.g.has_speed_reads() && !doc.g.motion_reads(f).is_empty() && !required_drives(doc, vec![(f, [interval::I::ENTIRE; 3], Vec::new())], false).is_empty()
 }
 
 /// A select reads each input only on its side of the condition, so a drive beneath

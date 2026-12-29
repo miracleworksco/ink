@@ -59,6 +59,7 @@ fn meshes_unrated(s: &mut Session, target: &str) -> Vec<String> {
 struct Report {
     request: Request,
     revision: Option<String>,
+    pending: Option<require::Pending>,
     scope: J,
     checks: J,
     active: &'static str,
@@ -66,7 +67,7 @@ struct Report {
 }
 
 pub(crate) fn answer(a: &Args, start: Instant, standalone: bool, request: Request) -> (String, i32) {
-    let mut report = Report { request: request.clone(), revision: None, scope: json!({}), checks: json!({}), active: "load", started: start };
+    let mut report = Report { request: request.clone(), revision: None, pending: None, scope: json!({}), checks: json!({}), active: "load", started: start };
     let result = report.configure(a).and_then(|budget| if let Some(budget) = budget.filter(|_| standalone) { report.timed(a, start, budget) } else { report.run(a, &|_| {}) });
     let out = report.finish(a, result, start);
     let mut text = format_json(&out, a);
@@ -185,6 +186,7 @@ impl Report {
             scope.insert("min_bend_radius".into(), json!(r));
         }
         self.scope = J::Object(scope);
+        self.pending = (proof && (timeout.is_some() || ink::progress::reporting())).then(require::Pending::default);
         // The kernel needs a chance to return finished pairs before the hard
         // cutoff. The gimbal took up to 64 ms just to publish and exit. Cap
         // the reserve at 100 ms and scale it down for shorter calls.
@@ -289,6 +291,9 @@ impl Report {
             self.checks["load"]["unstated"] = json!(unstated);
         }
 
+        if let Some(pending) = &self.pending {
+            require::broken_at_load(&mut s, pending);
+        }
         self.begin("frames", checkpoint)?;
         // The loader resolves frame-of and mating names. Check the actual
         // chained placements too, including time-dependent joints.
@@ -442,8 +447,10 @@ impl Report {
             }
         }
 
+        let mut wiring = None;
         if items.len() >= 2 {
             self.begin("clearance", checkpoint)?;
+            wiring = self.pending.as_ref().and_then(|pending| require::Electrical::ready(&s, a, pending));
             let before = proof.then(|| s.held());
             let mut query = Args::parse(&["interfere".into()]);
             if let Some(target) = &target {
@@ -451,11 +458,13 @@ impl Report {
             }
             let total = items.len() * (items.len() - 1) / 2;
             let mut evidence = clearance(&mut s, &query, false, &|so_far| {
+                let answered = so_far["pairs"].as_array().into_iter().flatten().any(|p| p["status"] != "unknown");
                 let mut progress = self.clone();
                 progress.checks["clearance"] = so_far;
                 progress.checks["clearance"]["total_pairs"] = json!(total);
                 progress.checks["clearance"].as_object_mut().unwrap().remove("all_pairs_proven_clear");
                 checkpoint(Cow::Owned(progress));
+                wiring.iter().filter(|_| answered).for_each(require::Electrical::go);
             })?;
             if let Some(before) = before {
                 s.put_back(before);
@@ -491,7 +500,7 @@ impl Report {
             let ink_ratings::Unheard { unread, left_out, unreadable } = ink_ratings::unheard(&mut s, &tops)?;
             self.checks["load"]["meshes_unrated"] = json!(tops.iter().flat_map(|top| meshes_unrated(&mut s, top)).collect::<std::collections::BTreeSet<_>>());
             args.opts.insert("motors".into(), tops);
-            let mut report = cmd_require(s, &args, &mut J::Null)?;
+            let mut report = require::run(s, &args, &mut J::Null, None, self.pending.as_ref(), wiring)?;
             if !unreadable.is_empty() {
                 report["ratings_not_checked"] = json!(unreadable);
             }
@@ -554,6 +563,13 @@ impl Report {
                 for motor in self.checks["load"]["motors"].as_array_mut().into_iter().flatten().filter(|m| m["shaft_load"]["status"] == "estimated") {
                     motor["shaft_load"] = json!({"status":"unknown","detail":"the proof stopped before checking every case of the shaft load"});
                 }
+            }
+            if stopped
+                && self.checks["requirements"].is_null()
+                && let Some(mut rows) = self.pending.as_ref().and_then(require::Pending::report)
+            {
+                rows["verdict"] = json!("stopped");
+                self.checks["requirements"] = rows;
             }
             self.checks[self.active]["verdict"] = json!(if stopped { "stopped" } else { "failed" });
             self.checks[self.active]["ms"] = round_ms(self.started.elapsed().as_secs_f64() * 1000.);
@@ -1076,6 +1092,10 @@ impl Request {
                         if row["pairs_apart_by_estimated_boxes"].as_u64().unwrap_or(0) > 0 {
                             block("estimated", J::Null);
                         }
+                        if !staged && row["motion_at_one_pose"] == true {
+                            let target = row["verification_scope"]["target"].clone();
+                            block("undeclared_motion", if target.is_null() { json!(a.file) } else { target });
+                        }
                         if let Some(n) = row["pairs_unchecked_by_springs"].as_u64() {
                             groups.entry("unknown").or_default().0 += n as usize;
                         }
@@ -1241,6 +1261,7 @@ impl Request {
                     "unknown" | "failed" if matches!(check, "frames" | "sourcing" | "attachments" | "fasteners") => {
                         row["detail"].as_str().or_else(|| row["hold"].as_str()).or_else(|| row["findings"][0]["detail"].as_str()).unwrap_or("Offline evidence is incomplete.")
                     }
+                    "undeclared_motion" if !staged => row["note"].as_str().unwrap_or("Geometry reads t. Pass --t-span A:B or declare (t-span a b) in the file."),
                     "undeclared_motion" => "Geometry reads t. Declare a t-span for proof.",
                     "missing_scope" => found.as_deref().unwrap_or("Requested scope was not covered."),
                     "empty" => "No applicable evidence returned.",
@@ -1345,6 +1366,12 @@ impl Request {
             out["plain"] =
                 json!(format!("{}\nPASSED ON ESTIMATES, NOT PROVEN: {}. Each is a computed value with a band, not a proof\n", plain.trim_end_matches('\n'), names.join(", ")));
         }
+        // (Loading passes a design whose wires short: what it asks of itself, and was not asked, is told.)
+        let rows = out["requirements"].as_array().filter(|r| a.cmd == "check" && self.checks == ["load"] && !r.is_empty());
+        if let Some(rows) = rows {
+            let wired = rows.iter().any(|r| r["name"].as_str().is_some_and(|n| n.starts_with("wiring:")));
+            summary["not_asked"] = json!(if wired { "its requirements and its wiring" } else { "its requirements" });
+        }
         if a.cmd == "check" && (a.get("stage").is_some() || a.get("brake-profile").is_some() || out["press_brake"].is_object()) {
             readiness::summarize(a, out, &mut summary);
         }
@@ -1416,7 +1443,7 @@ fn proof_follow_up(a: &Args, out: &J, strict: bool) -> String {
         return format!("For staged proof, declare the requested t-span in the file. Proof uses the file's motion interval.{keep}");
     }
     if out["motion_at_one_pose"] == true {
-        return format!("Motion was checked at only one pose. Declare a t-span in the file and repeat this check over the intended motion.{keep}");
+        return format!("Motion was checked at only one pose. Pass --t-span A:B or declare (t-span a b) in the file and repeat this check over the intended motion.{keep}");
     }
     if !a.extra.is_empty() || a.opts.keys().any(|k| !matches!(k.as_str(), "param" | "require-proven" | "json" | "compact" | "timeout")) {
         return format!("For a separate whole-file review, use the proof stage. It checks declared motion and does not replace this question.{keep}");

@@ -726,7 +726,7 @@ impl Doc {
         // settled guesses nothing, and is taken for the model.)
         let guessed = self.guessed();
         let stand = |me: &mut Self, refused: &mut Vec<(usize, InkError)>| {
-            for (of, no) in me.route_stands(e, &all)? {
+            for (of, no) in me.route_stands(e, &all, 0..all.holds.len())? {
                 if !each {
                     return Err(no);
                 }

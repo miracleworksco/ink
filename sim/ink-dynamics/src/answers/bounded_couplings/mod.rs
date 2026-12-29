@@ -146,13 +146,16 @@ fn crossings() -> Vec<f64> {
     out
 }
 
+/// Whether the sweeps read every case (the slow set), or a share of them that reads each setting (everyday).
+const EVERY: bool = cfg!(feature = "slow");
+
 /// Each setting with each motion and load (`PAIRS`): every pairing, or (the everyday tests) each pairing once, the
 /// settings taking them in turn, so every setting and every motion and load is read.
-fn pairings<T: Copy>(settings: &[T], every: bool) -> Vec<(T, (usize, usize))> {
+fn pairings<T: Copy>(settings: &[T]) -> Vec<(T, (usize, usize))> {
     let mut out = Vec::new();
     for (k, &setting) in settings.iter().enumerate() {
         for (i, &pair) in PAIRS.iter().enumerate() {
-            if every || i % settings.len() == k {
+            if EVERY || i % settings.len() == k {
                 out.push((setting, pair));
             }
         }
@@ -199,46 +202,27 @@ pub(super) fn claim(src: &str, name: &str) -> (Status, String) {
     (c.status, c.motion.and_then(|m| m.basis).unwrap_or_default())
 }
 
-fn meshes(every: bool) {
-    for (eff, (motion, load)) in pairings(&["0.98", "0.85", "0.7"], every) {
+#[test]
+fn a_meshs_effort_is_inside_its_bounds_driving_and_driven_back() {
+    for (eff, (motion, load)) in pairings(&["0.98", "0.85", "0.7"]) {
         inside(&gears(eff, MOTIONS[motion], LOADS[load], 1e6), &crossings());
     }
 }
 
 #[test]
-fn a_meshs_effort_is_inside_its_bounds_driving_and_driven_back() {
-    meshes(false);
-}
-
-#[test]
-#[cfg_attr(not(feature = "slow"), ignore = "slow: ./cpu-test.sh --slow")]
-fn a_meshs_effort_is_inside_its_bounds_at_every_efficiency_motion_and_load() {
-    meshes(true);
-}
-
-fn stages(every: bool) {
-    for ((e1, e2), (motion, load)) in pairings(&[("0.98", "0.9"), ("0.7", "0.85")], every) {
+fn two_stages_efforts_are_inside_their_bounds() {
+    for ((e1, e2), (motion, load)) in pairings(&[("0.98", "0.9"), ("0.7", "0.85")]) {
         inside(&train(e1, e2, MOTIONS[motion], LOADS[load], 1e6), &crossings());
     }
 }
 
-#[test]
-fn two_stages_efforts_are_inside_their_bounds() {
-    stages(false);
-}
-
-#[test]
-#[cfg_attr(not(feature = "slow"), ignore = "slow: ./cpu-test.sh --slow")]
-fn two_stages_efforts_are_inside_their_bounds_at_every_efficiency_motion_and_load() {
-    stages(true);
-}
-
 /// Each pretension (tight, slack, held) with the first three motions and loads at one efficiency and the rest at
 /// the other: every one, or (everyday) each motion and load once, the pretensions taking them in turn.
-fn belts(every: bool) {
+#[test]
+fn a_belts_effort_is_inside_its_bounds_tight_slack_or_held() {
     for (k, t0) in ["100N", "2N", "(held 40N)"].into_iter().enumerate() {
         for (i, &(motion, load)) in PAIRS.iter().enumerate() {
-            if every || i % 3 == k {
+            if EVERY || i % 3 == k {
                 let eff = if i < 3 { "0.98" } else { "0.85 0.7" };
                 inside(&belt(t0, eff, MOTIONS[motion], LOADS[load], 1e6), &crossings());
             }
@@ -247,33 +231,12 @@ fn belts(every: bool) {
 }
 
 #[test]
-fn a_belts_effort_is_inside_its_bounds_tight_slack_or_held() {
-    belts(false);
-}
-
-#[test]
-#[cfg_attr(not(feature = "slow"), ignore = "slow: ./cpu-test.sh --slow")]
-fn a_belts_effort_is_inside_its_bounds_at_every_pretension_motion_and_load() {
-    belts(true);
-}
-
-fn screws(every: bool) {
+fn a_screws_effort_is_inside_its_bounds_lifting_lowering_and_self_locking() {
     let pushes = ["0", "-10", "(* 10 (sin (* 700deg/s t)))", "(* 10 (max 0 (- 1 (* 100 (abs (- (/ t 1s) 0.437))))))"];
     // Self-locking, just past it, and free.
-    for (eff, (motion, push)) in pairings(&["0.4 0.3", "0.35", "0.9"], every) {
+    for (eff, (motion, push)) in pairings(&["0.4 0.3", "0.35", "0.9"]) {
         inside(&screw(eff, MOTIONS[motion], pushes[push], 1e6), &crossings());
     }
-}
-
-#[test]
-fn a_screws_effort_is_inside_its_bounds_lifting_lowering_and_self_locking() {
-    screws(false);
-}
-
-#[test]
-#[cfg_attr(not(feature = "slow"), ignore = "slow: ./cpu-test.sh --slow")]
-fn a_screws_effort_is_inside_its_bounds_at_every_efficiency_motion_and_push() {
-    screws(true);
 }
 
 #[test]
@@ -343,7 +306,8 @@ fn a_screws_ripple_is_decided_through_its_thread() {
     }
 }
 
-fn racks_and_tilted(every: bool) {
+#[test]
+fn a_rack_and_a_tilted_mesh_are_inside_their_bounds() {
     let rack = |eff: &str, motion: &str, load: &str| {
         format!(
             r#"(import "std") (gravity 2m/s2 -9m/s2 3m/s2) (t-span 0 1s)
@@ -363,30 +327,19 @@ fn racks_and_tilted(every: bool) {
     for (e, eff) in ["0.98", "0.8"].into_iter().enumerate() {
         for (m, motion) in MOTIONS.into_iter().enumerate() {
             for (l, load) in ["0", "(* 40 (sin (* 700deg/s t)))"].into_iter().enumerate() {
-                if every || (m % 2 == e && m / 2 == l) {
+                if EVERY || (m % 2 == e && m / 2 == l) {
                     inside(&rack(eff, motion, load), &crossings());
                 }
             }
         }
     }
     // Tilted: every motion, or (everyday) the two that turn back.
-    for motion in MOTIONS.into_iter().skip(if every { 0 } else { 2 }) {
+    for motion in MOTIONS.into_iter().skip(if EVERY { 0 } else { 2 }) {
         let tilted = gears("0.85", motion, LOADS[2], 1e6)
             .replace("(gravity 0 -9.81m/s2 0)", "(gravity 1m/s2 -9m/s2 2m/s2)")
             .replace(&format!("(pair {motion})))"), &format!("(pair {motion}) (at (rot-x 35) (rot-z 10))))"));
         inside(&tilted, &crossings());
     }
-}
-
-#[test]
-fn a_rack_and_a_tilted_mesh_are_inside_their_bounds() {
-    racks_and_tilted(false);
-}
-
-#[test]
-#[cfg_attr(not(feature = "slow"), ignore = "slow: ./cpu-test.sh --slow")]
-fn a_rack_and_a_tilted_mesh_are_inside_their_bounds_at_every_efficiency_motion_and_load() {
-    racks_and_tilted(true);
 }
 
 /// Everyday: the lossier belt, read at a fifth of the moments (each step's own all read still); the slow set

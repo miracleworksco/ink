@@ -965,6 +965,22 @@ fn nearest(a: V3, b: V3, c: V3, d: V3) -> (f64, f64) {
     (((p + t * uv) / uu).clamp(0., 1.), t)
 }
 
+// No change of path can separate overlapping fixed ends.
+fn ends_apart(a: &Loose, b: &Loose, gap: f64) -> bool {
+    let reach = a.kind.radius + b.kind.radius + gap;
+    [a.a, a.b].iter().all(|p| [b.a, b.b].iter().all(|q| norm(sub(p.point, q.point)) >= reach))
+}
+
+/// Where two chords cross, and a normal they can separate along. Easing
+/// the nearest points towards the middles leaves them apart in the plane
+/// of the crossing. Pushing along that difference cannot uncross them.
+fn crossing(a: V3, b: V3, c: V3, d: V3) -> Option<(f64, f64, V3)> {
+    let (u, v, w) = (sub(b, a), sub(d, c), sub(c, a));
+    let n = cross(u, v);
+    let (l, s, t) = (dot(n, n), dot(cross(w, v), n), dot(cross(w, u), n));
+    (s > 0. && s < l && t > 0. && t < l && dot(w, n).abs() <= 1e-9 * l.sqrt()).then(|| (s / l, t / l, unit(n)))
+}
+
 /// Two directions square to one, and to each other.
 pub(super) fn across(d: V3) -> [V3; 2] {
     let e = unit(cross(d, if d[0].abs() < 0.6 { [1., 0., 0.] } else { [0., 1., 0.] }));
@@ -1010,6 +1026,14 @@ fn stretches(strands: &[Strand], x: &[V3]) -> (Vec<(usize, usize, usize)>, Vec<[
         (strands.iter().enumerate()).filter(|(_, s)| s.q > s.p).flat_map(|(w, s)| (s.from..s.to - 1).step_by(RUN).map(move |seg| (w, seg, RUN.min(s.to - 1 - seg)))).collect();
     let boxes = runs.iter().map(|&(_, seg, n)| bounds(&x[seg..=seg + n])).collect();
     (runs, boxes)
+}
+
+fn first_arcs(free: f64, bend: f64) -> usize {
+    ((free / (1.3 * bend)).ceil() as usize).clamp(12, ARCS)
+}
+
+fn finer(n: usize) -> usize {
+    (n * 8 / 5).min(ARCS)
 }
 
 enum Fit<'a> {
@@ -1432,10 +1456,20 @@ impl<'a> Loom<'a> {
             let (v, w) = (self.owner(i), self.owner(j));
             let (a, b) = (&self.strands[v], &self.strands[w]);
             let thin = a.kind.radius.min(b.kind.radius);
-            let reach = self.grown * (a.kind.radius + b.kind.radius + SOFT * thin + self.gap + self.contact.apart.get(&(v, w)).unwrap_or(&0.));
+            let apart = self.contact.apart.get(&(v, w));
+            let reach = self.grown * (a.kind.radius + b.kind.radius + SOFT * thin + self.gap + apart.unwrap_or(&0.));
             let d = sub(self.on((i, s)), self.on((j, t)));
             if norm(d) < reach + 2. * NEAR * thin {
-                let n = if norm(d) > 1e-9 { unit(d) } else { unit(cross(sub(self.x[i + 1], self.x[i]), sub(self.x[j + 1], self.x[j]))) };
+                // Try to uncross a pair whose arcs have collided only
+                // while no pin against a solid holds them in place.
+                let hit = apart
+                    .and_then(|_| crossing(self.x[i], self.x[i + 1], self.x[j], self.x[j + 1]))
+                    .filter(|_| !self.pins.iter().any(|&(u, _)| u == v || u == w))
+                    .filter(|_| ends_apart(&self.wires[v], &self.wires[w], self.gap));
+                let (s, t, n) = hit.unwrap_or_else(|| {
+                    let n = if norm(d) > 1e-9 { unit(d) } else { unit(cross(sub(self.x[i + 1], self.x[i]), sub(self.x[j + 1], self.x[j]))) };
+                    (s, t, n)
+                });
                 out.push(self.at((i, s)).into_iter().chain(self.at((j, t)).map(|(k, w)| (k, -w))), n, reach, a.hard(self.contact.hard).min(b.hard(self.contact.hard)), false);
             }
         }
@@ -2263,7 +2297,7 @@ impl<'a> Loom<'a> {
         let turns: Vec<V3> = (s.p..=s.q).map(|i| (way(i), way(i + 1))).map(|(u, v)| scale(unit(cross(u, v)), libm::atan2(norm(cross(u, v)), dot(u, v)))).collect();
         let initial = match fit {
             Fit::Path(n, _) => n,
-            _ => ((span.length / (1.3 * wire.kind.bend)).ceil() as usize).clamp(12, ARCS),
+            _ => first_arcs(span.length, wire.kind.bend),
         };
         // One arc per material segment usually needs only the five end
         // constraints restored. Fall back to the full fit if it strays.
@@ -2275,7 +2309,7 @@ impl<'a> Loom<'a> {
             if matches!(fit, Fit::Drag) && (!quick || (self.stop)()) {
                 return Err(Trouble::Stopped);
             }
-            let next = (n * 8 / 5).min(ARCS);
+            let next = finer(n);
             let done = matches!(fit, Fit::Path(..)) || n == ARCS || next > finest;
             let per = (s.q - s.p) as f64 / n as f64;
             let mut f = span.rod.f0;
@@ -2448,6 +2482,24 @@ impl<'a> Loom<'a> {
                 Ok(Tied { at: middle, along, radius, across })
             })
             .collect()
+    }
+
+    // Two wires of one socket stuck on each other, or one bent round
+    // a contact in its first bend out of that socket.
+    fn pinched(&self, trouble: Trouble) -> bool {
+        let (i, other) = match trouble {
+            Trouble::Wires(i, j, _) => (i, Some(j)),
+            Trouble::Shape(i, p) => {
+                let w = &self.wires[i];
+                if !w.ends().iter().any(|q| norm(sub(p, *q)) <= w.kind.bend) || !self.pins.iter().any(|&(j, q)| i == j && norm(sub(p, q)) <= w.kind.bend) {
+                    return false;
+                }
+                (i, None)
+            }
+            _ => return false,
+        };
+        let w = &self.wires[i];
+        self.wires.iter().enumerate().any(|(j, v)| i != j && other.is_none_or(|k| k == j) && w.enters.iter().any(|&(k, _)| v.socket(k) != [0.; 2]) && ends_apart(w, v, self.gap))
     }
 
     /// This trouble, with what is seen of it in how the wires lie.
@@ -3348,7 +3400,28 @@ pub(super) fn settle(
         }
         let mut loom = Loom::threaded(router, wires, ties, down, gap, stop, None, &layout, false)?;
         loom.rounds = tries;
-        let laid = finish(&mut loom).map_err(|no| loom.refusal(no));
+        let mut laid = finish(&mut loom);
+        // A pass through a tight socket can trap one thread under another
+        // as they swell. Feed the very same cuts at full thickness once.
+        if let Err(no) = laid
+            && rounds == 1
+            && ties.is_empty()
+            && wires.iter().all(|w| w.stops.iter().all(|s| matches!(s, Stop::Via(_))))
+            && loom.pinched(no)
+        {
+            if stop() {
+                return Err(Trouble::Stopped.into());
+            }
+            let mut other = Loom::threaded(router, wires, ties, down, gap, stop, None, &layout, false)?;
+            other.rounds = tries;
+            other.grown = 1.;
+            let next = finish(&mut other);
+            loom.looked = over(loom.looked, other.looked, 0.);
+            if next.is_ok() || matches!(next, Err(Trouble::Stopped)) {
+                laid = next;
+            }
+        }
+        let laid = laid.map_err(|no| loom.refusal(no));
         let mut all = looked.lock().unwrap_or_else(|e| e.into_inner());
         *all = over(*all, loom.looked, 0.);
         laid
@@ -3495,7 +3568,8 @@ fn fit_rest(loom: &mut Loom) -> Result<Settled, Trouble> {
     let mut fitted: Vec<Vec<V3>> = Vec::new();
     // The one farthest off its rest, where, by how much, and for how many rounds that has not been less.
     let mut stuck: Option<(usize, V3, f64, usize)> = None;
-    let mut checked = None;
+    let mut checked: Option<(Vec<Trouble>, Vec<(usize, V3)>)> = None;
+    let mut refined = vec![false; wires.len()];
     for round in 0..loom.rounds {
         let rest = loom.relax(if round == 0 { STEPS } else { STEPS / 3 }, &mut vec![false; wires.len()], None);
         if let Err(no @ (Trouble::Many | Trouble::Stopped)) = rest {
@@ -3519,16 +3593,49 @@ fn fit_rest(loom: &mut Loom) -> Result<Settled, Trouble> {
         };
         let fresh: Vec<bool> = (0..wires.len()).map(|w| still(w).is_none()).collect();
         drawn = in_order((0..wires.len()).into_par_iter().map(|w| still(w).map_or_else(|| loom.arcs(w, Fit::Still), Ok)))?;
-        fitted.resize(wires.len(), Vec::new());
-        (0..wires.len()).filter(|&w| fresh[w]).for_each(|w| fitted[w].clone_from(&runs[w]));
-        let (paths, off): (Vec<Vec<Piece>>, Vec<Option<(V3, f64)>>) = drawn.iter().map(|(p, o, _)| (p.clone(), *o)).unzip();
-        let wide = wires.iter().map(|w| w.kind.radius).fold(0., f64::max) + gap;
-        loom.looked = paths.iter().flatten().fold(loom.looked, |all, p| over(all, p.bounds(wide), wide));
         // Changing the contact stiffness alone cannot change the
         // clearance of the same arcs against the same parts.
         if lay != runs {
             checked = None;
         }
+        // Even a fit within TRUE can round a bend into the socket where
+        // the wire leaves it. Once contact is firm and the rods stay put,
+        // try one finer fit per wire. Check the new arcs from scratch.
+        if loom.contact.hard >= FIRM * HARD
+            && let Some((faults, _)) = &checked
+        {
+            let mut changed = false;
+            for (w, (path, off, arcs)) in drawn.iter_mut().enumerate() {
+                let wire = &wires[w];
+                let n = arcs.len() / 2;
+                let next = finer(n);
+                let free = loom.lengths[w] - wire.a.lead - wire.b.lead;
+                if !refined[w]
+                    && !fresh[w]
+                    && off.is_none()
+                    && next > n
+                    && next <= FINER * first_arcs(free, wire.kind.bend)
+                    && faults.iter().any(|f| matches!(*f, Trouble::Part(i, _, k, _) if w == i && wire.socket(k) != [0.; 2]))
+                {
+                    if (loom.stop)() {
+                        return Err(Trouble::Stopped);
+                    }
+                    refined[w] = true;
+                    if let Ok((p, None, k)) = loom.arcs(w, Fit::Path(next, None)) {
+                        (*path, *arcs) = (p, k);
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                checked = None;
+            }
+        }
+        fitted.resize(wires.len(), Vec::new());
+        (0..wires.len()).filter(|&w| fresh[w]).for_each(|w| fitted[w].clone_from(&runs[w]));
+        let (paths, off): (Vec<Vec<Piece>>, Vec<Option<(V3, f64)>>) = drawn.iter().map(|(p, o, _)| (p.clone(), *o)).unzip();
+        let wide = wires.iter().map(|w| w.kind.radius).fold(0., f64::max) + gap;
+        loom.looked = paths.iter().flatten().fold(loom.looked, |all, p| over(all, p.bounds(wide), wide));
         lay = runs;
         let (mut faults, pins) = checked.get_or_insert_with(|| loom.faults(&paths, false)).clone();
         let worst = off.iter().enumerate().filter_map(|(w, off)| off.map(|(at, by)| (w, at, by))).max_by(|a, b| a.2.total_cmp(&b.2));
@@ -3551,6 +3658,8 @@ fn fit_rest(loom: &mut Loom) -> Result<Settled, Trouble> {
             // slide off only once both fit, so a fall into a neighbour
             // still finding its place cannot wedge them together.
             if let Some(w) = loom.release(vec![true; wires.len()])? {
+                // After a slide the new rest needs its own fit.
+                refined.fill(false);
                 trouble = Some(Trouble::Restless(w));
                 continue;
             }

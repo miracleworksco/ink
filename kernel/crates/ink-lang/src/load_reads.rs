@@ -78,9 +78,14 @@ pub(crate) struct LoadReads {
     pub(crate) forms: FxMap<String, Arc<[Read]>>,
     /// What chose the file being read.
     pub(crate) file: ReadSet,
-    /// A number with no value that something went by, the first: what the load made of it, it made by a 0 that stands for
-    /// none (`Doc::unfounded`).
+    /// A number that something went by with no value, or that may be another, the first: what the load made of it, it made by a
+    /// 0 that stands for none, or by one of its values (`Doc::unfounded`).
     undefined: std::cell::RefCell<Option<String>>,
+    either: std::cell::RefCell<Option<String>>,
+    /// The first that a wire may be laid by (`Doc::either`), each choice by the allowance it turns on, and whether a wiring is read.
+    wires: std::cell::RefCell<Option<String>>,
+    jumps: std::cell::RefCell<FxMap<usize, String>>,
+    pub(crate) wiring: std::cell::Cell<bool>,
     /// The load-time choices of the solid alone, followed through shape-of.
     pub(crate) shapes: FxMap<String, Arc<[Read]>>,
     /// Track file-level inputs separately from arguments in a shape with declared poses.
@@ -137,6 +142,57 @@ impl LoadReads {
         if !self.quiet.get() {
             self.undefined.borrow_mut().get_or_insert(why);
         }
+    }
+
+    /// As `note_undefined`, of a number that may be another: said in a warning too, as nothing else says it. One that only a
+    /// wiring goes by leaves its wires open (`Doc::either`), and what they are among as it was.
+    pub(crate) fn note_either(&self, why: String) {
+        if self.quiet.get() {
+            return;
+        }
+        if self.wiring.get() {
+            self.wires.borrow_mut().get_or_insert(why);
+            return;
+        }
+        self.either.borrow_mut().get_or_insert_with(|| why.clone());
+        self.note_undefined(why);
+    }
+
+    /// A choice that the allowance `k` may take either way, and why.
+    pub(crate) fn note_jump(&self, k: usize, why: String) {
+        if !self.quiet.get() {
+            self.jumps.borrow_mut().entry(k).or_insert(why);
+        }
+    }
+
+    pub(crate) fn jumped(&self, reads: &[usize]) -> Option<String> {
+        let jumps = self.jumps.borrow();
+        reads.iter().find_map(|k| jumps.get(k)).cloned()
+    }
+
+    /// Why a wire may be laid by one of two values: a number of its own, or a choice among what the load, or `placed`, reads.
+    pub(crate) fn laid_by_one(&self, placed: impl FnOnce() -> Vec<usize>) -> Option<String> {
+        if let Some(why) = self.wires.borrow().clone() {
+            return Some(why);
+        }
+        if self.jumps.borrow().is_empty() {
+            return None;
+        }
+        let gone_by: Vec<usize> = self.all().into_iter().filter_map(|r| if let Read::Param(k) = r { Some(k) } else { None }).collect();
+        self.jumped(&gone_by).or_else(|| self.jumped(&placed()))
+    }
+
+    /// Nothing `ask` reads is noted as read.
+    pub(crate) fn quietly<T>(&self, ask: impl FnOnce() -> T) -> T {
+        let was = self.quiet.replace(true);
+        let out = ask();
+        self.quiet.set(was);
+        out
+    }
+
+    /// Why a number that something went by may be another.
+    pub(crate) fn take_either(&self) -> Option<String> {
+        self.either.take()
     }
 
     pub(crate) fn take_undefined(&self) -> Option<String> {

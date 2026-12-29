@@ -118,10 +118,7 @@ fn prove_now(tape: &Arc<Tape>, except: Option<&query::Except>, ctx: &Ctx, lo: V3
             return Some(p);
         }
     }
-    match probe {
-        Some(probe) => query::prove_empty_unlimited_within(tape, e.as_ref(), ctx, lo, hi, opts.res, opts.floor(), opts.tol, probe.min(opts.boxes)),
-        None => Some(query::prove_empty_within(tape, e.as_ref(), ctx, lo, hi, opts.res, opts.floor(), opts.tol, opts.boxes)),
-    }
+    query::prove_budgeted(tape, e.as_ref(), ctx, lo, hi, opts, probe)
 }
 
 /// Steps in t past which a shape is mostly its own motion: a routed cable that follows a part is ten thousand.
@@ -167,7 +164,7 @@ fn prove_by_slices(tape: &Arc<Tape>, except: Option<&query::Except>, param: Opti
             None => None,
         };
         let still = Ctx::new(over.t, over.params.clone());
-        let p = query::prove_empty_within(&held(tape)?, e.as_ref(), &still, lo, hi, opts.res, opts.floor(), opts.tol, boxes);
+        let p = query::prove_budgeted(&held(tape)?, e.as_ref(), &still, lo, hi, &ProofOptions { boxes, ..*opts }, None)?;
         p.exact().then_some(p)
     };
     let parts = if a < b { 16 } else { 1 };

@@ -58,6 +58,15 @@ export class Renderer extends RendererPlan {
     return this.animating() || performance.now() - this.lastMoveAt < SETTLE_DELAY_MS;
   }
 
+  /** Whether a viewport has more pictures to draw, including refinement after a move. */
+  needsFrame(moving = this.inMotion()): boolean {
+    if (!this.state) return false;
+    // During compilation draw only the first preview and each change. Further samples are
+    // the compiled picture's, and drawing them now holds that picture back.
+    if (this.previewHeld) return this.previewEpoch !== this.pickEpoch || this.animating();
+    return this.dirty || moving || this.restSample < REST_SAMPLES;
+  }
+
   /** Render one frame if needed; returns stats if a frame was rendered. */
   async step(dtSec: number): Promise<FrameStats | null> {
     if (this.destroyed || !this.state || !this.passes.eye || !this.passes.shade || this.inFlight || this.pickPending || this.idlePending > 0) return null;
@@ -68,14 +77,7 @@ export class Renderer extends RendererPlan {
     // (A moving frame or fast resting sample keeps up to MOVING_IN_FLIGHT - 1 on the GPU; heavy
     // resting frames, sample 1, native tiles, and profiling drain to 0 before starting.)
     const movingSoon = this.inMotion();
-    // Nothing more to draw: the resting picture has its samples. While the compiled passes are made
-    // (`previewHeld`, for a second at most), only what `markDirty` asked for is drawn, the first picture then each change:
-    // its further samples, and a pass of its own made late (the floor's map), are the compiled
-    // passes' picture's to show. (Drawn meanwhile, the interpreter's frames kept the GPU from the
-    // compiles and held that picture back.)
-    const nothingDue = (moving: boolean) =>
-      this.previewHeld ? this.previewEpoch === this.pickEpoch && !this.animating() : !this.dirty && !moving && this.restSample >= REST_SAMPLES;
-    if (nothingDue(movingSoon)) {
+    if (!this.needsFrame(movingSoon)) {
       return null;
     }
     const restKeep = (): number => {
@@ -128,7 +130,7 @@ export class Renderer extends RendererPlan {
         }
       }
 
-      if (nothingDue(isMoving)) {
+      if (!this.needsFrame(isMoving)) {
         return null;
       }
       const asked = this.pickEpoch;

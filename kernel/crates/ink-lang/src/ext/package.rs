@@ -232,6 +232,13 @@ pub trait Form: Any + Send + Sync {
     fn provider(&self, _doc: &Doc) -> Option<Arc<dyn ParamProvider>> {
         None
     }
+    /// This provider checks the direct speed reads of this input on its
+    /// own time span. Other uses of the field and its providers still need
+    /// their ordinary motion checks.
+    fn checks_clock(&self, _source: &dyn Form, _field: NodeId) -> bool {
+        false
+    }
+
     fn integration_inputs(&self) -> &[NodeId] {
         &[]
     }

@@ -5,8 +5,10 @@
 
 use crate::pack;
 use crate::power::touched;
+use crate::signal::{Reads, reads};
+use crate::states::Moves;
 use crate::world::{Copper, World};
-use crate::{HANGS, How, Load, NO_FAULT, NOT_SAID, Pin, Set, Source, Wiring, amperes, at_most, change, fact, lacking, n, same_pins, under};
+use crate::{Condition, HANGS, How, Level, Load, NO_FAULT, NOT_SAID, Pin, Set, Source, Wiring, amperes, at_most, change, fact, lacking, n, same_pins, under};
 use ink_claims::{Fact, Lack, Verdict, Whose, lack};
 use std::collections::BTreeMap;
 
@@ -51,6 +53,60 @@ fn voltage(w: &Wiring, charger: &[Pin], target: String, expected: Option<f64>) -
     f
 }
 
+// Unlike a voltage supply, a charger may never reach its target under load. Flag
+// the exposure on the two actual nets without driving the discharge circuit.
+fn shared_rail(world: &World, charger: &[Pin], facts: &mut Vec<Fact>) {
+    let (w, copper) = (world.w, &world.copper);
+    let pin = &w.pins[charger[0]];
+    let Some(target) = pin.charge_volts else { return };
+    let high = target + target * pin.charge_tolerance_percent.unwrap_or_default() / 100.0;
+    let across = |c: &Copper, p, q| c.same(charger[0], p) && c.same(charger[1], q);
+    let inner = std::cell::LazyCell::new(|| w.inner());
+    let mut loads = vec![];
+    for (i, load) in w.loads.iter().enumerate() {
+        let [a, b] = load.pins[..] else { continue };
+        if world.idle[i] || load.ac || !load.known {
+            continue;
+        }
+        // Permanent links inside the charger can give its discharge port another
+        // name. An externally wired sense pair is still a separate input.
+        let connected = |c| across(c, a, b) || load.either_way && across(c, b, a);
+        if connected(copper) && (w.part(a) != w.part(charger[0]) || !connected(&inner)) {
+            loads.push(load);
+        }
+    }
+    for pins in pairs(loads.iter().map(|l| &l.pins)) {
+        // An unknown alternative leaves this open. A higher range that starts
+        // above the charge voltage cannot cover the gap between two ratings.
+        let Some(ratings) = loads.iter().filter(|l| same_pins(&l.pins, pins)).map(|l| l.volts).collect::<Option<Vec<_>>>() else { continue };
+        let applicable = ratings.into_iter().filter(|v| at_most(v.borne().0, high));
+        let Some(v) = applicable.max_by(|a, b| a.borne().1.total_cmp(&b.borne().1)) else { continue };
+        let limit = v.borne().1;
+        if at_most(high, limit) {
+            continue;
+        }
+        let (source, load) = (w.names(charger), w.names(pins));
+        let (show, rating) = crate::voltage_words([high].into_iter(), [limit].into_iter());
+        let tolerance = pin.charge_tolerance_percent.map_or(String::new(), |p| format!(" with {p}% tolerance (about {} V at the high end)", show(high)));
+        let takes = if v.0 == v.1 {
+            format!("{} V nominal (assuming 110% or {} V under IEC 60204-1, 4.3)", show(v.0), rating(limit))
+        } else {
+            format!("rated for {} to {} V", show(v.0), rating(limit))
+        };
+        let says = format!(
+            "{source} targets {} V{tolerance} on the same two rails as {load}, {takes}. What reaches the load while charging depends on current and voltage drop",
+            show(target)
+        );
+        let remedy = if w.part(pins[0]) == w.part(charger[0]) {
+            "verify that this input can take the full charging voltage"
+        } else {
+            "disconnect this load while charging or regulate its supply"
+        };
+        // A dual-role port can also have a separate battery target question.
+        facts.push(change(fact("charge-voltage", format!("{source} to load {load}"), HANGS, says), remedy));
+    }
+}
+
 /// What is said of one pair of pins, the least and the most of it: said twice, it is one or the other. None where one of them says no amps.
 fn amps(of: impl Iterator<Item = Option<[f64; 2]>>) -> Option<[f64; 2]> {
     of.collect::<Option<Vec<_>>>()?.into_iter().reduce(|a, b| [a[0].min(b[0]), a[1].max(b[1])])
@@ -68,7 +124,28 @@ fn pairs<'a>(of: impl Iterator<Item = &'a Vec<Pin>>) -> Vec<&'a Vec<Pin>> {
 }
 
 fn available(w: &Wiring, on: &[bool], s: &Source) -> bool {
-    !s.when.iter().any(|c| w.says_set(c) == Some(false) || matches!(c, crate::Condition::Powered(pins) if pins.iter().any(|&p| w.pins[p].unused && !on[p])))
+    !s.when.iter().any(|c| w.says_set(c) == Some(false) || matches!(c, Condition::Powered(pins) if pins.iter().any(|&p| w.pins[p].unused && !on[p])))
+}
+
+// A changeover contact can disconnect the load exactly when it enables charging.
+// A control used by the charger alone may have no place in the discharge states.
+fn may_run(world: &World, s: &Source) -> bool {
+    let moving = || world.plan.moves.iter().zip(world.state.is());
+    let high = |p| {
+        moving().find_map(|(m, &on)| matches!(m, Moves::Input(q) if world.copper.same(p, *q)).then_some(on)).or_else(|| match reads(world, p) {
+            Reads::Only(level) => Some(level == Level::High),
+            _ => None,
+        })
+    };
+    let powered = |pins: &[Pin]| moving().find_map(|(m, &on)| matches!(m, Moves::Coil(q) if same_pins(q, pins)).then_some(on)).or_else(|| world.pulls(pins));
+    s.when.iter().all(|c| match c {
+        Condition::State { part, state } => !world.plan.switches.iter().zip(world.state.set()).any(|(sw, &i)| sw.has(part, state) && sw.states[i] != state),
+        Condition::Powered(pins) => powered(pins) != Some(false),
+        Condition::Unpowered(pins) => powered(pins) != Some(true),
+        Condition::High(p) => high(*p) != Some(false),
+        Condition::Low(p) => high(*p) != Some(true),
+        Condition::Elsewhere(_) => true,
+    })
 }
 
 // An open cutout in one state says nothing about the charge current in another.
@@ -121,8 +198,13 @@ pub fn charge(world: &World) -> Vec<Fact> {
         // when the cells say nothing. A matching board never supplies the missing pack rating.
         let from = pairs(chargers.iter().map(|c| &c.pins));
         let row = if batteries.is_empty() && silent.is_empty() { w.charge_string(copper, from[0]) } else { None };
+        let set = |c: &Source| w.charges_with(c).map(|s| [s.amps, s.peak.unwrap_or(s.amps).max(s.amps)]).or(c.amps.map(|a| [a, a]));
         if at.0 != at.1 {
             for charger in &from {
+                let live = |s: &&Source| s.pins == **charger && set(s).is_none_or(|[_, peak]| peak > 0.0) && may_run(world, s);
+                if (!batteries.is_empty() || !silent.is_empty() || row.is_some()) && chargers.iter().any(live) {
+                    shared_rail(world, charger, &mut facts);
+                }
                 for battery in batteries.iter().chain(&silent) {
                     facts.push(voltage(w, charger, w.names(battery), full(w, battery)));
                 }
@@ -156,7 +238,6 @@ pub fn charge(world: &World) -> Vec<Fact> {
             continue;
         }
         // What an output charges with, or what it is set to; and what a battery bears.
-        let set = |c: &Source| w.charges_with(c).map(|s| [s.amps, s.peak.unwrap_or(s.amps).max(s.amps)]).or(c.amps.map(|a| [a, a]));
         let sum = |of: Vec<Option<[f64; 2]>>| of.into_iter().try_fold([0.0, 0.0], |a, b| b.map(|b| [a[0] + b[0], a[1] + b[1]]));
         let pushes: Vec<Option<[f64; 2]>> = from.iter().map(|p| amps(chargers.iter().filter(|c| same_pins(&c.pins, p)).map(|c| set(c)))).collect();
         let each: Vec<Option<[f64; 2]>> =

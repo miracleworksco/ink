@@ -89,10 +89,19 @@ fn cmd_effort(s: &mut ModelView, a: &Args) -> Result<J, InkError> {
     if let Some(why) = model.any_wires() {
         out["wires_left_out"] = json!(why);
     }
+    let mut off: Vec<String> = (0..model.actuators.len()).filter_map(|a| model.effort_wires_off(a).map(|why| format!("{}: {why}", model.actuators[a].path))).collect();
+    if !off.is_empty() {
+        off.sort_unstable();
+        out["wires_not_counted"] = json!(off);
+    }
     if let Some(why) = model.any_friction() {
         out["friction_left_out"] = json!(why);
     }
-    out["method"] = json!(method);
+    out["method"] = if span.is_some() {
+        json!(format!("{method} The rms estimate integrates between samples. A direct upper limit on effort-rms checks rms + rms_band when it holds."))
+    } else {
+        json!(method)
+    };
     out["accuracy"] = J::Null;
     supplied(&mut out["actuators"], &model, sprung.as_ref(), span.ok_or(s.ctx.t));
     for i in 0..model.actuators.len() {
@@ -249,8 +258,8 @@ fn read_as(s: &mut ModelView, target: &str, span: Option<(f64, f64)>, kinematic:
 
 const EFFORT_MOMENT: &str = "inverse dynamics of the rigid mechanism at moment t, from the written motion's position, speed and acceleration there \
     and the masses measured (masses): an estimate";
-const EFFORT_SPAN: &str = "inverse dynamics of the rigid mechanism at the span's ends and the middle of each step (motion.basis): each peak, margin \
-    and RMS is of those moments, an estimate between them; a `bound` is how far bodies read round may move it, at any angle of their spins";
+const EFFORT_SPAN: &str = "inverse dynamics of the rigid mechanism at the span's ends and the middle of each step (motion.basis). Peaks and margins are estimates \
+    from those samples. A `bound` only measures the effect of treating spinning bodies as round.";
 const MODES: &str = "the mechanism linearised about its pose at t: its generalized inertia there on the stiffnesses stated (springs), each \
     joint they hold given a coordinate of its own (released), the rest rigid; gravity's and tensions' stiffness, damping and belts' mass are \
     left out; the bodies' masses, centres and inertias read as measured, exactly (no band for what their measures are known to): an \
@@ -349,7 +358,12 @@ pub(crate) fn supplied(actuators: &mut J, model: &Model, sim: Option<&Result<std
                         {
                             j["margin"] = row(*e, m);
                         }
-                        j["rms"] = sim.rms(i, span).map_or(J::Null, |r| n(k * r));
+                        if let Ok(rms) = sim.rms(i, span) {
+                            j["rms"] = n(k * rms);
+                            j["rms_band"] = n(k * sim.rms_band(i, span));
+                        } else {
+                            j["rms"] = J::Null;
+                        }
                         j["band"] = n(k * sim.widest(i, span));
                         j["band_kind"] = json!("measured");
                         j["loose"] = J::Array(joined(&steps.loose).into_iter().map(|(a, b)| bounds(a, b)).collect());
@@ -357,6 +371,10 @@ pub(crate) fn supplied(actuators: &mut J, model: &Model, sim: Option<&Result<std
                     }
                 }
             }
+        }
+        if let Some(why) = model.wire_omission(a) {
+            j["partial"] = json!(true);
+            j["left_out_wires"] = json!(format!("Spring effort, margin and RMS exclude wire contact. {why}"));
         }
         j["method"] = json!(SPRING);
         j["rigid"] = rigid;
@@ -454,6 +472,9 @@ fn reaction(model: &Model, r: usize) -> J {
             j[key] = json!(list);
         }
     }
+    if model.bearing_open(r) {
+        j["loss_open"] = json!(crate::reactions::BEARING_OPEN);
+    }
     j
 }
 
@@ -477,6 +498,14 @@ fn coupling_loss(model: &Model, name: &str) -> &'static str {
     if model.gives_efficiency(name) { "unknown: its parts move apart in no one carrier's frame, where its loss would be found" } else { "unknown: no efficiency given" }
 }
 
+/// The least and most effort `k` may be over these moments, where that is past what it reads (`Model::effort_open`).
+fn loss_open<'a>(j: &mut J, model: &Model, k: usize, at: impl Iterator<Item = &'a Moment> + Clone) {
+    if at.clone().any(|m| model.effort_open(k, m).iter().any(|x| *x > m.noise(k))) {
+        let [least, most] = at.map(|m| model.effort_ends(k, m)).fold([f64::INFINITY, f64::NEG_INFINITY], |[l, h], [x, y]| [l.min(x), h.max(y)]);
+        j["loss_open"] = json!({"effort": [n(least), n(most)], "why": crate::reactions::BEARING_OPEN});
+    }
+}
+
 fn unseparated(j: &mut J, model: &Model) {
     if !model.unseparated.is_empty() {
         j["unseparated"] = json!(model.unseparated);
@@ -497,6 +526,7 @@ pub(crate) fn at_moment(model: &Model, m: &Moment) -> (Vec<J>, Vec<J>, Vec<J>, V
             if m.loss_bound[k] > 0.0 {
                 j["loss_bound"] = n(m.loss_bound[k]);
             }
+            loss_open(&mut j, model, k, [m].into_iter());
             if !model.effort_whole(k, m) {
                 if !j["effort"].is_null() && model.own_refusal(k, m, true).is_none() {
                     j["effort_incomplete"] = j["effort"].take();
@@ -582,6 +612,7 @@ fn over_span(model: &Model, span: (f64, f64), at: &[(f64, std::sync::Arc<Moment>
             if most > 0.0 {
                 j["loss_bound"] = n(most);
             }
+            loss_open(&mut j, model, k, at.iter().map(|(_, m)| &**m));
             let refusal = at.iter().find_map(|(_, m)| Some((m.t, model.refusal(k, m)?)));
             let refused = refusal.is_some();
             if let Some((t, why)) = refusal {
@@ -592,7 +623,12 @@ fn over_span(model: &Model, span: (f64, f64), at: &[(f64, std::sync::Arc<Moment>
                 let key = if at.iter().all(|(_, m)| model.effort_whole(k, m)) { "peak" } else { "peak_incomplete" };
                 j[key] = json!({"effort": n(e), "t": n(m.t), "rate": n(m.rate[k]), "reflected_inertia": n(m.reflected[k])});
             }
-            j["rms"] = if refused { J::Null } else { model.rms_read(k, span).map_or(J::Null, |r| n(r.0)) };
+            if !refused && let Ok((rms, band)) = model.rms_read(k, span) {
+                j["rms"] = n(rms);
+                j["rms_band"] = n(band);
+            } else {
+                j["rms"] = J::Null;
+            }
             if !refused
                 && let Some((_, m)) =
                     at.iter().filter(|(_, m)| m.lo[k] <= m.hi[k] && (m.lo[k].is_finite() || m.hi[k].is_finite())).map(|(_, m)| (m.margin(k), m)).min_by(|x, y| x.0.total_cmp(&y.0))

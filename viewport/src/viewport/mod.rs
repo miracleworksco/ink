@@ -258,8 +258,7 @@ impl Viewport {
 
     pub fn load_ink_with(&mut self, path: &Path, options: OpenOptions) -> Result<ModelInfo, LoadError> {
         self.begin(path, options);
-        let r = self.open_now(path, self.march, false);
-        let info = self.opened(r, false);
+        let info = self.open_now(path, self.march, false);
         // (It is drawn whole, and is as large as its strands make it.)
         self.strands_waited = !self.options.fit_in_background;
         self.place_now();
@@ -273,9 +272,11 @@ impl Viewport {
         self.pending = Some(Pending::spawn(&self.wake, Default::default(), false, move |stop, in_gpu| job.open(now, None, stop, in_gpu)));
     }
 
-    fn open_now(&self, path: &Path, march: March, save: bool) -> load::OpenResult {
+    fn open_now(&mut self, path: &Path, march: March, save: bool) -> Result<ModelInfo, LoadError> {
         let (fw, fh) = self.v.full();
-        load::open(&self.v.gpu, path, &self.options, &self.cache, self.fit_now(save), march, fw as u64 * fh as u64)
+        let stop = Arc::default();
+        let r = load::open(&self.v.gpu, path, &self.options, &self.cache, self.fit_now(save), march, fw as u64 * fh as u64, &stop);
+        self.opened(r, save, stop)
     }
 
     fn job(&self, path: &Path, march: March) -> load::Job {
@@ -314,7 +315,7 @@ impl Viewport {
         self.looked = Instant::now();
     }
 
-    fn opened(&mut self, r: load::OpenResult, reload: bool) -> Result<ModelInfo, LoadError> {
+    fn opened(&mut self, r: load::OpenResult, reload: bool, stop: Arc<AtomicBool>) -> Result<ModelInfo, LoadError> {
         let reload = reload && self.v.model.is_some();
         match r {
             Ok((mut model, mut revision, info)) => {
@@ -333,10 +334,15 @@ impl Viewport {
                     self.looked = Instant::now();
                 }
                 self.show_opened_model(&info);
-                self.refine_later(&info, revision);
+                self.speed_up_ready = info.whole();
+                if self.speed_up_ready || !self.start_refine(revision, stop.clone()) {
+                    stop.store(true, Ordering::SeqCst);
+                    self.start_speed_up_if_ready();
+                }
                 Ok(info)
             }
             Err(load::Failed { error: e, files }) => {
+                stop.store(true, Ordering::SeqCst);
                 if let Some(watch) = &mut self.watch {
                     watch.extend(files);
                 }
@@ -364,7 +370,7 @@ impl Viewport {
         say_once(&mut self.said, &mut self.v.warnings, notes, fresh);
     }
 
-    fn start_refine(&mut self, revision: load::Revision) -> bool {
+    fn start_refine(&mut self, revision: load::Revision, stop: Arc<AtomicBool>) -> bool {
         let Some(path) = self.file.clone() else {
             return false;
         };
@@ -373,7 +379,7 @@ impl Viewport {
         self.unshown = Default::default();
         let (worker, unshown) = (self.fit_workers.clone(), self.unshown.clone());
         let of = self.info.as_ref().map_or(load::Shown::Part, ModelInfo::shown);
-        let pending = Pending::following(&self.wake, Default::default(), true, move |stop, in_gpu, give| {
+        let pending = Pending::following(&self.wake, stop, true, move |stop, in_gpu, give| {
             let show = |model| {
                 unshown.fetch_add(1, Ordering::SeqCst);
                 give(Some(model));
@@ -384,14 +390,6 @@ impl Viewport {
         });
         self.refine = Some((pending, revision));
         true
-    }
-
-    fn refine_later(&mut self, info: &ModelInfo, revision: load::Revision) {
-        let whole = info.whole();
-        self.speed_up_ready = whole;
-        if whole || !self.start_refine(revision) {
-            self.start_speed_up_if_ready();
-        }
     }
 
     fn start_speed_up_if_ready(&mut self) {
@@ -420,8 +418,7 @@ impl Viewport {
             return Err(LoadError { path: PathBuf::new(), stage: Stage::NoFile, message: "no .ink file was opened".into() });
         };
         self.retire_opens();
-        let r = self.open_now(&path, self.v.march().unwrap_or(self.march), true);
-        self.opened(r, true)
+        self.open_now(&path, self.v.march().unwrap_or(self.march), true)
     }
 
     fn reap_opens(&mut self) {
@@ -457,7 +454,7 @@ impl Viewport {
                 // (What another build kept is let go of whole: that read a std of its own, and nothing picked on it is on this.)
                 Ok(Ok(Some(made))) if self.info.as_ref().is_some_and(|i| i.older) && original.is_current() => {
                     self.retire_refine();
-                    return self.opened(Ok(made), true).ok().map(Event::Refined);
+                    return self.opened(Ok(made), true, Default::default()).ok().map(Event::Refined);
                 }
                 Ok(Ok(Some((mut model, mut revision, info)))) if revision == *original && original.is_current() => {
                     self.unshown.fetch_sub(usize::from(!info.whole()), Ordering::SeqCst);
@@ -481,7 +478,7 @@ impl Viewport {
                 r @ (Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected)) if self.v.provisional.is_some() && original.is_current() => {
                     let e = r.map_or_else(|_| self.panicked(), |r| r.err().expect("it failed"));
                     self.retire_refine();
-                    return self.opened(Err(e), true).err().map(Event::ReloadFailed);
+                    return self.opened(Err(e), true, Default::default()).err().map(Event::ReloadFailed);
                 }
                 r => {
                     match r {
@@ -504,10 +501,12 @@ impl Viewport {
             };
             began = Some(p.began);
             if let Some(r) = r {
-                let reload = p.reload;
-                self.retired.extend(self.pending.take().map(Pending::retire));
+                // On a save the first picture can still have proofs running. They and the refinement
+                // belong to the same open, stopped together when the model goes away.
+                let Pending { reload, worker, stop, .. } = self.pending.take().unwrap();
+                self.retired.push(worker);
                 self.looked = Instant::now();
-                return Some(match self.opened(r, reload) {
+                return Some(match self.opened(r, reload, stop) {
                     Ok(i) if reload => Event::Reloaded(i),
                     Ok(i) => Event::Loaded(i),
                     // A save can fail again before the first model is visible.

@@ -331,7 +331,7 @@ impl Fitting<'_> {
         make.sort_by(|&x, &y| self.guess(x).total_cmp(&self.guess(y)));
         let (left, made) = (Mutex::new(make.clone()), Mutex::new(Vec::with_capacity(make.len())));
         let o = crate::fit::Options { rough: true, cuts: 0, tol: 0.02, least: 0.02 * self.mm, ..Default::default() };
-        let (late, memo) = (crate::fit::Late::new(None).or_cancelled(self.cx.cancel), crate::fit::Memo::default());
+        let (late, memo) = (crate::fit::Late::new(None).or_cancelled(self.cx.cancel).or_abandoned(&self.cx.abandoned), crate::fit::Memo::default());
         let cut = |i: usize| {
             let b = self.body(i).1;
             let mut cell = ROUGH * body_cell(b.lo, b.hi, self.mm);
@@ -390,13 +390,14 @@ pub(super) fn filled(exact: &Fitted, rough: &Fitted) -> Fitted {
     Fitted { boxes: d.cells.len(), store: Box::new(d), refused: 0, formulas: None }
 }
 
-/// The threads a fit after the first picture runs on: all but two of the machine's, each giving way
-/// to whatever else wants to run (the picture, and every other program).
+/// Leave two threads for the picture and other programs where we can. On a small machine
+/// leave one so a pair of slow fits need not hold up every other part. All fit threads give way.
 fn background() -> &'static rayon::ThreadPool {
     static POOL: std::sync::LazyLock<rayon::ThreadPool> = std::sync::LazyLock::new(|| {
         let n = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let spare = if n <= 4 { 1 } else { 2 };
         rayon::ThreadPoolBuilder::new()
-            .num_threads(n.saturating_sub(2).max(1))
+            .num_threads(n.saturating_sub(spare).max(1))
             .thread_name(|k| format!("ink-fit-{k}"))
             .start_handler(|_| crate::load::give_way())
             .build()
@@ -473,7 +474,7 @@ pub(super) fn fit_bodies(
         // (One that goes on after the first picture takes as long as it takes.)
         let seconds = seconds.filter(|_| updates.is_none());
         let deadline = seconds.and_then(|s| std::time::Duration::try_from_secs_f64(s).ok()).and_then(|d| began_fit.checked_add(d));
-        let late = crate::fit::Late::new(deadline).or_cancelled(cancel);
+        let late = crate::fit::Late::new(deadline).or_cancelled(cancel).or_abandoned(&cx.abandoned);
         type KeyedBody = (Option<cache::Key>, usize, Option<Arc<Vec<crate::fit::Step>>>);
         let keyed: Vec<KeyedBody> = bodies
             .par_iter()
@@ -597,6 +598,7 @@ pub(super) fn fit_bodies(
         compiled_done.store(counts.reused, Ordering::Relaxed);
         if let Some(cb) = on_progress
             && !misses.is_empty()
+            && !cx.stopped()
         {
             cb(OpenProgress { stage: OpenStage::Compiling, done: counts.reused.min(total_bodies), total: total_bodies });
         }
@@ -621,7 +623,9 @@ pub(super) fn fit_bodies(
             let n = compiled_done.fetch_add(ks.len(), Ordering::SeqCst) + ks.len();
             #[cfg(test)]
             stop.check(kept(), cancel);
-            if let Some(cb) = on_progress {
+            if let Some(cb) = on_progress
+                && !cx.stopped()
+            {
                 cb(OpenProgress { stage: OpenStage::Compiling, done: n.min(total_bodies), total: total_bodies });
             }
             let _ = tx.send((i, f));

@@ -300,6 +300,7 @@ pub fn material_left_warning(cells: usize, at: V3, of: &str) -> String {
 }
 
 pub fn interface_shared_what(cells: usize, at: V3, plane: f64, of: &str) -> String {
+    let at = crate::cells::rounded(at);
     format!(
         "an interface between materials less than half a cell off a plane of cells of {plane} mm: {cells} {of}, one centred at {at:?}, \
          hold a face parallel to that plane between their centres and it; a cell takes its centre's value, so these cells and those twice \
@@ -313,8 +314,8 @@ pub fn interface_stepped_what(cells: usize, at: V3, of: &str) -> String {
         "an interface between materials that is not flat along the cells: {cells} {of}, one centred at {at:?}, hold two materials not as \
          layers along one axis, alike across their row (a face oblique to the cells, or curved, or its edge); a cell takes its centre's \
          value, so the cells along the face are a stair of one material or the other on any cells, and their agreement does not show its \
-         error (a soft band's face turned a degree read 36 times its stress; an insulating face turned 2, 9 K low). Turn the part so the \
-         face lies along an axis"
+         error (a soft band's face turned a degree read 36 times its stress; an insulating face turned 2, 9 K low). Smaller cells \
+         do not settle it. Turn the part so a flat face lies along an axis; a curved one is not settled"
     )
 }
 

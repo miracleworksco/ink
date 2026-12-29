@@ -200,7 +200,8 @@ pub fn plan_meshes(s: &mut Session, a: &Args, items: &[Item], how: &MeshHow) -> 
         return Err(InkError::msg("--accuracy is too small to measure a crossing"));
     }
     let mut playback = Playback::default();
-    if how.seen && items.iter().any(|it| moves(s, it)) {
+    // The load-pose picture only places each body here. Its moving wires have no other poses.
+    if how.seen && !(a.cmd == "render" && a.flag("load-pose")?) && items.iter().any(|it| moves(s, it)) {
         playback.sample(s, items)?;
     }
     // One picture is of this moment alone. An animation holds a part at every sample.

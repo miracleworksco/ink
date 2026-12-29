@@ -185,8 +185,20 @@ impl ModelInfo {
 
 pub(crate) type OpenResult = Result<Loaded, Failed>;
 
-pub(crate) fn open(gpu: &Arc<Gpu>, path: &Path, options: &ink_open::Options, cache: &ink_open::BodyCache, now: ink_open::FitNow, march: March, pixels: u64) -> OpenResult {
-    open_with(None, || Some(gpu.clone()), path, options, cache, now, None, march, pixels)
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open(
+    gpu: &Arc<Gpu>,
+    path: &Path,
+    options: &ink_open::Options,
+    cache: &ink_open::BodyCache,
+    now: ink_open::FitNow,
+    march: March,
+    pixels: u64,
+    stop: &Arc<AtomicBool>,
+) -> OpenResult {
+    // Only a provisional open can leave work running after this blocking call.
+    let cancel = matches!(now, ink_open::FitNow::For(_)).then_some(stop);
+    open_with(cancel, || Some(gpu.clone()), path, options, cache, now, None, march, pixels)
 }
 
 /// A model being read while there is no GPU to draw it with yet: a window and a device take as long to come as most
@@ -205,10 +217,14 @@ pub(crate) struct Reading {
     thread: std::thread::JoinHandle<Result<ink_open::Opened, ink_open::OpenFailure>>,
 }
 
-/// Stops a read that nobody took.
+/// Stops work that nobody took.
 pub(crate) struct Stopper(Option<Arc<AtomicBool>>);
 
 impl Stopper {
+    pub fn new(stop: Arc<AtomicBool>) -> Self {
+        Self(Some(stop))
+    }
+
     pub fn take(mut self) -> Arc<AtomicBool> {
         self.0.take().expect("taken once")
     }
@@ -234,7 +250,7 @@ impl Opening {
         let (file, asked, with, cancel) = (path.to_path_buf(), drawn_here(&options), cache.clone(), stop.clone());
         let now = first_fit(&options);
         let read = Reading { began: Instant::now(), thread: std::thread::spawn(move || read(&file, &asked, &with, now, Some(&cancel))) };
-        Opening { path: path.to_path_buf(), options, cache, stop: Stopper(Some(stop)), read }
+        Opening { path: path.to_path_buf(), options, cache, stop: Stopper::new(stop), read }
     }
 }
 

@@ -146,6 +146,14 @@ impl Doc {
         if refused.is_empty() { None } else { self.read_in(roots, ctx, |k| refused.get(&k).copied()) }
     }
 
+    /// Account for sources a full measurement would read, without working out the densities.
+    /// With only unconditional file reads, all those inputs are already in the model.
+    pub fn settle_mass_sources(&mut self, roots: &[NodeId]) {
+        if !self.published.is_empty() && self.may_read_other_files() {
+            self.settle(roots);
+        }
+    }
+
     /// Finds what the published masses `roots` read are published for, which may be another load of the file.
     fn settle(&mut self, roots: &[NodeId]) {
         if self.solves.iter().all(|s| !s.on_demand) {

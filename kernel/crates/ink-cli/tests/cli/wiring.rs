@@ -653,9 +653,11 @@ fn a_fault_that_hangs_on_what_nobody_said_is_told_as_that() {
     let held_up = proof["blockers"].as_array().unwrap().iter().any(|b| b["detail"].as_str().unwrap().starts_with("'off': a fault, unless something not said is otherwise: "));
     assert!(held_up, "{}", pretty(&proof["blockers"]));
     let plain = ask("require", "", &["--plain"]).stdout;
-    assert!(plain.contains("no fault was found, 1 more is one unless something not said is otherwise") && plain.contains("still has power, 12 V"), "{plain}");
+    let summary = "0 confirmed faults, 1 possible fault in";
+    assert!(plain.contains(summary) && !plain.contains("no fault was found") && plain.contains("still has power, 12 V"), "{plain}");
+    assert!(proof["wiring_not_proven_safe"].as_str().unwrap().contains(summary), "{}", pretty(&proof));
     let off = ask("require", " (when (powered in/+ in/-))", &["--plain"]).stdout;
-    assert!(!off.contains("unless something not said"), "{off}");
+    assert!(!off.contains("unless something not said") && !off.contains("possible fault"), "{off}");
 }
 
 /// Two halves of a plug, one of a supply and one of a lamp: nothing of it rests on an estimate, so all but the wiring is proven.
@@ -674,6 +676,10 @@ fn a_proof_passes_beside_a_wiring_and_says_that_is_not_proven_safe() {
     let proof = |file: &str| s.ink(["check", file, "--stage", "proof", "--require-proven"]).run();
     let good = proof(&s.model("good.ink", &model(24)));
     let d = good.json();
+    // Loading alone asks nothing of it, and says so.
+    let loaded = s.ink(["check", &s.model("loaded.ink", &model(24))]).run().json();
+    assert!(loaded["verdict"] == "passed" && loaded["not_asked"] == "its requirements and its wiring", "{}", pretty(&loaded));
+    assert!(d["not_asked"].is_null(), "{}", pretty(&d));
     assert!(good.code == Some(0) && d["verdict"] == "passed", "{}", pretty(&d));
     assert!(d["coverage_line"].as_str().unwrap().contains("searched for faults, NOT proven safe: wiring"), "{}", pretty(&d));
     assert!(d["wiring_not_proven_safe"].is_string() && d["not_checked"][0]["ask"] == "Is its wiring safe?", "{}", pretty(&d));
@@ -1244,4 +1250,159 @@ fn a_hold_is_looked_at_again_when_only_what_belongs_to_it_changes() {
     assert!(!refused(drawn, "kept"));
     assert!(refused(&own, "fresh"), "as it is loaded alone");
     assert!(refused(&own, "kept"), "after the other");
+}
+
+#[test]
+fn a_wire_that_may_not_lie_is_not_clear_by_estimate() {
+    let s = Scratch::new("wire-edge");
+    let said = |name: &str, items: &str, target: &str| {
+        let model = format!(
+            r#"(import "std") (t-span 0 1s) (def face (polygon (vec (vec 0 0) (vec 3 4) (vec 0 4)))) (def shift (select (warp face 0 2 0) 5 0))
+            (body sock (shape (box-bounds -2 2 -2 2 -4 0)) (port p (at) (pins pin) (lead 4)))
+            (body pair (shape (box-bounds -2 2 -4 4 -4 0)) (port q (at) (pins a b) (pitch 3) (lead 4)))
+            (body moved (shape (box-bounds -2 2 -4 4 -4 0)) (port q (at (move 0 (* 2 shift) 0)) (pins a b) (pitch 3) (lead 4)))
+            (body wall (shape (box 2 2 2))) (body plate (shape (box 4 4 60)))
+            (assembly ends (instance a sock (at (rot-y 90))) (instance b sock (at (rot-y -90) (move (+ 100 (* 10 (/ t 1s))) 0 0)))
+              (wiring loom (wire lead a/p b/p (fep-wire 24) (length 130))))
+            (assembly root {items})"#
+        );
+        let told = s.ink(["interfere", &s.model(&format!("{name}.ink"), &model), "--target", target]).run().json();
+        let clear = told["pairs_apart_by_estimated_boxes"].as_u64().unwrap_or(0) > 0 || told["pairs"].as_array().unwrap().iter().any(|p| p["status"] == "holds");
+        clear.then(|| name.to_string())
+    };
+    let ends = "(instance a sock (at (rot-y 90))) (instance b sock (at (rot-y -90) (move (+ 100 (* 10 (/ t 1s))) 0 0))) (instance stop wall (at (move 50 5 -24)))";
+    let pair = "root/loom/lead,root/stop";
+    let wrong: Vec<String> = [
+        said("obstacle", &format!("{ends} (instance gate plate (at (move 8 (- 8 (* 1.6 shift)) -10))) (wiring loom (wire lead a/p b/p (fep-wire 24) (length 130)))"), pair),
+        said("gap", &format!("{ends} (instance gate plate (at (move 8 5 -10))) (wiring loom (clearance (+ 0.1 shift)) (wire lead a/p b/p (fep-wire 24) (length 130)))"), pair),
+        said(
+            "parent",
+            "(instance ends ends) (instance stop wall (at (move 50 5 -24))) (instance gate plate (at (move 8 (- 8 (* 1.6 shift)) -10)))",
+            "root/ends/loom/lead,root/stop",
+        ),
+        said(
+            "cores",
+            r#"(instance a pair (at (rot-y 90))) (instance b moved (at (rot-y -90) (move 160 0 0))) (instance stop plate (at (move 152 10 0)))
+              (wiring loom (wire lead (wire-make 1.6 10 16 120 1200 "cable" (vec "moving-bend" 10mm) (vec "cores" "r" "k") (vec "core" (fep-wire 26)))
+                (cores (r a/q/a b/q/a) (k a/q/b b/q/b)) (strip from 30) (strip to 40)))"#,
+            "root/loom/lead.r-to,root/stop",
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    assert_eq!(wrong, [""; 0], "called clear by estimate");
+}
+
+/// A wire's own make may turn on such a point too. The contact takes the thinner of the two alone. A choice that nothing of the design
+/// reads leaves its wires as they are.
+#[test]
+fn a_wire_of_one_of_two_makes_is_not_proven_to_fit() {
+    let s = Scratch::new("wire-edge-make");
+    let fits = |name: &str, x: &str, gauge: &str| {
+        let model = format!(
+            r#"(import "std") (t-span 0 1s) (def face (polygon (vec (vec 0 0) (vec 3 4) (vec 0 4)))) (def gauge (select (warp face {x} 2 0) 16 24))
+            (body sock (shape (box-bounds -2 2 -2 2 -4 0)) (port p (at) (pins pin) (lead 4) (takes-wire (awg 24 20))))
+            (assembly root (instance a sock (at (rot-y 90))) (instance b sock (at (rot-y -90) (move 100 0 0))) (wiring loom (wire lead a/p b/p (fep-wire {gauge}))))"#
+        );
+        let told = s.ink(["require", &s.model(&format!("{name}.ink"), &model), "--name", "wiring:root/fits"]).run().json();
+        told["requirements"][0]["verdict"].as_str().unwrap().to_owned()
+    };
+    assert_eq!([fits("in", "0.5", "gauge"), fits("out", "-1", "gauge"), fits("on", "0", "gauge"), fits("unread", "0", "24")], ["no", "yes", "not settled", "yes"]);
+}
+
+/// The app's own check asks for the file's quick claims by name. A fault the search of the wiring found comes with them, and the rest of
+/// that search does not, but for how much of it there was.
+#[test]
+fn the_automatic_check_says_a_wiring_fault_no_one_asked_for() {
+    let s = Scratch::new("wired-automatic");
+    let model = |plus: &str, minus: &str| {
+        format!(
+            r#"(import "std")
+(body supply (shape (box-bounds -15 15 -10 10 0 20)) (port out (at (rot-x 90) (move 0 -10 10)) (pins + -) (pitch 6) (lead 3) (limit 10A 300V) (gives (+ -) 24V 5A (trip 6.5A))))
+(body lamp (shape (box-bounds -30 30 -8 8 0 14)) (port power (at (rot-x 90) (move -20 -8 7)) (pins + -) (pitch 6) (lead 3) (limit 10A 300V) (takes (+ -) 24V 0.1A)))
+(assembly root (instance psu supply (at (move -120 0 0))) (instance lamp lamp)
+  (wiring loom (wire p psu/out/+ lamp/power/{plus} (pvc-wire 18 "red")) (wire m psu/out/- lamp/power/{minus} (pvc-wire 18 "black"))))"#
+        )
+    };
+    let faults = |name: &str, model: String| {
+        let dir = s.path(name);
+        std::fs::create_dir(&dir).unwrap();
+        let said = s.ink(["check", &s.model(&format!("{name}.ink"), &model)]).env("INK_CHECK_SESSION", &dir).run().json();
+        let rows = said["requirements"].as_array().unwrap().clone();
+        assert!(!rows.is_empty() && said["wiring_not_proven_safe"].as_str().unwrap().contains("questions"), "{}", pretty(&said));
+        let searched: Vec<Value> = rows.into_iter().filter(|r| r["searched_for_faults"] == true).collect();
+        assert!(searched.iter().all(|r| r["verdict"] == "no"), "{searched:?}");
+        searched.iter().map(|r| (r["name"].as_str().unwrap().to_owned(), r["cases"].clone())).collect::<Vec<_>>()
+    };
+    assert_eq!(faults("right", model("+", "-")), []);
+    let crossed = "wiring:power/root/lamp/power/(+ -)".to_owned();
+    assert_eq!(faults("crossed", model("-", "+")), [(crossed.clone(), Value::Null)]);
+    // A fault at another of the design's cases only is said, and of which.
+    let cases = |body: &str| format!("(param volts 24 (cases 48))\n{}", body.replace("(gives (+ -) 24V", "(gives (+ -) (* volts 1V)"));
+    let at_one = faults("at-one-case", cases(&model("+", "-")));
+    assert!(at_one.len() == 1 && at_one[0].0 == crossed && at_one[0].1[0]["case"]["volts"] == 48.0, "{at_one:?}");
+}
+
+/// A proof cut off among its pairs says the wiring faults known by then, and that the rest was not asked. (What each stage would
+/// answer if it were the last is in the progress record: a call that is cancelled reads its answer there.)
+#[test]
+fn a_proof_cut_off_among_its_pairs_says_the_wiring_faults_it_knows() {
+    let s = Scratch::new("wired-cut-off");
+    let model = |second: &str| {
+        format!(
+            r#"(import "std")
+(body supply (shape (box-bounds -15 15 -10 10 0 20)) (port out (at (rot-x 90) (move 0 -10 10)) (pins + -) (pitch 6) (lead 3) (limit 10A 300V) (gives (+ -) 24V 5A (trip 6.5A))))
+(body lamp (shape (box-bounds -30 30 -8 8 0 14)) (port power (at (rot-x 90) (move -20 -8 7)) (pins + -) (pitch 6) (lead 3) (limit 10A 300V) (takes (+ -) 24V 0.1A)))
+(assembly root (instance psu supply (at (move -120 0 0))) (instance lamp lamp)
+  (wiring loom (wire p psu/out/+ lamp/power/- (pvc-wire 18 "red")) (wire m psu/out/- lamp/power/+ (pvc-wire 18 "black")) {second}))"#
+        )
+    };
+    let said = |name: &str, second: &str| {
+        let log = s.path(&format!("{name}.log"));
+        let told = s.ink(["check", &s.model(&format!("{name}.ink"), &model(second)), "--stage", "proof"]).env("INK_PROGRESS", &log).run().json();
+        let events: Vec<Value> = std::fs::read_to_string(&log).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let cut = events.into_iter().find(|e| e["status"] == "frames").unwrap()["answer"].clone();
+        (told, cut)
+    };
+    let no = |of: &Value| -> Vec<String> {
+        let rows = of["checks"]["requirements"]["requirements"].as_array().cloned().unwrap_or_default();
+        rows.iter().filter(|r| r["verdict"] == "no").map(|r| r["name"].as_str().unwrap().to_owned()).collect()
+    };
+    let (told, cut) = said("two", r#"(wire n psu/out/- lamp/power/+ (pvc-wire 18 "black"))"#);
+    let [crossed, seats] = ["wiring:power/root/lamp/power/(+ -)", "wiring:root/seats"].map(str::to_owned);
+    assert!(no(&told).contains(&crossed) && no(&told).contains(&seats), "{:?}", no(&told));
+    // Two wires in a terminal for one is known as soon as the design is loaded.
+    let asked = &cut["checks"]["requirements"];
+    assert!(no(&cut) == [seats] && cut["verdict"] == "failed" && cut["stopped"] == true && asked["verdict"] == "stopped", "{}", pretty(&cut));
+    assert!(asked["unfinished_requirements"].as_array().unwrap().iter().any(|n| n == "wiring:root/loom/ends"), "{}", pretty(asked));
+    // A crossed pair takes a search of the circuit. That runs while the pairs are asked, once the first of them are answered.
+    let busy: String = (0..10).map(|i| format!("(instance g{i} knot (at (move {} (* 2 (/ t 1s)) 150))) (instance p{i} pin (at (move {} 7.45{i} 150)))", 13 * i, 13 * i)).collect();
+    let slow = model("")
+        .replace("(assembly root", "(t-span 0 2s) (body knot (shape (max (box 10 10 10) (gyroid 5)))) (body pin (shape (sphere 2)))\n(assembly root")
+        .replace("(wiring loom", &format!("{busy}\n(wiring loom"));
+    let log = s.path("slow.log");
+    s.ink(["check", &s.model("slow.ink", &slow), "--stage", "proof"]).env("INK_PROGRESS", &log).run();
+    let log = std::fs::read_to_string(&log).unwrap();
+    let at = |what: &dyn Fn(&Value) -> bool| log.lines().position(|l| what(&serde_json::from_str(l).unwrap())).unwrap();
+    let [pairs, found, asked] = [at(&|e| e["status"] == "clearance"), at(&|e| e["requirement_update"]["row"]["name"] == crossed.as_str()), at(&|e| e["status"] == "requirements")];
+    assert!(pairs < found && found < asked, "{pairs} {found} {asked}");
+    // With nothing found, nothing is said to have been asked.
+    let (told, cut) = said("one", "");
+    assert!(no(&told) == [crossed] && cut["checks"]["requirements"]["verdict"] == "skipped", "{}", pretty(&cut));
+}
+
+/// The same where the time runs out among the requirements: one known broken from the load does not turn into one not reached.
+#[test]
+fn a_requirement_known_broken_stays_so_when_a_slow_one_takes_the_time() {
+    let s = Scratch::new("known-broken");
+    let model = r#"(import "std")
+(body pin (shape (sphere 1)))
+(assembly root (instance a pin) (instance b pin (at (move 10 0 0))) (relate a b (lambda (fa fb sa sb) (relation carriage))))
+(require slow (disjoint (max (box 40 40 40) (gyroid 2)) (max (box 40 40 40) (move (neg (gyroid 2)) 0.001 0 0))))
+(require oops (value 3 < 2))"#;
+    let told = s.ink(["check", &s.model("m.ink", model), "--stage", "proof", "--deadline-ms", "2000"]).run().json();
+    let verdict = |name: &str| told["checks"]["requirements"]["requirements"].as_array().unwrap().iter().find(|r| r["name"] == name).map(|r| r["verdict"].clone());
+    assert!(verdict("oops") == Some("no".into()) && verdict("slow") != Some("yes".into()), "{}", pretty(&told));
+    assert!(told["execution_status"] == "stopped" && told["verdict"] == "failed", "{}", pretty(&told));
 }

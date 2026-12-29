@@ -14,6 +14,7 @@ mod promise;
 mod range;
 mod scope;
 mod seam;
+mod series;
 
 #[cfg(test)]
 mod batch_tests;
@@ -60,3 +61,4 @@ pub use scope::{
     eval_interval_scope_blur_jump, eval_interval_scope_every, eval_interval_scope_once, unbroken_in_time,
 };
 pub(crate) use seam::{Seams, float as exact_float};
+pub use series::{Series, TERMS, eval_series};

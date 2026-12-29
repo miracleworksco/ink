@@ -4,7 +4,8 @@ use crate::memory;
 use crate::multigrid::Multigrid;
 use crate::numerics::{dot, expansion_sum, max_nonfinite, worse_rhs_pair};
 use crate::report::{
-    Footprint, Incomplete, NamedMessage, Report, Subject, SurfaceMeasure, Warning, cells_of, glued_warning_with, material_left_warning, spread_of, thin_left_warning, told_gap,
+    Footprint, Incomplete, NamedMessage, Report, Subject, SurfaceMeasure, Warning, cells_of, glued_warning_with, interface_shared_what, interface_stepped_what,
+    material_left_warning, material_left_what, spread_of, thin_left_warning, told_gap,
 };
 use crate::solution::{Landing, NO_FIX, Solution};
 use crate::surface::Facet;
@@ -592,7 +593,7 @@ fn solve_after_sample(
 
     let mut cell_field: Vec<[f64; 6]> = sys.cells.par_iter().map(|c| halt().map(|()| field_of(st, &sys, c, &u))).collect::<Result<_, _>>()?;
 
-    let Supports { near_support, possible_cuts, unstated_holds, cuts, planes } = supports(&model, &sys, &mut surf);
+    let Supports { near_support, clear, possible_cuts, unstated_holds, cuts, planes } = supports(&model, &sys, &mut surf);
     let near: Vec<bool> = near_support.iter().map(|&f| f != NO_FIX).collect();
     warnings.extend(setup_warnings(&model, &mut joined, &loads, &surf, &near, true));
     let Run { iters, res, history, breaks: history_breaks, peak_time, peak, time_levels, .. } = run;
@@ -689,6 +690,7 @@ fn solve_after_sample(
         held,
         cell_field,
         near_support,
+        clear,
         plane_holds: planes,
         surface_points: reads.points.into(),
         surface_own: reads.own.into(),
@@ -834,7 +836,13 @@ fn setup_warnings(model: &Model, joined: &mut Pieces, loads: &Loads, surf: &Surf
     warnings.extend(load_warnings(s, &loads.landed, &loads.fixed, near));
     warnings.extend(unresolved.glued.map(told_gap).map(|(n, at, w)| Warning::Plain(glued_warning_with(n, at, w, model.st.h, of, solved))));
     warnings.extend(unresolved.thin_left.map(|(n, at)| Warning::Plain(thin_left_warning(n, at, of, unresolved.thin_gap))));
-    warnings.extend(unresolved.material_left.map(|(n, at)| Warning::Plain(material_left_warning(n, at, of))));
+    // Smaller cells do not settle a face they step across, so the layer's own advice to refine is left out beside one.
+    let layer = if unresolved.stepped.is_some() { material_left_what } else { material_left_warning };
+    warnings.extend(unresolved.material_left.map(|(n, at)| Warning::Plain(layer(n, at, of))));
+    // Its message is of a stiffness or conductivity placed wrong: where yield or density alone changes, it would mislead.
+    let shared = unresolved.interface_shared.filter(|&(_, at, plane)| model.st.stiffness_varies(at, 0.5 * plane));
+    warnings.extend(shared.map(|(n, at, plane)| Warning::Plain(interface_shared_what(n, at, plane, of))));
+    warnings.extend(unresolved.stepped.map(|(n, at)| Warning::Plain(interface_stepped_what(n, at, of))));
     warnings.extend(surf.measures.iter().enumerate().filter(|(_, m)| m.unseen().is_some()).map(|(measure, _)| Warning::UnseenMeasure { measure }));
     warnings.extend(loads.pressure_lost.iter().map(|&(load, lost, all)| Warning::PressureLost { load, lost, all, solved }));
     warnings

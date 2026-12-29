@@ -113,6 +113,43 @@ fn damping_reads_the_integrated_speed_until_an_external_load_jumps() {
 }
 
 #[test]
+fn rms_includes_a_lead_accelerated_from_rest_without_certifying_the_join() {
+    let w = Scratch::new("effort-rest");
+    let src = r#"(import "std") (gravity 0 0 -10m/s2) (t-span 0 6s)
+        (def q (clamp (/ (- t 2s) 1s) 0 2))
+        (def d (* 50mm (- 1 (cos (* 3.141592653589793 q)))))
+        (def pull (* -100g (diff (diff d t) t)))
+        (body cart (shape (box 50 50 50)) (attr mass 1kg))
+        (assembly (axis (a 0mm)) (instance cart cart (at) (slide x a) (effort-limits -1N 1N)))
+        (assembly root (instance j (axis d)))
+        (load leads root/j/cart (force pull 0N 0N))
+        (require reserve (value (effort-rms root/j/cart) < 0.25N))
+        (require near (value (effort-rms root/j/cart) < 0.221607N))
+        (require overload (value (effort-rms root/j/cart) < 0.15N))
+        (require separate (value (+ (effort-rms root/j/cart) pull) < 1N))"#;
+    let file = w.model("duty.ink", src);
+    let d = w.ink(["require", &file]).any();
+    let q = claim(&d, "reserve");
+    // The square of the cosine averages 1/2 for two of the six seconds.
+    let rms = 1.1 * 0.05 * PI * PI / 6f64.sqrt();
+    assert_eq!(q["status"], "holds", "{d}");
+    assert!(q["proven"] == false && q["notes"].to_string().contains("appears to join without a speed jump within time resolution"), "{q}");
+    let report = w.ink(["effort", &file]).ok();
+    let a = &report["actuators"][0];
+    assert!(rms <= n(&q["value"]) && n(&q["value"]) < 0.25, "{q}");
+    assert!(close(n(&a["rms"]) + n(&a["rms_band"]), n(&q["value"]), 1e-9), "{a}");
+    assert_eq!(claim(&d, "near")["status"], "unknown", "{d}");
+    assert_eq!(claim(&d, "overload")["status"], "fails", "{d}");
+    assert_eq!(claim(&d, "separate")["status"], "unknown", "{d}");
+
+    let file = w.model("jump.ink", &src.replace("(diff d t)", "(diff (* 100mm q) t)"));
+    for args in [vec![], vec!["--t", "2.5"], vec!["--t-span", "0:1"]] {
+        let d = w.ink([vec!["require", &file, "--name", "reserve"], args].concat()).any();
+        assert_eq!(claim(&d, "reserve")["status"], "unknown", "{d}");
+    }
+}
+
+#[test]
 fn effort_names_its_estimated_inputs_and_keeps_overloads() {
     let w = Scratch::new("estimated-effort");
     let slide = r#"(import "std") (gravity 0 0 -10m/s2) (t-span 0 1s)
@@ -679,4 +716,52 @@ fn a_series_needs_a_span_and_a_count() {
         let r = w.ink([&["effort", &f][..], &args[..]].concat()).run();
         assert!(r.code == Some(1) && r.stdout.contains(why), "{args:?}: {}", r.stdout);
     }
+}
+
+#[test]
+fn undeclared_wire_support_leaves_force_and_power_open_but_preserves_speed() {
+    let w = Scratch::new("wire-support");
+    let src = r#"(import "std")
+    (t-span 0 1s)
+    (gravity 0 -9.81m/s2 0)
+    (body post (shape (box-bounds -50 -40 -5 5 -5 25)) (attr density 2.7g/cm3) (port p (at (rot-y 90) (move -40 0 20)) (pins 1) (lead 4)))
+    (body far (shape (box-bounds 40 50 -5 5 -5 25)) (attr density 2.7g/cm3) (port p (at (rot-y -90) (move 40 0 20)) (pins 1) (lead 4)))
+    (body shelf (shape (box-bounds -30 30 -34 -24 0 40)) (attr density 2.7g/cm3))
+    (assembly (rig (b 0))
+      (instance p post) (instance q far)
+      (instance shelf shelf (at) (slide y b) (limits -20 20) (effort-limits -0.637N 0.637N))
+      (wiring loom (wire w p/p q/p (fep-wire 24) (length 100))))
+    (assembly root (instance r (rig (* t 1mm/s))))
+    (require heat (value (effort-rms root/r/shelf) <= 0.637N))
+    (require load (value (abs (nth (reaction root/r/shelf (at)) 1)) <= 0.637N))"#;
+    let file = w.model("shelf.ink", src);
+    let d = w.ink(["effort", &file, "--series", "11"]).any();
+    let limits = &d["extremes"][0];
+    assert_eq!(d["loaded_motion"]["status"], "unknown", "{d}");
+    assert!(limits["effort"]["proven"].is_null() && limits["power_w"]["proven"].is_null() && limits["rate"]["proven"].is_array(), "{limits}");
+    assert!(limits["effort"]["why"].to_string().contains("root/r/loom/w"), "{limits}");
+    let a = &d["actuators"][0];
+    assert!(n(&a["rms"]) < 0.637 && n(&a["rms"]) + n(&a["rms_band"]) > 0.637, "{a}");
+    let req = w.ink(["require", &file]).any();
+    for name in ["effort-limits:root/r/shelf", "heat", "load"] {
+        assert_eq!(claim(&req, name)["status"], "unknown", "{req}");
+    }
+    let short = w.model("short.ink", &src.replace("0.637N", "0.635N"));
+    let overloaded = w.ink(["effort", &short]).any();
+    assert_eq!(overloaded["loaded_motion"]["status"], "failed", "{overloaded}");
+    let heat = w.ink(["require", &short, "--name", "heat"]).any();
+    assert_eq!(claim(&heat, "heat")["status"], "fails", "{heat}");
+
+    // The last 8 micronewtons are over the limit only at the endpoint.
+    let end = src.replace("0.637N", "0.63768N") + "\n(load tail root/r/shelf (force 0N (* -0.002N (/ t 1s)) 0N))";
+    let end = w.model("endpoint.ink", &end);
+    let motion = w.ink(["effort", &end]).any();
+    assert_eq!(motion["loaded_motion"]["status"], "failed", "{motion}");
+
+    // At 100 m/s², a wire following the lift could use 0.044 N.
+    let fast = src.replace("0 1s)", "0 0.01s)").replace("(* t 1mm/s)", "(* 5mm (/ t 0.01s) (/ t 0.01s))").replace("0.637N", "7.13N");
+    let fast = w.model("fast.ink", &fast);
+    let motion = w.ink(["effort", &fast]).any();
+    let a = &motion["actuators"][0];
+    assert!(n(&a["rms"]) < 7.13 && n(&a["rms"]) + n(&a["rms_band"]) > 7.13, "{a}");
 }

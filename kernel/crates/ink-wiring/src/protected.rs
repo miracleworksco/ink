@@ -729,10 +729,20 @@ impl<'a> Guards<'a> {
         let limit = (!limit.is_empty()).then(|| format!("or, if what feeds it lets no more through by itself, let that part say so: {limit}"));
         // What has to pass, and be held by a fuse that opens in time.
         let runs = edge.and_then(|e| on_edge(self.flows, e).known()).map_or(0.0, |(run, _)| run);
-        let resets = (RESETS * runs > OVER * amps).then(|| {
+        let idle = edge.map_or(0.0, |e| crate::idle::on_edge(self.world, self.flows, e));
+        let resets = if !at_most(idle, runs) {
+            let warning = if RESETS * runs > OVER * amps { "no resettable fuse does both here at the running current, " } else { "" };
+            Some(format!("({warning}{})", crate::idle::before_sizing(idle)))
+        } else if RESETS * runs > OVER * amps {
             let blade = if BLADE * runs <= OVER * amps { format!(", so take one that melts: a blade fuse opens by {} times what it says", n(BLADE)) } else { String::new() };
-            format!("(no resettable fuse does both here: one that holds the {} that run opens only at about {}{blade}, or a thicker wire)", amperes(runs), amperes(RESETS * runs))
-        });
+            Some(format!(
+                "(no resettable fuse does both here: one that holds the {} that run opens only at about {}{blade}, or a thicker wire)",
+                amperes(runs),
+                amperes(RESETS * runs)
+            ))
+        } else {
+            None
+        };
         let fuse = [Some(fuse), resets].into_iter().flatten().collect::<Vec<_>>().join(" ");
         let ways = [Some(fuse.clone()), thick.map(|t| format!("or {t}")), limit].into_iter().flatten().collect::<Vec<_>>().join("; ");
         let split = comes.part.is_none().then_some("how what comes divides between ways side by side");

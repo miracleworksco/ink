@@ -510,11 +510,38 @@ impl ShapeNode {
     }
 
     pub fn contains_opaque(&self) -> bool {
+        self.any_node(|node| match node {
+            Self::OpaqueField { .. } => true,
+            Self::Extrude { profile, .. } | Self::InfinitePrism { profile } | Self::Revolve { profile, .. } => profile.contains_opaque(),
+            Self::Loft { profile0, profile1, .. } => profile0.contains_opaque() || profile1.contains_opaque(),
+            Self::Sweep { profile, .. } => profile.as_ref().is_some_and(Profile2D::contains_opaque),
+            _ => false,
+        })
+    }
+
+    pub fn has_tag(&self, target: &str) -> bool {
+        self.any_node(|node| matches!(node, Self::Tag { name, .. } if name == target))
+    }
+
+    /// A tag named `routed-cable` on its own is not a cable.
+    pub fn has_routed_cable(&self) -> bool {
+        self.any_node(|node| matches!(node, Self::RoutedCable { .. }))
+    }
+
+    fn any_node(&self, found: impl Fn(&Self) -> bool) -> bool {
         let mut stack = vec![self];
         while let Some(node) = stack.pop() {
+            if found(node) {
+                return true;
+            }
             match node {
-                Self::OpaqueField { .. } => return true,
-                Self::Box { .. }
+                Self::OpaqueField { .. }
+                | Self::Extrude { .. }
+                | Self::InfinitePrism { .. }
+                | Self::Revolve { .. }
+                | Self::Loft { .. }
+                | Self::Sweep { .. }
+                | Self::Box { .. }
                 | Self::RoundedBox { .. }
                 | Self::Cylinder { .. }
                 | Self::Sphere { .. }
@@ -524,21 +551,6 @@ impl ShapeNode {
                 | Self::HalfSpace { .. }
                 | Self::Slab { .. }
                 | Self::RoutedCable { .. } => {}
-                Self::Extrude { profile, .. } | Self::InfinitePrism { profile } | Self::Revolve { profile, .. } => {
-                    if profile.contains_opaque() {
-                        return true;
-                    }
-                }
-                Self::Loft { profile0, profile1, .. } => {
-                    if profile0.contains_opaque() || profile1.contains_opaque() {
-                        return true;
-                    }
-                }
-                Self::Sweep { profile, .. } => {
-                    if profile.as_ref().is_some_and(Profile2D::contains_opaque) {
-                        return true;
-                    }
-                }
                 Self::Translate { child, .. }
                 | Self::Rotate { child, .. }
                 | Self::Scale { child, .. }
@@ -569,94 +581,6 @@ impl ShapeNode {
                         stack.push(c);
                     }
                 }
-            }
-        }
-        false
-    }
-
-    pub fn has_tag(&self, target: &str) -> bool {
-        let mut stack = vec![self];
-        while let Some(node) = stack.pop() {
-            match node {
-                Self::Tag { name, child, .. } => {
-                    if name == target {
-                        return true;
-                    }
-                    stack.push(child);
-                }
-                Self::Translate { child, .. }
-                | Self::Rotate { child, .. }
-                | Self::Scale { child, .. }
-                | Self::Mirror { child, .. }
-                | Self::Transform4x4 { child, .. }
-                | Self::Symmetric { child, .. }
-                | Self::RepeatLinear { child, .. }
-                | Self::RepeatPolar { child, .. }
-                | Self::Offset { child, .. }
-                | Self::FieldShift { child, .. }
-                | Self::Shell { child, .. }
-                | Self::Opening { child, .. }
-                | Self::Complement { child } => stack.push(child),
-                Self::Union { children } | Self::Intersect { children, .. } => stack.extend(children.iter()),
-                Self::Subtract { base, tools } => {
-                    stack.push(base);
-                    stack.extend(tools.iter());
-                }
-                Self::SmoothUnion { a, b, .. } | Self::SmoothIntersect { a, b, .. } | Self::SmoothSubtract { a, b, .. } => {
-                    stack.push(a);
-                    stack.push(b);
-                }
-                Self::Fillet { a, b, cap, .. } | Self::Chamfer { a, b, cap, .. } => {
-                    stack.push(a);
-                    stack.push(b);
-                    if let Some(c) = cap {
-                        stack.push(c);
-                    }
-                }
-                _ => {}
-            }
-        }
-        false
-    }
-
-    /// True iff this tree actually contains a `ShapeNode::RoutedCable` leaf
-    /// (a raw `(tag "routed-cable" ...)` on a non-cable shape does not count).
-    pub fn has_routed_cable(&self) -> bool {
-        let mut stack = vec![self];
-        while let Some(node) = stack.pop() {
-            match node {
-                Self::RoutedCable { .. } => return true,
-                Self::Translate { child, .. }
-                | Self::Rotate { child, .. }
-                | Self::Scale { child, .. }
-                | Self::Mirror { child, .. }
-                | Self::Transform4x4 { child, .. }
-                | Self::Symmetric { child, .. }
-                | Self::RepeatLinear { child, .. }
-                | Self::RepeatPolar { child, .. }
-                | Self::Offset { child, .. }
-                | Self::FieldShift { child, .. }
-                | Self::Shell { child, .. }
-                | Self::Opening { child, .. }
-                | Self::Complement { child }
-                | Self::Tag { child, .. } => stack.push(child),
-                Self::Union { children } | Self::Intersect { children, .. } => stack.extend(children.iter()),
-                Self::Subtract { base, tools } => {
-                    stack.push(base);
-                    stack.extend(tools.iter());
-                }
-                Self::SmoothUnion { a, b, .. } | Self::SmoothIntersect { a, b, .. } | Self::SmoothSubtract { a, b, .. } => {
-                    stack.push(a);
-                    stack.push(b);
-                }
-                Self::Fillet { a, b, cap, .. } | Self::Chamfer { a, b, cap, .. } => {
-                    stack.push(a);
-                    stack.push(b);
-                    if let Some(c) = cap {
-                        stack.push(c);
-                    }
-                }
-                _ => {}
             }
         }
         false

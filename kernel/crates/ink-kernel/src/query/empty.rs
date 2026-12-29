@@ -1,4 +1,4 @@
-use super::bounds::{bounds_quick, max_extent};
+use super::bounds::{bounds_brief, bounds_quick, max_extent};
 use super::cover::Cover;
 use super::proof::{Confirm, Ended, Verdict, in_span};
 use crate::scope::At;
@@ -60,14 +60,14 @@ pub fn prove_empty(tape: &Arc<Tape>, ctx: &Ctx, lo: V3, hi: V3, res: Option<f64>
 }
 
 pub fn prove_empty_within(tape: &Arc<Tape>, except: Option<&Except>, ctx: &Ctx, lo: V3, hi: V3, res: Option<f64>, floor: f64, tol: f64, boxes: usize) -> Proof {
-    empty_within(tape, except, ctx, lo, hi, res, floor, tol, boxes, false).0
+    empty_within(tape, except, ctx, lo, hi, res, floor, tol, boxes, Start::Full).0
 }
 
 /// `prove_empty_within`, or `None` where its search would end on `boxes` rather than its own course: an answer
-/// given is the one any larger budget gives.
+/// given is the one the whole budget ([`BOXES`]) gives.
 #[allow(clippy::too_many_arguments)]
 pub fn prove_empty_unlimited_within(tape: &Arc<Tape>, except: Option<&Except>, ctx: &Ctx, lo: V3, hi: V3, res: Option<f64>, floor: f64, tol: f64, boxes: usize) -> Option<Proof> {
-    let (proof, _, limited) = empty_within(tape, except, ctx, lo, hi, res, floor, tol, boxes, true);
+    let (proof, _, limited) = empty_within(tape, except, ctx, lo, hi, res, floor, tol, boxes, Start::Probe(BOXES));
     (!limited).then_some(proof)
 }
 
@@ -83,22 +83,43 @@ pub fn prove_empty_except(tape: &Arc<Tape>, except: &Except, ctx: &Ctx, lo: V3, 
 }
 
 pub(super) fn empty_now(tape: &Arc<Tape>, except: Option<&Except>, ctx: &Ctx, lo: V3, hi: V3, res: Option<f64>, floor: f64, tol: f64) -> (Proof, usize) {
-    let (proof, tested, _) = empty_within(tape, except, ctx, lo, hi, res, floor, tol, BOXES, false);
+    let (proof, tested, _) = empty_within(tape, except, ctx, lo, hi, res, floor, tol, BOXES, Start::Full);
     (proof, tested)
+}
+
+/// A probe must use its parent search's bounds even if the probe itself can read only a few boxes.
+/// A caller that just limits the number of cells in a regular search still gets the regular bounds.
+enum Start {
+    Full,
+    Budgeted,
+    Probe(usize),
+}
+
+pub(crate) fn prove_budgeted(tape: &Arc<Tape>, except: Option<&Except>, ctx: &Ctx, lo: V3, hi: V3, opts: &crate::ranged::ProofOptions, probe: Option<usize>) -> Option<Proof> {
+    let boxes = probe.map_or(opts.boxes, |n| n.min(opts.boxes));
+    let start = if probe.is_some() { Start::Probe(opts.boxes) } else { Start::Budgeted };
+    let (proof, _, limited) = empty_within(tape, except, ctx, lo, hi, opts.res, opts.floor(), opts.tol, boxes, start);
+    (probe.is_none() || !limited).then_some(proof)
 }
 
 /// The proof, the boxes tested, and whether the budget (`boxes`) ended the search. A `probe` asks only for an
 /// answer reached within the budget: once the budget ends the search, what it gives is no answer.
 #[allow(clippy::too_many_arguments)]
-fn empty_within(tape: &Arc<Tape>, except: Option<&Except>, ctx: &Ctx, lo: V3, hi: V3, res: Option<f64>, floor: f64, tol: f64, boxes: usize, probe: bool) -> (Proof, usize, bool) {
+fn empty_within(tape: &Arc<Tape>, except: Option<&Except>, ctx: &Ctx, lo: V3, hi: V3, res: Option<f64>, floor: f64, tol: f64, boxes: usize, start: Start) -> (Proof, usize, bool) {
     assert!(floor > 0.0, "an emptiness search needs a positive floor to stop at");
     let limit = crate::stop::Limit::current();
     let ctx = Arc::new(in_span(ctx));
     let proven = Proof { verdict: Verdict::Proven, res: max_extent(lo, hi) / 32.0, tol, exact: true, loose: Vec::new(), deepest: None };
     let held = except.map_or(tape, |e| &e.a);
-    let Some((blo, bhi, _)) = bounds_quick(held, &ctx, lo, hi) else { return (proven, 0, false) };
+    let (whole, probe) = match start {
+        Start::Full => (BOXES, false),
+        Start::Budgeted => (boxes, false),
+        Start::Probe(n) => (n, true),
+    };
+    let brief = whole <= BRIEF;
+    let Some((blo, bhi, _)) = bounds_brief(held, &ctx, lo, hi, whole) else { return (proven, 0, false) };
     let (first, floor) = first_cells(max_extent(blo, bhi), res, floor);
-    let Some((blo, bhi, _)) = bounds_quick(held, &ctx, blo, bhi) else { return (proven, 0, false) };
+    let Some((blo, bhi, _)) = bounds_brief(held, &ctx, blo, bhi, whole) else { return (proven, 0, false) };
     let unknown = |res, ended| {
         let verdict = Verdict::Unknown { cells: 1, volume: f64::INFINITY, ended, cell: None, attained: None, hunt: None };
         (Proof { verdict, res, tol, exact: false, loose: Vec::new(), deepest: None }, 0, false)
@@ -111,7 +132,8 @@ fn empty_within(tape: &Arc<Tape>, except: Option<&Except>, ctx: &Ctx, lo: V3, hi
         finest *= 0.5;
     }
     let Some(root) = lattice(blo, bhi, finest) else { return unknown(finest, Ended::Limit) };
-    let q = Empty::new(tol, (blo, bhi), (lo, hi), &ctx, tape, finest);
+    let empty = |finest: f64| Empty { brief, ..Empty::new(tol, (blo, bhi), (lo, hi), &ctx, tape, finest) };
+    let q = empty(finest);
     let mut tested = 0;
     if except.is_none() && helix::holds(tape, &ctx, q.region, limit, boxes.min(section::SECTION_BOXES), &mut tested).is_some() {
         return (Proof { res: first, ..proven }, tested, false);
@@ -168,7 +190,7 @@ fn empty_within(tape: &Arc<Tape>, except: Option<&Except>, ctx: &Ctx, lo: V3, hi
             break;
         }
         finer *= 0.5;
-        let near = Empty::new(tol, (blo, bhi), (lo, hi), &ctx, tape, finer);
+        let near = empty(finer);
         let left: Vec<search::Node<Pieces>> = s.left().map(|n| search::Node { b: n.b, ctx: n.ctx.clone(), state: n.state.clone() }).collect();
         let (mut next, t) = empty_run(&near, left, finer, boxes - used, probe);
         let stopped = matches!(next.verdict, Verdict::Unknown { ended: Ended::Stopped, .. });
@@ -256,7 +278,7 @@ pub fn overlaps_everywhere(tape: &Arc<Tape>, ctx: &Ctx, lo: V3, hi: V3, witness:
                 return false;
             }
             let focused = super::focus(tape, &mid, lo, hi);
-            let (proof, tested, _) = empty_within(&focused, None, &mid, lo, hi, opts.res, opts.floor(), opts.tol, boxes, true);
+            let (proof, tested, _) = empty_within(&focused, None, &mid, lo, hi, opts.res, opts.floor(), opts.tol, boxes, Start::Probe(BOXES));
             let Verdict::Disproven { witness, .. } = proof.verdict else { return false };
             if tested > boxes || stop() {
                 return false;
@@ -333,7 +355,11 @@ fn empty_run(q: &Empty, roots: Vec<search::Node<Pieces>>, finest: f64, boxes: us
         search::Outcome::Found((witness, at, value)) => Verdict::Disproven { witness, t: at.t, value, params: at.params },
         search::Outcome::Unknown(u) => {
             let left: Vec<&search::Node<Pieces>> = s.left().collect();
-            let attained = attained.or_else(|| (!u.stopped()).then(|| q.attained(&left, f64::INFINITY)));
+            // (How deep what a brief search left may be takes many times as long to read as the search took: it is read only until
+            // it is past the tolerance, and not told.)
+            let brief = q.brief && q.tol > 0.0;
+            let attained = attained.or_else(|| (!u.stopped()).then(|| q.attained(&left, if brief { q.tol } else { f64::INFINITY })));
+            let attained = attained.filter(|&a| !brief || a <= q.tol);
             if attained.is_some_and(|a| q.tol > 0.0 && a <= q.tol) {
                 let loose = left.iter().filter_map(|n| Some(Loose::of(q.clip(n.b)?, &n.ctx))).take(LOOSE).collect();
                 return (Proof { verdict: Verdict::Proven, res, tol: q.tol, exact: false, loose, deepest: None }, s);
@@ -362,6 +388,9 @@ pub(super) fn lattice(lo: V3, hi: V3, h: f64) -> Option<[I; 3]> {
 }
 
 pub const BOXES: usize = 1 << 22;
+
+/// A search of no more is brief ([`Empty::brief`]).
+const BRIEF: usize = BOXES / 16;
 
 /// How often the cells left open at the finest size are halved once more, and how many at most.
 const FINER: usize = 4;
@@ -434,6 +463,8 @@ pub(super) struct Empty {
     pub(super) finest: f64,
     pub(super) sections: std::sync::Mutex<HashMap<String, Vec<Section>>>,
     pub(super) room: Room,
+    /// Asked by so little that no more is read than settles it ([`empty_run`]).
+    pub(super) brief: bool,
 }
 
 pub(super) struct Section {
@@ -455,6 +486,7 @@ impl Empty {
             finest,
             sections: Default::default(),
             room: crate::memory::Held::new,
+            brief: false,
         }
     }
 

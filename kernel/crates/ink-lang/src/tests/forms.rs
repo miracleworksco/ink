@@ -629,3 +629,50 @@ fn attr_threads_are_one_entry_per_string() {
         assert!(w.len() == 1 && w[0].starts_with("t:3: (attr threads") && w[0].contains(says), "{warned}: {w:?}");
     }
 }
+
+/// A point on a polygon's edge is on neither side of it for sure. Read at (3/16, 1/4), on the edge exactly, the shape gave
+/// 1e-17 rather than 0, and what an `if` made by the sign of it was proven.
+#[test]
+fn nothing_is_proven_of_what_a_point_on_a_polygons_edge_chose_at_load() {
+    let why = |number: &str| {
+        let src = format!(
+            "(import \"std\")\n(def face (polygon (vec (vec 0 0) (vec 3 4) (vec 0 4))))\n(def on (warp face 0.1875 0.25 0))\n(def out (warp face -5.5 2 0))\n\
+             (body a (shape (sphere {number})))"
+        );
+        Doc::load_str_in(&CORE, &src, "t", Path::new("."), &[]).unwrap_or_else(|e| panic!("{number}: {e:?}")).unfounded
+    };
+    for number in [
+        "(if (> on 0) 1 2)",
+        "(if (<= on 0) 1 2)",
+        "(if (select on 1 0) 1 2)",
+        "(if (floor (+ 1 on)) 1 2)",
+        "(if (min on 0) 1 2)",
+        "(nth (nth (bounds (sphere (select on 10 1))) 1) 0)",
+        "(nth (nth (bounds (sphere (warp (select face 10 1) 0 2 0))) 1) 0)",
+        "(reduce max (map (lambda (i) 1) (range (if (< on 0) 2 3))))",
+    ] {
+        assert!(why(number).is_some_and(|w| w.contains("within the 'polygon allowance")), "{number}");
+    }
+    // Where every value it may have gives the same, it is that number: clear of the edge, or a choice that is made all the same.
+    // In a field it is no one number, and what is asked of it is asked over the whole allowance.
+    for number in [
+        "(if (> out 0) 1 2)",
+        "(if (> out 3) 1 2)",
+        "(if (+ 1 (select out 1 0.1)) 1 2)",
+        "(if (max on 0.1) 1 2)",
+        "(if (floor out) 1 2)",
+        "(if (select on 1 2) 1 2)",
+        "(select on 1 2)",
+    ] {
+        assert_eq!(why(number), None, "{number}");
+    }
+    // An attribute chooses nothing until a relation reads it. Two alike are then not told apart by where each stands.
+    let asked = |attr: &str| {
+        let src = format!(
+            "(def face (polygon (vec (vec 0 0) (vec 3 4) (vec 0 4))))\n(body a (shape (- x 1)) (attr width (warp face -5.5 2 0)) (attr bore 4))\n(assembly root (instance p a) (instance q a)\n\
+             (relate p q (lambda (fa fb sa sb ma mb) (relation fit (claim match (== (get ma \"{attr}\") (get mb \"{attr}\")) 1 1)))))"
+        );
+        Doc::load_str_in(&CORE, &src, "t", Path::new("."), &[]).unwrap_or_else(|e| panic!("{e:?}")).unfounded
+    };
+    assert_eq!((asked("bore"), asked("width").is_some()), (None, true));
+}

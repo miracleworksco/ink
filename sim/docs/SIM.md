@@ -180,9 +180,10 @@ one value of each material property; a cell where they vary more than
 the grids measure is split alike, and one holding a face between two
 materials takes their laminate (exact for a face along the cells). A
 face between materials oblique to the cells, or curved, leaves the
-solve's claims unknown, saying so; a material layer thinner than two of
-the finest cells is reported ("a material thinner than 2 of its cells is
-left") and no claim on it is decided. Not seen, and not said: a stiff
+solve's claims unknown, and `ink solve` warns of it: its values can be
+wrong many times over there, on finer cells too. A material layer thinner
+than two of the finest cells is reported ("a material thinner than 2 of
+its cells is left") and no claim on it is decided. Not seen, and not said: a stiff
 film beside other variation inside one finest cell (its stress read low
 by about its E over the E beside it), and a layer whose value lies
 between its neighbours'. A gap with both its sides within a quarter of
@@ -226,7 +227,15 @@ size. Results:
   a cell under half material is read from it; a strip, a gradient, an
   interface between bodies) gives no value: no point read in it is
   surely its material's (a soft, weak skin read the bulk's stress
-  against its own yield). It is bounded instead: its least yield over the
+  against its own yield). Where the solve took it as what it holds (one
+  E and nu, or two in layers flat along the cells), it is read too,
+  beside cells that give a value, up to the step: each side's own stress
+  (the strain along the face and the traction across it are one) over its
+  own yield. Any other cell (three materials, a film thinner than it, a
+  gradient of stiffness, a face oblique to it) is not read; where its
+  bound is under the least factor read, `ink solve` gives no factor, and
+  says where and how low it can be. It is
+  bounded as well: its least yield over the
   stress's bound over that region (its element's field at the region's
   corners, at the stiffest E / (1 + nu) there: a material stiffer than
   the cell's mean, side by side with it along the load, carries that
@@ -239,7 +248,7 @@ size. Results:
   singular as the margin's stress. A bound is the least the factor can
   be, so a claim it holds holds, with no value at all (a part whose
   yield varies everywhere answers on its bound, `band`); a claim fails
-  only on a value. Material that varies inside cells can so hold a claim
+  only on a value. A cell not read can so hold a claim
   but never fail one: a false claim on it stays unknown. Cells under half material, the outer
   part of any surface's cells as well as walls thinner than about a
   cell, are neither read nor bounded (the climb above may reach their
@@ -658,11 +667,19 @@ gives the `(refine ...)` that reads it). A shallow groove can escape all
 three grids. Where Ink finds one whose peak it cannot bound, `unread-groove`
 leaves a stress or safety factor limit open even if the grids agree.
 Refine across the groove and its root, and check that the peak settles.
-The search samples the surface and can miss narrow cuts and pits.
-Other exclusions include `buckling`, a buckle (a linear
-buckling factor whose band reaches 1, or none resolved; on stress, safety
-factor, displacement and compliance); `yield-between-reads`, the bound of the cells not of one material
-(on safety factor); `rigid-motions`, a supported modal study's free
+The search reads lines an eighth of a cell apart, and half a cell apart for
+cuts under 1/32 of a cell wide, down to about 1/8192. It can miss a pit
+between them.
+
+For a safety factor, `yield-between-reads` bounds the effect of cells
+that contain several materials. Where Ink cannot recover the stress in
+each material, `ink solve` withholds the factor. That bound appears as
+`unread-material` and stays in force even if you exclude `yield-between-reads`.
+
+The `buckling` exclusion covers a possible buckle in a study of stress,
+safety factor, displacement or compliance. This applies when the linear
+buckling factor's band reaches 1 or the study finds no factor.
+Other exclusions include `rigid-motions`, a supported modal study's free
 rigid motions (on frequency, 0 Hz); `symmetry-modes`, unsearched
 mirror modes (vibration, or an ambiguous legacy hold). Neither those modes
 nor `modeled-buckling`, the reduced model's own stability, can be excluded. Where
@@ -710,6 +727,15 @@ on 0.125); a peak stress at a hold's edge, a sharp corner, where materials
 meet, or on a curve finer than its cells; a buckling or vibration mode that
 shrinks with the cells. Then none is read, and the claim says why; a reading
 the solve does not classify is refused the same way. Never under |x - x2|.
+
+Ink can sometimes detect an overload even when the grids disagree about
+peak stress near a support. It checks two lower bounds on the peak. One
+uses the stress carried by at least a tenth of the part's volume. The
+other uses the peak outside the coarsest grid's support margin, measured
+over that same region on all three grids. Each bound must pass its own
+grid checks. If either exceeds the limit, Ink can reject a `max-stress <`
+claim. Lower bounds alone cannot establish that a part meets the limit.
+
 A difference no larger than what the solves themselves resolve is no
 evidence of a trend, asked before any other: three grids with one such
 are judged as two, by three times the other. A claim that holds or fails by less than its

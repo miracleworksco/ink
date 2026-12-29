@@ -152,12 +152,15 @@ fn a_sprung_actuators_effort_is_its_springs_as_its_claim_reads_it() {
         concat!(
             "(import \"std\")\n(gravity 0 0 -9.81m/s2)\n(t-span 0 1s)\n(body cart (shape (box 100 30 30)) (attr mass 1kg))\n",
             "(assembly (axis (s 0)) (instance c cart (at) (slide x s) (effort-limits -1000N 1000N) (stiffness 100N/mm)))\n",
-            "(assembly root (instance a (axis (* 100 (/ t 1s) (/ t 1s)))))\n(springs) (require lag (value (abs (following-error root/a/c)) < 0.01))\n"
+            "(assembly root (instance a (axis (* 100 (/ t 1s) (/ t 1s)))))\n(springs) (require lag (value (abs (following-error root/a/c)) < 0.01)) (require cool (value (effort-rms root/a/c) < 1N))\n"
         ),
     );
     let a = w.ink(["effort", &f]).ok()["actuators"][0].clone();
     assert!(a["basis"] == "spring" && close(n(&a["peak"]["effort"]), 0.4, 1e-3) && close(n(&a["rigid"]["peak"]["effort"]), 0.2, 1e-9), "{}", pretty(&a));
-    let c = claim(&w.ink(["require", &f]).ok(), "effort-limits:root/a/c").clone();
+    let checks = w.ink(["require", &f]).ok();
+    let cool = claim(&checks, "cool");
+    assert!(cool["status"] == "holds" && close(n(&cool["value"]), n(&a["rms"]) + n(&a["rms_band"]), 1e-10), "{cool} against {a}");
+    let c = claim(&checks, "effort-limits:root/a/c").clone();
     assert!((n(&c["value"]) - (n(&a["margin"]["margin"]) - n(&a["band"]))).abs() < 1e-6, "claim {} against {}", pretty(&c), pretty(&a));
     let at = w.ink(["effort", &f, "--t", "0.5"]).ok()["actuators"][0].clone();
     assert!(at["basis"] == "spring" && n(&at["effort"]) != n(&at["rigid"]["effort"]), "{}", pretty(&at));
@@ -220,7 +223,7 @@ fn an_rms_over_an_impulse_is_null_and_its_step_unchecked() {
         ),
     );
     let d = w.ink(["effort", &jump]).ok();
-    assert!(d["actuators"][0]["rms"].is_null() && d["motion"]["unchecked"].as_array().is_some_and(|u| !u.is_empty()), "{}", pretty(&d));
+    assert!(d["actuators"][0]["rms"].is_null() && d["actuators"][0]["rms_band"].is_null() && d["motion"]["unchecked"].as_array().is_some_and(|u| !u.is_empty()), "{}", pretty(&d));
 }
 
 const MODES: &str = concat!(

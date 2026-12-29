@@ -69,7 +69,52 @@ fn too_few_links_says_how_many_and_that_many_do() {
     let advice = r["claim"].as_str().unwrap();
     assert!(advice.contains("half-circle") && advice.contains("Recheck clearance"), "{advice}");
     assert_eq!(closure(18)["status"], "holds");
-    assert_eq!(closure(17)["status"], "fails");
+    // Drawn, 17 are short. But at that end of the travel links at 0, a, 3a, 5a and 7a, eleven at b and one at 180 degrees reach (-210, 62),
+    // a = 20.0148 and b = 178.6178: no joint turns past 40.03 of the 41.85 its links let it.
+    let r = closure(17);
+    assert_eq!(r["status"], "unknown", "{}", pretty(&r));
+    assert!(r["claim"].as_str().unwrap().contains("On the drawn half-circle: This motion takes 18 links, not 17."), "{}", pretty(&r));
+    let notes = r["notes"].to_string();
+    assert!(notes.contains("a tighter turn could leave a whole link straight at each clamp") && notes.contains("check reach and clearance there through travel"), "{notes}");
+}
+
+/// A wide mount's drawn half-circle takes more chain than a turn at the links' own radius. Short, it proves nothing where a
+/// tighter turn could still leave a whole link straight at each clamp; where none could, the chain is too short.
+#[test]
+fn a_wide_mount_is_too_short_only_where_no_turn_could_reach() {
+    let s = sc("cable_chain_reach");
+    let ask = |links: u32, height: f64, along: &str| {
+        let f = s.model("reach.ink", &slide(&format!("(cable-chain link {links})"), CLAMPS, height).replace("-210", along));
+        run(&s, &["require", &f, "--name", "drive:root/chain/closure"])["requirements"][0].clone()
+    };
+    // Runs 74 apart, 18 links fit round turns of 28 mm and not round one of 37. So do 16, turned 39 degrees at the first clamp's
+    // hinge, 41.5 at each of the next three and then straight at 174.5: a joint goes to 41.8. 15 are short however they turn.
+    let open = ask(18, 74.0, "-210");
+    assert!(open["status"] == "unknown" && open["claim"].as_str().unwrap().contains("On the drawn half-circle: This motion takes 19 links, not 18."), "{}", pretty(&open));
+    assert_eq!(ask(16, 74.0, "-210")["status"], "unknown");
+    assert_eq!(ask(15, 74.0, "-210")["status"], "fails");
+    assert_eq!(ask(19, 74.0, "-210")["status"], "holds");
+    // The moving end's other way along, past the fixed one, is the same question.
+    assert_eq!(ask(18, 74.0, "-90")["status"], "unknown");
+    // No wider than the links bend, there is no other turn.
+    assert_eq!(ask(17, 56.0, "-210")["status"], "holds");
+    assert_eq!(ask(16, 56.0, "-210")["status"], "fails");
+    // Out of any course's reach between the moments looked at first, and open at those.
+    let moved = |name: &str, span: &str, by: &str| {
+        let text = slide("(cable-chain link 17)", CLAMPS, 62.0).replace("(* 150 (- 1 (cos (* pi (/ t 1s)))))", by).replace(" (limits 0 300)", "").replace("(t-span 0 2s)", span);
+        statuses(&run(&s, &["require", &s.model(name, &text)]))
+    };
+    let quick = moved("quick.ink", "(t-span 0 2s)", "(* -100 (square (sin (* 8 pi (/ t 1s)))))");
+    assert_eq!(quick["drive:root/chain/span"], "fails", "{quick:?}");
+    // What it does outside the span asked of proves nothing in it.
+    let later = moved("later.ink", "(t-span 1s 2s)", "(* -100 (max 0 (- 1 (/ t 1s))))");
+    assert!(later["drive:root/chain/closure"] == "unknown" && later["drive:root/chain/span"] == "holds", "{later:?}");
+    // A run too short for its knee as drawn is not one told to start climbing too near its clamp.
+    let knee = format!(
+        "{PARTS}(assembly root (instance low rail) (instance high car (at (move -176 0 80)))\n(drive chain (cable-chain link 17) (clamp low end) (clamp high arm) (climb low (vec 160 0 7) 30)))\n"
+    );
+    let r = run(&s, &["require", &s.model("knee.ink", &knee), "--name", "drive:root/chain/closure"])["requirements"][0].clone();
+    assert_eq!(r["status"], "unknown", "{}", pretty(&r));
 }
 
 #[test]

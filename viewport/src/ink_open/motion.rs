@@ -595,24 +595,12 @@ const MANY_MOMENTS: usize = 50_000;
 #[derive(Default)]
 pub(super) struct Beside {
     ended: std::sync::OnceLock<Instant>,
-    given_up: AtomicBool,
 }
 
 impl Beside {
     /// The fits are over, or the motion is waited for now.
     pub(super) fn end(&self) {
         _ = self.ended.set(Instant::now());
-    }
-
-    /// Nobody waits for the motion any more, when this goes.
-    pub(super) fn leave(&self) -> impl Drop + '_ {
-        struct Leaving<'a>(&'a AtomicBool);
-        impl Drop for Leaving<'_> {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Relaxed);
-            }
-        }
-        Leaving(&self.given_up)
     }
 }
 
@@ -655,7 +643,7 @@ pub(super) fn build_motion(
         // (Beside the fits it is given as long as they take, but for one of very many moments: a spindle's over minutes.)
         let out_of_time = |moments: usize| {
             let since = beside.filter(|_| moments < MANY_MOMENTS).map_or(Some(&began), |b| b.ended.get());
-            cx.stopped() || beside.is_some_and(|b| b.given_up.load(Ordering::Relaxed)) || (m_seconds > 0. && since.is_some_and(|t| t.elapsed().as_secs_f64() > m_seconds))
+            cx.stopped() || (m_seconds > 0. && since.is_some_and(|t| t.elapsed().as_secs_f64() > m_seconds))
         };
         let events_stopped = AtomicBool::new(false);
         let (knots, unchecked) = ink::motion::playback_events(&merged, &ctx0.params, (cx.t0, cx.t1), || {

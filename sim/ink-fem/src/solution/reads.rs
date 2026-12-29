@@ -1,6 +1,6 @@
-use super::{Extreme, GridFields, Mixed, MixedCell, NO_FIX, NearestSupport, Readout, Solution, TOP, cell_of, cell_scalar, peaks_by_cell, top};
+use super::{Extreme, GridFields, Mixed, MixedCell, NO_FIX, NearestSupport, Own, Readout, Solution, TOP, cell_of, cell_scalar, peaks_by_cell, top};
 use crate::Physics;
-use crate::cells::{nearest_piece, place};
+use crate::cells::{PROPERTY_ROUNDING, PROPERTY_SHRINK, nearest_piece, place};
 use crate::creases::Mask;
 use crate::element::{b_matrix, d_matrix, element_basis, full_moments, laminate_mean, laminate_strains, shape_dn, shape_n, small_turn};
 use crate::laminate::Laminate;
@@ -10,22 +10,37 @@ use crate::system::cells_at;
 use ink_core::{V3, grid};
 use rayon::prelude::*;
 
+/// As the solve tells its materials apart.
+fn same(a: f64, b: f64) -> bool {
+    (a - b).abs() <= PROPERTY_ROUNDING * a.abs().max(b.abs())
+}
+
 impl Solution {
     pub fn max_cell_scalar(&self) -> Result<Extreme, String> {
-        self.max_cell(Readout::Scalar)
+        self.max_cell(Readout::Scalar, 0)
     }
 
     pub fn max_cell_ratio(&self, scale: &dyn Fn(&[V3]) -> Vec<f64>, mixed: Mixed) -> Result<Extreme, String> {
-        self.max_cell(Readout::Ratio(scale, mixed))
+        self.max_cell(Readout::Ratio(scale, mixed), 0)
     }
 
-    fn max_cell(&self, readout: Readout<'_>) -> Result<Extreme, String> {
+    /// The peak outside the support margin of a grid `2^doubled` times as coarse.
+    pub fn max_clear_scalar(&self, doubled: u8) -> Option<Extreme> {
+        self.max_cell(Readout::Scalar, doubled).ok().filter(|e| e.value.is_finite())
+    }
+
+    pub fn max_clear_ratio(&self, doubled: u8, scale: &dyn Fn(&[V3]) -> Vec<f64>, mixed: Mixed) -> Option<Extreme> {
+        self.max_cell(Readout::Ratio(scale, mixed), doubled).ok().filter(|e| e.value.is_finite())
+    }
+
+    fn max_cell(&self, readout: Readout<'_>, doubled: u8) -> Result<Extreme, String> {
+        let taken = |i: usize| doubled == 0 || self.clear.get(i).is_some_and(|&c| c >= doubled);
         let peak = match readout {
             Readout::Scalar => {
                 self.valid()?;
                 let peaks = self.peaks();
                 let mut base: Vec<(f64, V3, usize)> = (0..self.cells.len())
-                    .filter(|&i| self.cells[i].frac >= 0.5 && self.near_support[i] == NO_FIX)
+                    .filter(|&i| self.cells[i].frac >= 0.5 && self.near_support[i] == NO_FIX && taken(i))
                     .map(|i| {
                         let (v, at) = peaks[i];
                         (v, at, i)
@@ -98,7 +113,8 @@ impl Solution {
                 })?
             }
             Readout::Ratio(_, mixed) => self.beyond(|mask| {
-                let cells = self.reliable_cells(mask)?;
+                let mut cells = self.reliable_cells(mask)?;
+                cells.retain(|&i| taken(i));
                 let one = self.of_one_material(&cells, mixed);
                 if one.is_empty() {
                     return Err(format!(
@@ -147,6 +163,135 @@ impl Solution {
     fn ratio_between_reads_in(&self, cell: &dyn Fn(usize) -> bool, mixed: Mixed) -> Vec<(Extreme, usize)> {
         let cells: Vec<usize> = (0..self.cells.len()).filter(|&i| self.cells[i].frac >= 0.5 && cell(i)).collect();
         top(self.material_classes(&cells, mixed).filter_map(|(ci, m)| m.map(|m| (self.cell_ratio_upper(ci, m, mixed), self.cell_center(ci), ci))).collect())
+    }
+
+    /// The most stress over yield, past `above`, in the cells not of one material that the solve took as what they hold
+    /// (`sides`): each point's stress is its own side's, strain along the face and traction across it shared, over its own yield.
+    /// Read up to the step itself, not only at the cells' own reads: halving towards the part whose corners' stress over its
+    /// least yield is highest, down to 1/128 of the cell.
+    pub fn max_stepped_ratio(&self, above: f64, own: Own) -> Option<Extreme> {
+        self.beyond(|mask| {
+            let cells = self.reliable_cells(mask)?;
+            let found: Vec<(f64, V3, usize)> = cells.into_par_iter().filter_map(|ci| self.stepped_peak(ci, mask, above, own).map(|(v, at)| (v, at, ci))).collect();
+            // The highest alone: where a corner found by it leaves it out, all are read again.
+            Ok(top(found).into_iter().take(1).collect())
+        })
+        .ok()
+        .flatten()
+    }
+
+    /// The most stress over yield the cells `max_stepped_ratio` cannot read may reach: each one's bound (`ratio_between_reads`),
+    /// in flat layers each layer's own yield under its own stiffness, not the least of one under the most of another.
+    pub fn unread_ratio(&self, mixed: Mixed, own: Own) -> Option<Extreme> {
+        self.beyond(|mask| {
+            let cells: Vec<usize> = self.reliable_cells(mask)?.into_par_iter().filter(|&ci| self.sides(ci, own).is_none()).collect();
+            let upper = |ci: usize, m: MixedCell| {
+                let layers = (0..3).find_map(|axis| self.layers(ci, axis, own)).filter(|_| self.cells[ci].lam.is_none());
+                let each = layers.map(|l| l.iter().map(|[e, nu, y]| MixedCell { least: y.0, stiffest: e.1 / (1.0 + nu.0) }).collect());
+                each.unwrap_or(vec![m]).into_iter().map(|m| self.cell_ratio_upper(ci, m, mixed)).fold(f64::NEG_INFINITY, max_nonfinite)
+            };
+            Ok(top(self.material_classes(&cells, mixed).filter_map(|(ci, m)| m.map(|m| (upper(ci, m), self.cell_center(ci), ci))).collect()))
+        })
+        .ok()
+        .flatten()
+    }
+
+    /// The (E, nu) a cell was solved with, one or a laminate's two, where all it is read over is of them, in layers flat along
+    /// the cells; None where a film, a gradient or a face oblique to it is solved as something else, so that its strain is
+    /// not either material's.
+    fn sides(&self, ci: usize, own: Own) -> Option<Vec<(f64, f64)>> {
+        let c = &self.cells[ci];
+        let (axis, sides) = match c.lam.as_deref() {
+            None => (0, vec![(c.coef, c.nu)]),
+            Some(l) => (l.n.iter().position(|v| (v.abs() - 1.0).abs() < 1e-12)?, vec![l.a, l.b]),
+        };
+        self.layers(ci, axis, own)?.iter().all(|[e, nu, _]| sides.iter().any(|s| same(s.0, e.0) && same(s.1, nu.0))).then_some(sides)
+    }
+
+    /// The ranges (`Own::over`) in each slab of one E and nu across `axis` where a cell is read, but for a millionth of the
+    /// cell at each face between them; None where they are not flat across it.
+    fn layers(&self, ci: usize, axis: usize, own: Own) -> Option<Vec<[(f64, f64); 3]>> {
+        /// To a millionth.
+        const HALVINGS: usize = 20;
+        /// Slabs left varying at once: two at each face, or it is a slope, or a face across them.
+        const FACES: usize = 16;
+        let (lo, hi) = self.read_region(ci);
+        // Off the walls, so that a face on one is not taken as in it.
+        let cut = PROPERTY_SHRINK * self.cell_size(ci);
+        let (lo, hi) = (lo.map(|v| v + cut), hi.map(|v| v - cut));
+        let (mut slabs, mut layers) = (vec![(lo[axis], hi[axis])], Vec::new());
+        for _ in 0..HALVINGS {
+            let mut varied = Vec::new();
+            for (from, to) in slabs {
+                let (mut lo, mut hi) = (lo, hi);
+                (lo[axis], hi[axis]) = (from, to);
+                let ranges = (own.over)(lo, hi);
+                if ranges[..2].iter().all(|r| same(r.0, r.1)) {
+                    layers.push(ranges);
+                } else {
+                    varied.extend([(from, 0.5 * (from + to)), (0.5 * (from + to), to)]);
+                }
+            }
+            if varied.len() > FACES {
+                return None;
+            }
+            slabs = varied;
+        }
+        Some(layers)
+    }
+
+    fn stepped_peak(&self, ci: usize, mask: &Mask, above: f64, own: Own) -> Option<(f64, V3)> {
+        const HALVINGS: usize = 7;
+        // Include the surface beyond the cell wall. A thin weak layer there belongs to this cell alone.
+        let (mut lo, mut hi) = self.read_region(ci);
+        let ranges = (own.over)(lo, hi);
+        if ranges.iter().all(|r| r.0 == r.1) {
+            return None;
+        }
+        let sides = self.sides(ci, own)?;
+        let (ctr, size) = place(&self.grid(), &self.cells[ci]);
+        // Where stiffness varies its strain is its own alone: past its wall, no further.
+        if ranges[..2].iter().any(|r| r.0 != r.1) {
+            (lo, hi) = (ctr.map(|v| v - 0.5 * size), ctr.map(|v| v + 0.5 * size));
+        }
+        let cut = PROPERTY_SHRINK * size;
+        (lo, hi) = (lo.map(|v| v + cut), hi.map(|v| v - cut));
+        let mut best = (above, None);
+        for _ in 0..HALVINGS {
+            let pts: [V3; 27] = std::array::from_fn(|k| std::array::from_fn(|a| lo[a] + (hi[a] - lo[a]) * 0.5 * (k / 3usize.pow(a as u32) % 3) as f64));
+            let xis = pts.map(|p| std::array::from_fn(|a| (p[a] - ctr[a]) * 2.0 / size));
+            // Each side's, at every point.
+            let stress: Vec<Vec<f64>> = if sides.len() == 1 {
+                vec![self.fields_in_cell(ci, &xis)?.iter().map(|f| cell_scalar(self.physics, f)).collect()]
+            } else {
+                let fields = self.laminate_fields(ci, &xis, true)?;
+                (0..2).map(|k| fields.iter().map(|f| f[k].map_or(f64::NAN, |f| cell_scalar(self.physics, &f))).collect()).collect()
+            };
+            for (i, (&p, [e, nu, y])) in pts.iter().zip((own.at)(&pts)).enumerate() {
+                let Some(k) = sides.iter().position(|s| same(s.0, e) && same(s.1, nu)) else { continue };
+                if stress[k][i] / y > best.0 && mask.reads(ci, p) {
+                    best = (stress[k][i] / y, Some(p));
+                }
+            }
+            let mid: V3 = std::array::from_fn(|a| 0.5 * (lo[a] + hi[a]));
+            let (most, half) = (0..8)
+                .map(|k| {
+                    let up = |a: usize| k >> a & 1;
+                    let half: (V3, V3) = (std::array::from_fn(|a| if up(a) == 1 { mid[a] } else { lo[a] }), std::array::from_fn(|a| if up(a) == 1 { hi[a] } else { mid[a] }));
+                    let [e, nu, (least, _)] = (own.over)(half.0, half.1);
+                    let holds = |r: (f64, f64), v: f64| (r.0 <= v || same(r.0, v)) && (v <= r.1 || same(r.1, v));
+                    let corner = |c: usize| (0..3).map(|a| (up(a) + (c >> a & 1)) * 3usize.pow(a as u32)).sum::<usize>();
+                    let held = stress.iter().zip(&sides).filter(|(_, s)| holds(e, s.0) && holds(nu, s.1));
+                    let s = held.flat_map(|(s, _)| (0..8).map(|c| s[corner(c)])).fold(0.0, max_nonfinite);
+                    (if least > 0.0 { s / least } else { f64::INFINITY }, half)
+                })
+                .max_by(|a, b| a.0.total_cmp(&b.0))?;
+            if most <= best.0 {
+                break;
+            }
+            (lo, hi) = half;
+        }
+        best.1.map(|at| (best.0, at))
     }
 
     /// Strains are affine along axis-parallel lines, so the convex scalar peaks at a box corner.

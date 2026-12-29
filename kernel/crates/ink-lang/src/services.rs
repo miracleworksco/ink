@@ -500,6 +500,7 @@ impl Doc {
 
     pub(crate) fn load_scope(&mut self, e: &Sexp, f: NodeId, what: &str) -> R<Ctx> {
         self.check_materialized_speed(e, f)?;
+        self.found_by_one(f);
         let mut ctx = self.load_ctx_for(&[f]);
         // (Its bounds say at once what never reads t: its value is walked, all of what is in a route's way.)
         if self.g.depends_on_t(f) && self.g.value_depends_on(f, |v| v == Var::T) {

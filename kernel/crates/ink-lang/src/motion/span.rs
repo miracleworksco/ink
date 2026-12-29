@@ -189,7 +189,11 @@ pub(crate) fn over_span(v: &mut ModelView, claim: Claim, bound: Option<u32>, spa
                 let at_moments = |v: &mut ModelView| measured(v, claim.clone(), bound, span, ClaimOptions { beside: false, ..opts });
                 let mut sampled = at_moments(v);
                 if sampled.status == Status::Unknown && open.is_none() && !v.known.is_empty() && !ink_kernel::stop::reached() {
-                    sampled = v.afresh(at_moments);
+                    // (One of many hard ones, only where that settles the moment it was first left open at.)
+                    let first = sampled.motion.as_ref().and_then(|m| m.motion.undecided.first()).map(|s| s.0);
+                    if !hurried(v) || first.is_some_and(|t| matches!(v.afresh(|v| at_one(v, &claim, t, ClaimOptions { beside: false, ..opts })), Ok(None))) {
+                        sampled = v.afresh(at_moments);
+                    }
                 }
                 v.set_moment(t0)?;
                 if sampled.status == Status::Fails && sampled.accuracy.is_some() {
@@ -320,8 +324,16 @@ fn with_moments(mut open: Check, sampled: Check) -> Check {
     open
 }
 
+/// Whether so little may be read for each of so many hard questions that none is asked in more than one way: a machine of
+/// hundreds of them is told of all, and no one takes minutes to be asked again what it did not say.
+pub(super) fn hurried(v: &ModelView) -> bool {
+    v.most_boxes <= HURRIED
+}
+
+const HURRIED: usize = 1 << 12;
+
 /// The rest of what a finished search may still settle.
-type Resolve = Box<dyn FnOnce(&mut ModelView) -> Result<Option<Check>, InkError>>;
+type Resolve = Box<dyn FnOnce(&mut ModelView) -> Result<Option<Check>, InkError> + Send>;
 
 #[allow(clippy::too_many_arguments)]
 fn resolve_wait(
@@ -361,7 +373,7 @@ fn resolve_wait(
                     return Ok(Some(c));
                 }
             }
-            if !ink_kernel::stop::reached() {
+            if !hurried(v) && !ink_kernel::stop::reached() {
                 let r = ranged_as_read(v, asked, bound, span, alone, proven);
                 v.set_moment(t0)?;
                 if let Ranged::Decided(c) = r? {
@@ -391,7 +403,7 @@ fn resolve_wait(
                     return Ok(Some(c));
                 }
             }
-            if !ink_kernel::stop::reached() {
+            if !hurried(v) && !ink_kernel::stop::reached() {
                 let alone = ClaimOptions { beside: false, ..opts };
                 let r = ranged_as_read(v, asked, bound, span, alone, proven);
                 v.set_moment(t0)?;
@@ -433,7 +445,7 @@ fn resolve_wait(
             if let Some(c) = resolved {
                 return Ok(Some(c));
             }
-            if !still_exact && !ink_kernel::stop::reached() {
+            if !still_exact && !hurried(v) && !ink_kernel::stop::reached() {
                 let alone = ClaimOptions { beside: false, ..opts };
                 let near = ranged_near(v, asked, bound, span, alone);
                 v.set_moment(t0)?;
@@ -765,30 +777,38 @@ pub(crate) fn between(
     let (mut asks, mut gaps, mut last) = (0, Vec::new(), None);
     // Too close to call at some moment, no step over it holds: the steps are searched for a clash alone.
     let open = prior.status != Status::Holds && !outside;
+    // (A hunt takes longer than all else a hard pair is asked, and finds next to none: one of many goes without.)
+    if open && hurried(v) {
+        return Ok(prior);
+    }
     let mut hunt = open;
     if !outside
         && !hunt
+        && !hurried(v)
         && !ink_kernel::stop::reached()
         && let Ranged::Decided(c) = over_whole(v, claim, bound, span, ClaimOptions { in_pieces: true, ..opts }, proven)?
     {
         return Ok(c);
     }
     let boxes = v.search_boxes;
+    // One told to be brief is asked at half as many.
+    let most = if v.most_boxes < STEP_BOXES { BETWEEN_ASKS / 2 } else { BETWEEN_ASKS };
     let first = todo.len();
     let (mut held, mut left) = (0, 0);
     let mut cover = Check { held: Some(claims::Held::Outright), ..checked(Status::Holds, Evidence::Stepped) };
-    // A few steps go first. Where any holds, all there are follow, side by side; where none does, the rest are only
+    // A few steps go first (of one told to be brief, one). Where any holds, all there are follow, side by side; where none does, the rest are only
     // searched for a clash.
     while !ink_kernel::stop::reached() && !todo.is_empty() {
         hunt |= asks > 0 && held == 0;
-        if asks >= BETWEEN_ASKS || !hunt && first + 2 * left > BETWEEN_ASKS || hunt && !apart(claim) {
+        // (Of one told to be brief, as many steps are to hold as are left open, or it is a motion left open.)
+        if asks >= most || hurried(v) && left > held || !hunt && first + 2 * left > BETWEEN_ASKS || hunt && !apart(claim) {
             gaps.extend(todo.drain(..));
             break;
         }
-        let n = if asks == 0 && !hunt { BETWEEN_FIRST } else { BETWEEN_ASKS - asks };
+        let n = if asks == 0 && !hunt { if hurried(v) { 1 } else { BETWEEN_FIRST } } else { most - asks };
         let steps: Vec<(f64, f64)> = todo.drain(..n.min(todo.len())).collect();
         asks += steps.len();
-        v.give_boxes(if hunt { BETWEEN_BOXES } else { STEP_BOXES });
+        v.give_boxes(if hunt { BETWEEN_BOXES.min(boxes / 16) } else { STEP_BOXES });
         let found = over_steps(v, claim, roots, bound, &steps, opts, outside.then_some(tol), proven);
         v.search_boxes = boxes;
         for (s, r) in steps.into_iter().zip(found?) {
@@ -926,7 +946,7 @@ pub(super) fn jumps_with_stop(
         _ => todo.extend(roots.iter().map(|&f| (f, space, Vec::new()))),
     }
     let todo = read_sides(&v.doc, todo);
-    let drives = required_drives(&v.doc, todo);
+    let drives = required_drives(&v.doc, todo, v.ctx.p_spans.is_empty());
     let n = drives.len();
     for (i, (read, b, sides, integrated)) in drives.into_iter().enumerate() {
         let from = if integrated { v.doc.t_span.map_or(span.0, |s| s.0.min(span.0)) } else { span.0 };

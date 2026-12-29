@@ -59,38 +59,61 @@ struct Machine<'a> {
     at: HashMap<(String, String), usize>,
 }
 
-/// What the electrical check says of the machine `root`: each fact, and of what a requirement asks, its name.
-pub(crate) fn answers(view: &ModelView, root: &str) -> Vec<(Option<String>, Fact)> {
-    let asked: Vec<_> = view.doc.requires.iter().filter_map(|r| Some((&r.name, r.wired.as_ref()?))).collect();
-    let (w, wired) = wiring(view, root);
-    if !wired && asked.is_empty() {
-        return vec![];
-    }
-    let put = |asked: &solved::Asked| match asked {
-        solved::Asked::Unpowered { path, states } => {
-            Asked::Unpowered { path: path.clone(), states: states.iter().map(|(part, state)| (stands_in(&w, part, state), state.clone())).collect() }
+/// What is asked of the wiring of one machine, on its own: the search of it can run beside whatever else is asked of the view.
+pub(crate) struct Search {
+    root: String,
+    wiring: Wiring,
+    wired: bool,
+    asked: Vec<(String, Asked)>,
+}
+
+impl Search {
+    /// None where nothing is wired and nothing is asked.
+    pub(crate) fn of(view: &ModelView, root: &str) -> Option<Search> {
+        let asked: Vec<_> = view.doc.requires.iter().filter_map(|r| Some((&r.name, r.wired.as_ref()?))).collect();
+        let (w, wired) = wiring(view, root);
+        if !wired && asked.is_empty() {
+            return None;
         }
-        solved::Asked::Earthed { path } => Asked::Earthed { path: path.clone() },
-    };
-    let (faults, answers) = ink_wiring::findings(&w, &asked.iter().map(|(_, a)| put(a)).collect::<Vec<_>>());
-    // A missing switching rating is a fact of a part definition, however many times it is fitted.
-    let mut seen = std::collections::HashSet::new();
-    let mut faults: Vec<Fact> = faults
-        .into_iter()
-        .filter(|f| {
-            if !wired || f.about.what != "switching-voltage" {
-                return wired;
+        let put = |asked: &solved::Asked| match asked {
+            solved::Asked::Unpowered { path, states } => {
+                Asked::Unpowered { path: path.clone(), states: states.iter().map(|(part, state)| (stands_in(&w, part, state), state.clone())).collect() }
             }
-            let path = f.about.on.strip_prefix(root).unwrap_or(&f.about.on);
-            view.doc.part_at(root, path).is_none_or(|def| {
+            solved::Asked::Earthed { path } => Asked::Earthed { path: path.clone() },
+        };
+        let asked = asked.iter().map(|(name, a)| ((*name).clone(), put(a))).collect();
+        Some(Search { root: root.to_owned(), wiring: w, wired, asked })
+    }
+
+    /// The name of each thing asked.
+    pub(crate) fn asked(&self) -> impl Iterator<Item = &String> {
+        self.asked.iter().map(|(name, _)| name)
+    }
+
+    /// The faults of the wiring, and what each thing asked comes to. This is what takes the time.
+    pub(crate) fn run(&self) -> (Vec<Fact>, Vec<Fact>) {
+        let (faults, answers) = ink_wiring::findings(&self.wiring, &self.asked.iter().map(|(_, a)| a.clone()).collect::<Vec<_>>());
+        (if self.wired { faults } else { vec![] }, answers)
+    }
+
+    /// What `run` found, as it is told.
+    pub(crate) fn answers(&self, view: &ModelView, (mut faults, answers): (Vec<Fact>, Vec<Fact>)) -> Vec<(Option<String>, Fact)> {
+        // A missing switching rating is a fact of a part definition, however many times it is fitted.
+        let mut seen = std::collections::HashSet::new();
+        faults.retain(|f| {
+            if f.about.what != "switching-voltage" {
+                return true;
+            }
+            let path = f.about.on.strip_prefix(&self.root).unwrap_or(&f.about.on);
+            view.doc.part_at(&self.root, path).is_none_or(|def| {
                 let file = view.doc.body(def).map(|b| view.doc.home_of(b)).or_else(|| view.doc.written_in(def));
                 seen.insert((file.unwrap_or(def), def.rsplit('.').next().unwrap_or(def)))
             })
-        })
-        .collect();
-    ink_wiring::wait(&ink_wiring::unsaid(&w), &mut faults);
-    let faults = faults.into_iter().map(|f| (None, f));
-    faults.chain(asked.iter().zip(answers).map(|((name, _), f)| (Some((*name).clone()), f))).collect()
+        });
+        ink_wiring::wait(&ink_wiring::unsaid(&self.wiring), &mut faults);
+        let faults = faults.into_iter().map(|f| (None, f));
+        faults.chain(self.asked.iter().zip(answers).map(|((name, _), f)| (Some(name.clone()), f))).collect()
+    }
 }
 
 /// The solved circuit of the machine `root`, for a reader that must not solve one of its own: each load in each state that feeds it
@@ -367,12 +390,17 @@ impl Machine<'_> {
                 let v = record["electrical"][key].as_f64()?;
                 (v > 0.0 && record["estimated"][format!("electrical.{key}")].is_null()).then_some(v)
             };
-            let charge = rated("charge-voltage-V").or_else(|| rated("max-charge-voltage-V"));
+            let target = rated("charge-voltage-V");
+            let tolerance = target.and_then(|_| rated("charge-voltage-tolerance-percent"));
+            let charge = target.or_else(|| rated("max-charge-voltage-V"));
             for (port, here) in ports.ports.iter().zip(&pins) {
-                let charge = if port.name == "battery" { rated("battery-charge-voltage-V").or(charge) } else { charge };
+                let battery = if port.name == "battery" { rated("battery-charge-voltage-V") } else { None };
                 for &p in here {
                     self.out.pins[p].pack_role = role;
-                    self.out.pins[p].charge_volts = charge;
+                    self.out.pins[p].charge_volts = battery.or(charge);
+                    if battery.is_none() {
+                        self.out.pins[p].charge_tolerance_percent = tolerance;
+                    }
                 }
             }
         }

@@ -36,7 +36,7 @@ pub use self::model::riding;
 pub use self::model::*;
 pub use self::package::{Gravity, NOT_CHECKED, gravity, no_gravity, not_checked};
 pub(crate) use self::providers::{Sprung, spring_effort, spring_steps, with_springs};
-pub use self::reactions::{Divided, divided, placement_at, reaction, reaction_band, reaction_bound, reaction_in, reaction_moves, reaction_rounding};
+pub use self::reactions::{BEARING_OPEN, Divided, divided, placement_at, reaction, reaction_band, reaction_bound, reaction_in, reaction_moves, reaction_rounding};
 pub use self::simulation::{Command, Following, Simulated, Springs, simulation};
 pub use self::supports::{sits_on, supports_floating, supports_near};
 pub use ink_core::eval::Ctx;

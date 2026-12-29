@@ -99,12 +99,22 @@ pub struct Measured {
     /// Of a peak over a part, what a tenth of the part's volume reaches: the peak is no less wherever it lies, and
     /// however it grows as the cells shrink (of a safety factor, no more).
     pub widely: Option<f64>,
+    /// Of a peak that leaves out more of the part the larger the cells (a support's margin): the peak leaving out what
+    /// these cells, cells twice and cells four times these do. The whole's is no less (of a safety factor, no more).
+    pub clear: [Option<ClearPeak>; 3],
     /// Of a peak on a round its cells are large to: what it leaves out where the coarser grids do not peak there too.
     pub round: Option<Box<PeakRound>>,
     pub read_error: Option<ReadError>,
     pub proven: bool,
     pub held: Option<crate::claims::Held>,
     pub band: Option<Band>,
+}
+
+/// A peak read further from the supports than its grid's own margin, and why it may grow without bound there.
+#[derive(Clone, Debug)]
+pub struct ClearPeak {
+    pub value: f64,
+    pub unbounded: Option<String>,
 }
 
 pub const NOT_CLASSIFIED: &str = "nothing has shown that it cannot grow without bound as the cells shrink";
@@ -125,6 +135,7 @@ impl Measured {
             unbounded: Some(NOT_CLASSIFIED.to_string()),
             extent: None,
             widely: None,
+            clear: [None, None, None],
             round: None,
             read_error: None,
             proven: false,

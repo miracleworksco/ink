@@ -315,6 +315,8 @@ impl Doc {
                     None => {
                         let index = self.dir().join(family::INDEX);
                         let file = self.files[me].path.clone();
+                        // Each template asks for its own first member, even when several share one index.
+                        self.note_request(&file, &index);
                         let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
                         let (fams, content) = match family::read_index(self.dir()) {
                             Ok(Some(f)) => f,

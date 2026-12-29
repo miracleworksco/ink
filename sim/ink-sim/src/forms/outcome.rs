@@ -206,11 +206,24 @@ impl SolvedStudy {
                 value,
                 at: Some(e.at),
                 what: format!(
-                    "the cells of {} mm not of one material (E, nu or yield not one value across them: a strip, a gradient, an interface), no point of which is read as its own: counted as each one's least yield against the stress's bound over it (at a cell near {:?})",
+                    "the cells of {} mm not of one material (E, nu or yield not one value across them: a strip, a gradient, an interface), which a read may pass over: counted as each one's least yield against the stress's bound over it (at a cell near {:?})",
                     sol.h,
                     e.at.map(|v| (v * 1e3).round() / 1e3)
                 ),
                 decide: "refine the cells (res): the bound closes on the factor read as they shrink, and a weak strip is read once they are under half its width".into(),
+                singular: false,
+            });
+        }
+        // Not one to leave out on purpose: `ink solve` gives no factor there either, and with the bound above left out a claim held at 8 times the true one.
+        if let Some(e) = sf.and_then(|read| self.factor_unread(read)) {
+            excluded.push(crate::lang::Excluded {
+                possible: false,
+                key: "unread-material",
+                value: e.value,
+                at: Some(e.at),
+                what: "a cell where the solver cannot recover each material's stress. A thin layer, changing stiffness or an angled interface may hide a lower safety factor"
+                    .into(),
+                decide: "refine (res r) to less than a quarter of the layer thickness or align a flat interface with the grid".into(),
                 singular: false,
             });
         }
@@ -307,6 +320,7 @@ impl SolvedStudy {
             excluded.push(load);
         }
         let unbounded = self.unbounded(metric, &excluded, at);
+        let clear = self.clear(metric, &excluded);
         let mut round = None;
         if stress_metric
             && curved.is_none()
@@ -370,7 +384,11 @@ impl SolvedStudy {
                         format!("a feature thinner than two of its cells: {what}{fix}")
                     })
                 })
-                .or_else(|| sol.report.material_left.map(|(n, at)| ink_fem::material_left_what(n, at, &cells())))
+                .or_else(|| {
+                    // A face stepped across leaves its cells here too: the layer alone would send the reader to refine.
+                    let layer = sol.report.material_left.map(|(n, at)| ink_fem::material_left_what(n, at, &cells()))?;
+                    Some(stepped.map_or(layer.clone(), |(n, at)| format!("{layer}; and {}", ink_fem::interface_stepped_what(n, at, &cells()))))
+                })
                 .or_else(|| sol.report.interface_shared.map(|(n, at, plane)| ink_fem::interface_shared_what(n, at, plane, &cells())))
                 .or_else(|| stepped.map(|(n, at)| ink_fem::interface_stepped_what(n, at, &cells())))
                 .or_else(|| sol.report.surface_measures.iter().find_map(|m| m.unseen()))
@@ -386,6 +404,7 @@ impl SolvedStudy {
             unbounded,
             extent,
             widely: self.widely(metric),
+            clear,
             round,
             read_error: stress_read(
                 metric,

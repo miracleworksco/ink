@@ -239,6 +239,19 @@ left unsupplied as `unpowered`, and every actuator depending on that
 group of coordinates is undecided. A passive
 joint fixed in place carries its load.
 
+**A motor standing still.** A stopped arm can still be holding a load.
+If changing any one input leaves the drive stationary to first order,
+Ink reads the load at the motor's own joint, as it does for `reaction`.
+This covers a drive at a turning point and one held at a stop, such as
+`(max 0deg a)` while `a` is negative.
+
+The effort stays undecided when Ink cannot tell which parts the joint
+carries. This happens if a part follows the same coordinates without a
+declared support or a formula of time transfers the part to a gripper.
+Ink also leaves the effort open if the load rides an unpowered coordinate
+or the joint carries a running belt, gear or rack whose share of the
+power loss is unknown.
+
 **Several motors on one coordinate.** Passing one argument to several
 joints says how they move, not that anything joins them. Each motor then
 carries its own joint's load, as it does with an argument of its own: a
@@ -1185,34 +1198,51 @@ again until they agree. A routed belt's part passes its loss on alike:
 two reductions of 4 at 0.8, the first written run by run round an idler,
 driven back by 1600 N mm, hold 64 N mm at the motor.
 
-Newton's third law pairs the friction with the coupling's other part. A
-screw's is its thread's, a moment about its axis on the nut as on the
-screw, whichever end power enters by: raising, the nut's guide holds the
-motor's F lead / (2 pi E), and lowering F lead EB / (2 pi), the thrust the
-load either way. Otherwise it is the least force that leaves the other
-part nothing along the joint it moves by where the loss is charged (its
-own, or in the carrier's frame its motion there: a sun held still turns
-back about the carrier's axis), so the pair does the loss along the joint
-it is charged on and nothing along the carrier's: a moment alone where one
-does (a rack's pinion's on the rack; across a bevel pair, about the
-driver's axis on the wheel; none on a slide or a post a drum's cord or
-belt is tied to, whose loss is in the drum's own bearing), else a force
-through the other's axis level with the lines, across the line between
-the axes: two wheels on parallel shafts C apart
-hold the friction's moment as a couple of that over C on their bearings,
-as the frame must (a belt drive's 1000 N mm at 0.9 puts 1.11 N across
-100 mm; a planet driving a held sun at 0.98 holds its 10 N mm as a force
-at the carrier's axis, so the carrier's reaction about it is its effort,
-990, where a moment about the planet's own axis, turning with the
-carrier, was counted there twice). A mesh's sliding friction along its
-line of centres, which E does not give, is not in them. A routed belt's friction has no one other part:
-what reacts it through its other parts' supports is not found and not in
-their reactions, which say so. Through a joint carrying several of its
-parts (a gantry's idlers) it is shared among them by the size of each
-one's pull along the joint, so none takes more than the joint's loss.
-A coupling whose two ends lie on one line (two slides along it, two
-wheels on one axle) moves its ends as one along it, with nothing turning
-or bending in it, and loses nothing, whatever efficiency it states.
+**Which joint carries the friction?** The force or moment on one part
+has an equal and opposite reaction on its partner. For a screw the
+thread applies a moment about the axis to both screw and nut. When
+raising a load F, the nut's guide resists F lead / (2 pi E).
+When lowering it, the guide resists F lead EB / (2 pi). The thrust
+is F either way.
+
+For other couplings Ink puts the loss on the driven or driving joint,
+measured in its carrier's frame. Even a fixed sun gear turns backwards
+in the carrier's frame. Ink chooses the smallest reaction that balances
+the friction without also charging the carrier for the lost power.
+
+- A pinion can apply a moment to a rack. In a bevel pair the wheel
+  takes a moment about the driver's axis.
+- On parallel shafts a distance C apart, a friction moment M puts a
+  force M/C on each bearing, perpendicular to the line of centres,
+  at the height of the drive. A belt transmitting 1000 N mm at 0.9
+  efficiency across 100 mm adds 1.11 N. A planet driving a fixed sun
+  at 0.98 balances its 10 N mm loss at the carrier's axis, leaving
+  990 N mm at the carrier. Applying the moment again about the moving
+  planet's own axis would count it twice. Efficiency alone cannot tell
+  how much sliding friction acts along the line of centres.
+- A single run of cord, belt or chain pulls only along its length.
+  The drum's bearing takes the loss when the far end is fixed or the
+  arm carrying it is stationary. For a routed belt there may be several
+  supports. Ink reports when it leaves the reaction at those supports
+  out. Where several idlers share a joint, as on a gantry, Ink divides
+  the loss in proportion to each idler's pull along that joint.
+- Two slides moving together on one line or two wheels on one axle
+  have no relative motion at the coupling. No power is lost there,
+  whatever efficiency is specified.
+
+**A wheel on a turning arm.** If the drum turns the same way relative
+to both its bearing and the arm carrying the other wheel, efficiency
+alone cannot tell how the bearing and arm share the loss. The reported
+value puts the loss on the arm. For a limit on joint reaction, tension,
+motor effort or RMS effort, Ink considers the range. It reports a pass
+only if every split passes and a failure only if every split fails.
+Otherwise it reports `unknown`, even at a single instant.
+
+For example, when a belt drives an elbow, one loss can change the pull
+that sets another loss. Ink considers up to six interacting losses
+together, including splits where power reverses in another coupling.
+If more than six interact, or several reverse power in different
+couplings, Ink leaves the affected readings unbounded.
 
 A coupling giving no efficiency passes none only where its lines carry
 exactly none, without the losses and with them, no balance rounds that
@@ -1479,13 +1509,24 @@ examples/slider-loads.ink and Ratings above).
   `(tension A B)`.
 - `(belt-tension-ratio T RECORD)`: T over the belt's working tension.
 
-A motor's continuous rating is against its RMS effort over a duty cycle:
-`(effort-rms PATH)` is the RMS over the file's `(t-span A B)` of the
-effort actuator PATH supplies, `ink effort`'s `rms`: of the curve through
-the efforts at the moments of their steps (Steps), an estimate; where
-groups are read round, its band is the most that moves the effort at a
-step. It is refused where a step is `unchecked` (an impulse) or `loose`
-(not followed).
+To compare a motor's RMS effort with a continuous rating, use
+`(effort-rms PATH)` over the file's `(t-span A B)`. For the same span,
+`ink effort` reports the nominal estimate `rms` and its estimated
+half-width `rms_band`, both in N or N mm. A direct upper limit that
+holds reports the high end, `rms + rms_band`. A definite failure
+reports the nominal value. Overlap leaves the answer open. A separate
+motor rating can include an additional allowance between samples.
+
+For rigid motion, Ink integrates the square of the curve through each
+step's middle sample and its neighbours. The half-width is the largest
+effort band at the sampled moments. When the load relies on a separate
+check at a change in motion, such as a transition to cruise or a hold,
+the rigid RMS estimate adds 4% of peak effort for variation between
+samples. The resulting interval is still an estimate. A loose step uses its middle sample alone in `ink effort`.
+Check `motion.partial` before using the result.
+An impulse or motion that could not be followed leaves the RMS claim
+open. For a spring, the RMS band weights the effect of switching by
+duration. The separate `band` on the spring covers the widest switch.
 
 ```lisp
 (param rated-torque 0.98N*m)   ; the gearmotor's continuous rated torque, from its record
@@ -1570,12 +1611,16 @@ time, below). `--modes` (Modes) gives its own answer.
   several motors on a coordinate, each at its own joint); for such a
   motor, what its effort `assumes` of what joins them; what its effort
   `leaves_out`; the couplings whose loss it leaves out for want of an
-  efficiency (`loss_unknown`); the most its couplings' loss can be off by
-  (`loss_bound`); why its claim would be refused (`refused`, with no
-  rating margin in that case). Where what is refused is the effort itself,
-  `effort` is null, and what was found of it, without what `refused` says
-  is not known, is under `effort_incomplete`: no answer, and nothing to size
-  a motor by. Then its `basis`: `rigid` (inverse dynamics), `command` (it moves simulated
+  efficiency (`loss_unknown`) and the bound on the error in coupling
+  losses (`loss_bound`). If a belt or cord on a turning arm can share
+  loss in several ways, `loss_open.effort` gives the lowest and highest
+  effort across the sampled moments. A null bound means Ink cannot
+  bound the effort. The reported `margin`, `peak` and `rms` use the
+  nominal split. Add `rms_band` to `rms` for the upper estimate. A refused
+  claim gives a reason in `refused` and no rating margin. If Ink cannot
+  establish the effort itself, `effort` is null. The partial result
+  in `effort_incomplete` omits the contributions listed in `refused`.
+  Do not use it to size a motor. Then its `basis`: `rigid` (inverse dynamics), `command` (it moves simulated
   coordinates alone: its command, clamped), or `spring` where the file's
   simulation releases its joint (Simulation). A `spring` actuator's effort
   is its spring's force, as its claims read it, its limits at the
@@ -1593,8 +1638,10 @@ time, below). `--modes` (Modes) gives its own answer.
 - `reactions`: root's (the world's axes about its origin: its support's)
   and each joint's under it (in its joint's frame): `path`, `force` (N),
   `moment` (N mm); the bodies it carries `without_mass` or `unbounded`, or
-  whose shape moves (`leaves_out`); `moves_with`; where its claims would
-  be refused, force and moment null and `refused` saying why.
+  whose shape moves (`leaves_out`); `moves_with`; that a turning arm's
+  belt or cord may lose elsewhere than read (`loss_open`: Couplings);
+  where its claims would be refused, force and moment null and `refused`
+  saying why.
 - `couplings`: each relation's `tensions` (a shaft coupling's `torques`,
   N mm; a loop's links' forces, of either sign), or why they are
   `refused`, and what they leave `unseparated`.
@@ -2184,8 +2231,18 @@ What is not modelled:
   is laid only as the model stands. Every effort, reaction and tension
   that a joint it crosses, or one a coupling joins to that, is asked for
   names it, and is an estimate whatever accuracy it states
-  (`wires_left_out` in `ink effort`). A part a wire only leans on is not
-  told of it.
+  (`wires_left_out` in `ink effort`).
+- A wire can rest on a part even if neither end is attached to it.
+  `wires_not_counted` lists these possible loads by actuator. The central
+  effort excludes their weight. Ink estimates how much of the margin their
+  full weight could use at the least favourable point on a moving rigid
+  body. For a translating part Ink also tests the load if the wire
+  follows its acceleration. A close rating stays open, as does one
+  without a finite allowance. The RMS band includes the allowance.
+  Support, pull, rotation of the wire, contact with a moving belt and
+  bearing loads remain unknown. The allowance
+  cannot certify loaded motion, force or power. A spring simulation
+  cannot settle a positive rating with an omitted wire load.
 - Actuators that couplings join share by a fixed policy (The effort);
   shares statics leaves open are refused (Supports).
 - No form closes a loop by solving it: a loop is placed by its closed

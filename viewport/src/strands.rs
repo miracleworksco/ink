@@ -93,7 +93,7 @@ impl std::fmt::Debug for Make {
 
 /// The wires a document says hang between parts that move, a run for each group that rests together: each from the
 /// rest it had last, by the kernel's own estimate.
-pub(crate) fn wires(doc: &ink::lang::Doc) -> Vec<Run> {
+pub(crate) fn wires(groups: Vec<ink::lang::wiring::LiveWires>) -> Vec<Run> {
     let run = |g: ink::lang::wiring::LiveWires| {
         let ink::lang::wiring::LiveWires { paths, on, ends, mut live } = g;
         let radii: Vec<f64> = live.radii().collect();
@@ -115,7 +115,7 @@ pub(crate) fn wires(doc: &ink::lang::Doc) -> Vec<Run> {
         };
         Run { strands, settle: Box::new(settle), ends: Box::new(move |pose| ends.iter().map(|e| e.each_ref().map(|e| e.port(pose).point)).collect()) }
     };
-    doc.live_wires().into_iter().map(run).collect()
+    groups.into_iter().map(run).collect()
 }
 
 /// A model's strands as it was opened. Its copies share the runs: who takes them settles them.
@@ -126,6 +126,7 @@ pub struct Opened {
     pub(crate) back: Arc<Mutex<Vec<Run>>>,
     /// Each strand's first placed instance; the rest of its `PIECES` are after it.
     pub(crate) slots: Vec<usize>,
+    pub(crate) timeline: Option<u128>,
     pub(crate) params: Vec<String>,
     pub(crate) base: Ctx,
     /// The param that is the timeline.
@@ -204,6 +205,16 @@ impl Opened {
             }
         }
         self.told(&along)
+    }
+
+    /// Where the rods go is part of the answer, as well as the wires' own motion.
+    pub fn timeline(&self) -> Option<u128> {
+        let mut fp = ink_core::graph::Fingerprint::default();
+        fp.key(self.timeline?);
+        for &slot in &self.slots {
+            fp.word(slot as u64);
+        }
+        Some(fp.value())
     }
 
     pub fn count(&self) -> usize {
@@ -1001,6 +1012,7 @@ mod tests {
             runs: Arc::new(Mutex::new(vec![run()])),
             back: Arc::new(Mutex::new(vec![run()])),
             slots: vec![0],
+            timeline: None,
             params: vec!["x".into()],
             base: Ctx::new(0.0, vec![10.0]),
             swept: Some((0, Sweep { name: "x".into(), lo: -50.0, hi: 50.0, t: 0.0 })),
@@ -1041,6 +1053,7 @@ mod tests {
             runs: Arc::new(Mutex::new(vec![run])),
             back: Default::default(),
             slots: vec![0],
+            timeline: None,
             params: vec!["x".into()],
             base: Ctx::new(0.0, vec![0.0]),
             swept: Some((0, Sweep { name: "x".into(), lo: 0.0, hi: 20.0, t: 0.0 })),

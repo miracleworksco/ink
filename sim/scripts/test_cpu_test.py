@@ -284,7 +284,7 @@ class Sharding(unittest.TestCase):
         with patch.object(c, "list_tests", return_value=["dynamics::only"]):
             for jobs in (1, 4):
                 cli = c.Program("ink-ext", "cli", "test", ".", "/fake/cli")
-                self.assertEqual(c.shard_programs([cli], c.contract(GRAPH), c.Budget(jobs, 16), False), [])
+                self.assertEqual(c.shard_programs([cli], c.contract(GRAPH), c.Budget(jobs, 16)), [])
 
     def test_partition_tests_is_disjoint_complete_and_isolates_solo_docs(self):
         docs = "docs::the_docs_open_with_models_that_run_and_show_what_ink_answers"
@@ -329,8 +329,8 @@ class Sharding(unittest.TestCase):
         s_fem = scoped("ws/sim/ink-fem/src/lib.rs")
         b = c.Budget(4, 16)
         with patch.object(c, "list_tests", side_effect=fake_list):
-            sharded = c.shard_programs([cli, sim, dyn], s_fem, b, slow=False)
-            unsharded_slow = c.shard_programs([cli, sim, dyn], s_fem, c.Budget(1, 16), slow=True)
+            sharded = c.shard_programs([cli, sim, dyn], s_fem, b)
+            unsharded_slow = c.shard_programs([cli, sim, dyn], s_fem, c.Budget(1, 16), alone=[])
 
         cli_shards = [p for p in sharded if p.target == "cli"]
         sim_shards = [p for p in sharded if p.target == "sim"]
@@ -350,6 +350,25 @@ class Sharding(unittest.TestCase):
         self.assertEqual(ordered[1].name, "ink-ext::sim#1")
         self.assertEqual(len(unsharded_slow), 3)
         self.assertTrue(all(not p.shard for p in unsharded_slow))
+
+    def test_slow_runs_big_tests_separately_without_losing_or_duplicating_any(self):
+        big = "materials::a_peak_on_a_curve_its_cells_do_not_resolve_is_unknown_until_they_do"
+        names = "".join(f"x::t{i}: test\\n" for i in range(20))
+        body = f"""case "$*" in *--ignored) printf 'x::wrong: test\\n';; *) printf '{names}x::wrong: test\\n{big}: test\\n';; esac"""
+        want = [f"x::t{i}" for i in range(20)]
+        with tempfile.TemporaryDirectory() as d:
+            for jobs in (1, 4):
+                sim = program(d, "sim", body)
+                sim.crate = "ink-ext"
+                alone = []
+                got = c.shard_programs([sim], c.everything(GRAPH), c.Budget(jobs, 16), alone)
+                self.assertEqual([p.args for p in alone], [["--exact", big]])
+                self.assertCountEqual([t for p in got for t in p.args[1:]], want)
+            self.assertEqual(c.list_tests(sim), [*want, big])
+
+    def test_every_big_test_is_one(self):
+        code = "".join(f.read_text() for f in (c.SIM / "ink-ext/tests").rglob("*.rs"))
+        self.assertEqual([t for t in c.ALONE_TESTS if f"fn {t}(" not in code], [])
 
     def test_a_background_shard_runs_beside_the_jobs_on_half_the_cores(self):
         with tempfile.TemporaryDirectory() as d:

@@ -1,6 +1,28 @@
 use super::*;
 
 #[test]
+fn rms_of_a_linear_load_and_the_limit_it_clears() {
+    let w = Scratch::new("rms-ramp");
+    let file = w.model(
+        "ramp.ink",
+        r#"(import "std") (gravity 0 0 -10m/s2) (t-span 0 1s)
+        (body cart (shape (box 10 10 10)) (attr mass 10g))
+        (assembly (stage (d 0)) (instance cart cart (at) (slide x d) (effort-limits -7N 7N)))
+        (assembly root (instance j (stage (* t 10mm/s))))
+        (load drag root/j/cart (force (* -6N (/ t 1s)) 0 0))
+        (require clear (value (effort-rms root/j/cart) < 7N))
+        (require overload (value (effort-rms root/j/cart) < 3.464N))"#,
+    );
+    let a = w.ink(["effort", &file]).ok()["actuators"][0].clone();
+    let d = w.ink(["require", &file]).any();
+    let (rms, band) = (n(&a["rms"]), n(&a["rms_band"]));
+    assert!(close(rms, 12f64.sqrt(), 1e-10) && band > 0.0, "{a}");
+    let clear = claim(&d, "clear");
+    assert!(clear["status"] == "holds" && close(n(&clear["value"]), rms + band, 1e-12), "{clear}");
+    assert_eq!(claim(&d, "overload")["status"], "fails", "{d}");
+}
+
+#[test]
 fn a_slide_names_the_friction_its_effort_omits() {
     let w = Scratch::new("slide-friction");
     let file = w.model(

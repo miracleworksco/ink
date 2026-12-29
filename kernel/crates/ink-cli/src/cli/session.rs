@@ -24,13 +24,16 @@ pub(crate) fn session(reg: &'static Registry, a: &Args) -> Result<Session, InkEr
     reg.check_command(a)?;
     let record_construction = a.cmd == "inspect" && a.flag("construction")?;
     let t = parse_moment(a)?;
+    let picture = a.cmd == "render" && a.flag("load-pose")?;
+    if picture && t != 0. {
+        return Err(InkError::msg("--load-pose renders at t = 0 only. Omit it to render another moment."));
+    }
     let mut s = if a.cmd == "require" {
         ModelView::load_for_claims(reg, Path::new(&file), &params.values, t)?
     } else if record_construction {
         ModelView::load_with_construction(reg, Path::new(&file), &params.values, t)?
-    } else if t == 0. && a.cmd == "check" && a.flag("load")? && a.get("stage").is_none() && a.get("name").is_none() {
-        // Only listing the model can leave the walk for later. Even at
-        // t = 0 a query may need a time derivative or sample playback.
+    } else if picture || (t == 0. && a.cmd == "check" && a.flag("load")? && a.get("stage").is_none() && a.get("name").is_none()) {
+        // Even at t = 0 other queries may need a time derivative or sample playback.
         ModelView::load_pose(reg, Path::new(&file), &params.values)?
     } else {
         ModelView::load_in(reg, Path::new(&file), &params.values, t)?
@@ -285,7 +288,7 @@ pub fn union_bounds(bs: &[(V3, V3, f64)]) -> Option<(V3, V3)> {
 }
 
 #[test]
-fn only_a_load_listing_can_defer_a_wires_motion() {
+fn only_a_load_listing_or_load_pose_render_can_defer_a_wires_motion() {
     let file = std::env::temp_dir().join(format!("ink-wire-{}.ink", std::process::id()));
     std::fs::write(
         &file,
@@ -308,6 +311,15 @@ fn only_a_load_listing_can_defer_a_wires_motion() {
     let answer = dispatch(registry(), &listing).unwrap();
     assert_eq!(answer["wire_motion"]["wires"], json!(["root/loom/lead"]));
     assert!(deferred(listing));
+    let picture = args("render", &["--load-pose"]);
+    let mut s = session(registry(), &picture).unwrap();
+    let items = s.items(&picture).unwrap();
+    assert!(plan_meshes(&mut s, &picture, &items, &SEEN).unwrap().playback.times.is_empty());
+    assert!(deferred(picture));
+    for time in ["--t", "--at-time"] {
+        let err = session(registry(), &args("render", &["--load-pose", time, "1"])).err().unwrap();
+        assert!(err.message.contains("--load-pose"), "{err}");
+    }
     for &(cmd, ..) in COMMANDS {
         if !no_file(registry(), cmd) {
             assert!(!deferred(args(cmd, &[])), "{cmd}");

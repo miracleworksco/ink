@@ -170,9 +170,11 @@ pub(crate) fn report(s: &mut ModelView, target: &str, run: &Read) -> Value {
                 continue;
             }
             let tol = drive.accuracy.unwrap_or_default();
-            // A fixed rating has no interval proof, but one definite violation refutes it.
-            if drive.held()
-                && let Some((_, m)) = run.at.iter().find(|(_, m)| model.effort_within(a, m, tol) == Some(false))
+            // A fixed rating has no interval proof. A wire allowance can
+            // leave a midpoint open even when a sampled endpoint fails.
+            if (drive.held() || model.effort_wires_off(a).is_some())
+                && let Some((_, m)) =
+                    run.at.iter().find(|(_, m)| model.effort_within(a, m, tol) == Some(false) && (drive.held() || model.point_effort(a, m.t, tol).is_ok_and(|p| !p.holds)))
             {
                 failed = true;
                 reasons.push(format!("{path} exceeds its effort limits at t = {}.", m.t));
@@ -210,6 +212,13 @@ pub(crate) fn report(s: &mut ModelView, target: &str, run: &Read) -> Value {
     // An unverified load on one axis cannot erase a failure on an independent axis.
     for drive in &model.actuators {
         if let Some(why) = &drive.unverified_load {
+            reasons.push(format!("{}: {why}", drive.path));
+        }
+    }
+    // A wire can load a joint without being attached to it. Even a large
+    // margin against gravity says nothing about tether tension or contacts.
+    for (a, drive) in model.actuators.iter().enumerate() {
+        if let Some(why) = model.wire_omission(a) {
             reasons.push(format!("{}: {why}", drive.path));
         }
     }

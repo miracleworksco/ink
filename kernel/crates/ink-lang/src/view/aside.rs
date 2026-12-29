@@ -54,11 +54,20 @@ impl ModelView {
         while told.len() < asks.len() && (self.motion.is_some() || began.elapsed() < ALONE) {
             told.push(ask(self, &asks[told.len()]));
         }
-        let left = &asks[told.len()..];
-        let workers = left.len().min(rayon::current_num_threads()).min(1 + COPIES.min(NODES / self.doc.g.nodes.len().max(1)));
+        told.extend(self.on_copies(&asks[told.len()..], ask));
+        told
+    }
+
+    /// How many views may be asked beside each other, this one with them.
+    pub fn abreast(&self) -> usize {
+        rayon::current_num_threads().min(1 + COPIES.min(NODES / self.doc.g.nodes.len().max(1)))
+    }
+
+    /// [`Self::side_by_side`] from the first, over a motion too: what time is left is all of theirs together.
+    pub fn on_copies<A: Sync, T: Send>(&mut self, left: &[A], ask: impl Fn(&mut ModelView, &A) -> T + Sync) -> Vec<T> {
+        let workers = left.len().min(self.abreast());
         if workers < 2 {
-            told.extend(left.iter().map(|a| ask(self, a)));
-            return told;
+            return left.iter().map(|a| ask(self, a)).collect();
         }
         let (next, found) = (AtomicUsize::new(0), Mutex::new(Vec::with_capacity(left.len())));
         let work = |v: &mut ModelView| {
@@ -67,21 +76,23 @@ impl ModelView {
                 found.lock().unwrap_or_else(|e| e.into_inner()).push((k, told));
             }
         };
-        std::thread::scope(|scope| {
-            for _ in 1..workers {
-                // Those already done need no more copies.
-                if next.load(Relaxed) >= left.len() {
-                    break;
+        let all = || {
+            std::thread::scope(|scope| {
+                for _ in 1..workers {
+                    // Those already done need no more copies.
+                    if next.load(Relaxed) >= left.len() {
+                        break;
+                    }
+                    let copy = self.copied();
+                    let work = &work;
+                    scope.spawn(move || work(&mut copy()));
                 }
-                let copy = self.copied();
-                let work = &work;
-                scope.spawn(move || work(&mut copy()));
-            }
-            work(self);
-        });
+                work(self);
+            })
+        };
+        ink_kernel::stop::beside(all);
         let mut found = found.into_inner().unwrap_or_else(|e| e.into_inner());
         found.sort_unstable_by_key(|f| f.0);
-        told.extend(found.into_iter().map(|f| f.1));
-        told
+        found.into_iter().map(|f| f.1).collect()
     }
 }

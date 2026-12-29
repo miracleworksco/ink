@@ -26,6 +26,15 @@ use crate::model_checks::{CheckRun, CheckStatus, ModelChecks, Requirements};
 use crate::model_mass::{MassStatus, ModelMass, PartMass, mass_summary};
 use crate::viewer_mcp::{BuildStatus, CameraPose, MassSummary, Selection, SlicePlane, Snapshot, Vec3, ViewPreset, ViewerState};
 
+/// A stale answer and a missed wire solve share one retry per revision.
+#[derive(Default)]
+pub(crate) enum CheckRetry {
+    #[default]
+    Available,
+    AfterMass(String),
+    Spent,
+}
+
 fn transform_point(m: &[f64; 12], [x, y, z]: [f64; 3]) -> [f64; 3] {
     std::array::from_fn(|i| {
         let j = 4 * i;
@@ -124,6 +133,9 @@ pub(crate) struct EngineInner {
     /// Opens served from `recent`.
     pub(crate) reopened: u64,
     pub(crate) project: PathBuf,
+    pub(crate) project_parts_stamp: Option<u64>,
+    /// Records beside the sources at the time the current scene was installed.
+    pub(crate) record_stamp: Option<u64>,
     pub(crate) file: Option<PathBuf>,
     pub(crate) target: Option<String>,
     pub(crate) assembly: Arc<Assembly>,
@@ -173,6 +185,8 @@ pub(crate) struct EngineInner {
     pub(crate) refining: bool,
     /// What is shown is as another build of Ink left it (`LoadedGeometry::older`).
     pub(crate) older: bool,
+    /// What the last finished drawing read, kept when a failed load replaces `watched`.
+    pub(crate) shown_watched: Arc<Vec<watch::Entry>>,
     pub(crate) build_progress: Option<BuildProgressDto>,
     pub(crate) build_started: Option<Instant>,
     pub(crate) build_wait_budget: Duration,
@@ -193,8 +207,8 @@ pub(crate) struct EngineInner {
     pub(crate) deferred_evidence: Option<(PathBuf, Instant, Duration)>,
     /// Leave the playhead free to move while the check settles the wires for both jobs.
     pub(crate) mass_after_check: bool,
-    /// A timed-out reload left no finished check to share with weighing.
-    pub(crate) reload_timed_out: bool,
+    /// Rechecking these same sources can be fast just because mass finished the solve.
+    pub(crate) timed_out_sources: Option<u128>,
     /// The current target has already shown an exact scene, so the viewer is warm and a reload
     /// only uploads a delta: its evidence need not wait out a cold first frame.
     pub(crate) warm_target: bool,
@@ -202,7 +216,7 @@ pub(crate) struct EngineInner {
     pub(crate) before: Option<(LoadedGeometry, OpenInputs)>,
     /// CLI identity and playhead at the start of this scene's automatic checks and mass.
     pub(crate) evidence_origin: Option<crate::engine::loader::EvidenceOrigin>,
-    pub(crate) checks_retried: bool,
+    pub(crate) check_retry: CheckRetry,
     pub(crate) mass_retried: bool,
     pub(crate) pending_snapshots: HashMap<String, oneshot::Sender<anyhow::Result<Snapshot>>>,
     pub(crate) snapshot_bundles: HashMap<String, Bytes>,
@@ -229,6 +243,8 @@ pub(crate) struct EngineInner {
     /// The inputs the scene shown was opened with. Checks and mass are of the file's own values,
     /// so they describe a scene only when both these and `inputs` are the file's.
     pub(crate) shown_inputs: OpenInputs,
+    /// The request that produced the scene may differ from the one that just failed.
+    pub(crate) shown_target: Option<String>,
     /// The viewer tab that armed `inputs.sweep`: only it may disarm the sweep.
     pub(crate) sweep_owner: Option<String>,
     /// Each viewer tab's last write (`Writer::seq`), oldest first: a write older than its tab's last
@@ -300,6 +316,8 @@ impl EngineInner {
             recent: Recent::default(),
             reopened: 0,
             project,
+            project_parts_stamp: None,
+            record_stamp: None,
             file: None,
             target: None,
             assembly: Arc::new(Assembly::empty()),
@@ -346,6 +364,7 @@ impl EngineInner {
             loading: false,
             refining: false,
             older: false,
+            shown_watched: Arc::default(),
             build_progress: None,
             build_started: None,
             build_wait_budget: Duration::from_secs(90),
@@ -359,11 +378,11 @@ impl EngineInner {
             bundle_fetched: None,
             deferred_evidence: None,
             mass_after_check: false,
-            reload_timed_out: false,
+            timed_out_sources: None,
             warm_target: false,
             before: None,
             evidence_origin: None,
-            checks_retried: false,
+            check_retry: CheckRetry::Available,
             mass_retried: false,
             pending_camera: None,
             pending_playback: None,
@@ -382,6 +401,7 @@ impl EngineInner {
             load_request: 0,
             asked: None,
             shown_inputs: OpenInputs::default(),
+            shown_target: None,
             sweep_owner: None,
             writers: VecDeque::new(),
             #[cfg(test)]
@@ -442,10 +462,12 @@ impl EngineInner {
         self.inputs.is_file() && self.shown_inputs.is_file() && self.load_request == self.request
     }
 
-    /// Stops evidence jobs and drops their answers while the scene is not the file's own.
+    /// Retire automatic jobs and their answers without discarding the scene's overlays.
     pub(crate) fn withhold_evidence(&mut self) {
+        self.evidence_origin = None;
         self.deferred_evidence = None;
         self.mass_after_check = false;
+        self.check_retry = CheckRetry::Available;
         self.model_checks.stop();
         self.requirements.stop();
         self.model_mass.stop();
@@ -462,6 +484,15 @@ impl EngineInner {
     /// Starts `ink check` on `path` when evidence may describe the scene.
     pub(crate) fn start_checks(&mut self, path: PathBuf) {
         self.checks_state = if self.evidence_eligible() && self.model_checks.start(path) { EvidenceState::Pending } else { EvidenceState::Unavailable };
+    }
+
+    /// Retire the report while the measurement of the same model continues.
+    pub(crate) fn restart_checks(&mut self) {
+        self.requirements.stop();
+        self.checks.clear();
+        self.set_check_metadata(None);
+        self.check_retry = CheckRetry::Available;
+        self.start_checks(self.assembly.file.clone());
     }
 
     pub(crate) fn relative_file(&self) -> Option<String> {
@@ -594,12 +625,12 @@ impl EngineInner {
     }
 
     /// What is said of a picture another build of Ink left, in place of what it would answer.
-    const OLDER: &str = "The picture shown is this model as it was last drawn, by another version of Ink or another of its programs. This one has not built the model yet, so no sizes, points, materials, products or masses are given.";
+    const OLDER: &str = "This is the model as it was last drawn. Until the current build succeeds, sizes, points, materials, products and masses are unavailable.";
 
     /// What the view shows that the file does not say: the values the viewer gives its params.
     fn previewing(&self) -> Option<String> {
         let i = &self.inputs;
-        if self.shows_file() {
+        if self.older || self.shows_file() {
             return None;
         }
         let values: Vec<String> = i.params.iter().map(|(k, v)| format!("{k} = {v}{}", i.units.get(k).map_or("", String::as_str))).collect();
@@ -657,6 +688,7 @@ impl EngineInner {
             .iter()
             .map(|p| {
                 let (lo, hi) = self.part_bounds.get(&p.id).copied().unwrap_or(([0.0; 3], [0.0; 3]));
+                let catalog = p.catalog.as_ref().filter(|_| !self.older);
                 PartDto {
                     id: p.id.clone(),
                     path: p.path.clone(),
@@ -674,10 +706,10 @@ impl EngineInner {
                     frames: p.frames.clone(),
                     placed_on: p.placed_on.clone(),
                     guess: p.guess.clone(),
-                    mpn: p.catalog.as_ref().and_then(|c| c.mpn.clone()),
-                    manufacturer: p.catalog.as_ref().and_then(|c| c.manufacturer.clone()),
-                    catalog_name: p.catalog.as_ref().and_then(|c| c.name.clone()),
-                    supplier_part: p.catalog.as_ref().and_then(|c| c.supplier.clone()),
+                    mpn: catalog.and_then(|c| c.mpn.clone()),
+                    manufacturer: catalog.and_then(|c| c.manufacturer.clone()),
+                    catalog_name: catalog.and_then(|c| c.name.clone()),
+                    supplier_part: catalog.and_then(|c| c.supplier.clone()),
                 }
             })
             .collect();
@@ -808,6 +840,7 @@ impl EngineInner {
             load_ms: self.load_ms,
             boxes: self.boxes,
             bundle_revision: self.shown.as_ref().map_or(0, |shown| shown.revision),
+            scene_for_file: self.shown.is_some() && self.file.as_ref() == Some(&self.assembly.file) && self.target == self.shown_target,
             refining: self.refining,
             older: self.older,
             build_progress,
@@ -826,7 +859,7 @@ impl EngineInner {
     /// What is shown, which is `path`, to show again, and its inputs.
     pub(crate) fn as_shown(&self, path: &Path) -> Option<(LoadedGeometry, OpenInputs)> {
         let shown = self.shown.as_ref()?.again();
-        let (assembly, studies, part_bounds, watched) = (self.assembly.clone(), self.studies.clone(), self.part_bounds.clone(), self.watched.clone());
+        let (assembly, studies, part_bounds, watched) = (self.assembly.clone(), self.studies.clone(), self.part_bounds.clone(), self.shown_watched.clone());
         Some((
             LoadedGeometry {
                 path: path.to_path_buf(),
@@ -834,6 +867,7 @@ impl EngineInner {
                 studies,
                 part_bounds,
                 watched,
+                reads: Arc::default(),
                 boxes: self.boxes,
                 pending_bodies: 0,
                 older: self.older,
@@ -850,15 +884,41 @@ impl EngineInner {
     pub(crate) fn show_before(&mut self) {
         self.warm_target &= !self.refining;
         let Some((was, inputs)) = self.before.take().filter(|(was, _)| was.shown.drawable()) else { return };
-        self.warm_target = true;
+        self.show_previous(was, inputs);
+    }
+
+    /// Restore only the picture. The latest attempt still owns the error and watches.
+    pub(crate) fn show_previous(&mut self, was: LoadedGeometry, inputs: OpenInputs) {
+        let same = self.assembly.file == was.assembly.file && self.assembly.what == was.assembly.what;
+        self.warm_target = !was.older;
+        self.shown_watched = was.watched;
+        if was.older {
+            self.load_ms = Some(was.load_ms);
+        }
         (self.assembly, self.part_bounds, self.boxes, self.older, self.shown_inputs) = (was.assembly, was.part_bounds, was.boxes, was.older, inputs);
         self.sync_assembly_dtos();
         self.show(was.shown);
-        self.follow_selection(true);
+        if same {
+            self.follow_selection(true);
+        } else {
+            self.reset_model_view();
+        }
+    }
+
+    pub(crate) fn reset_model_view(&mut self) {
+        self.timed_out_sources = None;
+        self.selection_floor = self.bundle_revision;
+        self.t = self.assembly.time_span.0;
+        self.focus = None;
+        self.selection = None;
+        self.part_colors.clear();
+        self.ghosting = false;
+        self.keep_parts.clear();
     }
 
     /// A revision belongs to one bundle for this engine instance, even across project switches: what is up already keeps its own.
     pub(crate) fn show(&mut self, mut shown: Shown) {
+        self.shown_target.clone_from(&self.target);
         if shown.revision != 0 && shown.revision == self.bundle_revision && self.shown.is_some() {
             return;
         }
@@ -897,18 +957,7 @@ impl EngineInner {
     }
 
     pub(crate) fn clear_evidence(&mut self, events: &broadcast::Sender<EngineEvent>) {
-        self.deferred_evidence = None;
-        self.mass_after_check = false;
-        self.model_checks.stop();
-        self.requirements.stop();
-        self.model_mass.stop();
-        self.checks.clear();
-        self.set_check_metadata(None);
-        self.part_masses.clear();
-        self.parts_weighed_dto = None;
-        self.unbounded_parts.clear();
-        self.checks_state = EvidenceState::Unavailable;
-        self.mass_status = MassStatus::Nothing;
+        self.withhold_evidence();
         self.overlays.clear();
         self.focused_witness = None;
         for (job_id, cancel) in self.solve_jobs.drain() {
@@ -934,6 +983,7 @@ impl EngineInner {
         self.in_flight_stamps = None;
         self.deferred_evidence = None;
         self.mass_after_check = false;
+        self.check_retry = CheckRetry::Available;
         self.model_checks.stop();
         self.model_mass.stop();
         self.requirements.stop();
@@ -942,12 +992,35 @@ impl EngineInner {
             self.checks.clear();
             self.set_check_metadata(None);
         }
+        self.retire_view_commands();
+    }
+
+    pub(crate) fn retire_view_commands(&mut self) {
         self.load_gen = self.load_gen.wrapping_add(1);
         self.pending_camera = None;
         self.pending_playback = None;
         self.playhead_reads.clear();
         self.pending_snapshots.clear();
         self.snapshot_bundles.clear();
+    }
+
+    /// Forget a picture without retiring the active request, error or watches.
+    pub(crate) fn clear_picture(&mut self) {
+        self.shown = None;
+        self.shown_target = None;
+        self.shown_inputs = OpenInputs::default();
+        self.before = None;
+        self.bundle_fetched = None;
+        self.assembly = Arc::new(Assembly::empty());
+        self.studies = Arc::default();
+        self.part_bounds = Arc::new(HashMap::new());
+        self.sync_assembly_dtos();
+        self.reset_model_view();
+        self.load_ms = None;
+        self.boxes = 0;
+        self.warm_target = false;
+        self.older = false;
+        self.shown_watched = Arc::default();
     }
 
     /// Clears the loaded model and scene state (e.g. when switching to a project that does not own
@@ -960,30 +1033,15 @@ impl EngineInner {
         self.loading = false;
         self.build_progress = None;
         self.build_started = None;
-        self.shown = None;
-        self.bundle_fetched = None;
+        self.clear_picture();
         self.recent.clear();
         self.file = None;
         self.target = None;
-        self.assembly = Arc::new(Assembly::empty());
-        self.studies = Arc::default();
-        self.part_bounds = Arc::new(HashMap::new());
-        self.sync_assembly_dtos();
         self.watched = Arc::new(Vec::new());
         self.build = BuildStatus::Empty;
         self.last_build_error = None;
-        self.t = 0.0;
-        self.focus = None;
-        self.selection = None;
         self.clear_evidence(events);
-        self.part_colors.clear();
-        self.ghosting = false;
-        self.keep_parts.clear();
-        self.load_ms = None;
-        self.boxes = 0;
-        self.older = false;
         self.inputs = OpenInputs::default();
-        self.shown_inputs = OpenInputs::default();
         self.dropped_params.clear();
         self.sweep_refused = None;
         self.sweep_owner = None;

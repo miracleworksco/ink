@@ -19,6 +19,7 @@ pub use bounds::{
 };
 pub use clearance::{MinDistance, Way, clearance, closer_pair, distance_up, inside_pair, min_distance, to_surface};
 pub(crate) use cover::Cover;
+pub(crate) use empty::prove_budgeted;
 pub use empty::{BOXES, Except, LOOSE, Loose, Proof, overlaps_everywhere, prove_empty, prove_empty_except, prove_empty_unlimited_within, prove_empty_within};
 pub use measurement::{occupancy, sym_eigen};
 pub use print::{BridgeQuery, PrintProof, PrintSpec, prove_print};

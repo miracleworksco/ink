@@ -227,6 +227,7 @@ impl Model {
                 unavailable,
                 unverified_load: None,
                 rms_refusal: None,
+                estimated_join: false,
                 estimated_inputs: Vec::new(),
                 estimated_motion: Vec::new(),
                 accuracy: lim.claimed.then_some(lim.accuracy.unwrap_or(0.0)),
@@ -268,9 +269,11 @@ impl Model {
                 super::own::sharing(&actuators, &sims, env.eps.len(), &paths::moments(&v.ctx, d.t_span, 40))
             }
         };
-        for a in drives.iter().flat_map(|d| d.motors.iter().chain(&d.held)) {
-            if !all.contains(&actuators[*a].path) {
-                all.push(actuators[*a].path.clone());
+        let at_joints: Vec<bool> =
+            (0..actuators.len()).map(|a| !sprung && super::own::may_stand(&actuators[a]) || drives.iter().any(|d| d.motors.contains(&a) || d.held.contains(&a))).collect();
+        for (a, _) in actuators.iter().zip(&at_joints).filter(|x| *x.1) {
+            if !all.contains(&a.path) {
+                all.push(a.path.clone());
             }
         }
         let linked: Vec<crate::coupling::Related> = crate::coupling::related(d, target).into_iter().filter(|r| r.couple.is_some()).collect();
@@ -325,6 +328,7 @@ impl Model {
             couplings: Vec::new(),
             balances: Vec::new(),
             drives,
+            joints: Vec::new(),
             unseparated: Vec::new(),
             trains: Vec::new(),
             tracked: Vec::new(),
@@ -349,6 +353,7 @@ impl Model {
             published: 0,
             spin_inertia: Vec::new(),
             res: (f64::INFINITY, 0.0),
+            wires_off: Vec::new(),
             unsettled: Vec::new(),
             unsettled_carried: Vec::new(),
             massless: Vec::new(),
@@ -533,15 +538,22 @@ impl Model {
             &mut read.nodes,
             &mut model,
         )?;
-        let adrift = match model.couplings.is_empty() && model.drives.is_empty() {
+        let adrift = match model.couplings.is_empty() && !at_joints.contains(&true) {
             true => Vec::new(),
             false => paths::adrift(v, &items, target, &joints, &along_coords, &env.eps),
         };
         finalize_reactions(v, &items, target, wanted, &link_of, &carried_paths, &partly, &along_coords, &adrift, &bodies, &load_paths, shaped, &env, &mut coupling, &mut model)?;
-        model.wires = wires::left(&v.doc, &items, target, &joints, &carried_paths, &unweighed, &env, &model);
+        unweighed.extend(bodies.without_inertia);
+        (model.wires, model.wires_off) = wires::left(&v.doc, &items, target, &joints, &carried_paths, &unweighed, &env, &model);
         model.rubs = friction::rubs(&v.doc, &items, &joints, &env, &model);
+        let mut loose = match at_joints.contains(&true) {
+            true => paths::by_formula(v, &items, target, &joints, &along_coords, &env),
+            false => Vec::new(),
+        };
+        loose.extend(adrift.iter().cloned());
+        model.joints = at_joints.iter().enumerate().map(|(a, &at)| at.then(|| super::own::Joint::of(&model, a, axis_of[a], &carried_paths, &loose)).flatten()).collect();
         let mut drives = std::mem::take(&mut model.drives);
-        drives.iter_mut().for_each(|d| d.finish(&model, &axis_of, &adrift));
+        drives.iter_mut().for_each(|d| d.finish(&model, &adrift));
         model.drives = drives;
         let own: Vec<usize> = coords.iter().map(|c| c.param).collect();
         // Read tags while the graph that owns these nodes is still alive. Only the

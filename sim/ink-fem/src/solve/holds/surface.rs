@@ -24,18 +24,20 @@ pub(super) fn film_fix(st: &Study, land: &Landing<Classified>, surf: &mut Surfac
     let fx = &s.fixes[fi];
     // `RegionSel::Face::on_surface` only inspects facet centroids and never reads `samples`:
     // skip projecting 4 samples per facet when the convection region is a named face.
-    let w = if matches!(fx.region, RegionSel::Face { .. }) {
-        let facets = surf.facets(st);
-        fx.region.on_surface(ctx, facets, &[], h)
+    let walls = crate::surface::WallMasks::new(s, &fx.region, ctx, h);
+    let (facets, samples) = if walls.empty {
+        (&[][..], &[][..])
+    } else if matches!(fx.region, RegionSel::Face { .. }) {
+        (surf.facets(st), &[][..])
     } else {
-        let (facets, samples) = surf.sampled(st, false);
-        fx.region.on_surface(ctx, facets, samples, h)
+        surf.sampled(st, false)
     };
-    let facets = surf.facets.as_deref().expect("facets initialized");
+    let masks = walls.select(&fx.region, &s.shape, ctx, samples, h);
+    let w = fx.region.surface_shares(ctx, facets, samples, h, &masks);
     // Build this fix's surface footprint gather now so `fix_footprints` never repeats `on_surface`.
     let mut gather = Gather::new();
-    let mut cooled: Vec<(&Facet, (f64, V3))> = Vec::new();
-    for (fc, &(share, at)) in facets.iter().zip(&w) {
+    let mut cooled = Vec::new();
+    for (i, (fc, &(share, at))) in facets.iter().zip(&w).enumerate() {
         if share <= 0.0 {
             continue;
         }
@@ -46,7 +48,7 @@ pub(super) fn film_fix(st: &Study, land: &Landing<Classified>, surf: &mut Surfac
         }
         gather.weigh(at, share * fc.area);
         gather.area += share * fc.area;
-        cooled.push((fc, (share, at)));
+        cooled.push((fc, (share, at), masks.get(i).copied().unwrap_or(&fx.region)));
     }
     if fi < out.surface_gathers.len() {
         out.surface_gathers[fi] = Some(gather);
@@ -69,9 +71,9 @@ pub(super) fn film_fix(st: &Study, land: &Landing<Classified>, surf: &mut Surfac
                 let mut cov_local = Vec::with_capacity(sub.len());
                 let mut fp_local = Vec::new();
                 let mut pts_buf: Vec<V3> = Vec::with_capacity(64);
-                for &(fc, (reg, q)) in sub {
+                for &(fc, (reg, q), mask) in sub {
                     let carried = carrier(fc, &s.shape, ctx, h);
-                    let pieces = region_pieces(st, land, fc, reg, &fx.region, &carried);
+                    let pieces = region_pieces(st, land, fc, reg, mask, &carried);
                     let quad = quadrature(pieces.as_deref(), fc, reg, q);
                     pts_buf.clear();
                     pts_buf.extend(quad.iter().map(|x| x.0));

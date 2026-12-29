@@ -27,7 +27,7 @@ pub(super) enum Over {
     Fails(Box<Check>),
 }
 
-pub(super) fn shown_over(v: &mut ModelView, claim: &Claim, bound: Option<u32>, s: (f64, f64), opts: ClaimOptions) -> Over {
+pub(super) fn shown_over(v: &mut ModelView, claim: &Claim, bound: Option<u32>, s: (f64, f64), span: (f64, f64), opts: ClaimOptions) -> Over {
     let Claim::Value(f, cmp, limit) = *claim else {
         let k = v.t_param();
         let tk = v.doc.g.var(Var::Param(k));
@@ -49,17 +49,33 @@ pub(super) fn shown_over(v: &mut ModelView, claim: &Claim, bound: Option<u32>, s
         Some(b) => (v.doc.g.sub(f, b), 0.0),
         None => (f, limit),
     };
-    let over = Ctx { t_span: Some(s), ..v.ctx.clone() };
+    // What it reads is known no better between the moments than at them.
+    let (band, errors) = (bands(v, &[node], v.ctx.t, span), errors(v, &[node]));
+    let Some(mut over) = over_both(v, &band, &errors, Ctx { t_span: Some(s), ..v.ctx.clone() }) else { return Over::Not };
     let (tape, at) = (Tape::new(&v.doc.g, node), [interval::I::point(0.0); 3]);
     let holds = |iv| ink_kernel::ranged::Comparison { cmp, bound: limit, tol }.holds_on(iv);
     // Across a join (a clamp's end: no rate over the step) by cases too: a slope of either side in all its terms at
     // once. Plain bounds pair one term's side with another's, and a smoothstep's rate, 0 on both sides, reads as
     // several times its peak.
     let joined = || ink_kernel::motion::rate(&tape, &v.ctx, at, s).is_none();
-    match holds(ink_core::eval::eval_interval(&tape, &over, at, None)) || joined() && holds(ink_core::eval::eval_interval_cases(&tape, &over, at)) {
-        true => Over::Shown,
-        false => Over::Not,
+    let shown = |ctx: &Ctx| holds(ink_core::eval::eval_interval(&tape, ctx, at, None));
+    if shown(&over) || joined() && holds(ink_core::eval::eval_interval_cases(&tape, &over, at)) {
+        return Over::Shown;
     }
+    // A sampled trajectory can read t - midpoint several times with opposite signs.
+    // Split time once, keeping the same sample and its full uncertainty on both halves.
+    let mid = ink_core::eval::span_mid(s);
+    if band.is_empty() && errors.is_empty() || !(s.0 < mid && mid < s.1) {
+        return Over::Not;
+    }
+    for half in [(s.0, mid), (mid, s.1)] {
+        over.t_span = Some(half);
+        over.t = ink_core::eval::span_mid(half);
+        if ink_kernel::stop::reached() || !shown(&over) {
+            return Over::Not;
+        }
+    }
+    Over::Shown
 }
 
 // Re-check a sampled failure with `t` as a point-span param so outward real bounds catch float cancellation.
@@ -79,19 +95,29 @@ pub(super) fn certified(v: &mut ModelView, claim: &Claim, bound: Option<u32>, c:
         (_, Some(_)) => return estimate(c),
         (a, None) => a,
     };
+    // What is known of where its parts lie holds of them so written too.
+    let mut known = v.known.clone();
+    if !known.is_empty() {
+        let read = v.doc.g.reachable(&v.doc.claim_roots(claim));
+        for (&f, pieces) in v.known.iter().filter(|(f, _)| read.contains(f)) {
+            known.insert(v.doc.g.subst(f, &[(Var::T, tk)]), pieces.clone());
+        }
+    }
+    std::mem::swap(&mut v.known, &mut known);
     let (ctx, motion) = (v.ctx.clone(), v.motion.take());
     let t = v.ctx.t;
     v.ctx.params[k as usize] = t;
     v.ctx.p_spans = v.ctx.p_spans.clone().with_band(k, (t, t));
     let r = claims::decide(v, asked, opts);
-    (v.ctx, v.motion) = (ctx, motion);
+    (v.ctx, v.motion, v.known) = (ctx, motion, known);
     match r {
         Ok(r) if r.status == Status::Fails && r.accuracy.is_some() => Check { evidence: r.evidence, ..c },
         _ => estimate(c),
     }
 }
 
-pub(super) fn banded(v: &mut ModelView, claim: &Claim, roots: &[u32], t: f64, span: (f64, f64), opts: ClaimOptions) -> Option<Check> {
+/// How far what `roots` read may be, over its step at `t`, from what it reads there with parts that spin at rest: each width, and that reading.
+fn bands(v: &ModelView, roots: &[u32], t: f64, span: (f64, f64)) -> Vec<(usize, f64, f64)> {
     let mut band: Vec<(usize, f64, f64)> = Vec::new();
     let solves = v.doc.solves_read(roots);
     for &i in &solves {
@@ -103,34 +129,52 @@ pub(super) fn banded(v: &mut ModelView, claim: &Claim, roots: &[u32], t: f64, sp
     }
     let read = v.doc.params_read(roots);
     band.retain(|b| read.contains(&b.0) && b.1 != 0.0);
-    if band.is_empty() {
-        return None;
-    }
     for b in band.iter_mut().filter(|b| solves.iter().any(|&i| v.doc.solves[i].reads.contains(&b.0))) {
         b.1 = f64::INFINITY;
     }
+    band
+}
+
+/// How far the real values `roots` read may be from what they read, each way: a loss may move one just one way.
+fn errors(v: &ModelView, roots: &[u32]) -> Vec<(usize, interval::I)> {
+    let read = v.doc.params_read(roots);
+    let mut errors = claims::error_intervals(v, roots, true).0;
+    errors.extend(v.doc.allowances.iter().filter(|a| a.1 != 0.0 && read.contains(&a.0)).map(|&(k, w)| (k, interval::I::new(-w, w))));
+    errors
+}
+
+/// `ctx` with those ranged over both. None where one has no end.
+fn over_both(v: &ModelView, band: &[(usize, f64, f64)], errors: &[(usize, interval::I)], mut ctx: Ctx) -> Option<Ctx> {
+    if !band.iter().all(|b| b.1.is_finite()) || !errors.iter().all(|e| e.1.is_finite()) {
+        return None;
+    }
+    let within = |c: f64, e| interval::add_o(interval::I::point(c), e);
+    let error = |k: usize| errors.iter().find(|e| e.0 == k).map_or(interval::I::point(0.0), |e| e.1);
+    let spans: Vec<(u32, (f64, f64))> = band
+        .iter()
+        .map(|&(k, w, c)| (k, interval::add_o(within(c, interval::I::new(-w, w)), error(k))))
+        .chain(errors.iter().filter(|e| !band.iter().any(|b| b.0 == e.0)).map(|&(k, e)| (k, within(v.ctx.params[k], e))))
+        .map(|(k, b)| (k as u32, (b.lo, b.hi)))
+        .collect();
+    for &(k, _, c) in band {
+        ctx.params[k] = c;
+    }
+    Some(Ctx { p_spans: ctx.p_spans.clone().with_derived(&spans), ..ctx })
+}
+
+pub(super) fn banded(v: &mut ModelView, claim: &Claim, roots: &[u32], t: f64, span: (f64, f64), opts: ClaimOptions) -> Option<Check> {
+    let band = bands(v, roots, t, span);
+    if band.is_empty() {
+        return None;
+    }
     let tol = claims::claim_accuracy(v, claim, opts.accuracy);
-    let mut errors = Vec::new();
+    let mut known = Vec::new();
     let x = match claim {
         Claim::Value(f, cmp, bound) => {
-            errors = claims::error_bands(v, roots).0;
-            errors.extend(v.doc.allowances.iter().copied().filter(|a| a.1 != 0.0 && read.contains(&a.0)));
-            let error = |k: usize| errors.iter().find(|e| e.0 == k).map_or(0.0, |e| e.1);
+            known = errors(v, roots);
             let comparison = ink_kernel::ranged::Comparison { cmp: *cmp, bound: *bound, tol };
             let tape = Tape::new(&v.doc.g, *f);
-            let within = |c: f64, w: f64| interval::add_o(interval::I::point(c), interval::I::new(-w, w));
-            if band.iter().all(|b| b.1.is_finite()) && errors.iter().all(|e| e.1.is_finite()) {
-                let spans: Vec<(u32, (f64, f64))> = band
-                    .iter()
-                    .map(|&(k, w, c)| (k, interval::add_o(within(c, w), interval::I::new(-error(k), error(k)))))
-                    .chain(errors.iter().filter(|e| !band.iter().any(|b| b.0 == e.0)).map(|&(k, e)| (k, within(v.ctx.params[k], e))))
-                    .map(|(k, b)| (k as u32, (b.lo, b.hi)))
-                    .collect();
-                let mut centre = v.ctx.clone();
-                for &(k, _, c) in &band {
-                    centre.params[k] = c;
-                }
-                let over = Ctx { p_spans: v.ctx.p_spans.clone().with_derived(&spans), ..centre };
+            if let Some(over) = over_both(v, &band, &known, v.ctx.clone()) {
                 let iv = ink_core::eval::eval_interval(&tape, &over, [interval::I::point(0.0); 3], None);
                 if comparison.holds_on(iv) {
                     let worst = if matches!(cmp, crate::Cmp::Lt | crate::Cmp::Le) { iv.hi } else { iv.lo };
@@ -138,13 +182,9 @@ pub(super) fn banded(v: &mut ModelView, claim: &Claim, roots: &[u32], t: f64, sp
                 }
             }
             let x = ink_core::eval::eval_point(&tape, &v.ctx, [0.0; 3]);
-            let real = match errors.is_empty() {
+            let real = match known.is_empty() {
                 true => Some(interval::I::point(x)),
-                false => errors.iter().all(|e| e.1.is_finite()).then(|| {
-                    let spans: Vec<(u32, (f64, f64))> = errors.iter().map(|&(k, e)| (k as u32, within(v.ctx.params[k], e))).map(|(k, b)| (k, (b.lo, b.hi))).collect();
-                    let over = Ctx { p_spans: v.ctx.p_spans.clone().with_derived(&spans), ..v.ctx.clone() };
-                    ink_core::eval::eval_interval(&tape, &over, [interval::I::point(0.0); 3], None)
-                }),
+                false => over_both(v, &[], &known, v.ctx.clone()).map(|over| ink_core::eval::eval_interval(&tape, &over, [interval::I::point(0.0); 3], None)),
             };
             if real.is_some_and(|iv| comparison.fails_on(iv)) {
                 return Some(Check { accuracy: None, ..checked(Status::Fails, Evidence::Value(x)) });
@@ -160,16 +200,16 @@ pub(super) fn banded(v: &mut ModelView, claim: &Claim, roots: &[u32], t: f64, sp
         }
     };
     let widths: Vec<String> = band.iter().map(|&(k, w, _)| format!("{} within {w:.6}", v.doc.params[k].name)).collect();
-    let estimates = match errors.is_empty() {
+    let estimates = match known.is_empty() {
         true => String::new(),
         false => format!(
             ", the real value itself an estimate within a band of its own ({})",
-            errors.iter().map(|&(k, e)| format!("{} within {e:.6}", v.doc.params[k].name)).collect::<Vec<_>>().join(", ")
+            known.iter().map(|&(k, e)| format!("{} within {:.6}", v.doc.params[k].name, interval::mag(e))).collect::<Vec<_>>().join(", ")
         ),
     };
     let why = format!(
-        "what it reads is set at the moment's real value, and over its step read with parts that spin at rest, round, the real value within a band of \
-         that ({}, in their units: motion.basis){estimates}: neither holding over that band nor failing at this moment's real value{}",
+        "what it reads is set at the moment's real value, and over its step, with parts that spin read at rest, round, and a loss wherever it may fall, the real value within \
+         a band of that ({}, in their units: motion.basis){estimates}: neither holding over that band nor failing at this moment's real value{}",
         widths.join(", "),
         x.map_or(String::new(), |x| format!(" ({x:.6})"))
     );

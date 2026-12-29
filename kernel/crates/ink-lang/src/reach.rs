@@ -248,6 +248,12 @@ pub fn reach_of(tape: &std::sync::Arc<Tape>, window: (V3, V3), ctx: &Ctx) -> Rea
     reach_with_limit(tape, window, ctx, Limit::current())
 }
 
+/// `reach_of` for a caller that may leave before the proof is done. A stopped search gives no answer.
+pub fn reach_until(tape: &std::sync::Arc<Tape>, window: (V3, V3), ctx: &Ctx, stop: &(dyn Fn() -> bool + Sync)) -> Option<Reach> {
+    let reach = ink_kernel::stop::until(stop, |limit| reach_with_limit(tape, window, ctx, limit));
+    (!reach.stopped).then_some(reach)
+}
+
 /// `reach_of`, where it is known already.
 pub fn reach_kept(tape: &std::sync::Arc<Tape>, window: (V3, V3), ctx: &Ctx) -> Option<Reach> {
     Some(reach_with_limit(tape, window, ctx, Limit::PASSED)).filter(|r| !r.stopped)

@@ -46,11 +46,24 @@ pub fn bounds_quick(tape: &Arc<Tape>, ctx: &Ctx, lo: V3, hi: V3) -> Option<(V3, 
 }
 
 pub fn bounds_quick_with_limit(tape: &Arc<Tape>, ctx: &Ctx, lo: V3, hi: V3, limit: Limit) -> Result<Option<Bounds>, Stopped> {
-    enclosing_bounds(tape, ctx, lo, hi, "bounds-quick", &[32.0, 64.0], limit)
+    enclosing_bounds(tape, ctx, lo, hi, "bounds-quick", &QUICK, limit)
 }
 
+/// [`bounds_quick`] for a search of `boxes`, over no more cells at a time than that: finding where to look is not to take
+/// longer than looking there.
+pub(super) fn bounds_brief(tape: &Arc<Tape>, ctx: &Ctx, lo: V3, hi: V3, boxes: usize) -> Option<(V3, V3, f64)> {
+    let within = |n: f64| n.powi(3) <= boxes as f64;
+    if within(QUICK[1]) {
+        return bounds_quick(tape, ctx, lo, hi);
+    }
+    let across = if within(QUICK[0]) { QUICK[0] } else { (boxes as f64).cbrt().floor().max(1.0) };
+    enclosing_bounds(tape, ctx, lo, hi, "bounds-brief", &[across], Limit::current()).unwrap_or_else(|_| Some((lo, hi, max_extent(lo, hi))))
+}
+
+const QUICK: [f64; 2] = [32.0, 64.0];
+
 fn enclosing_bounds(tape: &Arc<Tape>, ctx: &Ctx, lo: V3, hi: V3, query: &str, passes: &[f64], limit: Limit) -> Result<Option<Bounds>, Stopped> {
-    let (key, ctx) = crate::cache::ask_region(crate::code(), query, &[tape], ctx, (lo, hi), |_| {});
+    let (key, ctx) = crate::cache::ask_region(crate::code(), query, &[tape], ctx, (lo, hi), |fp| _ = fp.f64(passes[0]));
     crate::cache::answer_if(
         key,
         || {
@@ -188,7 +201,7 @@ fn bounds_below<'scope>(
     ctx: &'scope Ctx,
     grid: &Grid,
     root: Cell,
-    limit: Limit,
+    limit: Limit<'scope>,
     visited: &'scope AtomicUsize,
     scope: Option<(&rayon::Scope<'scope>, &'scope AtomicUsize, usize)>,
 ) -> (V3, V3) {

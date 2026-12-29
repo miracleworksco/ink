@@ -2,7 +2,10 @@
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+
+use ink_viewport::viewer::watch;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CatalogModel {
@@ -81,6 +84,61 @@ fn file_looks_like_assembly(path: &Path) -> bool {
             Err(_) => return false,
         }
     }
+}
+
+/// The bill looks up stock by SKU. Grading can load that part's model and its
+/// inputs even when the design never imported it. Check on explicit Home selections
+/// outside the engine lock. Give up on unreadable trees or over four full catalogs.
+pub(crate) fn parts_stamp(model: &Path) -> Option<u64> {
+    let model = model.canonicalize().ok()?;
+    let mut stamp = std::collections::hash_map::DefaultHasher::new();
+    model.hash(&mut stamp);
+    // Match ink-bom's additional catalog when running from a source checkout.
+    let mut roots = ink_viewport::ink_open::import_dirs_for(&model);
+    if let Ok(local) = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../catalog").canonicalize()
+        && local.join("parts").is_dir()
+        && !roots.contains(&local)
+    {
+        roots.push(local);
+    }
+    roots.hash(&mut stamp);
+    let mut pending: Vec<_> = roots.iter().map(|root| root.join("parts")).filter(|p| p.is_dir()).collect();
+    let mut remaining = 131_072usize;
+    while let Some(dir) = pending.pop() {
+        dir.hash(&mut stamp);
+        watch::stamp(&dir)?.hash(&mut stamp);
+        for entry in std::fs::read_dir(dir).ok()? {
+            remaining = remaining.checked_sub(1)?;
+            let entry = entry.ok()?;
+            let kind = entry.file_type().ok()?;
+            if kind.is_symlink() {
+                return None;
+            }
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else {
+                entry.file_name().hash(&mut stamp);
+                watch::stamp_of(&entry.metadata().ok()?)?.hash(&mut stamp);
+            }
+        }
+    }
+    Some(stamp.finish())
+}
+
+/// The bill reads records beside imports even outside parts/. A placed circuit
+/// can lead to a build contract anywhere, so always reopen those projects.
+pub(crate) fn records_beside(model: &Path, watched: &[watch::Entry]) -> Option<u64> {
+    let mut records = std::collections::hash_map::DefaultHasher::new();
+    ink_viewport::ink_open::ink::lang::imports_rest_on(model).hash(&mut records);
+    // An imported source need not have an .ink suffix.
+    for (path, ..) in watched {
+        if path.with_extension("circuit.json").try_exists().ok()? {
+            return None;
+        }
+        watch::stamp(&path.with_extension("json")).hash(&mut records);
+        watch::stamp(&path.with_file_name("families.json")).hash(&mut records);
+    }
+    Some(records.finish())
 }
 
 /// Lists built-in assembly folders inside a single examples directory (one entry file per subfolder).

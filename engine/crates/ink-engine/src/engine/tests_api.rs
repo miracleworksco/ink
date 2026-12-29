@@ -634,6 +634,27 @@ fn moving_slider() -> (Engine, PathBuf, PathBuf) {
 }
 
 #[tokio::test]
+async fn background_jobs_retire_on_a_failed_edit_even_when_the_picture_stays() {
+    let (engine, dir, file) = moving_slider();
+    engine.open_sync(file.clone(), None);
+    let revision = engine.inner.lock().unwrap().bundle_revision;
+    let wait = || crate::http::handle_bundle_retired(State(engine.clone()), Path(revision));
+    let waiting = wait();
+    tokio::pin!(waiting);
+    assert!(futures::poll!(&mut waiting).is_pending());
+    engine.build_notify.notify_waiters();
+    assert!(futures::poll!(&mut waiting).is_pending());
+    assert_eq!(engine.events.receiver_count(), 0);
+    std::fs::write(&file, "(broken").unwrap();
+    engine.open_sync(file, None);
+    assert_eq!(state_json(&engine).await["bundleRevision"], revision);
+    let retired = std::task::Poll::Ready(axum::http::StatusCode::NO_CONTENT);
+    assert_eq!(futures::poll!(&mut waiting), retired);
+    assert_eq!(futures::poll!(std::pin::pin!(wait())), retired);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn playback_dispatches_only_to_a_connected_motion_view_and_preserves_the_last_reported_time() {
     use crate::viewer_mcp::PlaybackAction::{Pause, Play, Restart};
     let (engine, dir, file) = moving_slider();
@@ -948,6 +969,116 @@ fn settle_analysis(engine: &Engine, expected: EvidenceState) {
 }
 
 #[tokio::test]
+async fn selecting_the_current_project_model_publishes_state_without_replacing_the_scene() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("model.ink");
+    let size = dir.path().join("size.json");
+    let record = dir.path().join("parts/stock.json");
+    std::fs::create_dir(dir.path().join("parts")).unwrap();
+    std::fs::write(&record, "{}").unwrap();
+    let part = record.with_extension("ink");
+    std::fs::write(&part, "(import \"std\")").unwrap();
+    let cli = dir.path().join("ink");
+    std::fs::write(&cli, "v1").unwrap();
+    std::fs::write(&size, r#"{"height":10}"#).unwrap();
+    std::fs::write(dir.path().join("peg.lib"), r#"(import "std") (body peg (shape (box 4 4 (get (read-json "size.json") "height"))))"#).unwrap();
+    std::fs::write(&file, r#"(import "std") (import "peg.lib" as lib) (assembly frame (instance p lib.peg))"#).unwrap();
+    let engine = Engine::with_cache(dir.path().into(), None, Arc::new(BodyCache::new()));
+    engine.inner.lock().unwrap().ink_cli_path = Some(cli);
+    let select = async || post(crate::http::handle_project, &engine, json!({"project":dir.path(), "model":file})).await.1;
+    select().await;
+    engine.wait_for_build().await.unwrap();
+    let pick = json!({"part":"frame/p", "point":[0,0,5], "normal":[0,0,1]});
+    assert!(post(crate::http::handle_select, &engine, pick).await.0.is_success());
+    let before = state_json(&engine).await;
+    let mut stream = tab(&engine).await;
+    let after = select().await;
+    assert_eq!(after["bundleRevision"], before["bundleRevision"]);
+    assert_eq!(after["selection"]["part"], "frame/p");
+    assert_eq!(after["selection"], before["selection"]);
+    assert!(after["revision"].as_u64() > before["revision"].as_u64());
+    assert_eq!(next_event(&mut stream).await["state"], after);
+
+    // Even the same resolved assembly is a different choice from the file's default.
+    engine.open_sync(file.clone(), Some("frame".into()));
+    let targeted = state_json(&engine).await;
+    let own = select().await;
+    assert_ne!(targeted["bundleRevision"], own["bundleRevision"]);
+    assert!(engine.inner.lock().unwrap().target.is_none());
+
+    // Parts can read a stock record even when nothing in the geometry reads it.
+    std::fs::write(record, r#"{"mpn":"peg"}"#).unwrap();
+    let stock = select().await;
+    assert_ne!(stock["bundleRevision"], own["bundleRevision"]);
+
+    // Grading a SKU reads its own model. An in-place edit leaves the directory unchanged.
+    std::fs::write(part, r#"(import "std") (body rod (shape (box 1 2 3)))"#).unwrap();
+    let mut shown = select().await["bundleRevision"].clone();
+    assert_ne!(shown, stock["bundleRevision"]);
+
+    // Records can live beside any import. Board contracts can reach further still.
+    for name in ["model.json", "peg.json", "model.circuit.json"] {
+        std::fs::write(dir.path().join(name), "{}").unwrap();
+        let next = select().await["bundleRevision"].clone();
+        assert_ne!(next, shown, "{name}");
+        shown = next;
+    }
+
+    let board = select().await;
+    assert_ne!(board["bundleRevision"], shown);
+    std::fs::remove_file(dir.path().join("model.circuit.json")).unwrap();
+    let normal = select().await;
+    assert_ne!(normal["bundleRevision"], board["bundleRevision"]);
+    assert_eq!(select().await["bundleRevision"], normal["bundleRevision"]);
+
+    // No watcher tick between the edit and the Home click.
+    std::fs::write(size, r#"{"height":12}"#).unwrap();
+    select().await;
+    engine.wait_for_build().await.unwrap();
+    let changed = state_json(&engine).await;
+    assert_ne!(changed["bundleRevision"], normal["bundleRevision"]);
+    assert_ne!(changed["sourceFingerprint"], own["sourceFingerprint"]);
+    assert!(changed["selection"]["point"].is_null());
+}
+
+#[tokio::test]
+async fn selecting_the_current_project_model_retries_answers_that_did_not_finish() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("plate.ink");
+    let cli = dir.path().join("ink");
+    std::fs::write(&cli, "v1").unwrap();
+    std::fs::write(&file, r#"(import "std") (body plate (shape (box 8 8 8))) (assembly root (instance p plate))"#).unwrap();
+    let engine = Engine::with_cache(dir.path().into(), None, Arc::new(BodyCache::new()));
+    engine.inner.lock().unwrap().ink_cli_path = Some(cli);
+    let select = async || post(crate::http::handle_project, &engine, json!({"project":dir.path(), "model":file})).await.1;
+    select().await;
+    engine.wait_for_build().await.unwrap();
+    let fp = engine.inner.lock().unwrap().source_fingerprint().unwrap();
+    mock_analysis(&engine, Some(&fp));
+    engine.open_sync(file.clone(), None);
+    settle_analysis(&engine, EvidenceState::Ready);
+    let shown = state_json(&engine).await["bundleRevision"].clone();
+    // Finished answers stand.
+    assert_eq!(select().await["checksState"], "ready");
+    for case in ["failed", "stopped", "mass"] {
+        {
+            let mut g = engine.inner.lock().unwrap();
+            match case {
+                "failed" => g.checks_state = EvidenceState::Failed,
+                "stopped" => g.checks_meta.as_mut().unwrap().stopped = true,
+                _ => g.mass_status = crate::model_mass::MassStatus::Failed("killed".into()),
+            }
+            g.invalidate_state_cache();
+        }
+        let back = select().await;
+        assert_eq!(back["bundleRevision"], shown, "{case}");
+        settle_analysis(&engine, EvidenceState::Ready);
+        let g = engine.inner.lock().unwrap();
+        assert!(!g.checks_meta.as_ref().unwrap().stopped, "{case}");
+    }
+}
+
+#[tokio::test]
 async fn reopening_keeps_only_complete_answers_of_the_current_scene() {
     let parent = tempfile::tempdir().unwrap();
     let dir = tempfile::tempdir_in(parent.path()).unwrap();
@@ -1033,6 +1164,36 @@ async fn reopening_keeps_only_complete_answers_of_the_current_scene() {
 }
 
 #[tokio::test]
+async fn reopening_the_default_target_retires_the_old_checker_report() {
+    let (engine, dir, file) = moving_slider();
+    let cli = dir.join("ink");
+    std::fs::write(&cli, "v1").unwrap();
+    engine.inner.lock().unwrap().ink_cli_path = Some(cli.clone());
+    engine.open_sync(file.clone(), None);
+    let fp = engine.inner.lock().unwrap().source_fingerprint().unwrap();
+    mock_analysis(&engine, Some(&fp));
+    engine.open_sync(file.clone(), Some("slider".into()));
+    settle_analysis(&engine, EvidenceState::Ready);
+    let before = state_json(&engine).await;
+    assert_eq!(before["build"]["checks_passed"], 1);
+    assert_eq!(before["parts"][0]["massG"], 42.0);
+
+    // The default target also resolves to slider. The second open can keep
+    // the new jobs, but neither open can inherit answers from the old CLI.
+    std::fs::write(cli, "replacement").unwrap();
+    for _ in 0..2 {
+        engine.open_sync(file.clone(), None);
+        let state = state_json(&engine).await;
+        assert_eq!(state["checksState"], "pending");
+        assert_eq!(state["checks"], json!([]));
+        assert!(state["checksMeta"].is_null() && state["parts"][0]["massG"].is_null());
+        assert!(matches!(engine.inner.lock().unwrap().viewer_state().build, BuildStatus::Ok { checks_passed: 0, checks_failed: 0 }));
+    }
+    settle_analysis(&engine, EvidenceState::Ready);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn reopening_rechecks_an_import_changed_just_before_install() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("root.ink");
@@ -1056,10 +1217,7 @@ async fn reopening_rechecks_an_import_changed_just_before_install() {
     assert!(after["checks"].as_array().unwrap().is_empty());
 }
 
-#[tokio::test]
-async fn a_wire_reload_weighs_the_latest_pose_even_if_the_check_fails() {
-    use crate::{model_checks::ModelChecks, model_mass::ModelMass};
-
+fn moving_wire() -> (tempfile::TempDir, PathBuf, &'static str, Engine) {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("moving.ink");
     let model = r#"(import "std") (t-span 0 1s)
@@ -1070,6 +1228,358 @@ async fn a_wire_reload_weighs_the_latest_pose_even_if_the_check_fails() {
     std::fs::write(&file, model).unwrap();
     let engine = Engine::with_cache(dir.path().into(), None, Arc::new(BodyCache::new()));
     engine.open_sync(file.clone(), None);
+    (dir, file, model, engine)
+}
+
+/// Simulate just the process deadline. Mass still has to pass the normal source check.
+fn wire_timeout(engine: &Engine, mass: &str, retry: impl Fn() -> crate::runs::Running<crate::checks::Checked> + Send + Sync + 'static) {
+    mock_analysis(engine, Some(mass));
+    let first = AtomicBool::new(true);
+    let job = move |_| -> crate::runs::Running<crate::checks::Checked> {
+        if first.swap(false, Ordering::SeqCst) { Box::pin(async { anyhow::bail!("ink check timed out") }) } else { retry() }
+    };
+    engine.inner.lock().unwrap().model_checks = crate::model_checks::ModelChecks::with_job("test-check", Some(Arc::new(job)));
+}
+
+fn wait_check(engine: &Engine) {
+    assert!(engine.inner.lock().unwrap().model_checks.wait_sent(Duration::from_secs(5)));
+    engine.poll_evidence();
+}
+
+#[tokio::test]
+async fn a_timed_out_wire_check_can_use_the_matching_mass_solve_once() {
+    let (_dir, file, _, engine) = moving_wire();
+    let fp = engine.inner.lock().unwrap().source_fingerprint().unwrap();
+    let report = json!({
+        "ok": true, "warnings": [], "sources": fp,
+        "assemblies": [{"name": "root", "mass": {"met": false}}],
+        "requirements": [{"name":"gap","claim":"clearance","kind":"pair","own":true}]
+    });
+    let failed = crate::checks::parse_ink_check_output(&report.to_string(), "", true);
+    wire_timeout(&engine, &fp, move || Box::pin(std::future::ready(Ok((failed.clone(), None)))));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let latch = release.clone();
+    let sources = engine.inner.lock().unwrap().assembly.sources;
+    engine.inner.lock().unwrap().requirements = crate::model_checks::Requirements::with_job(
+        "test-search",
+        Some(Arc::new(move |_| {
+            let latch = latch.clone();
+            Box::pin(async move {
+                latch.notified().await;
+                Ok((crate::checks::CheckRun { sources, unfinished_requirements: Some(1), stopped: true, ..Default::default() }, vec![]))
+            })
+        })),
+    );
+    engine.open_sync(file.clone(), None);
+    wait_check(&engine);
+    let state = state_json(&engine).await;
+    assert_eq!(state["checksState"], "pending");
+    assert_eq!(state["checks"], json!([]));
+    // Mass may have answered in the first poll already.
+    if !matches!(engine.inner.lock().unwrap().mass_status, crate::model_mass::MassStatus::Done(_)) {
+        assert!(engine.inner.lock().unwrap().model_mass.wait_sent(Duration::from_secs(5)));
+        engine.poll_evidence();
+    }
+    wait_check(&engine);
+    let state = state_json(&engine).await;
+    assert_eq!(state["checksState"], "pending");
+    assert_eq!(state["checks"][0]["status"], "fail");
+    release.notify_one();
+    settle_analysis(&engine, EvidenceState::Ready);
+    let state = state_json(&engine).await;
+    assert_eq!(state["checks"][0]["status"], "fail");
+    assert_eq!(state["checksMeta"]["unfinishedRequirements"], 1);
+    assert_eq!(engine.inner.lock().unwrap().model_checks.finished(), 2);
+
+    wire_timeout(&engine, "bad", || panic!("stale mass released a retry"));
+    engine.open_sync(file.clone(), None);
+    settle_analysis(&engine, EvidenceState::Failed);
+    assert_eq!(engine.inner.lock().unwrap().model_checks.finished(), 1);
+
+    wire_timeout(&engine, &fp, || Box::pin(async { anyhow::bail!("ink check timed out") }));
+    engine.open_sync(file, None);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        engine.poll_evidence();
+        let g = engine.inner.lock().unwrap();
+        if g.checks_state != EvidenceState::Pending {
+            assert_eq!(g.checks_state, EvidenceState::Failed);
+            assert_eq!(g.model_checks.finished(), 2);
+            assert_eq!(g.checks[0].id.as_deref(), Some("check-timeout"));
+            break;
+        }
+        assert!(Instant::now() < deadline);
+    }
+}
+
+/// Hold each weight until the test has moved the playhead.
+fn hold_mass(engine: &Engine) -> impl Fn(f64) -> tokio::sync::oneshot::Sender<anyhow::Result<crate::mass::MassRun>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    engine.inner.lock().unwrap().model_mass = crate::model_mass::ModelMass::with_job(
+        "test-mass",
+        Some(Arc::new(move |ask| {
+            let (answer, result) = tokio::sync::oneshot::channel();
+            tx.send((ask.time, answer)).unwrap();
+            Box::pin(async move { result.await? })
+        })),
+    );
+    move |pose| {
+        let (t, answer) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(t, Some(pose));
+        answer
+    }
+}
+
+#[tokio::test]
+async fn reopening_keeps_a_pending_wire_check_and_its_one_mass_retry() {
+    use crate::inner::CheckRetry;
+    use crate::mass::MassRun;
+
+    let (_dir, file, _, engine) = moving_wire();
+    let sources = engine.inner.lock().unwrap().assembly.sources;
+    let fp = engine.inner.lock().unwrap().source_fingerprint().unwrap();
+    engine.inner.lock().unwrap().ink_cli_path = Some(file.clone());
+    wire_timeout(&engine, &fp, move || Box::pin(async move { Ok((crate::checks::CheckRun { sources, ..Default::default() }, None)) }));
+    let weigh = hold_mass(&engine);
+    let reopen = || engine.open_sync(file.clone(), None);
+    reopen();
+    assert!(engine.inner.lock().unwrap().model_checks.wait_sent(Duration::from_secs(5)));
+    let revision = engine.inner.lock().unwrap().bundle_revision;
+    reopen();
+    wait_check(&engine);
+    {
+        let g = engine.inner.lock().unwrap();
+        assert!(g.bundle_revision > revision);
+        assert!(matches!(g.check_retry, CheckRetry::AfterMass(_)), "the original check should still own the timeout");
+    }
+    let first = weigh(0.0);
+    engine.inspect(serde_json::from_value(json!({"t":0.6})).unwrap()).await.unwrap();
+    reopen();
+    first.send(Ok(MassRun { sources: None, targets: vec![] })).unwrap();
+    assert!(engine.inner.lock().unwrap().model_mass.wait_sent(Duration::from_secs(5)));
+    engine.poll_evidence();
+    let last = weigh(0.6);
+    reopen();
+    last.send(Ok(MassRun { sources, targets: vec![] })).unwrap();
+    settle_analysis(&engine, EvidenceState::Ready);
+    let g = engine.inner.lock().unwrap();
+    assert_eq!(g.model_checks.finished(), 2);
+    assert_eq!(g.model_mass.finished(), 2);
+    assert_eq!(g.mass_status, crate::model_mass::MassStatus::Done(Some(0.6)));
+}
+
+#[tokio::test]
+async fn reopening_rechecks_a_stopped_report_without_interrupting_the_new_pose() {
+    let (_dir, file, _, engine) = moving_wire();
+    let sources = engine.inner.lock().unwrap().assembly.sources;
+    let fp = engine.inner.lock().unwrap().source_fingerprint().unwrap();
+    engine.inner.lock().unwrap().ink_cli_path = Some(file.clone());
+    mock_report(&engine, json!({"ok":true, "sources":fp, "warnings":[], "stopped":true}));
+    engine.open_sync(file.clone(), None);
+    settle_analysis(&engine, EvidenceState::Ready);
+    let weigh = hold_mass(&engine);
+    engine.inspect(serde_json::from_value(json!({"t":0.6})).unwrap()).await.unwrap();
+    let current = weigh(0.6);
+    engine.open_sync(file, None);
+    let state = state_json(&engine).await;
+    assert_eq!((state["checksState"].as_str(), state["massState"].as_str()), (Some("pending"), Some("pending")));
+    assert!(state["checksMeta"].is_null() && state["parts"][0]["massG"].is_null());
+    wait_check(&engine);
+    current.send(Ok(crate::mass::MassRun { sources, targets: vec![] })).unwrap();
+    settle_analysis(&engine, EvidenceState::Ready);
+    let g = engine.inner.lock().unwrap();
+    assert_eq!(g.model_checks.finished(), 2);
+    assert!(g.checks_meta.as_ref().unwrap().stopped);
+    assert_eq!(g.mass_status, crate::model_mass::MassStatus::Done(Some(0.6)));
+}
+
+#[tokio::test]
+async fn seeking_keeps_the_wire_solve_for_a_retry_but_weighs_only_the_latest_pose() {
+    use crate::mass::{MassRun, TargetMass};
+
+    let (_dir, file, _, engine) = moving_wire();
+    let sources = engine.inner.lock().unwrap().assembly.sources;
+    let fp = engine.inner.lock().unwrap().source_fingerprint().unwrap();
+    wire_timeout(&engine, &fp, move || Box::pin(async move { Ok((crate::checks::CheckRun { sources, ..Default::default() }, None)) }));
+    let weigh = hold_mass(&engine);
+    engine.open_sync(file, None);
+    wait_check(&engine);
+    let first = weigh(0.0);
+    for t in [0.2, 0.4, 0.6] {
+        engine.inspect(serde_json::from_value(json!({"t":t})).unwrap()).await.unwrap();
+    }
+    let target = engine.inner.lock().unwrap().assembly.parts[0].path.clone();
+    let mass = |grams| MassRun { sources, targets: vec![TargetMass { target: target.clone(), mass_g: Some(grams), center_mm: None, rough: false, unbounded: false }] };
+    first.send(Ok(mass(10.0))).unwrap();
+    assert!(engine.inner.lock().unwrap().model_mass.wait_sent(Duration::from_secs(5)));
+    engine.poll_evidence();
+    let last = weigh(0.6);
+    wait_check(&engine);
+    let state = engine.inner.lock().unwrap().snapshot_dto();
+    assert_eq!((state.checks_state, state.mass_state), (EvidenceState::Ready, EvidenceState::Pending));
+    assert!(engine.inner.lock().unwrap().part_masses.is_empty());
+    last.send(Ok(mass(20.0))).unwrap();
+    settle_analysis(&engine, EvidenceState::Ready);
+    let g = engine.inner.lock().unwrap();
+    assert_eq!(g.mass_status, crate::model_mass::MassStatus::Done(Some(0.6)));
+    assert_eq!(g.part_masses.values().next().unwrap().mass_g, 20.0);
+}
+
+#[tokio::test]
+async fn a_seek_does_not_give_a_failed_wire_solve_an_extra_retry() {
+    for stale in [false, true] {
+        let (_dir, file, _, engine) = moving_wire();
+        let fp = engine.inner.lock().unwrap().source_fingerprint().unwrap();
+        wire_timeout(&engine, &fp, || panic!("unverified mass released a check retry"));
+        let weigh = hold_mass(&engine);
+        engine.open_sync(file, None);
+        wait_check(&engine);
+        let first = weigh(0.0);
+        engine.inspect(serde_json::from_value(json!({"t":0.6})).unwrap()).await.unwrap();
+        if stale {
+            let old = crate::mass::MassRun { sources: Some(0), targets: vec![] };
+            first.send(Ok(old.clone())).unwrap();
+            assert!(engine.inner.lock().unwrap().model_mass.wait_sent(Duration::from_secs(5)));
+            engine.poll_evidence();
+            weigh(0.6).send(Ok(old)).unwrap();
+        } else {
+            first.send(Err(anyhow::anyhow!("ink mass timed out"))).unwrap();
+        }
+        settle_analysis(&engine, EvidenceState::Failed);
+        assert_eq!(engine.inner.lock().unwrap().model_mass.finished(), if stale { 2 } else { 1 });
+    }
+}
+
+#[tokio::test]
+async fn an_edit_or_close_cancels_a_wire_check_waiting_for_mass_or_retrying() {
+    use crate::model_mass::ModelMass;
+
+    struct Live(std::sync::mpsc::Sender<()>);
+    impl Drop for Live {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    fn stall<T: Send + 'static>(started: &std::sync::mpsc::Sender<()>, dropped: &std::sync::mpsc::Sender<()>) -> crate::runs::Running<T> {
+        let job = Live(dropped.clone());
+        started.send(()).unwrap();
+        Box::pin(async move {
+            let _job = job;
+            std::future::pending().await
+        })
+    }
+
+    for action in ["edit", "close", "withhold"] {
+        for retrying in [false, true] {
+            let (_dir, file, model, engine) = moving_wire();
+            let fp = engine.inner.lock().unwrap().source_fingerprint().unwrap();
+            let (started, running) = std::sync::mpsc::channel();
+            let (dropped, cancelled) = std::sync::mpsc::channel::<()>();
+            if retrying {
+                wire_timeout(&engine, &fp, move || stall(&started, &dropped));
+            } else {
+                wire_timeout(&engine, &fp, || Box::pin(std::future::pending()));
+                engine.inner.lock().unwrap().model_mass = ModelMass::with_job("test-mass", Some(Arc::new(move |_| stall(&started, &dropped))));
+            }
+            engine.open_sync(file.clone(), None);
+            wait_check(&engine);
+            if retrying && !matches!(engine.inner.lock().unwrap().mass_status, crate::model_mass::MassStatus::Done(_)) {
+                assert!(engine.inner.lock().unwrap().model_mass.wait_sent(Duration::from_secs(5)));
+                engine.poll_evidence();
+            }
+            running.recv_timeout(Duration::from_secs(5)).unwrap();
+            let state = state_json(&engine).await;
+            assert_eq!(state["checksState"], "pending");
+            assert_eq!(state["checks"], json!([]));
+            match action {
+                "edit" => {
+                    std::fs::write(&file, model.replace("100", "101")).unwrap();
+                    engine.open_sync(file, None);
+                }
+                "close" => {
+                    engine.inner.lock().unwrap().clear_loaded_model(&engine.events);
+                    engine.broadcast_state();
+                }
+                _ => {
+                    // Other inputs requested, before the load starts.
+                    engine.inner.lock().unwrap().request += 1;
+                    engine.poll_evidence();
+                    assert!(matches!(engine.inner.lock().unwrap().check_retry, crate::inner::CheckRetry::Available));
+                }
+            }
+            let state = state_json(&engine).await;
+            assert_eq!(state["checks"], json!([]));
+            if action == "edit" {
+                assert_ne!(state["sourceFingerprint"], fp);
+            } else {
+                assert_eq!(state["checksState"], "unavailable");
+            }
+            cancelled.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_recovered_timeout_still_starts_mass_alongside_the_next_edit() {
+    let (dir, file, model, engine) = moving_wire();
+    let reader = Engine::with_cache(dir.path().into(), None, Arc::new(BodyCache::new()));
+    for (width, timeout, defer) in [("101", true, true), ("101", false, false), ("102", true, false), ("103", false, false), ("104", false, true)] {
+        std::fs::write(&file, model.replace("100", width)).unwrap();
+        reader.open_sync(file.clone(), None);
+        let fp = reader.inner.lock().unwrap().source_fingerprint().unwrap();
+        if timeout {
+            let report = json!({"ok": true, "warnings": [], "sources": fp});
+            let ok = crate::checks::parse_ink_check_output(&report.to_string(), "", true);
+            wire_timeout(&engine, &fp, move || Box::pin(std::future::ready(Ok((ok.clone(), None)))));
+        } else {
+            mock_analysis(&engine, Some(&fp));
+            // Force a real check even on a reopen with the previous solve on disk.
+            engine.inner.lock().unwrap().withhold_evidence();
+        }
+        engine.open_sync(file.clone(), None);
+        assert_eq!(engine.inner.lock().unwrap().mass_after_check, defer, "width {width}");
+        settle_analysis(&engine, EvidenceState::Ready);
+        assert_eq!(engine.inner.lock().unwrap().model_checks.finished(), if timeout { 2 } else { 1 });
+    }
+}
+
+#[test]
+fn a_stale_check_and_a_timeout_share_one_retry() {
+    use crate::model_checks::ModelChecks;
+
+    let (_dir, file, _, engine) = moving_wire();
+    let fp = engine.inner.lock().unwrap().source_fingerprint().unwrap();
+    mock_analysis(&engine, Some(&fp));
+    let first = AtomicBool::new(true);
+    let job = move |_| -> crate::runs::Running<crate::checks::Checked> {
+        if first.swap(false, Ordering::SeqCst) {
+            let stale = crate::checks::CheckRun { sources: Some(0), ..Default::default() };
+            Box::pin(std::future::ready(Ok((stale, None))))
+        } else {
+            Box::pin(async { anyhow::bail!("ink check timed out") })
+        }
+    };
+    engine.inner.lock().unwrap().model_checks = ModelChecks::with_job("test-check", Some(Arc::new(job)));
+    engine.open_sync(file, None);
+    wait_check(&engine);
+    wait_check(&engine);
+    if !matches!(engine.inner.lock().unwrap().mass_status, crate::model_mass::MassStatus::Done(_)) {
+        assert!(engine.inner.lock().unwrap().model_mass.wait_sent(Duration::from_secs(5)));
+        engine.poll_evidence();
+    }
+    let g = engine.inner.lock().unwrap();
+    assert_eq!(g.checks_state, EvidenceState::Failed);
+    assert_eq!(g.checks[0].id.as_deref(), Some("check-timeout"));
+    assert_eq!(g.model_checks.finished(), 2);
+    assert_eq!(g.timed_out_sources, g.assembly.sources);
+}
+
+#[tokio::test]
+async fn a_wire_reload_weighs_the_latest_pose_even_if_the_check_fails() {
+    use crate::{model_checks::ModelChecks, model_mass::ModelMass};
+
+    let (_dir, file, model, engine) = moving_wire();
     let original = engine.inner.lock().unwrap().source_fingerprint().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     {

@@ -43,29 +43,16 @@ fn search(tape: &Tape, ctx: &Ctx, bounds: [I; 3], axis: usize, high: bool, res: 
         p[axis] = z;
         eval_interval(tape, ctx, p.map(I::point), None).all_inside()
     };
-    // Once we have a witness, try the nearest axial cut. A flush end can then be proved
-    // exactly on the outside, even when bisection would miss the plane.
-    // As for every other split, certify the whole slab before discarding it.
     let mut cut = cut_near(tape, axis, lo, hi, outside);
     let far = inside;
     let mut cells = CELLS;
-    let mut finish = false;
-    'search: while cells > 0 && !finish {
-        // The first cut can belong to a hub or a web recess. Try a
-        // final plane inside the remaining bracket before stopping.
-        finish = (outside - inside).abs() <= res;
-        let split = if finish {
-            if inside == far {
-                break;
-            }
-            let Some(z) = cut_near(tape, axis, inside.min(outside), inside.max(outside), outside) else { break };
-            Some(z)
-        } else if inside == far {
-            None
-        } else {
-            cut.take()
+    'search: while cells > 0 {
+        let split = if inside == far { None } else { cut.take().filter(|&z| z > inside.min(outside) && z < inside.max(outside)) };
+        let mid = match split {
+            Some(z) => z,
+            None if (outside - inside).abs() <= res => break,
+            None => outside.midpoint(inside),
         };
-        let mid = split.filter(|&v| v > inside.min(outside) && v < inside.max(outside)).unwrap_or_else(|| outside.midpoint(inside));
         if mid == inside || mid == outside {
             break;
         }
@@ -123,6 +110,11 @@ fn search(tape: &Tape, ctx: &Ctx, bounds: [I; 3], axis: usize, high: bool, res: 
             break;
         }
         outside = mid;
+        // The discarded slab can end on a hub or recess. Only then
+        // look for the next cut, which may be the actual face.
+        if split.is_some() {
+            cut = cut_near(tape, axis, inside.min(outside), inside.max(outside), outside);
+        }
     }
     End { outside, inside, witness }
 }

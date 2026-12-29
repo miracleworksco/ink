@@ -544,17 +544,15 @@ impl Doc {
         let mut all =
             holds::Loom { wires: given, holds: held, solids: Vec::new(), places, nodes: nodes.to_vec(), asked: HashMap::new(), ctx, down: [0.0, 0.0, -1.0], each: true, out };
         let (mut ties, mut no) = (Vec::new(), Vec::new());
-        let whole = all.places.clone();
         for (h, value) in values.into_iter().enumerate() {
             // By itself: whether it stands in another is for when all is known that is round it.
             all.solids = parts.iter().filter(|s| s.holds.contains(&h)).cloned().collect();
-            all.places = whole.iter().filter(|(k, _)| k.0 == h).map(|(k, p)| (*k, *p)).collect();
             if !all.holds[h].drawn.is_empty() {
                 let (name, ctx) = (all.holds[h].name.clone(), all.ctx.clone());
                 all.solids.extend(self.route_solids(e, "hold-solids", value.clone(), &name, Some(h), &ctx)?);
                 ties.extend(self.tie_drawn(e, Ok(h), "hold-solids", value)?);
             }
-            no.extend(self.route_stands(e, &all)?.into_iter().flat_map(|(of, no)| of.into_iter().map(move |w| (w, no.clone()))));
+            no.extend(self.route_stands(e, &all, h..h + 1)?.into_iter().flat_map(|(of, no)| of.into_iter().map(move |w| (w, no.clone()))));
         }
         Ok((ties, no))
     }

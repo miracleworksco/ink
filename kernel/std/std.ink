@@ -1959,7 +1959,8 @@
 ;                               its chord's sagitta, r - sqrt(r^2 - p^2 / 4)
 ;   (cable-chain-runs C)        its straights: from the first clamp to the
 ;                               bend, from the bend to the last, and from the
-;                               first to where it starts to climb
+;                               first to where it starts to climb; then what
+;                               is known of its reach on any course
 ; over is (vec), or (vec x y from) where the first run is lifted over
 ; something: the edge at (x, y) it has to clear, and how far along (above 0)
 ; it leaves what it lies on. It lies flat until the bend comes to the edge.
@@ -2025,9 +2026,24 @@
                       round))
             (concat (vec (path-line (vec 0 h w) (+ S (* h in)))) round))
           up)))
+; Its last two are what a mount wider than its least bend can say of its
+; reach: the most any course could leave over at each clamp with its two end
+; links straight, and whether that or the drawn course settles it. A link is
+; rigid and turns on the next by d at most, so link k of n is k d round from
+; the first clamp's way at most, and (n + 1 - k) d from the last's. Seen
+; along any one way f, no link takes the chain further than it does turned
+; that near to f: a limit on every course, bent either way. The f taken here
+; is the straight's between two turns as tight as they go. A run said to
+; leave what it lies on so near its clamp that its knee starts within a link
+; is short whatever the course.
 (fn cable-chain-runs (C)
-  (let ((from (nth C 5)) (a (nth C 6)) (L (nth C 7)))
-    (vec (+ from L) (- (+ from (* L (cos a))) (* (nth C 8) (sin a)) (nth C 4)) (if (> from 0) (nth (cable-chain-stations C) 0) (+ from L)))))
+  (let ((p (nth C 0)) (back (nth C 2)) (g (nth C 3)) (m (nth C 4)) (from (nth C 5)) (a (nth C 6)) (L (nth C 7))
+        (first (+ from L)) (last (- (+ from (* L (cos a))) (* (nth C 8) (sin a)) m)) (knee (if (> from 0) (nth (cable-chain-stations C) 0) first))
+        (n (- (nth C 1) 2)) (d (* 2 (asin (/ p (* 2 back))))) (f (atan2 (- g (* 2 back (cos (* 0.5 d)))) m))
+        (along (fold (lambda (sum i) (+ sum (cos (max 0 (- f (* (+ i 1) d)) (- pi f (* (- n i) d)))))) 0 (range n)))
+        (limit (* 0.5 (- (* p along) (* m (cos f)) (* g (sin f)))))
+        (best (if (> from 0) (min limit (- from (* back (tan (* 0.5 a))) p)) limit)))
+    (vec first last knee best (+ (>= (min first last knee) p) (< best 0) (<= g (* 2 back))))))
 ; A path the other way along, its left still its left.
 (fn path-reversed (P)
   (path-of (map (lambda (i)
@@ -4209,8 +4225,19 @@
 ; capped at a right angle. mesh-face: the faces' overlap, or A's own face
 ; where they do not overlap (faces-meet fails then).
 (fn mesh-close (m) (neg (min (nth m 2) (nth m 4))))
-(fn mesh-tilt (m face) (sin (min (* 0.5 pi) (/ (* (nth m 2) (tan (deg->rad (nth m 0)))) face))))
 (fn mesh-face (ov span) (let ((f (- (nth ov 1) (nth ov 0)))) (select (neg f) f (- (nth span 1) (nth span 0)))))
+; For a moving overlap, also pass the gear's own span. The overlap can
+; approach zero before the whole face takes its place. A face shorter
+; than the width at the angle cap changes nothing. With zero backlash
+; every positive width gives zero tilt. A bevel's fixed face needs no span.
+(fn mesh-tilt (m face w ...)
+  (let ((b (* (nth m 2) (tan (deg->rad (nth m 0))))) (cap (* 0.5 pi))
+        (across (if (len w)
+          (let ((span (nth w 0)) (width (- (nth span 1) (nth span 0)))
+                (shortest (select (neg (abs b)) (min width (/ b cap)) width)))
+            (max face shortest))
+          face)))
+    (sin (min cap (/ b across)))))
 ; The two lines of action through pitch point p, A's axis ka through oa,
 ; n the pitch surfaces' normal there from A toward B. Each is at pa to
 ; their common tangent, the way A's surface moves turning about ka (for
@@ -4329,7 +4356,7 @@
           (p (+ oa (* za-mid axis) (* (/ (* na apart) (+ na nb)) e))))
       (relation gear-mesh
         (claim centre-distance spacing (+ a0 (if (> s 0) (mesh-close m) (neg (nth m 2)))) (+ a0 (if (> s 0) (nth m 2) (neg (mesh-close m)))) (accuracy 1e-6))
-        (claim parallel-axes tilt 0 (mesh-tilt m (mesh-face (vec 0 reach) span)) (accuracy 1e-9))
+        (claim parallel-axes tilt 0 (mesh-tilt m (mesh-face (vec 0 reach) span) span) (accuracy 1e-9))
         (claim faces-meet face 0 (* 2 (- (nth span 1) (nth span 0))) (strict))
         (for g (end-declared aa "gear" 3)
           (claim a-teeth (gear-teeth (nth g 0)) (gear-teeth za) (gear-teeth za))
@@ -4477,7 +4504,7 @@
           (along (dot (- p ob) xb)))
       (relation rack-mesh
         (claim pitch-line (dot (- oa ob) yb) (+ r0 (mesh-close m)) (+ r0 (nth m 2)) (accuracy 1e-6))
-        (claim parallel-axes (norm (cross axis (get fb "z"))) 0 (mesh-tilt m (mesh-face ov span)) (accuracy 1e-9))
+        (claim parallel-axes (norm (cross axis (get fb "z"))) 0 (mesh-tilt m (mesh-face ov span) span) (accuracy 1e-9))
         (claim faces-meet (min face (rack-along runs along)) 0 (* 2 (- (nth span 1) (nth span 0)))
                (accuracy 1e-6))
         (for g (end-declared aa "gear" 3)

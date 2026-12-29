@@ -971,6 +971,10 @@
           "minimum": 0,
           "type": "integer"
         },
+        "sceneForFile": {
+          "description": "True when the scene belongs to the requested file, even if its latest build failed.",
+          "type": "boolean"
+        },
         "selection": {
           "anyOf": [
             {
@@ -1104,6 +1108,7 @@
         "loadMs",
         "boxes",
         "bundleRevision",
+        "sceneForFile",
         "older",
         "mcpUrl",
         "showsFile"

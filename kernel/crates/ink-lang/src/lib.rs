@@ -112,7 +112,7 @@ pub use self::model::{
 };
 use self::model::{Building, INSTANCE, SWAP, Swap};
 use self::ports::Ports;
-pub use self::reach::{Reach, axis_box, plane_reach, reach_in, reach_kept, reach_of};
+pub use self::reach::{Reach, axis_box, plane_reach, reach_in, reach_kept, reach_of, reach_until};
 pub use self::reader::*;
 pub use self::results::sampled_result;
 use self::value::{Binding, BoundName, ImportValue, SourceFile, TolEnd, rests_both, said, turn_sin_cos, value_carries_depth};
@@ -124,6 +124,19 @@ use self::words::{
 
 pub use self::words::{builtin_words, choices, closest, matches, nearest};
 pub(crate) use ink_core::hash::FxMap;
+
+/// Default closure allowance for the pitch path of a drive, in mm.
+pub const DRIVE_FIT_MM: f64 = 0.01;
+
+/// What std drew around a closed pitch path. Slack and stretch can change
+/// the path length without changing the number of teeth.
+pub struct BeltLoop<'a> {
+    pub profile: &'a serde_json::Value,
+    pub width: f64,
+    pub teeth: f64,
+    pub length: f64,
+    pub end_phase: f64,
+}
 
 pub const STD_SRC: &str = include_str!("../../../std/std.ink");
 
@@ -156,6 +169,8 @@ macro_rules! define_doc {
         pub struct Doc {
             pub registry: &'static Registry,
             pub g: Graph,
+            /// The finished in-memory snapshot this drawing shares with its next reload, before placement and package completion.
+            drawing_copy: Option<u64>,
             // Path calls belong to a single evaluation, never to a saved copy of the document.
             path_calls: FxMap<expr::PathCall, (Value, load_reads::ReadSet)>,
             pub(crate) route_tapes: FxMap<NodeId, Arc<Tape>>,
@@ -184,6 +199,7 @@ macro_rules! define_doc {
                 Doc {
                     registry,
                     g: Graph::new(),
+                    drawing_copy: None,
                     path_calls: Default::default(),
                     route_tapes: Default::default(),
                     route_fps: Default::default(),
@@ -208,6 +224,7 @@ macro_rules! define_doc {
                 Doc {
                     registry: self.registry,
                     g,
+                    drawing_copy: None,
                     path_calls: Default::default(),
                     route_tapes: Default::default(),
                     route_fps: Default::default(),
@@ -302,6 +319,12 @@ define_doc! {
     json: HashMap<PathBuf, Data>,
     json_by_loc: HashMap<PathBuf, Data>,
     sources_read: Vec<u128>,
+    /// Which literal lookups ran in this load, by source file, line and column.
+    lookups_made: HashSet<(u32, u32, u32)>,
+    /// Names and destinations of the inputs requested, including failed lookups.
+    source_requests: HashSet<u128>,
+    /// Logical sources of the other sizes loaded for published masses, kept apart from this size's.
+    weighing_sources: HashSet<u128>,
     files_read: Vec<(PathBuf, Option<u128>)>,
     pub solved_params: HashSet<usize>,
     found_from: Vec<(Arc<crate::grid::Source>, Vec<Arc<crate::grid::Source>>)>,
@@ -327,9 +350,11 @@ define_doc! {
     bound: Option<NodeId>,
     pub load_warnings: Vec<String>,
     dropped_limits: HashMap<String, Vec<(String, UncheckedClaim)>>,
-    /// Why nothing is proven of this model: a number with no value chose something as it loaded. It is drawn, listed and
+    /// Why nothing is proven of this model: a number with no value, or that may be another, chose something as it loaded. It is drawn, listed and
     /// measured as ever, with a warning.
     pub unfounded: Option<String>,
+    /// Why no estimate says anything of this model: a number or a choice in it may go either way, and a wire is laid by one.
+    pub(crate) either: Option<String>,
     param_said: HashMap<usize, Arc<units::Said>>,
     param_requirements: HashMap<String, units::UnitRequirement>,
     pub checks: Vec<check::Check>,
@@ -341,6 +366,8 @@ define_doc! {
     /// Of each belt, chain, rope, wire or sweep std draws along a path, what it was given (`DRAWN_ALONG`): it goes on
     /// wherever that does.
     pub(crate) drawn: HashMap<NodeId, model::AlongPath>,
+    /// A closed belt's original drawing, or None where a warp can change its dimensions.
+    belt_origins: HashMap<NodeId, Option<NodeId>>,
     /// What each free wire was proven clear of as it was followed.
     followed: HashMap<NodeId, followed::Followed>,
     xyz_read: FxMap<NodeId, [bool; 3]>,
@@ -526,7 +553,8 @@ struct Origin {
     /// The param a viewer sweeps with this load.
     sweep: Option<Sweeping>,
     /// Loaded to weigh what another load of the file cannot (`Doc::load_for_weighing`).
-    weighing: bool,
+    /// On failure there is no document to take the inputs from, so leave them here.
+    weighing: Option<Arc<std::sync::Mutex<Vec<u128>>>>,
     /// Set once nobody waits for this load any more: it stops (`Doc::spend`).
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Told as soon as wires are guessed (`Doc::load_guess`).

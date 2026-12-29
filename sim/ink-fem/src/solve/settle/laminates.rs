@@ -217,5 +217,6 @@ pub(super) fn interface_shared(st: &Study, classified: &[Classified]) -> Option<
                 .then_some((ctr, 2.0 * size))
         })
         .collect();
-    at.first().map(|&(p, plane)| (at.len(), rounded(p), plane))
+    // One where stiffness or conductivity changes is told before one where only yield or density does.
+    at.iter().find(|(p, plane)| st.stiffness_varies(*p, 0.5 * plane)).or(at.first()).map(|&(p, plane)| (at.len(), p, plane))
 }

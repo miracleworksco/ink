@@ -288,12 +288,22 @@ pub(super) const BOUNDS_ACROSS: &str = "the value shown is its float, and its pr
                              the solved number by its digits, and write what the design never varies as a (def NAME ...), not a (param NAME ...)";
 
 pub(crate) fn error_bands(v: &ModelView, roots: &[u32]) -> (Vec<(usize, f64)>, Vec<String>) {
-    let mut band: Vec<(usize, f64)> = Vec::new();
+    let (ranges, crossed) = error_intervals(v, roots, false);
+    (widths(&ranges), crossed)
+}
+
+/// Geometry consumers still use a symmetric enclosure.
+fn widths(ranges: &[(usize, I)]) -> Vec<(usize, f64)> {
+    ranges.iter().map(|&(k, range)| (k, ink_core::interval::mag(range))).collect()
+}
+
+pub(crate) fn error_intervals(v: &ModelView, roots: &[u32], stepped: bool) -> (Vec<(usize, I)>, Vec<String>) {
+    let mut band = Vec::new();
     let solves = v.doc.solves_read(roots);
     for &i in &solves {
         let s = &v.doc.solves[i];
         let Some(p) = v.doc.ext[s.ext].form.provider(&v.doc) else { continue };
-        if let Some(w) = p.error(&v.ctx.params, v.ctx.t) {
+        if let Some(w) = p.error_intervals(&v.ctx.params, v.ctx.t) {
             band.extend(s.owns.iter().copied().zip(w));
         }
     }
@@ -302,7 +312,7 @@ pub(crate) fn error_bands(v: &ModelView, roots: &[u32]) -> (Vec<(usize, f64)>, V
         .iter()
         .filter(|b| b.1.is_finite() && v.ctx.p_spans.get(b.0 as u32).is_none())
         .map(|&(k, w)| {
-            let b = add_o(I::point(v.ctx.params[k]), I::new(-w, w));
+            let b = add_o(I::point(v.ctx.params[k]), w);
             (k as u32, (b.lo, b.hi))
         })
         .collect();
@@ -321,15 +331,25 @@ pub(crate) fn error_bands(v: &ModelView, roots: &[u32]) -> (Vec<(usize, f64)>, V
         })
         .flat_map(|&i| v.doc.solves[i].reads.iter().copied())
         .collect();
-    let band = band
+    let mut band: Vec<_> = band
         .into_iter()
-        .filter(|b| b.1 != 0.0)
+        .filter(|b| b.1 != I::point(0.0))
         .filter_map(|b| match (read.contains(&b.0), through.contains(&b.0)) {
             (true, false) => Some(b),
-            (_, true) => Some((b.0, f64::INFINITY)),
+            (_, true) => Some((b.0, I::ENTIRE)),
             (false, false) => None,
         })
         .collect();
+    // A step used to include any shift in the reading from an uncertain loss. Keep the
+    // same symmetric allowance for whole-motion quantities (RMS) compared alongside it.
+    let moving = |k| solves.iter().any(|&i| v.doc.solves[i].on_t && v.doc.solves[i].owns.contains(&k));
+    if stepped || v.motion.is_some() && band.iter().any(|&(k, e)| e.lo != -e.hi && moving(k)) {
+        for (k, e) in &mut band {
+            if e.lo != -e.hi && !moving(*k) {
+                *e = ink_core::interval::hull(*e, -*e);
+            }
+        }
+    }
     (band, crossed)
 }
 
@@ -357,24 +377,35 @@ pub(crate) fn banded_reads(v: &ModelView, roots: &[u32]) -> Vec<(usize, f64)> {
 
 /// The view's context with each banded param ranged over its band, rounded outward.
 pub(crate) fn over_band(v: &ModelView, band: &[(usize, f64)]) -> Ctx {
+    over_band_in(&v.ctx, band)
+}
+
+pub(crate) fn over_band_in(ctx: &Ctx, band: &[(usize, f64)]) -> Ctx {
     let spans: Vec<(u32, (f64, f64))> = band
         .iter()
         .map(|&(k, w)| {
-            let b = add_o(I::point(v.ctx.params[k]), I::new(-w, w));
+            let b = add_o(I::point(ctx.params[k]), I::new(-w, w));
             (k as u32, (b.lo, b.hi))
         })
         .collect();
-    Ctx { p_spans: v.ctx.p_spans.clone().with_derived(&spans), ..v.ctx.clone() }
+    Ctx { p_spans: ctx.p_spans.clone().with_derived(&spans), ..ctx.clone() }
 }
 
 fn substitute_ends(v: &mut ModelView, n: u32, band: &[(usize, f64)], ends: &[f64]) -> u32 {
     let at: Vec<_> = band.iter().zip(ends).map(|(&(k, _), &x)| (Var::Param(k as u32), v.doc.g.constant(x))).collect();
-    v.subst(n, &at)
+    let out = v.subst(n, &at);
+    // The boxes a part is known to lie in hold it at every value of its allowances (`ModelView::known`), this one too.
+    if out != n
+        && let Some(known) = v.known.get(&n).cloned()
+    {
+        v.known.entry(out).or_insert(known);
+    }
+    out
 }
 
 // When each parameter moves the field in only one direction, ask first at
 // its fullest extent. Keep the opposite corner to confirm a penetration.
-pub(super) fn extremes(v: &mut ModelView, claim: &Claim, f: u32, band: &[(usize, f64)]) -> Option<(Claim, Vec<f64>)> {
+pub(super) fn extremes(v: &mut ModelView, claim: &Claim, f: u32, band: &[(usize, f64)]) -> Option<(Claim, Vec<f64>, Vec<f64>)> {
     let ks: Vec<_> = band.iter().map(|&(k, _)| k as u32).collect();
     let ways = v.param_ways(f, &ks);
     let mut full = Vec::new();
@@ -388,7 +419,7 @@ pub(super) fn extremes(v: &mut ModelView, claim: &Claim, f: u32, band: &[(usize,
         full.push(v.ctx.params[k] + delta);
         thin.push(v.ctx.params[k] - delta);
     }
-    Some((at_ends(v, claim, band, &full)?, thin))
+    Some((at_ends(v, claim, band, &full)?, full, thin))
 }
 
 /// `claim` with each allowance at one end of its band.
@@ -413,7 +444,8 @@ pub fn pair_claim(g: &mut ink_core::graph::Graph, (a, b): (u32, u32), zone: Opti
 }
 
 fn estimated(v: &mut ModelView, claim: &Claim, roots: &[u32], tol: f64, opts: ClaimOptions) -> Option<Check> {
-    let (band, crossed) = error_bands(v, roots);
+    let (ranges, crossed) = error_intervals(v, roots, false);
+    let band = widths(&ranges);
     let carried: Vec<usize> = match claim {
         Claim::Metric { metric: m, .. } if m.shape.is_none() => match v.doc.ext_form(Some(m.package), &m.form) {
             Some(e) if m.linear_in_worst(e.form.as_ref()).is_some() => v.doc.params_read(&e.form.worst_reads().iter().flat_map(|(_, n)| n.iter().copied()).collect::<Vec<u32>>()),
@@ -449,7 +481,7 @@ fn estimated(v: &mut ModelView, claim: &Claim, roots: &[u32], tol: f64, opts: Cl
         let extremes = inside.and_then(|f| extremes(v, claim, f, &band));
         let monotone = extremes.is_some();
         let (corners, asked) = match extremes {
-            Some((full, thin)) => (vec![thin], decide(v, full, opts)),
+            Some((full, _, thin)) => (vec![thin], decide(v, full, opts)),
             None => {
                 let ends = |up: bool| band.iter().map(|&(k, w)| v.ctx.params[k] + if up { w } else { -w }).collect();
                 (vec![ends(false), ends(true)], v.at_point(over.clone(), |v| decide(v, claim.clone(), opts)))
@@ -590,7 +622,15 @@ fn estimated(v: &mut ModelView, claim: &Claim, roots: &[u32], tol: f64, opts: Cl
         && band.iter().all(|b| b.1.is_finite())
     {
         let c = Comparison { cmp, bound, tol };
-        let over = over_band(v, &band);
+        let mut over = over_band(v, &allowed);
+        let offsets: Vec<_> = ranges
+            .iter()
+            .map(|&(k, delta)| {
+                let b = add_o(I::point(v.ctx.params[k]), delta);
+                (k as u32, (b.lo, b.hi))
+            })
+            .collect();
+        over.p_spans = over.p_spans.with_derived(&offsets);
         let tape = Tape::new(&v.doc.g, f);
         let iv = ink_core::eval::eval_interval(&tape, &over, [I::point(0.0); 3], None);
         let x = ink_core::eval::eval_point(&tape, &v.ctx, [0.0; 3]);

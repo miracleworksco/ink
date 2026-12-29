@@ -21,7 +21,8 @@ fn open_test_viewer(fixture: &str) -> Option<(Viewer, wgpu::Texture)> {
     });
     let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ink").join(fixture);
     let opts = crate::OpenOptions { fit_in_background: false, ..Default::default() };
-    let (model, _, _) = crate::load::open(&gpu, &file, &opts, &crate::ink_open::BodyCache::new(), crate::ink_open::FitNow::All, crate::March::Sampling, (w * h).into()).unwrap();
+    let (model, _, _) =
+        crate::load::open(&gpu, &file, &opts, &crate::ink_open::BodyCache::new(), crate::ink_open::FitNow::All, crate::March::Sampling, (w * h).into(), &Arc::default()).unwrap();
     let mut v = Viewer::new(gpu, format, (w, h), 1.0);
     v.loaded(model);
     Some((v, texture))

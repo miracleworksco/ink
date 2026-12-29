@@ -115,6 +115,8 @@ struct Sorted {
     groups: Vec<Option<Xf>>,
     frees: Vec<Free>,
     order: Vec<Vec<Of>>,
+    /// Of each wire, at which of its two clamps it goes into each chain of its way (`ways_in`).
+    turned: Vec<Vec<usize>>,
 }
 
 /// What one group is to the solver: its holds, by their place in the loom and as they stand, its wires, and the bodies near them.
@@ -672,7 +674,7 @@ impl Doc {
     fn sorted(&mut self, loom: &Loom, runs: &[usize], seats: &Seats, gaps: &[f64]) -> R<Sorted> {
         // What there is to ride: how each has moved, none where it never does.
         let mut groups: Vec<Option<Xf>> = Vec::new();
-        let (mut frees, mut order): (Vec<Free>, Vec<Vec<Of>>) = (Vec::new(), Vec::new());
+        let (mut frees, mut order, mut ways): (Vec<Free>, Vec<Vec<Of>>, Vec<Vec<usize>>) = (Vec::new(), Vec::new(), Vec::new());
         for &r in runs {
             let run = &loom.runs[r];
             let (sections, through) = parted(&run.steps);
@@ -683,7 +685,7 @@ impl Doc {
             let mut ports: Vec<[(Xf, NodeId); 2]> = Vec::new();
             let mut parts: Vec<[String; 2]> = Vec::new();
             let mut end_links: Vec<[Option<(String, f64)>; 2]> = Vec::new();
-            for (&k, turned) in through.iter().zip(turned) {
+            for (&k, &turned) in through.iter().zip(&turned) {
                 let chain = loom.chains[k].chain.clone();
                 let at = seats[&(k, r)];
                 let led = self.g.constant(LED_OUT * chain.pitch);
@@ -734,8 +736,9 @@ impl Doc {
                 made.extend(through.get(j).map(|&k| Of::Chain(k)));
             }
             order.push(made);
+            ways.push(turned);
         }
-        Ok(Sorted { groups, frees, order })
+        Ok(Sorted { groups, frees, order, turned: ways })
     }
 
     /// The holds as they are packed, before anything is laid: a wire that would be in the very part that holds it is not to be
@@ -849,7 +852,8 @@ impl Doc {
     }
 
     /// What the model fixes of each free stretch of a wire (`Fixed`), by all that the wire is made of.
-    fn fix(&mut self, loom: &Loom, r: usize, made: &[Of], frees: &mut [Free], guided: &BTreeMap<(usize, usize), Lain>, gap: f64) -> R<()> {
+    #[allow(clippy::too_many_arguments)]
+    fn fix(&mut self, loom: &Loom, r: usize, made: &[Of], turned: &[usize], frees: &mut [Free], guided: &BTreeMap<(usize, usize), Lain>, seats: &Seats, gap: f64) -> R<()> {
         let run = &loom.runs[r];
         // Of each chain: how long the wire is in it at least, and how far off its place there may be. Unsaid, that is Ink's.
         let chain = |k: usize| {
@@ -865,6 +869,13 @@ impl Doc {
             let Of::Free(f) = *of else { continue };
             let beside = [n.checked_sub(1).map(|n| made[n]), made.get(n + 1).copied()];
             for side in 0..2 {
+                // (A chain's axes are square to one another but for rounding, and one near an axis of the model is put on that.)
+                frees[f].fixed.aside[side] = if let Some(Of::Chain(k)) = beside[side] {
+                    let [x, y, w] = loom.chains[k].chain.axes;
+                    Some(dot(x, y).abs() + dot(x, w).abs() + 1e-12)
+                } else {
+                    None
+                };
                 (frees[f].fixed.off[side], frees[f].fixed.leads[side]) = match (beside[side], frees[f].parted[side]) {
                     // (Where it is loose from its jacket, that ends where Ink has it end.)
                     (None, _) if run.loose.iter().any(|l| l.side == side) => (f64::INFINITY, 0.),
@@ -889,9 +900,8 @@ impl Doc {
                 Some(Cut::Chosen(_)) => 0.,
                 None if frees[f].group.is_none() => 0.,
                 None => {
-                    let [a, b] = frees[f].ends.map(|(x, _)| me.stood_at(&x)[0]);
-                    let far = ink_core::v3::norm(ink_core::v3::sub(b, a)) - frees[f].fixed.off[0] - frees[f].fixed.off[1];
-                    far.max(0.)
+                    let [a, b] = frees[f].ends.map(|(x, _)| me.stood_at(&x));
+                    frees[f].fixed.apart(a[0], b[0], [a[3], b[3]])
                 }
             },
         };
@@ -906,6 +916,61 @@ impl Doc {
             let said = if let Some(Cut::Stated(mm)) = frees[f].cut { Some(mm) } else { whole.filter(|_| made.len() == 1) };
             let most = said.or_else(|| whole.map(|whole| whole * (1. + 1e-12) - others()));
             (frees[f].fixed.most, frees[f].fixed.exact) = (most, said.is_some());
+        }
+        // At which clamp it goes into each chain, Ink chose. So all this proves something only where it cannot lie the other ways either:
+        // each leaves one stretch, by itself, less than its ends are apart.
+        let chains: Vec<usize> = made.iter().filter_map(|of| if let Of::Chain(k) = *of { Some(k) } else { None }).collect();
+        let place = |me: &Self, j: usize, clamp: usize| -> [V3; 2] {
+            let (t, at) = (&loom.chains[chains[j]].chain, seats[&(chains[j], r)]);
+            let [x, y, w] = t.axes;
+            let hinge = me.stood_at(&t.clamps[clamp])[0];
+            let inward = if clamp == 0 { at[1] } else { -at[1] };
+            [std::array::from_fn(|i| hinge[i] + at[0] * w[i] + inward * y[i]), x.map(|v| -v)]
+        };
+        let whole = run.length.filter(|_| run.loose.is_empty());
+        // (Of more than a few it is not asked.)
+        let few = chains.len() <= 8;
+        let other = (0..if few { 1usize << chains.len() } else { 0 }).filter(|way| (0..chains.len()).any(|j| way >> j & 1 != turned[j]));
+        let mut turns = !few;
+        for way in other {
+            // Of each stretch: how far apart its ends are then, and how long it is said to be.
+            let mut passed = 0;
+            let mut each: Vec<(f64, Option<f64>)> = Vec::new();
+            let mut within = 0.;
+            for of in made {
+                let f = match *of {
+                    Of::Chain(k) => {
+                        (passed, within) = (passed + 1, within + chain(k).0);
+                        continue;
+                    }
+                    Of::Free(f) => f,
+                };
+                let free = &frees[f];
+                let ends = [0, 1].map(|side| {
+                    let beside = free.fixed.aside[side].map(|_| if side == 0 { (passed - 1, way >> (passed - 1) & 1 ^ 1) } else { (passed, way >> passed & 1) });
+                    beside.map_or_else(
+                        || {
+                            let at = self.stood_at(&free.ends[side].0);
+                            [at[0], at[3]]
+                        },
+                        |(j, clamp)| place(self, j, clamp),
+                    )
+                });
+                let far = free.fixed.apart(ends[0][0], ends[1][0], [ends[0][1], ends[1][1]]);
+                each.push((far, if let Some(Cut::Stated(mm)) = free.cut { Some(mm) } else { None }));
+            }
+            let least: Vec<f64> = each.iter().map(|&(far, said)| said.unwrap_or(far)).collect();
+            let all = within + least.iter().sum::<f64>();
+            let never = each.iter().any(|&(far, said)| said.is_some_and(|mm| mm < far * (1. - 1e-9))) || whole.is_some_and(|mm| mm < all * (1. - 1e-9));
+            if !never {
+                turns = true;
+                break;
+            }
+        }
+        for of in made {
+            if let Of::Free(f) = *of {
+                frees[f].fixed.turns = turns;
+            }
         }
         Ok(())
     }
@@ -924,7 +989,7 @@ impl Doc {
         cores: &[Vec<Laid>],
         gaps: &[f64],
     ) -> R<(Vec<Wired>, Vec<Bound>)> {
-        let Sorted { groups, mut frees, order } = self.sorted(loom, runs, seats, gaps)?;
+        let Sorted { groups, mut frees, order, turned } = self.sorted(loom, runs, seats, gaps)?;
         // The ties where loops begin stand before any wire is laid.
         let (mut parting, mut no_room) = (Vec::new(), Vec::new());
         for (f, h) in partings(&frees).into_iter().filter(|(f, h)| loom.holds[*h].tie.is_some() && !loom.barred.contains_key(&frees[*f].run)) {
@@ -941,8 +1006,8 @@ impl Doc {
             guided.insert((k, r), lain);
         }
 
-        for (&r, made) in runs.iter().zip(&order) {
-            self.fix(loom, r, made, &mut frees, &guided, gaps[r])?;
+        for ((&r, made), turned) in runs.iter().zip(&order).zip(&turned) {
+            self.fix(loom, r, made, turned, &mut frees, &guided, seats, gaps[r])?;
         }
 
         // The groups one by one, and then those whose ends move apart. What a wire's own length leaves lies in the last of its
@@ -1198,6 +1263,9 @@ impl Doc {
             let mut w = Wired { stretches: Vec::new(), tightest: f64::INFINITY, refused: Vec::new(), bend_guard: self.g.constant(0.) };
             let run = &loom.runs[r];
             let mine: Vec<usize> = (0..frees.len()).filter(|&f| frees[f].run == r).collect();
+            // How long it is outside its chains is what they leave of it, each by the place in it: here, one that Ink chose.
+            let chosen = made.iter().filter_map(|of| if let Of::Chain(k) = *of { Some(&loom.chains[k]) } else { None });
+            let chosen = chosen.filter(|t| !t.seats.iter().any(|((own, name), _)| *own == run.own && *name == run.name)).map(|t| t.name.as_str()).next_back();
             for of in made {
                 w.stretches.push(match of {
                     Of::Chain(k) => guided.remove(&(k, r)).expect("it was made"),
@@ -1213,6 +1281,19 @@ impl Doc {
                             // (It is a (stretch MM) that says how long it is.)
                             for hint in l.refused.iter_mut().filter_map(|no| no.why_mut().hint.as_mut()) {
                                 *hint = hint.replace("(length MM), or that much more (spare MM)", "(stretch MM)");
+                            }
+                        } else if run.length.is_some()
+                            && let Some(chain) = chosen.filter(|_| !frees[f].steps.iter().any(|s| matches!(s, Way::Stretch(_))))
+                        {
+                            for no in l.refused.iter_mut().filter(|no| matches!(no, Unlaid::NotFound(_))) {
+                                let no = no.why_mut();
+                                let Some(hint) = no.hint.as_mut().filter(|h| h.starts_with("give it a longer (length MM)")) else { continue };
+                                hint.push_str(". Or seat it there by (within CHAIN (seat WIRE X Y) ...): nearer the inside of the bend it takes less of its length");
+                                // (Too short is what is proven so. This is short where Ink put it.)
+                                let more = no.message.split_once(" more than it has").and_then(|(before, _)| before.rsplit(", ").next()).map(str::to_string);
+                                let short = more.map_or("too short".into(), |more| format!("{more} short"));
+                                let place = format!("{short} in the place Ink chose for it in '{chain}', and may fit nearer the inside of the bend: it has ");
+                                no.message = no.message.replacen("too short: it has ", &place, 1);
                             }
                         }
                         let group = frees[f].group.expect("it rides one part");

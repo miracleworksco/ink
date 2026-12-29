@@ -8,6 +8,9 @@ impl Doc {
     // decides which select arms are live.
     #[inline]
     fn unary_field(&mut self, op: UnOp, arg: NodeId) -> NodeId {
+        if op == UnOp::Floor {
+            self.jumps(arg, true);
+        }
         if op == UnOp::Sqrt {
             return self.strictly(|me| me.g.un(op, arg));
         }
@@ -70,6 +73,7 @@ impl Doc {
             };
             return self.g.with_reads_of(if holds { one } else { zero }, ab);
         }
+        [ab, ba].into_iter().for_each(|side| self.jumps(side, false));
         match name {
             "<" => self.g.select(ab, one, zero),
             ">=" => self.g.select(ab, zero, one),
@@ -154,6 +158,7 @@ impl Doc {
                 }
                 let (v0, v1, v2) = (self.eval(c, env)?, self.eval(a, env)?, self.eval(b_arg, env)?);
                 if let (Value::Field(f0, None), Value::Field(f1, None), Value::Field(f2, None)) = (&v0, &v1, &v2) {
+                    self.jumps(*f0, false);
                     return Ok(Value::Field(self.g.select(*f0, *f1, *f2), None));
                 }
                 self.apply_builtin(name, vec![v0, v1, v2], at)
@@ -232,6 +237,7 @@ impl Doc {
                 None if on_a.is_empty() != on_b.is_empty() => crate::value::with_outer(&rests_both(on_a, on_b), self.asm_depth),
                 None => rests_both(on_a, on_b),
             };
+            self.jumps(*c, false);
             let mut pick = |p: NodeId, q: NodeId| self.g.select(*c, p, q);
             let r = std::array::from_fn(|i| std::array::from_fn(|k| pick(a.r[i][k], b.r[i][k])));
             return Ok(Value::Frame(Xf { r, t: std::array::from_fn(|i| pick(a.t[i], b.t[i])) }, on));
@@ -312,6 +318,7 @@ impl Doc {
             },
             Builtin::Select => {
                 arity(3, self)?;
+                self.jumps(fs[0], false);
                 self.g.select(fs[0], fs[1], fs[2])
             }
         };

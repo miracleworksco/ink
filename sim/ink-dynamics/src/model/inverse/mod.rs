@@ -10,11 +10,13 @@ use super::drives::effort_split;
 use super::moves;
 use super::spin::about_axis;
 use super::springs::Give;
-use super::{Applied, M3, Model, Moment, Num, ROUNDING, V3, Wrench, dot_n, mul, mv, split, tr, vee};
+use super::{Applied, InBearing, InBearings, Lot, M3, MOST_TOGETHER, Model, Moment, Num, ROUNDING, V3, Wrench, dot_n, mul, mv, split, tr, vee};
 use ink_core::eval::Ctx;
 use ink_core::interval::{I, add_up, mag, mul_up, sub_o};
-use ink_core::v3::cross;
+use ink_core::v3::{cross, sub};
 use rayon::prelude::*;
+use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 pub(super) struct ProbeValues {
@@ -57,6 +59,48 @@ fn use_static_bodies() -> bool {
     {
         true
     }
+}
+
+/// Between the shares `a` and `b` of one loss, the moment as the power that turns round first after `a` does, and one just past
+/// it. What turns falls to nothing there, near enough evenly that two readings on one side say where.
+fn turn(at: &mut dyn FnMut(f64) -> Moment, a: (f64, &Moment), b: (f64, &Moment)) -> (Moment, (f64, Moment)) {
+    const NEAR: f64 = 1e-6;
+    let (first, last) = (a.1.power_ways(), b.1.power_ways());
+    // The shares read on each side, and what is left there of what turns.
+    let mut before = vec![(a.0, a.1.turning(&last))];
+    let mut past = vec![(b.0, b.1.turning(&first))];
+    let mut found = b.1.clone();
+    let meets = |x: &[(f64, f64)], (lo, hi): (f64, f64)| match x {
+        [.., (p, y), (q, z)] => Some(q + (q - p) * z / (y - z)).filter(|x| lo < *x && *x < hi),
+        _ => None,
+    };
+    for n in 0.. {
+        let between = (before[before.len() - 1].0, past[past.len() - 1].0);
+        let half = 0.5 * (between.0 + between.1);
+        let guess = meets(&before, between).or_else(|| meets(&past, between));
+        if between.1 - between.0 <= NEAR {
+            // With no power there at all, which side of a tooth carries may not settle: then as near it as it does.
+            let there = guess.unwrap_or(half);
+            let mut m = at(there);
+            for by in [-1e-9, 1e-9, -1e-8, 1e-8] {
+                if m.not_found() <= a.1.not_found() {
+                    break;
+                }
+                m = at(there + by);
+            }
+            return (m, (between.1, found));
+        }
+        let by = if n % 2 == 0 { -0.4 * NEAR } else { 0.4 * NEAR };
+        let share = guess.map(|x| x + by).filter(|x| n % 5 != 4 && between.0 < *x && *x < between.1).unwrap_or(half);
+        let m = at(share);
+        if m.power_ways() == first {
+            before.push((share, m.turning(&last)));
+        } else {
+            past.push((share, m.turning(&first)));
+            found = m;
+        }
+    }
+    unreachable!("each half is nearer")
 }
 
 struct EffortSplit {
@@ -250,6 +294,7 @@ impl Model {
             fr: vec![nan; nr],
             noise_r: vec![0.0; nr],
             springs: None,
+            bearings: Default::default(),
             unsolved: Some(why),
         }
     }
@@ -364,6 +409,7 @@ impl Model {
                 &mut Vec::new(),
                 true,
                 &[],
+                &[],
             );
         }
         let EffortSplit { lo, hi, bm, mut effort, .. } = self.split_efforts(&ctx, &f);
@@ -374,8 +420,12 @@ impl Model {
     }
 
     fn fresh(&self, t: f64, rest: &[bool]) -> Arc<Moment> {
-        let mut m = self.compute(t, rest);
-        let ctx = Ctx::new(t, self.params.clone());
+        Arc::new(self.banded(self.compute(t, rest)))
+    }
+
+    /// `m` with how far what is not known of its bodies' roundness moves it.
+    fn banded(&self, mut m: Moment) -> Moment {
+        let ctx = Ctx::new(m.t, self.params.clone());
         let (coupled, through) = match self.balances.is_empty() {
             true => (vec![0.0; self.coords.len()], Vec::new()),
             false => {
@@ -390,7 +440,7 @@ impl Model {
             m.set_coordinate_band(m.bound_f.iter().zip(&unknown).map(|(x, y)| x + y).collect());
         }
         self.shake_joints(&mut m, |r| self.unknown_shakes(r, &ctx, &ctx), &through);
-        Arc::new(m)
+        m
     }
 
     fn compute(&self, t: f64, rest: &[bool]) -> Moment {
@@ -436,22 +486,163 @@ impl Model {
     /// need does not say. A moment with no bounds has no far side: it is moved that share of its own size (of 1,
     /// where it is less), a change that says what it reaches and not by how much.
     pub(super) fn compute_moved(&self, t: f64, ctx: Result<Ctx, String>, rest: &[bool], moved: Option<(usize, f64)>) -> Moment {
-        let (mut m, rounded, mass_f) = self.compute_raw(t, ctx, rest, moved, &[]);
+        let (mut m, rounded, mass_f) = self.compute_raw(t, ctx, rest, moved, &[], &[]);
         self.own_joints(&mut m, (&rounded, &mass_f));
         m
     }
 
     /// The moment with its couplings' friction as its coordinates creep by `creep` past their own rates: what stands still has
-    /// a way to be moved, and nothing else in it moves otherwise.
-    pub(super) fn compute_creeping(&self, t: f64, creep: &[f64]) -> Moment {
-        let (mut m, rounded, mass_f) = self.compute_raw(t, self.ctx(t), &vec![false; self.groups.len()], None, creep);
+    /// a way to be moved, and nothing else in it moves otherwise. Of the losses of the wheels `in_bearing`, those shares are in their
+    /// own bearings.
+    pub(super) fn compute_creeping(&self, t: f64, creep: &[f64], in_bearing: &[InBearing]) -> Moment {
+        let (mut m, rounded, mass_f) = self.compute_raw(t, self.ctx(t), &vec![false; self.groups.len()], None, creep, in_bearing);
         self.own_joints(&mut m, (&rounded, &mass_f));
         m
     }
 
+    /// `m`, creeping by `creep`, with the losses that may as well be in their wheels' own bearings as on the arm they turn past
+    /// (`Friction::open`) in those bearings. Where lines hold an arm no motor does, one such loss moves the pull another is a share
+    /// of, or turns the power round in a line whose loss is then open too: those are found every way they may fall together. The
+    /// rest add.
+    pub(super) fn in_bearings(&self, m: &Moment, creep: &[f64]) -> InBearings {
+        type Hub = (usize, usize);
+        let open = |x: &Moment| x.frictions.iter().filter_map(|fr| fr.open).collect::<BTreeSet<Hub>>();
+        let whole = |hubs: &[Hub]| hubs.iter().map(|&hub| (hub, 1.0)).collect::<Vec<InBearing>>();
+        let there = |hubs: &[Hub]| self.banded(self.compute_creeping(m.t, creep, &whole(hubs)));
+        let hubs = open(m);
+        let mut lots: Vec<Lot> = Vec::new();
+        for &hub in &hubs {
+            let x = there(&[hub]);
+            let pulled = (0..m.tensions.len()).filter(|&l| !x.tensions.get(l).is_some_and(|a| (a - m.tensions[l]).abs() <= m.tension_noise[l])).collect();
+            let own = m.frictions.iter().filter(|fr| fr.open == Some(hub)).flat_map(|fr| &fr.all).flat_map(|&(c, _)| self.couplings[c].line_range()).collect();
+            let mut lot = Lot { hubs: open(&x).difference(&hubs).copied().chain([hub]).collect(), pulled, own, turns: Vec::new(), ways: vec![x], found: true };
+            for with in lots.extract_if(.., |x| x.meets(&lot)).collect::<Vec<_>>() {
+                lot.hubs.extend(with.hubs);
+                lot.pulled.extend(with.pulled);
+                lot.own.extend(with.own);
+                lot.ways.extend(with.ways);
+            }
+            lots.push(lot);
+        }
+        for lot in lots.iter_mut().filter(|lot| lot.hubs.len() > 1) {
+            loop {
+                lot.found = lot.hubs.len() <= MOST_TOGETHER && !ink_kernel::stop::reached();
+                if !lot.found {
+                    break;
+                }
+                let some = |way: usize| lot.hubs.iter().enumerate().filter(|(i, _)| way >> i & 1 == 1).map(|(_, hub)| *hub).collect::<Vec<_>>();
+                lot.ways = (1..1 << lot.hubs.len()).map(|way| there(&some(way))).collect();
+                let before = lot.hubs.len();
+                lot.hubs.extend(lot.ways.iter().flat_map(open).filter(|hub| !hubs.contains(hub)));
+                if lot.hubs.len() == before {
+                    break;
+                }
+            }
+        }
+        'lots: for lot in lots.iter_mut().filter(|lot| lot.found) {
+            let hubs: Vec<Hub> = lot.hubs.iter().copied().collect();
+            let mut first: Option<BTreeSet<usize>> = None;
+            let of = |way: usize| if way == 0 { m } else { &lot.ways[way - 1] };
+            for (way, i) in (0..1usize << hubs.len()).flat_map(|way| (0..hubs.len()).map(move |i| (way, i))).filter(|(way, i)| way >> i & 1 == 0) {
+                if ink_kernel::stop::reached() {
+                    lot.found = false;
+                    continue 'lots;
+                }
+                let mut with = whole(&(0..hubs.len()).filter(|j| way >> j & 1 == 1).map(|j| hubs[j]).collect::<Vec<_>>());
+                with.push((hubs[i], 0.0));
+                let mut at = |share: f64| {
+                    with.last_mut().expect("pushed").1 = share;
+                    self.compute_creeping(m.t, creep, &with)
+                };
+                let (mut from, end) = ((0.0, Cow::Borrowed(of(way))), of(way | 1 << i));
+                let mut turned = 0;
+                while from.1.power_ways() != end.power_ways() {
+                    turned += 1;
+                    if turned > MOST_TOGETHER {
+                        lot.found = false;
+                        break;
+                    }
+                    let (there, past) = turn(&mut at, (from.0, &from.1), (1.0, end));
+                    lot.turns.push(self.banded(there));
+                    // Where power turns round in two couplings apart, some mix of the losses may turn both at once, and what is
+                    // read may be least or most there, which no one loss moving alone finds.
+                    let turns = self.turned(&from.1, &past.1);
+                    if hubs.len() > 1 && *first.get_or_insert_with(|| turns.clone()) != turns {
+                        lot.found = false;
+                        continue 'lots;
+                    }
+                    from = (past.0, Cow::Owned(past.1));
+                }
+            }
+        }
+        InBearings(lots)
+    }
+
+    /// The couplings that power passes another way in `b` than in `a`.
+    fn turned(&self, a: &Moment, b: &Moment) -> BTreeSet<usize> {
+        let ((lost, pulls), (lost_b, pulls_b)) = (a.power_ways(), b.power_ways());
+        let lines = (0..pulls.len()).filter(|&l| pulls.get(l) != pulls_b.get(l));
+        let of = |l: usize| self.couplings.iter().position(|c| c.line_range().contains(&l));
+        lost.symmetric_difference(&lost_b).flatten().map(|on| on.0).chain(lines.filter_map(of)).collect()
+    }
+
+    /// The moment at `t`, and `in_bearings` of it.
+    pub(super) fn bearings(&self, t: f64) -> (Arc<Moment>, Arc<InBearings>) {
+        let m = self.at(t);
+        if let Some(there) = m.bearings.get() {
+            return (m.clone(), there.clone());
+        }
+        let there = Arc::new(self.in_bearings(&m, &[]));
+        // One the call's limit cut short is for that call alone.
+        if !ink_kernel::stop::reached() {
+            let _ = m.bearings.set(there.clone());
+        }
+        (m, there)
+    }
+
+    /// How far those move reaction `r`, force and moment: each way they may fall, by the sum of some of these.
+    pub(crate) fn bearing_moves(&self, r: usize, t: f64) -> Vec<(V3, V3)> {
+        let (m, there) = self.bearings(t);
+        let by = |x: &Moment| (sub(x.reactions[r].force, m.reactions[r].force), sub(x.reactions[r].moment, m.reactions[r].moment));
+        there.0.iter().flat_map(|lot| lot.apart(by)).filter(|d| *d != ([0.0; 3], [0.0; 3])).collect()
+    }
+
+    /// Signed errors at a single moment. Project each solved placement into the requested frame or lines
+    /// before taking the range: losses in one lot are alternatives, only independent lots add.
+    pub(crate) fn bearing_errors(&self, t: f64, read: impl Fn(&Moment) -> Option<(Vec<f64>, Vec<f64>)>) -> Option<Vec<I>> {
+        use ink_core::interval::{add_dir, add_o, hull};
+        let (m, there) = self.bearings(t);
+        let (here, widths) = read(&m)?;
+        let zero = I::point(0.0);
+        let mut errors: Vec<_> = widths.iter().map(|&w| I::new(-w, w)).collect();
+        for lot in &there.0 {
+            let mut span = vec![zero; here.len()];
+            for way in lot.ways.iter().chain(&lot.turns) {
+                let Some((values, bands)) = read(way) else { return Some(vec![I::ENTIRE; here.len()]) };
+                for i in 0..here.len() {
+                    let by = sub_o(I::point(values[i]), I::point(here[i]));
+                    // As for effort, the reading's own band is already in errors.
+                    let extra = add_dir(bands[i], -widths[i], true).max(0.0);
+                    let shift = if by.is_finite() && (lot.found || by == zero) { add_o(by, I::new(-extra, extra)) } else { I::ENTIRE };
+                    span[i] = hull(span[i], shift);
+                }
+            }
+            errors.iter_mut().zip(span).for_each(|(e, by)| *e = add_o(*e, by));
+        }
+        errors.iter().any(|x| *x != zero).then_some(errors)
+    }
+
     /// Each coordinate's need shared among all the motors reading it, with how far its couplings round it and its bodies'
     /// measures may move it.
-    pub(super) fn compute_raw(&self, t: f64, ctx: Result<Ctx, String>, rest: &[bool], moved: Option<(usize, f64)>, creep: &[f64]) -> (Moment, Vec<f64>, Vec<f64>) {
+    pub(super) fn compute_raw(
+        &self,
+        t: f64,
+        ctx: Result<Ctx, String>,
+        rest: &[bool],
+        moved: Option<(usize, f64)>,
+        creep: &[f64],
+        in_bearing: &[InBearing],
+    ) -> (Moment, Vec<f64>, Vec<f64>) {
         let nq = self.coords.len();
         let nr = self.springs.as_ref().map_or(0, |s| s.joints.len());
         let ctx = match ctx {
@@ -638,6 +829,7 @@ impl Model {
             &mut unsplit,
             false,
             creep,
+            in_bearing,
         );
         let coupling = coupling.or_else(|| {
             let off = self.belts_off(&ctx);
@@ -758,6 +950,7 @@ impl Model {
             apart: apart.f,
             worst,
             bm,
+            bearings: Default::default(),
             sites,
             command: self.actuators.iter().map(|a| a.command.as_ref().map(at)).collect(),
             gm,

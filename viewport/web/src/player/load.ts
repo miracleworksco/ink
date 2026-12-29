@@ -119,7 +119,7 @@ export abstract class PlayerScene extends PlayerParts {
     const beside = Boolean(options?.preserveCamera && this.state && this.passes.eye);
     const warm = beside || !('buffer' in source) ? this.prewarm(source.manifest, !beside) : null;
     if (beside) {
-      this.previewHeld = false;
+      this.endPreviewHold();
       this.firstPictureShown();
       const { jobs } = warm!.plan;
       const later = [...(upgradeJobs(warm!.plan, this.fused) ?? []), ...movingJobs(warm!.plan)];

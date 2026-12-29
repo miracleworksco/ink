@@ -296,6 +296,9 @@ fn a_nut_seated_a_third_of_a_turn_round_its_screw_is_one_question() {
 #[test]
 fn interfere_asks_to_a_micron_or_the_accuracy_given() {
     let s = Scratch::new("press-fit");
+    let help = s.ink(["help", "interfere"]).text();
+    let accuracy = help.lines().find(|line| line.trim_start().starts_with("--accuracy")).unwrap();
+    assert!(accuracy.contains("0.001 mm") && accuracy.contains("twice"), "{accuracy}");
     let m = s.model(
         "fit.ink",
         "(import \"std\")\n(param shaft-d 10.4)\n(body bush (shape (subtract (cylinder-z 10 12) (cylinder-z 5 20))))\n\
@@ -385,8 +388,13 @@ fn a_pair_is_checked_to_the_finer_of_its_parts_tolerances_unless_an_accuracy_is_
     let pair = |d: &Value, a: &str, b: &str| pairs(d).iter().find(|p| p["pair"] == json!([a, b])).unwrap().clone();
     let (ab, bp, ap) = (pair(&d, "root/a", "root/b"), pair(&d, "root/b", "root/pin"), pair(&d, "root/a", "root/plain"));
     assert!(verdict(&ab) == "holds" && ab["accuracy"] == 0.2 && ab["tolerances"] == json!({"a": 0.2, "b": 0.2}), "{}", pretty(&ab));
+    let note = d["near_note"].as_str().unwrap_or_default();
+    assert!(note.contains("0.2 mm") && note.contains("0.4 mm") && !note.contains("0.001 mm"), "{note}");
     assert!(verdict(&bp) == "fails" && bp["accuracy"] == 0.01 && bp["accuracy_given_by"] == "tolerance", "{}", pretty(&bp));
     assert!(verdict(&ap) == "fails" && ap["accuracy"] == 0.001 && ap.get("accuracy_given_by").is_none(), "{}", pretty(&ap));
+    let mixed = ink(["interfere", &s.model("near.ink", &parts.replace("5.94", "5.99"))]);
+    let note = mixed["near_note"].as_str().unwrap();
+    assert!(note.contains("Allowances vary") && note.contains("full report"), "{note}");
     let d = ink(["interfere", &m, "--accuracy", "0.05"]);
     let (ab, bp) = (pair(&d, "root/a", "root/b"), pair(&d, "root/b", "root/pin"));
     assert!(
@@ -778,4 +786,88 @@ fn wires_that_are_not_laid_are_told_before_what_is_counted() {
     assert!(load["wires_not_laid"]["wires"] == json!(["unit/loom/two (in unit, which nothing places here)"]), "{}", pretty(&load));
     let counted = edit["checks"]["bom"]["quantities"].as_object().unwrap();
     assert!(counted.keys().any(|k| k.ends_with("loom/one")) && !counted.keys().any(|k| k.ends_with("loom/two")), "{counted:?}");
+}
+
+#[test]
+fn moving_interfere_without_t_span_is_incomplete_not_passed() {
+    let s = Scratch::new("unspanned-motion");
+    let moving = s.model(
+        "travel.ink",
+        "(import \"std\")\n(body carriage (shape (box 4 6 4)))\n(body post (shape (box 2 4 10)))\n\
+         (assembly root (instance carriage carriage (at) (slide x (* (/ t 1s) 40))) (instance post post (at (move 13 0 0))))\n",
+    );
+    let run = s.ink(["interfere", &moving]).run();
+    let d = run.json();
+    assert_eq!(run.code, Some(3), "{}", pretty(&d));
+    assert_eq!(d["verdict"], "incomplete", "{}", pretty(&d));
+    assert_eq!(d["all_pairs_proven_clear"], false, "{}", pretty(&d));
+    assert_eq!(d["motion_at_one_pose"], true, "{}", pretty(&d));
+    assert!(d["blockers"].as_array().unwrap().iter().any(|b| b["reason"] == "undeclared_motion" && b["detail"].as_str().unwrap().contains("--t-span")), "{}", pretty(&d));
+    assert!(d["next"].as_str().unwrap().contains("--t-span"), "{}", pretty(&d));
+
+    let clash_now = s.model(
+        "clash-t0.ink",
+        "(import \"std\")\n(body carriage (shape (box 4 6 4)))\n(body post (shape (box 2 4 10)))\n\
+         (assembly root (instance carriage carriage (at) (slide x (* (/ t 1s) 40))) (instance post post (at (move 2 0 0))))\n",
+    );
+    let run = s.ink(["interfere", &clash_now]).run();
+    let d = run.json();
+    assert_eq!(run.code, Some(3), "{}", pretty(&d));
+    assert_eq!(d["verdict"], "failed", "{}", pretty(&d));
+    assert_eq!(d["all_pairs_proven_clear"], false, "{}", pretty(&d));
+    assert!(d["blockers"].as_array().unwrap().iter().any(|b| b["reason"] == "failed"), "{}", pretty(&d));
+    assert!(d["blockers"].as_array().unwrap().iter().any(|b| b["reason"] == "undeclared_motion"), "{}", pretty(&d));
+
+    let pose = s.ink(["interfere", &moving, "--t", "0"]).run();
+    let d = pose.json();
+    assert_eq!(pose.code, Some(0), "{}", pretty(&d));
+    assert_eq!(d["verdict"], "passed", "{}", pretty(&d));
+    assert_eq!(d["all_pairs_proven_clear"], true, "{}", pretty(&d));
+    assert!(d["motion_at_one_pose"].is_null() && d["blockers"].as_array().unwrap().is_empty(), "{}", pretty(&d));
+
+    let swept = s.ink(["interfere", &moving, "--t-span", "0:1"]).run();
+    let d = swept.json();
+    assert_eq!(swept.code, Some(3), "{}", pretty(&d));
+    assert_eq!(d["verdict"], "failed", "{}", pretty(&d));
+    assert_eq!(d["overlapping_pairs"], 1, "{}", pretty(&d));
+
+    let keepout = s.model("shuttle.ink", "(import \"std\")\n(body shuttle (shape (box 4 4 4)))\n(assembly root (instance shuttle shuttle (at) (slide x (* (/ t 1s) 30))))\n");
+    let zone = "zone:14,-5,-5:18,5,5";
+    let unspanned = s.ink(["interfere", &keepout, "--keepout-box", zone]).run();
+    let d = unspanned.json();
+    assert_eq!(unspanned.code, Some(3), "{}", pretty(&d));
+    assert_eq!(d["verdict"], "incomplete", "{}", pretty(&d));
+    assert_eq!(d["all_pairs_proven_clear"], false, "{}", pretty(&d));
+    assert_eq!(d["motion_at_one_pose"], true, "{}", pretty(&d));
+    assert!(d["blockers"].as_array().unwrap().iter().any(|b| b["reason"] == "undeclared_motion"), "{}", pretty(&d));
+    assert!(d["next"].as_str().unwrap().contains("--t-span"), "{}", pretty(&d));
+
+    let at0 = s.ink(["interfere", &keepout, "--keepout-box", zone, "--t", "0"]).run();
+    assert_eq!(at0.code, Some(0));
+    assert_eq!(at0.json()["verdict"], "passed");
+
+    let swept = s.ink(["interfere", &keepout, "--keepout-box", zone, "--t-span", "0:1"]).run();
+    assert_eq!(swept.code, Some(3));
+    assert_eq!(swept.json()["verdict"], "failed");
+
+    let moving_zone = s.model(
+        "moving-zone.ink",
+        "(import \"std\")\n(body cube (shape (box 4 4 4)))\n(assembly root (instance a cube) (instance b cube (at (move 10 0 0)))\n\
+         (instance c cube (at (move 0 50 0))) (instance d cube (at (move 20 50 0)))\n\
+         (contact a b (move (sphere 30) (* 100 (/ t 1s)) 0 0)))\n",
+    );
+    let zrun = s.ink(["interfere", &moving_zone, "--min-clearance", "8"]).run();
+    let d = zrun.json();
+    assert_eq!(zrun.code, Some(3), "{}", pretty(&d));
+    assert_eq!(d["verdict"], "incomplete", "{}", pretty(&d));
+    assert_eq!(d["all_pairs_proven_clear"], false, "{}", pretty(&d));
+    assert_eq!(d["motion_at_one_pose"], true, "{}", pretty(&d));
+    assert!(d["blockers"].as_array().unwrap().iter().any(|b| b["reason"] == "undeclared_motion"), "{}", pretty(&d));
+    assert_eq!(s.ink(["interfere", &moving_zone, "--min-clearance", "8", "--t", "0"]).run().code, Some(0));
+    assert_eq!(s.ink(["interfere", &moving_zone, "--min-clearance", "8", "--t-span", "0:1"]).run().code, Some(3));
+    // An unused moving zone (apart by boxes for the requested gap, or outside --target) must not block static pairs.
+    let small_gap = s.ink(["interfere", &moving_zone, "--min-clearance", "1"]).run();
+    assert_eq!(small_gap.code, Some(0), "{}", pretty(&small_gap.json()));
+    let static_pair = s.ink(["interfere", &moving_zone, "--target", "root/c,root/d", "--min-clearance", "8"]).run();
+    assert_eq!(static_pair.code, Some(0), "{}", pretty(&static_pair.json()));
 }

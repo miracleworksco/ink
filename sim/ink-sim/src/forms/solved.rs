@@ -514,6 +514,62 @@ mod tests {
     }
 
     #[test]
+    fn a_bent_bars_factor_is_read_at_the_step_where_yield_alone_changes() {
+        // Held at both ends to a curvature of 0.01/mm, E 2000: 20 MPa per mm off its middle plane, all along it.
+        const ENDS: &str = "(move (* 0.01 x z) 0 (* -0.005 x x))";
+        static REGISTRY: ink_lang::Registry = ink_lang::Registry::new(&[&crate::Sim]);
+        let square = "(move (box 6 2 2) 3 0 0)";
+        for (part, weak, truth) in [
+            (square, "(- (abs z) 0.69)", 100.0 / 13.8),
+            (square, "(max (- 0.7 z) (- z 0.72))", 100.0 / 14.4),
+            (square, "(- (abs z) 0.03)", 1000.0 / 20.0),
+            // Only the last 0.005 mm is weak. The top lies beyond the last cell wall.
+            ("(max (neg x) (- x 6) (- (abs y) 1) (- -1 z) (- z 0.93))", "(- 0.925 z)", 100.0 / 18.6),
+        ] {
+            let bar = format!(
+                "(import \"std\")
+(def part {part})
+(study s (shape part) (elastic (E 2000MPa) (nu 0) (yield (* 1MPa (select {weak} 100 1000)))) (fix a (- x 0.001) {ENDS}) (fix b (- 5.999 x) {ENDS}) (res 0.2))"
+            );
+            let mut doc = ink_lang::Doc::load_str_in(&REGISTRY, &bar, "bar", std::path::Path::new("."), &[]).unwrap();
+            let ctx = doc.ctx(&[], 0.0).unwrap();
+            let e = SolvedStudy::run(&mut doc, &ctx, "s", &RunOpts::default()).unwrap().min_safety_factor().unwrap();
+            assert!((0.95 * truth..1.005 * truth).contains(&e.value), "weak where {weak}: {e:?} for {truth}");
+        }
+    }
+
+    #[test]
+    fn a_bent_bars_factor_is_each_layers_own_stress_over_its_own_yield_or_none() {
+        // Held to a curvature of 0.01/mm: E / 100 MPa per mm off its middle plane, in each layer its own. Read only in the whole
+        // cells of one material, the strips came 3.7 and 29 times high, the soft skin 5, the core 1.03.
+        const ENDS: &str = "(move (* 0.01 x z) 0 (* -0.005 x x))";
+        static REGISTRY: ink_lang::Registry = ink_lang::Registry::new(&[&crate::Sim]);
+        let run = |e: &str, y: &str| {
+            let bar = format!(
+                "(import \"std\")
+(def part (move (box 5 0.4 2) 2.5 0 0))
+(study s (shape part) (elastic (E (* 1MPa {e})) (nu 0) (yield (* 1MPa {y}))) (fix a (- x 0.001) {ENDS}) (fix b (- 4.999 x) {ENDS}) (res 0.2))"
+            );
+            let mut doc = ink_lang::Doc::load_str_in(&REGISTRY, &bar, "bar", std::path::Path::new("."), &[]).unwrap();
+            let ctx = doc.ctx(&[], 0.0).unwrap();
+            let s = SolvedStudy::run(&mut doc, &ctx, "s", &RunOpts::default()).unwrap();
+            let read = s.min_safety_factor().unwrap().value;
+            (read, s.factor_unread(read).map(|e| e.value))
+        };
+        let strip = "(max (- 0.7137 z) (- z 0.7337))";
+        for (weak, e, truth) in [(strip, 1000.0, 100.0 / 7.337), (strip, 8000.0, 100.0 / 58.696), ("(- 0.98 z)", 1000.0, 10.0), ("(- (abs z) 0.6)", 1000.0, 100.0 / 6.0)] {
+            let (read, unread) = run(&format!("(select {weak} {e} 2000)"), &format!("(select {weak} 100 1000)"));
+            assert!((0.95 * truth..1.005 * truth).contains(&read) && unread.is_none(), "E {e} where {weak}: {read} for {truth}, {unread:?}");
+        }
+        // Three materials in a cell: solved as one of them, so the film is not read, and what is may not be the least.
+        let film = |weak: f64| run("(select (- z 0.71) 2000 (select (- z 0.712) 4000 1000))", &format!("(select (max (- 0.71 z) (- z 0.712)) {weak} 1000)"));
+        let (read, unread) = film(100.0);
+        assert!(read > 40.0 && unread.is_some_and(|b| b < 100.0 / 28.48), "{read}, {unread:?}");
+        // One too strong to govern withholds nothing.
+        assert_eq!(film(1e5).1, None);
+    }
+
+    #[test]
     fn a_run_whose_fields_are_set_again_keeps_no_metric() {
         let (mut doc, ctx) = load();
         let run = SolvedStudy::run(&mut doc, &ctx, "a", &RunOpts::default()).unwrap();

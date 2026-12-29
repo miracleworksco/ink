@@ -159,7 +159,7 @@ impl Origin {
             sweep: None,
             cancel: None,
             guessing: None,
-            weighing: false,
+            weighing: None,
             ahead: None,
             downs: Default::default(),
             tilts: Default::default(),
@@ -518,7 +518,10 @@ impl Doc {
     fn member_read(&mut self, m: &family::Member) {
         let beside = |x: &str| (m.family.with_file_name(format!("{}.{x}", m.name)), None);
         self.files_read.push(beside("ink"));
-        self.lookups.push(beside("json"));
+        // Importing a virtual member has also checked and read its JSON record.
+        let json = beside("json");
+        self.note_request(&json.0, &json.0);
+        self.lookups.push(json);
         self.read_member_index(&m.index, m.content, &m.name, &m.record);
     }
 
@@ -537,10 +540,23 @@ impl Doc {
     /// Where the file a form at `at` writes as `name` is read: any file is found as an import is
     /// (`import_path`). Each place tried before is watched for it.
     pub(super) fn find(&mut self, at: &Sexp, name: &str) -> R<PathBuf> {
-        allowed(self.dir(), name).map_err(|e| self.err(at, e))?;
+        self.lookups_made.insert((self.scope.file, at.line, at.col));
+        allowed(self.dir(), name).map_err(|e| {
+            self.source_requests.insert(graph::Fingerprint::default().str("denied").str(name).value());
+            self.err(at, e)
+        })?;
         let (path, absent) = import_path(self.dir(), name);
+        self.note_request(&self.dir().join(name), &path);
         self.files_read.extend(absent.into_iter().flat_map(|f| [index_read(&f.with_file_name(family::INDEX)), (f, None)]));
         Ok(path)
+    }
+
+    // A link or a fallback on the import path can point to a table already read at the working size.
+    // Bind both the requested name and its destination, never the directories searched along the way.
+    pub(super) fn note_request(&mut self, requested: &Path, path: &Path) {
+        let mut fp = graph::Fingerprint::default();
+        fp.str(&paths::requested_name(requested)).str(&source_name(path)).word(u64::from(requested != path));
+        self.source_requests.insert(fp.value());
     }
 
     pub(super) fn record_import(&mut self, spec: &str, path: &Path) {
@@ -621,6 +637,55 @@ impl Doc {
         })
     }
 
+    /// All top-level imports run. Every literal JSON lookup already made here is covered too.
+    /// Let the ordinary loader answer for any other possible input, including a generated call.
+    pub(super) fn may_read_other_files(&self) -> bool {
+        fn possible(f: &Sexp, doc: &Doc, file: u32) -> bool {
+            let Some((name, args)) = f.head_args() else { return false };
+            match (name, args) {
+                ("read-json", [p]) if matches!(&p.k, SK::Str(s) if !s.contains('$')) && doc.lookups_made.contains(&(file, p.line, p.col)) => return false,
+                ("font", [Sexp { k: SK::Str(s), .. }, ..]) if font::VENDORED.iter().any(|v| v.0 == s) => (),
+                ("import" | "members" | "read-json" | "import-stl" | "font", _) => return true,
+                _ if name.contains('$') => return true,
+                _ => (),
+            }
+            f.list().unwrap().iter().any(|child| possible(child, doc, file))
+        }
+        let Some(origin) = &self.source else { return true };
+        let _dirs = ImportDirs::set(&origin.import_dirs, origin.project.as_ref(), &origin.base);
+        self.files.iter().enumerate().skip(1).any(|(id, file)| {
+            let path = file.member.as_ref().map_or(&file.path, |m| &m.family);
+            self.parsed_forms(path).is_none_or(|forms| {
+                forms.iter().any(|f| match f.head_args() {
+                    Some(("import" | "members", args)) => args.iter().any(|arg| possible(arg, self, id as u32)),
+                    _ => possible(f, self, id as u32),
+                })
+            })
+        })
+    }
+
+    fn source_inputs(&self) -> impl Iterator<Item = u128> + '_ {
+        self.sources_read.iter().chain(&self.source_requests).copied()
+    }
+
+    /// Include only the additional inputs of the published sizes. An existing list whose working
+    /// size already read everything keeps its original key.
+    pub fn sources_with_masses(&self) -> u128 {
+        if self.weighing_sources.is_empty() {
+            return self.sources();
+        }
+        let here = self.source_inputs().collect();
+        let mut keys: Vec<_> = self.weighing_sources.difference(&here).copied().collect();
+        if keys.is_empty() {
+            return self.sources();
+        }
+        keys.sort_unstable();
+        let mut fp = graph::Fingerprint::default();
+        fp.key(self.sources());
+        keys.into_iter().for_each(|key| _ = fp.key(key));
+        fp.value()
+    }
+
     pub fn sources(&self) -> u128 {
         let mut fp = graph::Fingerprint::default();
         fp.word(self.sources_read.len() as u64);
@@ -652,7 +717,7 @@ impl Doc {
             sweep: None,
             cancel: None,
             guessing: None,
-            weighing: false,
+            weighing: None,
             ahead: None,
             downs: Default::default(),
             tilts: Default::default(),
@@ -681,7 +746,14 @@ impl Doc {
     }
 
     pub(super) fn may_guess(&self) -> bool {
-        self.source.as_ref().is_some_and(|s| s.read_as.guesses() || s.downs == hung::Downs::Finding)
+        self.finding() || self.source.as_ref().is_some_and(|s| s.read_as.guesses())
+    }
+
+    /// Whether this load only finds how each assembly stands, and what is round it. Its own wires are guesses to it, kept
+    /// ones too: a rest among guesses, or with nothing round it, is asked for by no other load, and what it finds must not
+    /// turn on what happens to be kept.
+    pub(super) fn finding(&self) -> bool {
+        self.source.as_ref().is_some_and(|s| s.downs == hung::Downs::Finding)
     }
 
     /// Whether this is a picture to show before any wire is laid: it lays none, and asks nothing of them that takes long.
@@ -721,14 +793,20 @@ impl Doc {
     }
 
     /// This load's file loaded with `overrides` instead of its own, to weigh what is published for them (`materials::Configuration`).
-    pub(crate) fn load_for_weighing(&self, overrides: &[(String, Given)]) -> Option<R<Doc>> {
-        let origin = Origin { read_as: As::Model, sweep: None, guessing: None, ahead: None, weighing: true, ..self.source.clone()? };
-        Some(Self::load_for(self.registry, origin, overrides, None).map_err(|(e, _)| e))
+    pub(crate) fn load_for_weighing(&mut self, overrides: &[(String, Given)]) -> Option<R<Doc>> {
+        let failed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let origin = Origin { read_as: As::Model, sweep: None, guessing: None, ahead: None, weighing: Some(failed.clone()), ..self.source.clone()? };
+        let loaded = Self::load_for(self.registry, origin, overrides, None).map_err(|(e, _)| e);
+        match &loaded {
+            Ok(d) => self.weighing_sources.extend(d.source_inputs()),
+            Err(_) => self.weighing_sources.extend(failed.lock().unwrap().drain(..)),
+        }
+        Some(loaded)
     }
 
     /// Whether this is such a load.
     pub(crate) fn for_weighing(&self) -> bool {
-        self.source.as_ref().is_some_and(|o| o.weighing)
+        self.source.as_ref().is_some_and(|o| o.weighing.is_some())
     }
 
     /// A load, of one state of the parts catalog: where a part it asked for (or another process)
@@ -759,6 +837,12 @@ impl Doc {
                         rest.sort_by_key(|(path, _)| crate::old_names::is_of_table(path));
                     }
                     d.unfounded = d.load_reads.take_undefined();
+                    let (either, wires) = (d.load_reads.take_either(), d.laid_by_one());
+                    d.either = either.clone().or_else(|| wires.clone());
+                    let said = [(either, "Nothing is proven of this model until then"), (wires, "Its wires are laid by one, and what they clear is not known until then")];
+                    for (why, so) in said {
+                        why.into_iter().for_each(|why| d.warn_once(format!("{why}. {so}")));
+                    }
                     d.say_measured();
                     d
                 });
@@ -792,7 +876,8 @@ impl Doc {
         d.member = origin.member.clone();
         let mut key = d.warm_key(&origin);
         // Which way its wires hang is not looked for again where a copy that is kept says so, here or on disk.
-        if origin.downs == hung::Downs::Unasked
+        let first = origin.downs == hung::Downs::Unasked;
+        if first
             && let Some(k) = &mut key
             && let Some((downs, (tilts, round))) = Doc::hung_kept(k, &origin).or_else(|| warm::stored::Stood::of(&origin, overrides, &d)?.read(registry))
         {
@@ -801,7 +886,8 @@ impl Doc {
             d.source = Some(origin.clone());
         }
         let _storing = warm::stored::Storing::new();
-        let mut read = match key.as_ref().and_then(|k| Doc::finished(k, &origin)) {
+        let mut finished = None;
+        let mut read = match key.as_ref().and_then(|k| d.finished(k, &origin, first)) {
             Some(copy) => {
                 d = copy;
                 Ok(())
@@ -829,7 +915,7 @@ impl Doc {
                         && !d.needs_full_eval()
                     {
                         d.note_reads(&FilesRead::default());
-                        d.keep_finished(key);
+                        finished = d.finished_copy(key);
                     }
                 }
                 read
@@ -875,7 +961,13 @@ impl Doc {
         });
         let read = read.and_then(|()| if unsolved.is_none() { d.check_conditions(&d.load_ctx(), None, &[], true, None) } else { Ok(()) });
         let failed = match (read, unsolved) {
-            (Ok(()), None) => return Ok(d),
+            (Ok(()), None) => {
+                // Only a load whose wires stood as asked and whose packages finished can answer another edit.
+                if let Some(copy) = finished {
+                    warm::stored::keep_finished(copy, registry);
+                }
+                return Ok(d);
+            }
             (Ok(()), Some(u)) => u,
             (Err(e), None) => e,
             (Err(mut e), Some(u)) => {
@@ -886,6 +978,9 @@ impl Doc {
         };
         if !d.measured.borrow().is_empty() {
             origin.met.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(keys) = &origin.weighing {
+            *keys.lock().unwrap() = d.source_inputs().collect();
         }
         d.files_read.append(&mut d.lookups);
         Err((failed, d.files_read))
@@ -1103,10 +1198,16 @@ impl Doc {
         self.source.as_ref()?.cancel.as_ref()
     }
 
+    /// A read of this load's cancellation for work that may outlive the document.
+    pub fn cancelled(&self) -> impl Fn() -> bool + Clone + Sync + use<> {
+        let cancel = self.canceller().cloned();
+        move || cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed))
+    }
+
     /// Whether nobody waits for this load any more, for what is long in it and asks as it goes.
     pub(super) fn nobody_waits(&self) -> impl Fn() -> bool + Sync + use<> {
-        let cancel = self.canceller().cloned();
-        move || cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) || ink_kernel::stop::reached()
+        let cancelled = self.cancelled();
+        move || cancelled() || ink_kernel::stop::reached()
     }
 
     /// What is said where wires were still to settle then.

@@ -117,28 +117,45 @@ impl Doc {
     }
 
     pub(crate) fn inputs_of(&self, reads: &Reads, include_own_clock: bool) -> Vec<NodeId> {
+        self.collect_inputs(reads, include_own_clock, None)
+    }
+
+    pub(crate) fn collect_inputs(&self, reads: &Reads, include_own_clock: bool, checked_by: Option<&dyn Form>) -> Vec<NodeId> {
         let mut fields = Vec::new();
-        let mut add = |r: &Reads| {
-            fields.extend(&r.fields);
+        let mut add = |r: &Reads, source: Option<&dyn Form>| {
+            let params = |f| {
+                self.g.motion_reads(f).iter().filter_map(|read| match *read {
+                    crate::graph::MotionRead::Param(k) => self.g.var_node(Var::Param(k)),
+                    _ => None,
+                })
+            };
+            if let Some((provider, source)) = checked_by.zip(source) {
+                for &f in &r.fields {
+                    if provider.checks_clock(source, f) && self.solves_read(&[f]).is_empty() {
+                        fields.extend(params(f));
+                    } else {
+                        fields.push(f);
+                    }
+                }
+            } else {
+                fields.extend(&r.fields);
+            }
             if include_own_clock {
                 fields.extend(&r.own_clock);
                 fields.extend(&r.worst);
             } else if !r.own_clock.is_empty() {
                 fields.extend(self.g.reachable(&r.own_clock).into_iter().filter(|&n| matches!(self.g.nodes[n as usize], crate::graph::Node::Var(Var::X | Var::Y | Var::Z))));
                 for &f in &r.own_clock {
-                    fields.extend(self.g.motion_reads(f).iter().filter_map(|read| match *read {
-                        crate::graph::MotionRead::Param(k) => self.g.var_node(Var::Param(k)),
-                        _ => None,
-                    }));
+                    fields.extend(params(f));
                 }
             }
         };
-        add(reads);
+        add(reads, None);
         let mut todo = reads.forms.clone();
         let mut seen = HashSet::new();
         while let Some(i) = todo.pop() {
             if seen.insert(i) {
-                add(&self.ext[i].reads);
+                add(&self.ext[i].reads, Some(self.ext[i].form.as_ref()));
                 todo.extend(&self.ext[i].reads.forms);
             }
         }

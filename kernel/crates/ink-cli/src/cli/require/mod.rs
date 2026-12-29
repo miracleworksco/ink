@@ -5,10 +5,14 @@ use std::collections::HashMap;
 
 mod answer;
 mod cases;
+pub(crate) use cases::{Electrical, broken_at_load};
 mod fold;
 mod insert;
 mod open;
+mod partial;
 mod placement;
+pub(crate) use partial::Pending;
+pub use partial::interrupted_requirements;
 mod say;
 #[cfg(test)]
 mod tests;
@@ -75,7 +79,7 @@ impl Tool for Kept<'_> {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Coverage {
     pub span: Option<(f64, f64)>,
     pub goes_on: Option<String>,
@@ -89,7 +93,7 @@ pub struct Coverage {
     pub balanced_moments: usize,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Covered {
     cov: Coverage,
     rated: Vec<String>,
@@ -132,6 +136,7 @@ fn dedup(mut lines: Vec<String>) -> Vec<String> {
 
 pub type Plug = for<'a> fn(&'a RefCell<ModelView>, &str) -> Result<Box<dyn Solvers + 'a>, String>;
 
+#[derive(Clone)]
 struct Node {
     asked: About,
     lead: &'static str,
@@ -147,6 +152,15 @@ struct Node {
 }
 
 impl Node {
+    fn report_row(&self, placement: &str) -> J {
+        let mut result = row(self, placement);
+        result["proven"] = json!(self.proven());
+        if self.search {
+            result["searched_for_faults"] = json!(true);
+        }
+        result
+    }
+
     fn one_value(&self) -> bool {
         self.fact.held == Some(Verdict::Yes) && self.fact.covers.iter().any(|(_, c)| *c == Covers::One)
     }
@@ -160,6 +174,7 @@ impl Node {
     }
 }
 
+#[derive(Clone)]
 enum Kind {
     Ordered,
     Factored,
@@ -167,6 +182,7 @@ enum Kind {
     Used,
 }
 
+#[derive(Clone)]
 enum Under {
     Number(f64, String),
     Fact(Node),
@@ -190,27 +206,27 @@ const PLACED_UNDECIDED: &str = "Some parts or pairs are undecided at the start o
 fn searched(nodes: &[Node]) -> Option<String> {
     let found: Vec<_> = nodes.iter().filter(|n| n.search).filter_map(|n| n.fact.held).collect();
     let count = |of: fn(&Verdict) -> bool| found.iter().filter(|v| of(v)).count();
-    let (faults, lacks) = (count(|v| *v == Verdict::No), count(|v| matches!(v, Verdict::NotAvailable(_))));
-    let hang = match count(|v| *v == Verdict::NotSettled(Unsettled::Hangs)) {
-        0 => String::new(),
-        1 => ", 1 more is one unless something not said is otherwise".into(),
-        n => format!(", {n} more are unless something not said is otherwise"),
-    };
-    let faults = match faults {
-        0 => "no fault was found".to_string(),
-        1 => "1 fault was found".to_string(),
-        n => format!("{n} faults were found"),
-    };
-    let lacks = match lacks {
-        0 => String::new(),
-        1 => ", and 1 is open for want of a fact".into(),
-        n => format!(", and {n} are open for want of a fact"),
-    };
-    let lacks = lacks + if count(|v| *v == Verdict::NotSettled(Unsettled::Undecided)) > 0 { ", and not every state of the machine was looked at" } else { "" };
-    (!found.is_empty()).then(|| {
-        let asked = if found.len() == 1 { "of the one question".to_string() } else { format!("of {} questions", found.len()) };
-        format!("THE WIRING WAS SEARCHED FOR FAULTS AND IS NOT PROVEN SAFE: {asked} about its power, signals, amps and fuses {faults}{hang}{lacks}. Someone who knows wiring must go through it before it has power")
-    })
+    if found.is_empty() {
+        return None;
+    }
+    let faults = count(|v| *v == Verdict::No);
+    let possible = count(|v| *v == Verdict::NotSettled(Unsettled::Hangs));
+    let missing = count(|v| matches!(v, Verdict::NotAvailable(_)));
+    let plural = |n| if n == 1 { "" } else { "s" };
+    let mut summary = format!("THE WIRING WAS SEARCHED FOR FAULTS AND IS NOT PROVEN SAFE. {faults} confirmed fault{}", plural(faults));
+    if possible != 0 {
+        summary += &format!(", {possible} possible fault{}", plural(possible));
+    }
+    let n = found.len();
+    summary += &format!(" in {n} question{} about power, signals, current and fuses.", plural(n));
+    if missing != 0 {
+        summary += &format!(" Missing information left {missing} question{} open.", plural(missing));
+    }
+    if found.contains(&Verdict::NotSettled(Unsettled::Undecided)) {
+        summary += " Some machine states were not checked.";
+    }
+    summary += " Have a qualified person check the wiring before applying power.";
+    Some(summary)
 }
 
 /// Count the requested moving stretches, keeping any unresolved paths visible.
@@ -300,11 +316,35 @@ fn machine(v: &Session, a: &Args) -> Option<String> {
     a.get("target").filter(|t| v.doc.assembly(t).is_some()).or_else(|| v.doc.default_target_name()).map(str::to_owned)
 }
 
+fn placement_summary(placed: &Option<Result<Placed, String>>) -> (usize, String) {
+    let clashes = placed.as_ref().and_then(|p| p.as_ref().ok()).and_then(|p| p.clashes.as_ref().ok()).map_or(0, Vec::len);
+    let placement_said = match placed {
+        Some(Ok(Placed { clashes: Err(_), .. })) => format!("clashes not checked (over {})", placement::PLACEMENT_PARTS),
+        Some(Ok(p)) if clashes == 0 && p.incomplete => "placement undecided at the start pose".to_string(),
+        Some(Ok(p)) if clashes == 0 && p.contacts.is_empty() => "no clash at the start pose".to_string(),
+        Some(Ok(p)) if clashes == 0 => format!("{} at the start pose", p.clear()),
+        Some(Ok(_)) => format!("{clashes} clash{} in how the parts are placed", if clashes == 1 { "" } else { "es" }),
+        _ => "placement not checked".to_string(),
+    };
+    (clashes, placement_said)
+}
+
 pub(crate) fn cmd_require(view: Session, a: &Args, inputs: &mut J) -> Result<J, InkError> {
     require_with_budget(view, a, inputs, None)
 }
 
 pub(crate) fn require_with_budget(view: Session, a: &Args, inputs: &mut J, budget: Option<f64>) -> Result<J, InkError> {
+    let pending = (budget.is_some() || ink::stop::remaining().is_some() || ink::progress::reporting()).then(Pending::for_session);
+    let result = run(view, a, inputs, budget, pending.as_ref(), None);
+    if result.as_ref().is_err_and(|e| e.open == Some(ink::lang::Open::Stopped))
+        && let Some(partial) = pending.and_then(|p| p.report())
+    {
+        extend(inputs, partial);
+    }
+    result
+}
+
+pub(crate) fn run(view: Session, a: &Args, inputs: &mut J, budget: Option<f64>, pending: Option<&Pending>, wiring: Option<Electrical>) -> Result<J, InkError> {
     let flag = |k: &str| match a.get(k) {
         None => Ok(false),
         Some("true") => Ok(true),
@@ -332,7 +372,7 @@ pub(crate) fn require_with_budget(view: Session, a: &Args, inputs: &mut J, budge
     }
     let unsaid = root.as_ref().map_or(vec![], |root| super::wired::unsaid(&view, root));
     let stops = root.filter(|_| whole).map_or(vec![], |root| super::wired::unasked(&view, &root));
-    let cases::Report { mut nodes, said, placed, unasked, parts, motors, placed_at } = cases::ask(view, a, imports, inputs, budget)?;
+    let cases::Report { mut nodes, said, placed, unasked, parts, motors, placed_at } = cases::ask(view, a, imports, inputs, budget, pending, wiring)?;
     let open = Open::of(&nodes, parts);
     // (Of some answers only, what those wait for.)
     let waited = |ask: &ink_wiring::Ask| nodes.iter().any(|n| n.fact.notes.iter().any(|note| ask.holds_up(note)));
@@ -344,6 +384,11 @@ pub(crate) fn require_with_budget(view: Session, a: &Args, inputs: &mut J, budge
         Some(Verdict::NotAvailable(_)) if n.search => 2,
         _ => 3,
     });
+    // (Of the whole search, before the rows the automatic pass was not asked for by name and found no fault in are left out.)
+    let wiring = searched(&nodes);
+    if budget.is_some() {
+        nodes.retain(|n| !n.search || n.fact.held == Some(Verdict::No) || ink::claims::picked(a.opts.get("name").map_or(&[], Vec::as_slice), &n.asked.what));
+    }
     let mut counts = serde_json::Map::new();
     for node in &nodes {
         let said = node.fact.held.map_or("no answer", verdict);
@@ -356,15 +401,7 @@ pub(crate) fn require_with_budget(view: Session, a: &Args, inputs: &mut J, budge
     let on: Vec<&str> = nodes.iter().filter(|n| n.covered.as_ref().is_some_and(|c| c.cov.goes_on.is_some())).map(|n| n.asked.what.as_str()).collect();
     let loads: Vec<String> = covs().flat_map(|c| c.cov.loads_left.iter().cloned()).collect();
     let unheld: Vec<String> = covs().flat_map(|c| c.cov.unheld.iter().cloned()).collect();
-    let clashes = placed.as_ref().and_then(|p| p.as_ref().ok()).and_then(|p| p.clashes.as_ref().ok()).map_or(0, Vec::len);
-    let placement_said = match &placed {
-        Some(Ok(Placed { clashes: Err(_), .. })) => format!("clashes not checked (over {})", placement::PLACEMENT_PARTS),
-        Some(Ok(p)) if clashes == 0 && p.incomplete => "placement undecided at the start pose".to_string(),
-        Some(Ok(p)) if clashes == 0 && p.contacts.is_empty() => "no clash at the start pose".to_string(),
-        Some(Ok(p)) if clashes == 0 => format!("{} at the start pose", p.clear()),
-        Some(Ok(_)) => format!("{clashes} clash{} in how the parts are placed", if clashes == 1 { "" } else { "es" }),
-        _ => "placement not checked".to_string(),
-    };
+    let (clashes, placement_said) = placement_summary(&placed);
     let placement_complete = placed.as_ref().is_none_or(|p| match p {
         Ok(p) => !p.incomplete,
         Err(_) => !ink::stop::reached(),
@@ -372,7 +409,7 @@ pub(crate) fn require_with_budget(view: Session, a: &Args, inputs: &mut J, budge
     let covered = complete && placement_complete && clashes == 0 && unasked.is_empty();
     let all_yes = covered && nodes.iter().all(Node::yes);
     let proven = covered && nodes.iter().all(Node::proven);
-    let (wiring, proofs) = (searched(&nodes), nodes.iter().filter(|n| !n.search).collect::<Vec<_>>());
+    let proofs: Vec<_> = nodes.iter().filter(|n| !n.search).collect();
     let mut out = if nodes.is_empty() && complete {
         json!({"all_yes": null, "all_proven": null, "counts": counts, "nothing_required": "nothing was asked: the file states no requirement (require forms, limit clauses, relations), or none was asked for"})
     } else {
@@ -568,14 +605,7 @@ pub(crate) fn require_with_budget(view: Session, a: &Args, inputs: &mut J, budge
         }
         out["plain"] = json!(text);
     }
-    let rows = nodes.iter().map(|n| {
-        let mut result = row(n, &placement_said);
-        result["proven"] = json!(n.proven());
-        if n.search {
-            result["searched_for_faults"] = json!(true);
-        }
-        result
-    });
+    let rows = nodes.iter().map(|n| n.report_row(&placement_said));
     out["requirements"] = J::Array(Records::new(a).picked(rows.collect(), &["name"], &[])?);
     if a.opts.contains_key("motors") {
         out["motors"] = motors.iter().map(|n| row(n, "")).collect();

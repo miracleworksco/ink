@@ -1897,7 +1897,10 @@ fn a_model_closed_as_its_wires_settle_opens_as_the_guess_it_was() {
 /// An edit can leave a wire in place, whether it follows a slider or a timeline.
 #[test]
 fn a_settled_machine_needs_no_guess_for_a_change_of_paint() {
-    use crate::load::{MODEL_AFTER_GUESS, TRIED_GUESS};
+    use crate::load::{MODEL_AFTER_GUESS, TRIED_GUESS, run_with_own_drawings};
+    if run_with_own_drawings() {
+        return;
+    }
     for drive in ["(param u 100 (limits 98 102))", "(t-span 0s 1s) (def u (+ 100 (* 2 (/ t 1s))))"] {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("machine.ink");
@@ -1946,8 +1949,12 @@ fn a_settled_machine_needs_no_guess_for_a_change_of_paint() {
             g.shown_inputs.sweep = None;
             g.target = Some("root".into());
             req.target = g.target.clone();
+            // A request alone does not change the target of the picture on screen.
+            assert_eq!(g.on_screen(&req, true), OnScreen::Other);
+            g.shown_target = g.target.clone();
             assert_eq!(g.on_screen(&req, true), OnScreen::Whole);
             g.target = None;
+            g.shown_target = None;
             let failed = BuildStatus::Failed { message: "broken".into() };
             let saved = std::mem::replace(&mut g.build, failed);
             req.target = None;

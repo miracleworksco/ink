@@ -364,10 +364,9 @@ impl Doc {
         let course = self.std_call("cable-chain-course", args, c)?;
 
         // Its links: the part each is, with the solved chain beside what it says of itself.
-        let (first, last, knee) = match self.std_call("cable-chain-runs", vec![course.clone()], c)? {
-            Value::Vec(v) => (self.as_field(v[0].clone(), c)?, self.as_field(v[1].clone(), c)?, self.as_field(v[2].clone(), c)?),
-            _ => unreachable!("cable-chain-runs gives three lengths"),
-        };
+        let Value::Vec(runs) = self.std_call("cable-chain-runs", vec![course.clone()], c)? else { unreachable!("cable-chain-runs gives five numbers") };
+        let of = |me: &mut Self, k: usize| me.as_field(runs[k].clone(), c);
+        let (first, last, knee, best, known) = (of(self, 0)?, of(self, 1)?, of(self, 2)?, of(self, 3)?, of(self, 4)?);
         let Value::Vec(solved) = &course else { unreachable!("a course is a vec") };
         let radius = self.as_field(solved[8].clone(), c)?;
         let n = |v: f64| serde_json::Number::from_f64(v).map_or(serde_json::Value::Null, serde_json::Value::Number);
@@ -577,11 +576,27 @@ impl Doc {
                     whole link of each at every moment."
                 .to_string();
         }
+        let mut drawn = "";
         if wide {
             text += " A tighter turn can change the link count. Reach here assumes the drawn half-circle.";
+            terms.push(("best".into(), best));
+            drawn = " On the drawn half-circle:";
+            if self.over_motion(known).is_none_or(|(lo, _)| lo <= 0.0) {
+                let why = "the drawn half-circle comes up short, but a tighter turn could leave a whole link straight at each clamp. Work out how the chain lies at its own radius, and check reach and clearance there through travel";
+                let guard = crate::estimate::marker(self, c, known, why.into())?;
+                spare = self.g.add(spare, guard);
+            }
+            // What is open at some moments can be out of any reach at another. That needs no guard, so it is asked by itself,
+            // over the moments the question is of.
+            if self.over_motion(best).is_none_or(|(lo, _)| lo < 0.0) {
+                let text = "the chain is not too short for its clamps on every course: value = best >= 0, a limit on what any course could leave over at each clamp with its end links straight and its joints \
+                            within their stops. That it holds does not show that the chain reaches"
+                    .to_string();
+                self.drive_claim(c, format!("drive:{whole}/span"), text, best, vec![("best".into(), best)])?;
+            }
         }
         if let Some(n) = short {
-            text += &format!(" This motion takes {n} links, not {count}. Recheck clearance through travel after changing the count.");
+            text += &format!("{drawn} This motion takes {n} links, not {count}. Recheck clearance through travel after changing the count.");
         }
         if climb.is_none() {
             text += " Each extra link adds half a pitch at each end";

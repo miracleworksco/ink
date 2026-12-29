@@ -667,7 +667,7 @@ impl Doc {
             "if" => {
                 let [c, a, b] = args else { return Err(self.err(e, "usage: (if constant-condition then else)")) };
                 let cf = self.number(c, env)?;
-                let Some(cv) = self.load_number(c, cf)? else {
+                let Some(first) = self.load_condition(c, cf)? else {
                     return Err(self.err_hint(
                         c,
                         "if needs a condition known at load time",
@@ -678,7 +678,7 @@ impl Doc {
                         ),
                     ));
                 };
-                return self.eval(if cv != 0.0 { a } else { b }, env);
+                return self.eval(if first { a } else { b }, env);
             }
             "read-json" => {
                 let [p] = args else { return Err(self.err(e, "usage: (read-json \"file.json\")")) };

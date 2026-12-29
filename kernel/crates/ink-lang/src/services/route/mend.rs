@@ -62,6 +62,11 @@ impl Mend {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static EXPLAINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Doc {
     /// What would let the wire of `t` lie, kept. A picture is not kept waiting for it: till the model found it, it guesses.
     /// `up`: which way the holds at its ends are raised, where it is between two. `clear`: whether its straight, so changed,
@@ -71,6 +76,10 @@ impl Doc {
         let (Trouble::Short(i, ..) | Trouble::Wedged(i, _) | Trouble::Bend(i, ..) | Trouble::Shape(i, _) | Trouble::Turn(i, _) | Trouble::Faced { wire: i, .. }) = t else {
             return Mend::default();
         };
+        #[cfg(test)]
+        if !self.may_guess() {
+            EXPLAINED.set(EXPLAINED.get() + 1);
+        }
         let (key, stop) = (self.route_key("what lets a loose wire lie", &(bunch, up), around, ctx), self.nobody_waits());
         let found = kept_route(crate::code(), key, || {
             if self.may_guess() {
@@ -178,4 +187,25 @@ impl Doc {
         }
         out
     }
+}
+
+/// Each short wire goes to the front in turn. The first is already refused on
+/// an order that will be discarded when the next goes to the front.
+#[test]
+fn only_the_final_order_tries_longer_wires() {
+    let src = r#"(import "std")
+        (body plug (shape (box-bounds -3 3 -5 5 -4 0)) (port p (at) (pins r s t) (pitch 3) (lead 3)))
+        (assembly root (instance a plug (at (rot-y 90))) (instance b plug (at (rot-y -90) (move 60 0 0)))
+          (wiring loom (wire r a/p/r b/p/t (fep-wire 24) (length 58))
+                       (wire s a/p/s b/p/s (fep-wire 24) (length 57))
+                       (wire t a/p/t b/p/r (fep-wire 24) (length 56))))"#;
+    EXPLAINED.set(0);
+    let doc = Doc::load_str_in(&crate::tests::CORE, src, "wires", std::path::Path::new("."), &[]).unwrap();
+    let reports: Vec<_> = doc.asserts.iter().filter(|a| a.name.contains("/laid/")).collect();
+    assert_eq!(reports.len(), 3);
+    for (wire, extra) in [("r", 2), ("s", 3), ("t", 4)] {
+        let report = reports.iter().find(|r| r.name.ends_with(&format!("/laid/{wire}"))).unwrap();
+        assert!(report.text.contains(&format!("{extra}.0 mm more than it has")), "{}", report.text);
+    }
+    assert_eq!(EXPLAINED.get(), 3);
 }

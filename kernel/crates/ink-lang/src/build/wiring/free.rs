@@ -447,6 +447,16 @@ impl Doc {
             self.guessed_wires(wires.len());
         }
         let drive = span.filter(|_| !dependent && !defer).map(|(a, b)| moving::Drive { var: Var::T, lo: a.min(0.), hi: b.max(0.), at: 0., tol: (0., 0.) });
+        let unlaid = |none| {
+            wires.iter().enumerate().map(|(i, w)| (here[i].0, Lain { shape: none, on: None, length: w.length, how: Ok(Laid::moving(none, w)), says: vec![], when: None })).collect()
+        };
+        if self.finding() {
+            // Even before it is laid, a moving group needs the motion of what goes by (seen_near).
+            let none = self.g.constant(crate::services::route::unlaid());
+            let found = unlaid(none);
+            self.building.as_mut().unwrap().asm.free_wires.push(FreeGroup { wires, parts, gap, guard: none });
+            return Ok(found);
+        }
         // Only this walk holds the other drives fixed. Travel and the live
         // viewer below still need the original ends and obstacles.
         let mut fixed = wires.clone();
@@ -505,9 +515,7 @@ impl Doc {
                         self.guessed_wires(on.len());
                     }
                     let none = self.g.constant(crate::services::route::unlaid());
-                    let unlaid =
-                        |i: &usize| (here[*i].0, Lain { shape: none, on: None, length: wires[*i].length, how: Ok(Laid::moving(none, &wires[*i])), says: vec![], when: None });
-                    return Ok((0..wires.len()).collect::<Vec<_>>().iter().map(unlaid).collect());
+                    return Ok(unlaid(none));
                 }
                 Err(_) if stop() => return Err(self.unwaited(c)),
                 Err(no) => match Self::wire_at_fault(&no.trouble) {
@@ -664,7 +672,7 @@ impl Doc {
             let travel = if pending { unasked } else { free.travel(placed.ports(self).each_ref(), &over) };
             // A no is of what the model fixes: with no length and no lead that Ink gave it.
             let fixed = &stretch.fixed;
-            let proven = match fixed.long().filter(|_| !pending) {
+            let proven = match fixed.long().filter(|_| !pending && !fixed.turns) {
                 Some(length) => {
                     placed.ends.iter_mut().zip(fixed.leads).for_each(|(end, lead)| end.1 = lead);
                     moving::Free { length, ..free }.travel(placed.ports(self).each_ref(), &over)

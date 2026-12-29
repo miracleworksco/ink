@@ -6,7 +6,8 @@
 //! which may keep the load's source: `Reader::reloader`). A later load of the same file, under
 //! the same settings, whose every file read reads the same (byte for byte, at the same real path,
 //! and each file then absent still absent) starts from one: from the copy after its forms where
-//! the file's text is the same, its packages finishing it again; else from the copy after its
+//! the file's forms are the same (up to unread paint, and for live drawings only, skipped
+//! limits, see `drawing_inputs`), its packages finishing it again; else from the copy after its
 //! imports where its text up to there is the same, running only the rest of the file. What it
 //! makes is what a load from the start makes: the same steps, from the same state, on the same
 //! inputs. A load with coordinates of an assembly (`Reload::with_coordinates`) steps otherwise
@@ -26,8 +27,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 pub(super) mod stored;
 
 thread_local! {
-    /// A standalone command needs no finished copy. Some commands reload with coordinates.
-    static ONE_SHOT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Standalone commands hold no finished copy in memory. Some reload with coordinates.
+    pub(super) static ONE_SHOT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// On a thread dedicated to one command, keep only what its coordinate reload can reuse.
@@ -210,7 +211,7 @@ pub fn forget_warm(path: Option<&Path>) {
 
 /// `k` kept, the last used; another copy of the same kind of the same load, and the least
 /// recently used past `MOST` or `NODES`, dropped.
-fn admit(k: std::sync::Arc<Kept>) {
+pub(super) fn admit(k: Arc<Kept>) {
     if k.nodes > NODES {
         return;
     }
@@ -294,6 +295,53 @@ fn unchanged(Seen { path, real: was_real, content: key, stamp: saved_stamp }: &S
     }
 }
 
+/// Compare the parsed forms including every location. A direct body declaration keeps
+/// no definition to run again (`top_def`). Collect its literal hex paint separately
+/// for `repaint`. When the drawing skipped every requirement, changing a numeric
+/// limit cannot change that decision (`claim_has_no_reads`). BuiltIn never parses.
+fn drawing_inputs(text: &str, limits: bool) -> Option<(Vec<u8>, Vec<(String, String)>)> {
+    fn args(f: &mut Sexp) -> Option<&mut [Sexp]> {
+        let SK::List(xs) = &mut f.k else { return None };
+        Arc::get_mut(xs)?.get_mut(1..)
+    }
+    let mut forms = parse(text).ok()?;
+    let mut colors = Vec::new();
+    for form in &mut forms {
+        match form.head_args() {
+            Some(("body", [name, ..])) if name.sym().is_some() => {
+                let name = name.sym()?.to_owned();
+                for c in &mut args(form)?[1..] {
+                    if let Some(("attr", [key, Sexp { k: SK::Str(s), .. }])) = c.head_args()
+                        && key.sym() == Some("color")
+                        && s.strip_prefix('#').is_some_and(|h| h.len() == 6 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                    {
+                        colors.push((name, s.clone()));
+                        args(c)?[1].k = SK::BuiltIn("paint".into());
+                        break;
+                    }
+                }
+            }
+            Some(("require", [_, claim, ..])) if limits && matches!(claim.head_args(), Some(("value", [_, _, Sexp { k: SK::Num(_, None, _), .. }]))) => {
+                args(&mut args(form)?[1])?[2].k = SK::BuiltIn("limit".into());
+            }
+            _ => {}
+        }
+    }
+    let mut w = Saver::new(&());
+    forms.save(&mut w);
+    if !w.blobs.is_empty() {
+        return None;
+    }
+    Some((w.done().ok()?, colors))
+}
+
+/// Compare before reading the graph. Only a live drawing may skip numeric limits.
+fn paint_changes(previous: &str, origin: &Origin, limits: bool) -> Option<Vec<(String, String)>> {
+    let (before, old) = drawing_inputs(previous, limits)?;
+    let (after, new) = drawing_inputs(&origin.src, limits)?;
+    (before == after).then(|| new.into_iter().zip(old).filter_map(|(now, was)| (now != was).then_some(now)).collect())
+}
+
 /// The byte offset of `(line, col)` (both from 1, `col` in characters) in `src`.
 fn offset(src: &str, line: u32, col: u32) -> usize {
     let (mut l, mut c) = (1, 1);
@@ -337,7 +385,7 @@ impl Doc {
             coordinates_of: self.coordinates_of.clone(),
             states: self.states,
             sweep: origin.sweep.clone(),
-            weighing: origin.weighing,
+            weighing: origin.weighing.is_some(),
             as_measured: origin.as_measured,
             downs: origin.downs.clone(),
         })
@@ -360,14 +408,31 @@ impl Doc {
         k.past.holds().then(|| (k.key.downs.clone(), k.told.clone()))
     }
 
-    /// A copy of a load after all its forms that fits a load of `origin` under `key`, if one is
-    /// kept: the same file, text and settings, every file it read reading the same.
-    pub(super) fn finished(key: &Key, origin: &Origin) -> Option<Doc> {
-        let k = kept().iter().rev().find(|k| k.whole && k.key == *key && k.past.text == origin.src).cloned()?;
+    /// Only a settled live drawing may answer an edit from memory. On the first pass a changed file can
+    /// have known stands only when `Stood` independently verified them against the new inputs.
+    pub(super) fn finished(&self, key: &Key, origin: &Origin, first: bool) -> Option<Doc> {
+        if ONE_SHOT.get().is_some() {
+            return self.stored_wired(key, origin);
+        }
+        let k = kept().iter().rev().find(|k| k.whole && k.key == *key).cloned()?;
+        let edited = k.past.text != origin.src;
+        if edited && !(first && k.laid() && key.drawing && matches!(origin.read_as, As::Live | As::Guess) && key.sweep.is_none() && !key.record_construction) {
+            return None;
+        }
         if !k.past.holds() {
             return None;
         }
-        let mut d = k.doc.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let doc = k.doc.lock().unwrap_or_else(|e| e.into_inner());
+        let mut d = if edited {
+            let changes = paint_changes(&k.past.text, origin, doc.requires.is_empty())?;
+            let mut d = doc.clone();
+            d.repaint(changes, origin)?;
+            d
+        } else {
+            doc.clone()
+        };
+        d.drawing_copy = Some(doc.id.0);
+        drop(doc);
         used(key);
         // This load's own source, with what the copy's had solved.
         k.polygons.copy_into(&origin.polygons);
@@ -376,21 +441,58 @@ impl Doc {
         Some(d)
     }
 
-    /// A copy of this load after all its forms kept, for a load of the same text to start from.
-    pub(super) fn keep_finished(&mut self, key: Key) {
+    fn repaint(&mut self, changes: Vec<(String, String)>, origin: &Origin) -> Option<()> {
+        if !changes.is_empty() && self.load_reads.read_color.get() {
+            return None;
+        }
+        if self.assemblies.iter().flat_map(|a| &a.wirings).flat_map(|w| &w.wires).any(|w| w.refused.is_some()) {
+            return None;
+        }
+        for (name, color) in changes {
+            // A cable chain copies the link's attributes onto new bodies of its own.
+            if self.bodies.iter().any(|b| b.of.as_ref() == Some(&name)) {
+                return None;
+            }
+            let body = self.bodies.get_mut(*self.body_index.get(&name)?)?;
+            if body.scope.file != ROOT || body.of.is_some() || !body.params.is_empty() {
+                return None;
+            }
+            let attrs = Arc::make_mut(&mut body.attrs);
+            let (_, v) = attrs.iter_mut().find(|(k, _)| k == "color")?;
+            *v = look::read(&mut self.g, "color", Value::Str(color)).ok()?;
+        }
+        // The root is the first read in both lists. All later reads keep their order.
+        self.read(&origin.name, Some(&origin.path), origin.src.as_bytes());
+        self.files_read.swap_remove(0);
+        self.sources_read.swap_remove(0);
+        Some(())
+    }
+
+    /// Snapshot before packages run, publish once the load has succeeded.
+    pub(super) fn finished_copy(&mut self, key: Key) -> Option<Arc<Kept>> {
         // A preview can finish after the settle it started. Never let it
         // replace the settled drawing, even for the next preview.
-        if ONE_SHOT.get().is_some() || !self.refused.is_empty() || self.holds_source || self.guessed() > 0 {
-            return;
+        if self.g.nodes.len() > NODES || !self.refused.is_empty() || self.holds_source || self.guessed() > 0 {
+            return None;
         }
-        let Some(source) = self.source.take() else { return };
+        if ONE_SHOT.get().is_some() && !self.keep_wired(&key) {
+            return None;
+        }
+        let source = self.source.take()?;
         let polygons = profile::Solved::default();
         source.polygons.copy_into(&polygons);
         let (reads, text, run, nodes) = (reads_of(self), source.src.clone(), self.root_forms, self.g.nodes.len());
-        let (doc, told) = (self.clone(), (source.tilts.clone(), source.round.clone()));
+        let (mut doc, told) = (self.clone(), (source.tilts.clone(), source.round.clone()));
+        let hung = if ONE_SHOT.get().is_some() {
+            doc.forget_published();
+            Some(key.downs.clone())
+        } else {
+            self.drawing_copy = Some(doc.id.0);
+            None
+        };
         self.source = Some(source);
-        let past = Past { text, run, asked: Vec::new(), reads, defined: doc.defined.clone(), declared: Vec::new(), hung: None };
-        admit(std::sync::Arc::new(Kept { key, told, whole: true, past, polygons, nodes, doc: Mutex::new(doc) }));
+        let past = Past { text, run, asked: Vec::new(), reads, defined: doc.defined.clone(), declared: Vec::new(), hung };
+        Some(Arc::new(Kept { key, told, whole: true, past, polygons, nodes, doc: Mutex::new(doc) }))
     }
 
     /// The loaded file's forms, run from where a kept copy stands when one fits, and a copy

@@ -1,5 +1,7 @@
 //! Opening an Ink file on the CPU into an assembly, per-part bounds, and a scene bundle.
 
+pub(crate) mod history;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -67,6 +69,8 @@ struct Step {
 /// The scene a revision of the bundle shows, kept to be patched by the next reload, and encoded
 /// (whole, or as the delta from the revision it patched) only when a client asks or when warmed.
 pub(crate) struct Shown {
+    /// Only on a finished picture, with every moment found. Never written to disk.
+    timeline: Option<u128>,
     /// 0 till it is shown; or, loaded, that of the picture up, which it is again.
     pub(crate) revision: u64,
     /// Lock ordering: always acquire `delta` before `drawn.scene` (never the reverse).
@@ -233,7 +237,7 @@ impl Shown {
 
     /// The same scene to show as a revision of its own: sent whole (its bundle encoded once).
     pub(crate) fn again(&self) -> Shown {
-        Shown { revision: 0, delta: Mutex::new(None), steps: Vec::new(), words: self.words, drawn: self.drawn.clone() }
+        Shown { timeline: self.timeline, revision: 0, delta: Mutex::new(None), steps: Vec::new(), words: self.words, drawn: self.drawn.clone() }
     }
 
     /// The steps of what this is filled in to, `scene` being its own.
@@ -259,7 +263,7 @@ impl Shown {
             encodes: Default::default(),
         };
         let delta = Mutex::new(Some(DeltaState::Pending { base: self.revision, patch, held: d.motion.clone() }));
-        Shown { revision: 0, delta, steps: Vec::new(), words: self.words, drawn: Arc::new(drawn) }
+        Shown { timeline: None, revision: 0, delta, steps: Vec::new(), words: self.words, drawn: Arc::new(drawn) }
     }
 
     /// The same as it moves, in the room it moves in, and the boxes it is drawn by.
@@ -313,6 +317,8 @@ pub(crate) struct LoadedGeometry {
     pub(crate) studies: Arc<Vec<StudyDto>>,
     pub(crate) part_bounds: Arc<PartBounds>,
     pub(crate) watched: Arc<Vec<watch::Entry>>,
+    /// The actual reads, including files the watcher follows by metadata only.
+    pub(crate) reads: Arc<Vec<(PathBuf, Option<u128>)>>,
     pub(crate) boxes: usize,
     pub(crate) pending_bodies: usize,
     /// As another build of Ink left it (`ink_open::Opened::older`): shown, and nothing answered from it.
@@ -335,6 +341,11 @@ impl LoadedGeometry {
     /// The same, to show again (O(1): shares immutable assembly, bounds, watched list, and drawn scene).
     pub(crate) fn again(&self) -> LoadedGeometry {
         PreviewMeta::from_loaded(self).with_shown(self.boxes, self.shown.again())
+    }
+
+    /// Even an edit undone since the job started could have changed what it read.
+    pub(crate) fn original_stamps_match(&self) -> bool {
+        !self.watched.is_empty() && self.watched.iter().all(|(p, loaded, _)| *loaded == watch::Loaded::Verified(watch::stamp(p)))
     }
 
     /// Every file it read reads as it did (`all_unchanged`).
@@ -456,6 +467,7 @@ struct PreviewMeta {
     studies: Arc<Vec<StudyDto>>,
     part_bounds: Arc<PartBounds>,
     watched: Arc<Vec<watch::Entry>>,
+    reads: Arc<Vec<(PathBuf, Option<u128>)>>,
     pending_bodies: usize,
     older: bool,
     load_ms: u64,
@@ -469,6 +481,7 @@ impl PreviewMeta {
             studies: loaded.studies.clone(),
             part_bounds: loaded.part_bounds.clone(),
             watched: loaded.watched.clone(),
+            reads: loaded.reads.clone(),
             pending_bodies: loaded.pending_bodies,
             older: loaded.older,
             load_ms: loaded.load_ms,
@@ -482,6 +495,7 @@ impl PreviewMeta {
             studies: self.studies.clone(),
             part_bounds: self.part_bounds.clone(),
             watched: self.watched.clone(),
+            reads: self.reads.clone(),
             boxes,
             pending_bodies: self.pending_bodies,
             older: self.older,
@@ -632,7 +646,7 @@ pub(crate) fn load_progressive(
                     encodes: Default::default(),
                 });
                 let delta = Mutex::new(Some(DeltaState::Pending { base: base.revision, patch, held: d.motion.clone() }));
-                let shown = Shown { revision: 0, delta, steps, words: (words, built), drawn };
+                let shown = Shown { timeline: None, revision: 0, delta, steps, words: (words, built), drawn };
                 meta.with_shown(boxes, shown)
             }
             // What is up so far plays, whatever of its shapes is still rough: the poses are the model's own.
@@ -659,7 +673,7 @@ pub(crate) fn load_progressive(
         let root = ink_open::import_root(path);
         ink_open::ink::lang::Doc::knows_live_surroundings(ink_open::ink::registry(), path, root.as_slice(), &opts.params)
     };
-    let opened = if showing_kept && !unsettled {
+    let mut opened = if showing_kept && !unsettled {
         open(None, &mut |_| Ok(()))?
     } else if seconds >= SETTLE_SECONDS || inputs.sweep.is_some() || (on_screen == OnScreen::SettledWires && wires_known()) {
         // No guess for a sweep, an open that waits, or an edit whose wires still see the
@@ -774,11 +788,26 @@ pub(crate) fn load_progressive(
     // Wires that follow a timeline are first carried along it as they were loaded, for a slider someone already holds, and
     // shown at rest as that is found, outward from there.
     let strands = opened.strands.clone().filter(|s| s.play());
-    let notes = sentences(opened.notes.clone());
+    let timeline = strands.as_ref().and_then(|s| s.timeline());
     let (base, watched) = base_of(&preview, prev, prev_watched);
+    // Take just the completed timeline before finish_opened can take the scene. Place the new rods as
+    // usual, but list the parts from their final bounds straight away, with no provisional picture.
+    let settled = prev
+        .filter(|p| on_screen == OnScreen::SettledWires && timeline.is_some() && p.timeline == timeline)
+        .and_then(|p| Some(p.drawn.scene.read().unwrap().as_ref()?.hung.clone()));
+    let strands = if let Some(hung) = settled {
+        opened.hang_strands(true, &|| cancel.load(Ordering::Relaxed));
+        opened.hung = hung;
+        None
+    } else {
+        strands
+    };
+    let notes = sentences(opened.notes.clone());
     let mut loaded = finish_opened(path, opened, entry_target.as_deref(), t0, base, Some(watched), Some(&**cancel))?;
     let said = loaded.assembly.picture_notes[notes.len()..].to_vec();
     let Some(strands) = strands else {
+        loaded.shown.timeline = timeline;
+        loaded.placed = None;
         keep(&mut unhung, &loaded.shown, said, true);
         return Ok(loaded);
     };
@@ -817,6 +846,9 @@ pub(crate) fn load_progressive(
     let mut loaded = hung_on(&meta, &shown, hung).ok_or_else(|| failed("cancelled".into()))?;
     if let (Some(placed), Some(scene)) = (placed, &*loaded.shown.drawn.scene.read().unwrap()) {
         list_wires(scene, placed, Arc::make_mut(&mut loaded.assembly), Arc::make_mut(&mut loaded.part_bounds));
+    }
+    if said.is_empty() {
+        loaded.shown.timeline = timeline;
     }
     keep(&mut unhung, &loaded.shown, said, true);
     Ok(loaded)
@@ -1151,7 +1183,7 @@ fn finish_opened(
     let shown = match prev {
         // (Nothing to send again: `EngineInner::show`.)
         Some(p) if alike && p.drawn.same_picture(&drawn) => Shown { revision: p.revision, ..p.again() },
-        _ => Shown { revision: 0, delta: Mutex::new(delta_state), steps: Vec::new(), words: (words, built), drawn },
+        _ => Shown { timeline: None, revision: 0, delta: Mutex::new(delta_state), steps: Vec::new(), words: (words, built), drawn },
     };
     let load_ms = t0.elapsed().map(|d| d.as_millis() as u64).unwrap_or(0);
     Ok(LoadedGeometry {
@@ -1160,6 +1192,7 @@ fn finish_opened(
         studies: Arc::new(studies),
         part_bounds: Arc::new(part_bounds),
         watched: Arc::new(watched),
+        reads: Arc::new(file_keys),
         boxes,
         pending_bodies,
         older,
@@ -1307,6 +1340,66 @@ fn moving_wires_are_named_by_the_size_they_settle_at() {
     _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Other tests open enough files to evict an entire process's warm drawings between
+/// two edits. Give tests of a cache hit their own process with the normal cache size.
+#[cfg(test)]
+pub(crate) fn run_with_own_drawings() -> bool {
+    if std::env::args_os().any(|arg| arg == "--test-threads=1") {
+        return false;
+    }
+    let thread = std::thread::current();
+    let test = thread.name().unwrap();
+    let run = std::process::Command::new(std::env::current_exe().unwrap()).args(["--test-threads=1", "--exact", test]).output().unwrap();
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert!(run.status.success() && out.contains("1 passed"), "{out}\n{}", String::from_utf8_lossy(&run.stderr));
+    true
+}
+
+/// The plugs move the same way after both edits. Only the second brings a post across the wire's travel.
+#[test]
+fn a_wire_keeps_its_timeline_only_among_the_same_moving_parts() {
+    if run_with_own_drawings() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("moving.ink");
+    let model = r#"(import "std") (t-span 0s 1s)
+        (body socket (shape (box-bounds -2 2 -2 2 -4 0)) (port p (at) (pins pin) (lead 4)))
+        (body post (shape (box 5 5 160)))
+        (assembly pair (instance a socket (at (rot-y 90))) (instance b socket (at (rot-y -90) (move (+ 100 (* 40 (/ t 1s))) 0 0)))
+          (wiring w (wire lead a/p b/p (fep-wire 24) (length 170))))
+        (assembly root (instance pair pair) (instance block post (at (move 60 (- 80 (* 10 (/ t 1s))) 0))))"#;
+    let cache = BodyCache::new();
+    let open = |src: &str, prev: Option<&Arc<Shown>>| {
+        std::fs::write(&file, src).unwrap();
+        let screen = if prev.is_some() { OnScreen::SettledWires } else { OnScreen::Other };
+        let loaded = load_progressive(&file, None, &OpenInputs::default(), &cache, &Arc::default(), prev, screen, &[], &|_| {}, SETTLE_SECONDS, |l| Ok(Arc::new(l.shown))).unwrap();
+        let hung = loaded.shown.drawn.scene.read().unwrap().as_ref().unwrap().hung.clone();
+        assert_eq!(hung.len(), 1);
+        (Arc::new(loaded.shown), hung, loaded.assembly.picture_notes.clone())
+    };
+    let (first, wire, notes) = open(model, None);
+    assert!(notes.is_empty(), "{notes:?}");
+    let (again, same, _) = open(&format!("{model}\n; still here"), Some(&first));
+    assert!(Arc::ptr_eq(&wire, &same));
+    let moved = model.replace("(* 10 ", "(* 80 ");
+    let (_, changed, said) = open(&moved, Some(&again));
+    assert!(!Arc::ptr_eq(&wire, &changed));
+    let (_, clean, notes) = open(&moved, None);
+    assert_eq!((changed, said), (clean, notes));
+    let old = Arc::downgrade(&wire);
+    drop((first, wire, again, same));
+    assert!(old.upgrade().is_none(), "nothing besides the pictures holds a timeline");
+
+    let short = model.replace("length 170", "length 120");
+    let (first, _, said) = open(&short, None);
+    assert!(said.iter().any(|s| s.contains("20.0 mm more than it has")), "{said:?}");
+    assert!(first.timeline.is_none());
+    let (again, _, notes) = open(&format!("{short}\n; still short"), Some(&first));
+    assert!(again.timeline.is_none());
+    assert_eq!(notes, said);
+}
+
 /// A model whose wires follow its timeline is drawn at once the next time, closed before they were at rest or after. They
 /// are looked for again only where they were not all found, or came of files that are not these.
 #[test]
@@ -1328,6 +1421,7 @@ fn a_model_with_moving_wires_opens_as_it_was_left() {
         let seen = |l: &LoadedGeometry| (l.assembly.picture_notes == [settling(1)], l.shown.drawn.scene.read().unwrap().as_ref().unwrap().hung.to_vec());
         let loaded =
             load_progressive(&file, None, &OpenInputs::default(), &BodyCache::with_disk(dir.join("cache/fit-v2")), &cancel, None, OnScreen::Other, &[], &|_| {}, 0.0, |l| {
+                assert!(l.shown.timeline.is_none(), "a picture still settling cannot supply a timeline");
                 let seen = seen(&l);
                 then(seen.0, &cancel);
                 shown.lock().unwrap().push(seen);

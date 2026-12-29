@@ -55,6 +55,7 @@ fn resolved_at(values: [f64; 3], read: Option<crate::ext::ReadError>, band: Opti
             unbounded: Some(crate::ext::NOT_CLASSIFIED.to_string()),
             extent: None,
             widely: None,
+            clear: [None, None, None],
             round: None,
             read_error: read,
             proven: false,

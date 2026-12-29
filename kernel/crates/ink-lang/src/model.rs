@@ -23,6 +23,8 @@ pub struct AlongPath {
     pub given: Vec<NodeId>,
     pub shape: Vec<NodeId>,
     pub row: Option<Row>,
+    /// For a closed timing belt, its profile, width, pitch path length and any phase at the join.
+    pub belt: Option<(crate::Data, NodeId, NodeId, Option<NodeId>)>,
 }
 }
 

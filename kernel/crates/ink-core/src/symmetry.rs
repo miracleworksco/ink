@@ -13,10 +13,12 @@
 
 mod analysis;
 mod axis;
+mod polar;
 #[cfg(test)]
 mod tests;
 
 pub use axis::{Nearly, nearly_about, own_axis};
+pub use polar::polar;
 
 use crate::graph::{BinOp, Graph, Node, NodeId, UnOp, Var};
 use crate::interval::I;

@@ -37,6 +37,10 @@ pub(crate) struct Fixed {
     pub(crate) exact: bool,
     /// How far each end may be from where it is drawn, where Ink chose its place, mm.
     pub(crate) off: [f64; 2],
+    /// Where all of that is another place in a chain, and so square to the way it goes there: how far from square, of each mm.
+    pub(crate) aside: [Option<f64>; 2],
+    /// Whether the wire may lie for all that is fixed if it goes into a chain at the clamp Ink did not choose.
+    pub(crate) turns: bool,
     /// How far it is said to go straight there, mm.
     pub(crate) leads: [f64; 2],
 }
@@ -55,8 +59,26 @@ impl Fixed {
     /// The proof that it lies nowhere from `a` to `b`, through what is fixed between (`ink_route::too_short`).
     pub(crate) fn never(&self, a: Port, through: &[(V3, f64)], b: Port, rest: f64, bend: f64) -> Option<ink_route::Never> {
         let (a, b) = (Port { lead: self.leads[0], ..a }, Port { lead: self.leads[1], ..b });
+        if self.turns {
+            return None;
+        }
         let long = self.long()?;
-        if self.exact() && through.is_empty() && rest == 0. { ink_route::never(a, b, bend, long) } else { ink_route::too_short(a, through, b, rest, long) }
+        if self.exact() && through.is_empty() && rest == 0. {
+            return ink_route::never(a, b, bend, long);
+        }
+        ink_route::too_short(a, through, b, rest, long).or_else(|| {
+            // Straight from one end to the other, it is as long at least as they are apart along the way it goes at either.
+            let far = self.apart(a.point, b.point, [a.exit, b.exit]);
+            let on = |x| Port { point: [x, 0., 0.], lead: 0., ..a };
+            ink_route::too_short(on(0.), &[], on(far), 0., self.most?)
+        })
+    }
+
+    /// How far apart its ends are at least, wherever each may be: `z`, the way it goes there, 1 long.
+    pub(crate) fn apart(&self, a: V3, b: V3, z: [V3; 2]) -> f64 {
+        let way = ink_core::v3::sub(b, a);
+        let aside = (0..2).filter_map(|e| Some(ink_core::v3::dot(way, z[e]).abs() - self.aside[e]? * self.off[e] - self.off[1 - e]));
+        aside.fold(ink_core::v3::norm(way) - self.off[0] - self.off[1], f64::max).max(0.)
     }
 }
 
@@ -542,18 +564,56 @@ impl Doc {
 
     /// Fresh histories in world coordinates. No wire is settled here.
     pub fn live_wires(&self) -> Vec<LiveWires> {
-        self.placed_wires
+        self.live_wires_at(None).0
+    }
+
+    /// Only a reload of the same finished drawing can share a timeline. Placement and package completion
+    /// run again after that copy, so include their results too: each group in order, gravity, the pose and
+    /// the widths and bindings of allowances (all zero at the nominal pose).
+    fn timeline(&self, ctx: &ink_core::eval::Ctx) -> Option<ink_core::graph::Fingerprint> {
+        use ink_core::save::{Save, Saver};
+        let copy = self.drawing_copy?;
+        let (start, end) = self.t_span?;
+        if end <= start || self.placed_wires.is_empty() || ctx.p_spans.has_derivations() {
+            return None;
+        }
+        let mut w = Saver::new(self.registry);
+        ink_core::saved!(to &mut w; copy, start, end, self.placed_wires, self.world_down(), self.allowances, ctx.t, ctx.params, ctx.t_span);
+        let data = w.done().ok()?;
+        let mut fp = ink_core::graph::Fingerprint::default();
+        fp.word(data.len() as u64).raw(&data);
+        ctx.fingerprint(&mut fp, &ink_core::tape::Names::of(&[], ctx)).then_some(fp)
+    }
+
+    /// As `live_wires`, with a process-local key for the viewer's estimates along the file's timeline.
+    pub fn live_wires_at(&self, pose: Option<&ink_core::eval::Ctx>) -> (Vec<LiveWires>, Option<u128>) {
+        use ink_core::tape::{Names, Tape};
+        let mut key = pose.and_then(|ctx| self.timeline(ctx));
+        let groups = self
+            .placed_wires
             .iter()
             .map(|group| {
                 let paths = group.wires.iter().map(|w| w.path.clone()).collect();
                 let on = group.wires.iter().map(|w| w.on.clone()).collect();
                 let ends: Vec<_> = group.wires.iter().map(|w| w.ports(self)).collect();
                 let runs: Vec<_> = group.wires.iter().zip(&ends).map(|(w, e)| moving::Run { ends: e.each_ref(), kind: w.kind, length: w.length }).collect();
-                let fields = group.parts.iter().map(|&n| Arc::new(crate::tape::Tape::new(&self.g, n))).collect();
+                let fields: Vec<_> = group.parts.iter().map(|&n| Arc::new(Tape::new(&self.g, n))).collect();
+                // A moving part can reach the wire only later. Compare the programs themselves, including
+                // the raw parameter numbers. The node numbers saved in a group alone cannot tell that.
+                if let (Some(fp), Some(ctx)) = (&mut key, pose) {
+                    let ports = ends.iter().flatten().flat_map(|e| e.nodes.into_iter().flatten()).map(|n| Tape::new(&self.g, n)).collect::<Vec<_>>();
+                    let tapes: Vec<_> = fields.iter().map(AsRef::as_ref).chain(&ports).collect();
+                    let names = Names::of(&tapes, ctx);
+                    names.raw(fp);
+                    for tape in tapes {
+                        tape.fingerprint(fp, &names);
+                    }
+                }
                 let live = moving::live_runs(&runs, fields, self.world_down(), group.gap);
                 LiveWires { paths, on, ends, live }
             })
-            .collect()
+            .collect();
+        (groups, key.map(|fp| fp.value()))
     }
 }
 

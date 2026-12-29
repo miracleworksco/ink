@@ -140,8 +140,11 @@ ink spec --section \"Routed wiring\", ink spec --section \"Loose wires\", ink sp
         "print" => {
             "ink print fit FILE checks that a part fits the bed, ink print nest FILE lays several out on plates, ink print slice FILE --machine PRESET --gcode OUT writes verified G-code, and ink print submit FILE --printer ID slices it and queues it there. ink print discover, printers, queue, status and events look at printers and jobs. Over MCP each is an operation, print.fit and so on. Options: ink print --help. Guide: ink spec --section Slicer."
         }
+        "pdf" | "png" | "drawings" if registry::find("drawing").is_some() => {
+            "For a dimensioned PDF and PNG of the same sheet, ask ink_help for topic drawing. Its ink_write example sets dpi and projection. Use ink_render for a model preview."
+        }
         "export" => {
-            "Keep target, pose and overrides fixed. `ink mesh fit.ink --target spacer --param bore=8 --t 1 --print-check --out spacer.3mf` writes the file and looks over its own triangles. Inspect warnings, objects and dimensions. Whether the part can be made is ink verify dfm, asked first. See ink help mesh (STL, 3MF or GLB), ink help slice (DXF), ink help print (native SDF slicer), and step.export (add --freeform for twisted or folded ribbons, or non-elementary surfaces) and drawing."
+            "Keep target, pose and overrides fixed. `ink mesh fit.ink --target spacer --param bore=8 --t 1 --print-check --out spacer.3mf` writes the file and looks over its own triangles. Inspect warnings, objects and dimensions. Whether the part can be made is ink verify dfm, asked first. See ink help mesh (STL, 3MF or GLB), ink help slice (DXF), ink help print (native SDF slicer), and step.export (add --freeform for twisted or folded ribbons, or non-elementary surfaces). For dimensioned PDF and PNG sheets see ink help drawing or ask ink_help for topic drawing."
         }
         "operations" => {
             return Some(

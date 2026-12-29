@@ -103,6 +103,344 @@ fn one_heater_behind_a_resistor() {
     heater(Volts::of(12.), 12.).fine("power", pin);
 }
 
+/// A camera on a USB cable. Idle, it gets all that the port gives, whatever the cable loses under load.
+#[test]
+fn a_port_too_high_behind_its_cable() {
+    let fed = |port: Volts, ohms: f64| {
+        let mut b = supply(5.);
+        b.w.sources[0].volts = Some(port);
+        lamp(&mut b, "cam", 5., 0.7);
+        b.w.loads[0].volts = Some(Volts(4.75, 5.25));
+        b.port("r", "", "a b");
+        b.join("r/a", "r/b", How::Ohms(ohms), vec![]);
+        for (name, from, to) in [("a", "psu/out/+", "r/a"), ("b", "r/b", "cam/in/+"), ("c", "cam/in/-", "psu/out/-")] {
+            b.wire(name, from, to, &awg(20, 10.));
+        }
+        b
+    };
+    let (pin, high) = ("cam/in/(+ -)", Volts(5.3, 5.5));
+    fed(high, 0.3).check().no("power", pin, "still 5.29 V at its own full draw");
+    fed(high, 0.5).check().unless("power", pin, "up to 5.5 V");
+    // Enough to hold the current of a lamp. A camera draws what it likes: more ohms are no way out of the fault.
+    fed(high, 0.75).check().unless("power", pin, "unless current drives it, as it does an LED, or it always draws enough");
+    // A lamp is not told to take a source that its resistor leaves nothing of.
+    let mut led = fed(Volts::of(24.), 657.);
+    (led.w.loads[0].volts, led.w.loads[0].amps) = (Some(Volts(1.8, 2.4)), Some(0.02));
+    // At 1.8 V the midpoint choice of 1095 ohm would allow 20.27 mA, above the 20 mA rating.
+    assert!(led.check().no("power", pin, "10.86 V").notes[1].contains("an LED, a resistor of 1110 ohm or more. Otherwise use"));
+    led.w.loads[0].amps = Some(0.017);
+    assert!(led.check().of("power", pin).notes[1].contains("1305.883 ohm"));
+    fed(Volts(4.75, 5.5), 0.5).check().unless("power", pin, "may also get less than 4.75 V");
+    fed(Volts(5.15, 5.25), 0.5).check().fine("power", pin);
+    fed(Volts(4.75, 5.), 0.5).check().open("power", pin, "may get less than 4.75 V");
+    // A coil on the same volts always draws.
+    let mut coil = fed(high, 0.5);
+    coil.w.loads[0].load = Some(LoadKind::Coil);
+    coil.check().fine("power", pin);
+    // Another load behind the same resistance can hold the volts down where the camera alone cannot. What it typically draws says nothing of the
+    // camera's own.
+    let shared = |ohms, amps| {
+        let mut b = fed(high, ohms);
+        b.w.loads[0].amps = Some(amps);
+        lamp(&mut b, "too", 5., 0.5);
+        b.w.loads[1].volts = Some(Volts(3., 6.));
+        b.w.loads[1].typical = Some(("Acme".into(), None));
+        b.wire("d", "r/b", "too/in/+", &awg(20, 10.));
+        b.wire("e", "too/in/-", "psu/out/-", &awg(20, 10.));
+        b
+    };
+    shared(0.345, 0.7).check().unless("power", pin, "unless the loads that share its resistance together always draw enough");
+    shared(0.36, 0.3).check().no("power", pin, "5.39 V at its own full draw");
+    // No advice leads from one fault into the other.
+    fed(high, 20.).check().no("power", pin, "and give it a source of at most 5.25 V");
+    let mut board = fed(Volts::of(6.), 0.3);
+    board.w.loads[0].volts = Some(Volts::of(5.));
+    board.check().no("power", pin, "Otherwise use a source of at most 5.5 V");
+    board.w.joins[0].how = How::Ohms(1.45);
+    board.check().fine("power", pin);
+    assert!(board.check().of("power", pin).notes[0].contains("up to 6 V while it draws little"));
+}
+
+/// What a minus rail's load draws comes back through the common against the plus rail's, and lifts it: V = 12 + r (minus - plus).
+#[test]
+fn two_rails_on_one_return() {
+    let wide = Volts(8., 16.);
+    // Of the ohms in the common, or of 3 m of thin wire there (0.40 ohm cold, 0.49 warm).
+    let rails = |given: f64, ohms: Option<f64>, plus: (Volts, f64), minus: (Volts, f64)| {
+        let mut b = Bench::default();
+        b.port("psu", "out", "+ 0 -");
+        b.gives("psu/out/+ 0", given, 5.);
+        b.gives("psu/out/0 -", given, 5.);
+        b.port("g", "", "a b");
+        b.join("g/a", "g/b", ohms.map_or(How::Copper, How::Ohms), vec![]);
+        for (name, (volts, amps)) in [("p", plus), ("n", minus)] {
+            b.port(name, "in", "+ -");
+            b.takes(&format!("{name}/in/+ -"), Some(volts), Some(amps));
+        }
+        for (name, from, to) in [("a", "psu/out/+", "p/in/+"), ("b", "p/in/-", "g/a"), ("d", "g/a", "n/in/+"), ("e", "n/in/-", "psu/out/-")] {
+            b.wire(name, from, to, &awg(16, 10.));
+        }
+        b.wire("c", "g/b", "psu/out/0", &if ohms.is_some() { awg(16, 10.) } else { awg(26, 3000.) });
+        b
+    };
+    let (p, n, tight) = ("p/in/(+ -)", "n/in/(+ -)", Volts(11., 12.4));
+    // Whichever of the two draws little.
+    let light = rails(12., Some(0.5), (tight, 0.05), (wide, 2.));
+    light.check().unless("power", p, "up to 13 V reach it while it draws little because the shared return carries the 2 A of n/in/(+ -)");
+    light.check().fine("power", n);
+    same_in_any_order(&light.w, &[]);
+    // Of many on the other rail it names the two that add the most.
+    let mut many = light.w.clone();
+    for (amps, name) in [(0.1, "x"), (0.7, "y"), (0.2, "z")] {
+        let from = many.pins.len();
+        many.pins.extend(["+", "-"].map(|p| PinAt { name: format!("{name}/in/{p}"), port: format!("{name}/in"), part: name.into(), ..PinAt::default() }));
+        many.loads.push(Load { pins: vec![from, from + 1], volts: Some(wide), amps: Some(amps), ..Load::default() });
+        for (k, on) in ["g/a", "psu/out/-"].into_iter().enumerate() {
+            many.cores.push(Core { wire: format!("{name}{k}"), ends: [Some(from + k), Some(light.pin(on))], ..awg(16, 10.) });
+        }
+    }
+    let many = Bench { w: many };
+    many.check().unless("power", p, "up to 13.5 V reach it while it draws little because the shared return carries the 2 A of n/in/(+ -), the 0.7 A of y/in/(+ -) and less from 2 more in the opposite direction");
+    same_in_any_order(&many.w, &[]);
+    rails(12., Some(0.5), (wide, 2.), (tight, 0.05)).check().unless("power", n, "up to 13 V");
+    rails(12., Some(0.5), (Volts(11., 13.1), 0.05), (wide, 2.)).check().fine("power", p);
+    // At 2 A the 10 mm common wire adds another 0.326 mV beyond the resistor's 1 V.
+    light.check().unless("power", p, "").notes[1].find("a source of at most 11.399 V").expect("allow for the common wire");
+    rails(11.399, Some(0.5), (tight, 0.05), (wide, 2.)).check().fine("power", p);
+    rails(11.4, Some(0.5), (tight, 0.05), (wide, 2.)).check().unless("power", p, "up to 12.4003");
+    let high_voltage = rails(120., Some(0.4), (Volts(110., 120.2), 1.), (Volts(100., 140.), 1.)).check();
+    let over = high_voltage.unless("power", p, "up to 120.4001");
+    assert!(over.notes[0].contains("at most 120.2 V") && over.notes[1].contains("at most 119.799 V"), "{over:?}");
+    rails(12., Some(0.), (tight, 0.05), (wide, 2.)).check().fine("power", p);
+    // Of the wire alone it is sure where all at full draw leave it too high, not where its own draw holds it down or the other's is typical.
+    let wire = |plus, minus| rails(12., None, (tight, plus), (wide, minus));
+    wire(0.1, 2.).check().no("power", p, "12.75 V reach it with all at full draw");
+    wire(1.8, 2.).check().unless("power", p, "up to 12.99 V");
+    let mut typical = wire(0.1, 2.);
+    typical.w.loads[1].typical = Some(("Acme".into(), None));
+    typical.check().unless("power", p, "based on Acme's typical 2 A");
+    // Too little stays a fault: 12 - 0.402 x 4 + 0.495 x 1, its own share cold and the other's warm.
+    wire(4., 1.).check().no("power", p, "10.89 V of psu/out/(+ 0)'s 12 V reach it");
+    // The rail is too high by itself, and higher still for that.
+    let high = rails(12.6, Some(0.5), (tight, 1.), (wide, 1.)).check();
+    let lifted = high.unless("power", p, "up to 12.6 V").notes.last().expect("what lifts it");
+    assert!(lifted.contains("up to 13.1 V") && lifted.contains("a source of at most 11.899 V"), "{lifted}");
+    let advice = &high.of("power", p).notes;
+    assert!(!advice.concat().contains("a source of at most 12.4 V"), "{advice:?}");
+    rails(11.899, Some(0.5), (tight, 1.), (wide, 1.)).check().fine("power", p);
+    rails(11.9, Some(0.5), (tight, 1.), (wide, 1.)).check().unless("power", p, "up to 12.4001");
+    // A coil always draws.
+    let mut coil = rails(12., Some(0.5), (tight, 1.8), (wide, 2.));
+    coil.w.loads[0].load = Some(LoadKind::Coil);
+    coil.check().fine("power", p);
+}
+
+/// The source it proposes is one the load can run on, at the source's own terminals and not at a tap.
+#[test]
+fn a_source_for_a_lifted_load() {
+    // The plus load behind `own` ohms and, with `beside`, on a tap.
+    let rails = |given: f64, common: f64, own: f64, beside: Option<f64>, plus: (Volts, f64), minus: f64| {
+        let mut b = Bench::default();
+        b.port("psu", "out", "+ 0 -");
+        b.gives("psu/out/+ 0", given, 5.);
+        b.gives("psu/out/0 -", given, 5.);
+        for (name, volts, amps) in [("p", plus.0, plus.1), ("n", Volts(8., 28.), minus)] {
+            b.port(name, "in", "+ -");
+            b.takes(&format!("{name}/in/+ -"), Some(volts), Some(amps));
+        }
+        for (name, ohms) in [("g", Some(common)), ("r", Some(own)), ("q", beside)] {
+            b.port(name, "", "a b");
+            ohms.into_iter().for_each(|ohms| b.join(&format!("{name}/a"), &format!("{name}/b"), How::Ohms(ohms), vec![]));
+        }
+        for (name, from, to) in [
+            ("a", "psu/out/+", "r/a"),
+            ("b", "r/b", "p/in/+"),
+            ("c", "p/in/-", "g/a"),
+            ("d", "g/a", "n/in/+"),
+            ("e", "n/in/-", "psu/out/-"),
+            ("f", "g/b", "psu/out/0"),
+            ("h", "r/b", "q/a"),
+            ("i", "q/b", "g/a"),
+        ] {
+            b.wire(name, from, to, &awg(10, 10.));
+        }
+        b.check()
+    };
+    let (p, tight) = ("p/in/(+ -)", Volts(11., 12.4));
+    // At 1.8 A it loses 0.9 V: 11.399 V would leave it 10.5 V.
+    let change = |said: &Said| said.unless("power", p, "").notes[1].clone();
+    assert!(!change(&rails(12., 0.5, 0., None, (tight, 1.8), 2.)).contains("a source of"));
+    assert!(change(&rails(12., 0.5, 0., None, (tight, 0.7), 2.)).contains("a source of at most 11.399 V"));
+    // Between two resistors of 10 ohm: (24 + 0.5 x 3.5) x 10 / 20.5 = 12.561 V.
+    let tap = |given| rails(given, 0.5, 10., Some(10.), (tight, 0.01), 3.5);
+    let lifted = tap(24.);
+    let says = lifted.unless("power", p, "up to 12.56 V");
+    assert!(says.notes[0].contains("psu/out/(+ 0) gives 24 V") && says.notes[1].contains("a source of at most 23.66"), "{says:?}");
+    tap(23.66).fine("power", p);
+    // A lamp whose resistor suits it is told of no source.
+    let lamp = rails(12., 0.02, 520., None, (Volts::of(2.), 0.02), 2.);
+    let lamp = lamp.fine("power", p);
+    assert!(lamp.notes[1].contains("up to 12.04 V") && !lamp.notes.concat().contains("a source of"), "{lamp:?}");
+    // A 2 A return through 1 ohm lifts the same lamp to (14 - 2) / 521 = 23 mA.
+    let hot = rails(12., 1., 520., None, (Volts::of(2.), 0.02), 2.);
+    let fault = hot.unless("power", p, "shared return");
+    let advice = fault.notes.concat();
+    let ohms = advice.split_once("a resistor of ").unwrap().1.split_once(" ohm").unwrap().0.parse::<f64>().unwrap();
+    assert!(ohms > 600. && ohms < 601. && advice.contains("23.03 mA"), "{fault:?}");
+    rails(12., 1., ohms, None, (Volts::of(2.), 0.02), 2.).fine("power", p);
+    let too_high = rails(12., 1., 360., None, (Volts::of(2.), 0.02), 2.);
+    let advice = too_high.no("power", p, "shared return").notes.concat();
+    assert!(advice.contains("a resistor of 600.") && !advice.contains("a resistor of 500 "), "{advice}");
+    // Changing the series resistor changes the tap itself. Replacing 270 ohm by 100
+    // would raise the peak lamp current from 24 mA to nearly 99 mA.
+    for r in [270., 100.] {
+        let divided = rails(12., 1., r, Some(100.), (Volts::of(2.), 0.02), 2.);
+        let fault = if r == 270. { divided.unless("power", p, "24.28 mA") } else { divided.no("power", p, "shared return") };
+        let notes = fault.notes.concat();
+        assert!(notes.contains("recalculate the peak load current") && !notes.contains("a resistor of "), "{fault:?}");
+    }
+}
+
+/// What a converter takes goes by what is on it: it is not at its full draw while that is idle.
+#[test]
+fn a_converters_own_ground_lead() {
+    let mut b = supply(24.);
+    b.port("reg", "in", "+ -");
+    b.port("reg", "out", "+ -");
+    b.takes("reg/in/+ -", Some(Volts(9., 24.2)), Some(2.));
+    let on = powered(&b.pins("reg/in/+ -"));
+    b.gives("reg/out/+ -", 5.2, 5.).when = vec![on];
+    b.join("reg/in/-", "reg/out/-", How::Copper, vec![]);
+    lamp(&mut b, "cam", 5., 0.1);
+    b.w.loads[1].volts = Some(Volts(4.75, 5.25));
+    for (name, from, to, mm) in
+        [("a", "psu/out/+", "reg/in/+", 10.), ("b", "reg/in/-", "psu/out/-", 3000.), ("c", "reg/out/+", "cam/in/+", 10.), ("d", "cam/in/-", "psu/out/-", 10.)]
+    {
+        b.wire(name, from, to, &awg(22, mm));
+    }
+    b.check().fine("power", "cam/in/(+ -)");
+    b.check().fine("power", "reg/in/(+ -)");
+}
+
+/// A Pi on a board's 5 V that returns to the supply takes its 3 A out of the board's own lead home, but only while it draws them.
+#[test]
+fn a_return_carries_more_while_an_opposing_draw_is_idle() {
+    let board = |input: f64, motor: f64, bears: f64| {
+        let mut b = supply(24.);
+        b.w.sources[0].trip = Some(30.);
+        for port in ["logic", "motor", "out"] {
+            b.port("brd", port, "+ -");
+        }
+        b.takes("brd/logic/+ -", Some(Volts(15., 28.)), Some(input));
+        b.takes("brd/motor/+ -", Some(Volts(12., 60.)), Some(motor));
+        let on = powered(&b.pins("brd/logic/+ -"));
+        b.gives("brd/out/+ -", 5., 8.).when = vec![on];
+        b.join("brd/logic/-", "brd/motor/-", How::Copper, vec![]);
+        b.join("brd/logic/-", "brd/out/-", How::Copper, vec![]);
+        b.port("pi", "in", "+ -");
+        b.takes("pi/in/+ -", Some(Volts(4.75, 5.25)), Some(3.));
+        for (name, from, to) in [("a", "psu/out/+", "brd/logic/+"), ("m", "psu/out/+", "brd/motor/+"), ("p", "brd/out/+", "pi/in/+"), ("q", "pi/in/-", "psu/out/-")] {
+            b.wire(name, from, to, &awg(10, 10.));
+        }
+        b.wire("home", "brd/logic/-", "psu/out/-", &Core { amps: Some((bears, 30.)), ..awg(16, 100.) });
+        b
+    };
+    let pi = "pi/in/(+ -)";
+    let twelve = board(12., 0., 10.);
+    let said = twelve.check();
+    let f = said.unless("current", "home", "unless pi/in/(+ -) always draws enough: its current runs against the rest, and while it draws little up to 12 A go through here");
+    assert!(f.value == Some(12.) && f.notes[0].contains("it carries 9 A"), "{f:?}");
+    same_in_any_order(&twelve.w, &[]);
+    board(12., 0., 12.).check().fine("current", "home");
+    // Without the Pi's 3 A in the sum it is a fault whatever the Pi does.
+    board(14., 0., 10.).check().no("current", "home", "it carries 11 A");
+    // A heater on that 5 V draws as long as the board has power.
+    let mut heater = board(12., 0., 10.);
+    heater.w.loads[2].load = Some(LoadKind::Resistive);
+    heater.check().fine("current", "home");
+    // The other way round: the motors may stop, but the 5 V for 3 A takes 15 W, 0.625 A of the 24 V, whatever else is idle.
+    board(0.8, 1.2, 2.4).check().fine("current", "home");
+    let said = board(0.8, 1.2, 2.3).check();
+    let f = said.unless("current", "home", "up to 2.38 A");
+    assert!((f.value.unwrap() - 2.375).abs() < 1e-9 && !f.notes[0].contains(&format!("unless {pi}")), "{f:?}");
+}
+
+/// A board's motor input draws whatever its 5 V does, through the 0 V they share: 5.1 V + 6.5 A x 0.04 ohm.
+#[test]
+fn a_boards_motor_input_lifts_its_5_v() {
+    // The 5 V is made of input `of`. The Pi on it returns to the supply.
+    let board = |motor: Option<f64>, of: &str| {
+        let mut b = supply(24.);
+        b.w.sources[0].trip = Some(15.);
+        for port in ["logic", "motor", "out"] {
+            b.port("brd", port, "+ -");
+        }
+        b.takes("brd/logic/+ -", Some(Volts(15., 28.)), Some(0.5));
+        b.takes("brd/motor/+ -", Some(Volts(12., 60.)), motor);
+        let on = powered(&b.pins(of));
+        b.gives("brd/out/+ -", 5.1, 8.).when = vec![on];
+        b.join("brd/logic/-", "brd/motor/-", How::Copper, vec![]);
+        b.join("brd/logic/-", "brd/out/-", How::Copper, vec![]);
+        b.port("pi", "in", "+ -");
+        b.takes("pi/in/+ -", Some(Volts(4.75, 5.25)), Some(0.3));
+        for (name, from, to) in [("a", "psu/out/+", "brd/logic/+"), ("m", "psu/out/+", "brd/motor/+"), ("p", "brd/out/+", "pi/in/+"), ("q", "pi/in/-", "psu/out/-")] {
+            b.wire(name, from, to, &awg(10, 10.));
+        }
+        // 0.04 ohm at the 80 degC of its insulation.
+        b.wire("home", "brd/logic/-", "psu/out/-", &Core { ohm_per_m: Some(0.04 / 1.2358), ..awg(10, 1000.) });
+        b
+    };
+    let (pi, logic) = ("pi/in/(+ -)", "brd/logic/+ -");
+    let lifted = board(Some(6.5), logic);
+    let said = lifted.check();
+    let says = said.unless("power", pi, "up to 5.36 V reach it while it draws little because the shared return carries the 6.5 A of brd/motor/(+ -)");
+    // 5.25 - (6.5 + 0.5) x 0.04: the logic input draws through that lead too.
+    // The grounds are one inside the board, so a second lead home for the motors only halves it. (Returned to the board: below.)
+    assert!(says.notes[1].contains("to the part that gives brd/out/(+ -), or reduce"), "{says:?}");
+    assert!(says.notes[1].contains("a source of at most 4.97 V") && says.left_out[0].contains("the draw of brd/logic/(+ -)"), "{says:?}");
+    same_in_any_order(&lifted.w, &[]);
+    // 4.77 V would do for the Pi with 0.05 V lost on its own way, but not once the motors stop.
+    let mut far = board(Some(11.5), logic);
+    far.w.loads[2].amps = Some(1.3);
+    assert!(!far.check().unless("power", pi, "up to 5.56 V").notes[1].contains("a source of"));
+    board(Some(3.), logic).check().fine("power", pi);
+    // Nobody says what the motors draw: a question, where what the supply can give would be too much.
+    let mut unsaid = board(None, logic);
+    unsaid.check().open("power", pi, "nothing says what brd/motor/(+ -) draws");
+    // Beside a stated heater they add to what is told. Behind a resistor of 1 kohm nobody need state a draw: 24 mA at the most.
+    let beside = |motor, amps, ohms| {
+        let mut b = board(motor, logic);
+        b.port("r", "", "a b");
+        b.port("aux", "in", "+ -");
+        b.takes("aux/in/+ -", None, amps);
+        b.join("r/a", "r/b", How::Ohms(ohms), vec![]);
+        for (name, from, to) in [("x", "psu/out/+", "r/a"), ("y", "r/b", "aux/in/+"), ("z", "aux/in/-", "brd/logic/-")] {
+            b.wire(name, from, to, &awg(10, 10.));
+        }
+        b.check()
+    };
+    beside(None, Some(6.5), 0.).unless("power", pi, "in the opposite direction, and more may reach it: nothing says what brd/motor/(+ -) draws");
+    beside(Some(1.), None, 1000.).fine("power", pi);
+    beside(Some(1.), None, 5.).open("power", pi, "nothing says what aux/in/(+ -) draws");
+    unsaid.w.sources[0].trip = Some(3.);
+    unsaid.w.sources[0].amps = Some(3.);
+    unsaid.check().fine("power", pi);
+    // Made of the motor input itself, that draw goes with the Pi's own.
+    is(board(Some(6.5), "brd/motor/+ -").check().fine("power", pi), NO_FAULT, "whether the draw of brd/motor/(+ -)");
+    // Returned to the board, or the motors on only while the logic is off.
+    let mut home = board(Some(6.5), logic);
+    home.core("q").ends[1] = Some(home.pin("brd/out/-"));
+    home.check().fine("power", pi);
+    let mut apart = board(Some(6.5), logic);
+    apart.port("k", "", "a b");
+    let off = Condition::Unpowered(apart.pins(logic));
+    apart.join("k/a", "k/b", How::Copper, vec![off]);
+    let motor = apart.pin("brd/motor/+");
+    apart.core("m").ends[1] = Some(apart.pin("k/a"));
+    apart.w.cores.push(Core { wire: "m2".into(), ends: [Some(apart.pin("k/b")), Some(motor)], ..awg(10, 10.) });
+    apart.check().fine("power", pi);
+}
+
 #[test]
 fn a_bleeder_after_a_shunt() {
     let mut b = supply(24.0);

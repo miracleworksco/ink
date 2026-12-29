@@ -68,11 +68,13 @@ impl Doc {
     fn attr_json(&mut self, c: &Sexp, path: &str, k: &str, v: &Value) -> R<serde_json::Value> {
         self.json_copied(v, c)?;
         let number = |me: &mut Self, f: NodeId| -> R<serde_json::Value> {
-            let why = match me.load_number(c, f) {
-                Ok(Some(x)) => {
+            let why = match me.load_settled(c, f) {
+                // Only a kind that reads it goes by it (`Doc::json_scalar`).
+                Ok((Some(x), Some(why))) => return Ok(serde_json::Value::String(crate::inexact::either_said(x, &why))),
+                Ok((Some(x), None)) => {
                     return serde_json::Number::from_f64(x).map(serde_json::Value::Number).ok_or_else(|| me.err(c, format!("'{path}''s attribute '{k}' is not a finite number")));
                 }
-                Ok(None) => "a field of x y z or t",
+                Ok((None, _)) => "a field of x y z or t",
                 Err(_) => "it reads a solved value or sampled data",
             };
             let said = format!("'{path}''s attribute '{k}' is no number a relation's kind can read: {why}");

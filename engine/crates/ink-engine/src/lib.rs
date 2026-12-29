@@ -13,7 +13,7 @@ use axum::extract::Request;
 use axum::http::StatusCode;
 use axum::http::header::AUTHORIZATION;
 use axum::middleware::{self, Next};
-use axum::routing::{get, post};
+use axum::routing::{get, head, post};
 use tokio::net::TcpListener;
 
 use crate::find_ink::find_ink;
@@ -240,6 +240,7 @@ async fn serve_http(args: CliArgs, started: Instant, engine: &Engine) -> anyhow:
         .route("/diagnostics", get(handle_diagnostics))
         .route("/examples", get(handle_examples))
         .route("/bundle", get(handle_bundle_with_headers))
+        .route("/bundle/{revision}/retired", head(http::handle_bundle_retired))
         .route("/events", get(handle_events))
         .route("/project", post(handle_project))
         .route("/open", post(handle_open))

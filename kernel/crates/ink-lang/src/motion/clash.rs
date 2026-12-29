@@ -42,6 +42,8 @@ const EARLIER: usize = 3;
 /// Where there is a clash one is found far sooner. Where there is none by a hair (a nut's thread on its screw's) a look may
 /// take a thousand times as long, and tells no more of when they meet than that it was not shown.
 const BRIEF: usize = 1 << 23;
+/// How many times as much the look may read that is at the moment a clash was found.
+const FOUND: usize = 16;
 /// What a look that settles nothing counts for, against one that does: it reads all it may.
 const OPEN_COUNTS: usize = 4;
 
@@ -65,7 +67,7 @@ pub fn clash(v: &mut ModelView, claim: &Claim, seen: f64, opts: ClaimOptions, lo
     };
     let Some(span) = v.motion else { return Ok(None) };
     let steps = v.doc.g.reachable(&v.doc.claim_roots(claim)).len();
-    let brief = (BRIEF / steps.max(1)).clamp(1 << 10, ink_kernel::query::BOXES / 16);
+    let brief = (BRIEF / steps.max(1)).clamp(1 << 7, ink_kernel::query::BOXES / 16);
     let mut looked: Vec<(f64, Seen)> = Vec::new();
     let look = |v: &mut ModelView, looked: &mut Vec<(f64, Seen)>, t: f64, boxes: usize| -> Result<bool, InkError> {
         if let Some(x) = looked.iter().find(|x| x.0 == t) {
@@ -81,8 +83,8 @@ pub fn clash(v: &mut ModelView, claim: &Claim, seen: f64, opts: ClaimOptions, lo
         looked.sort_by(|a, b| a.0.total_cmp(&b.0));
         Ok(is)
     };
-    // As long as it takes: this one was found before.
-    look(v, &mut looked, seen, ink_kernel::query::BOXES)?;
+    // Longer: this one was found before. (Not as long as it takes: shown again to the last digit it may take minutes.)
+    look(v, &mut looked, seen, (FOUND * brief).min(ink_kernel::query::BOXES))?;
     look(v, &mut looked, span.0, brief)?;
     // The end, the middle, and between them at no even step: a part that goes round a whole number of times stands the same
     // way at every one of those. Stopped early they are still spread over all of it.

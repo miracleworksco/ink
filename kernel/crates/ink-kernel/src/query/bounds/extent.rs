@@ -43,23 +43,23 @@ pub(in crate::query) fn extent_now(tape: &Arc<Tape>, ctx: &Ctx, window: (V3, V3)
     if limit.reached() { Extent::Stopped } else { Extent::Unbounded }
 }
 
-pub(in crate::query) struct Found {
-    limit: Limit,
+pub(in crate::query) struct Found<'a> {
+    limit: Limit<'a>,
     results: HashMap<Vec<usize>, Result<Extent, usize>>,
     searches: HashMap<Vec<usize>, Covers>,
     /// Each member of a union keeps its own walks, so the members are bounded side by side
     /// and a larger budget resumes each where it stopped.
-    members: HashMap<usize, Found>,
+    members: HashMap<usize, Found<'a>>,
 }
 
-impl Default for Found {
+impl Default for Found<'_> {
     fn default() -> Self {
         Self::with(Limit::current())
     }
 }
 
-impl Found {
-    fn with(limit: Limit) -> Self {
+impl<'a> Found<'a> {
+    fn with(limit: Limit<'a>) -> Self {
         Self { limit, results: HashMap::new(), searches: HashMap::new(), members: HashMap::new() }
     }
 }
@@ -396,7 +396,7 @@ struct Covers {
     waiting: [Option<(Extent, Option<Exterior>)>; 2],
 }
 
-impl Found {
+impl Found<'_> {
     pub(in crate::query) fn search(&mut self, tape: &Arc<Tape>, set: &[usize], ctx: &Ctx, window: (V3, V3), budget: usize) -> Option<Extent> {
         let limit = self.limit;
         if limit.reached() {

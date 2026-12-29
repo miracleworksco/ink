@@ -120,8 +120,14 @@ impl<'a> Effort<'a> {
         };
         // Band: the masses' proven bounds, spinning bodies read round (`shaken`), and rounding through the
         // couplings (two opposed 1e18 N loads on a gear erase its mesh's reaction).
+        let unresolved = r.is_some_and(|r| run.model.omitted_reaction_load(r).is_some());
         let within_band = |mut fact: Fact, load: f64, masses: f64, shaken: f64, rounding: f64| {
             fact.value = Some(load);
+            if unresolved {
+                fact.band = Some((0.0, f64::INFINITY));
+                fact.notes.push("The possible wire load on this support is unknown.".into());
+                return fact;
+            }
             let off = sum_up([masses, shaken, rounding].into_iter());
             // A NaN band is kept: Fact::range refuses it.
             if off != 0.0 {

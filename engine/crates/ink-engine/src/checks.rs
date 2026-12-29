@@ -407,7 +407,7 @@ pub(crate) type Checked = (CheckRun, Option<PendingSearch>);
 // The child must remain supervised while the first answer sits in the
 // engine queue. Dropping a JoinSet cancels its task, even before join_next.
 #[derive(Debug)]
-pub(crate) struct PendingSearch(tokio::task::JoinSet<anyhow::Result<(String, String, ExitStatus)>>);
+pub(crate) struct PendingSearch(tokio::task::JoinSet<anyhow::Result<Option<(String, String, ExitStatus)>>>, tempfile::TempDir);
 
 pub(crate) async fn run_ink_check_importing(ink_bin: &Path, model_path: &Path, dirs: &[PathBuf], timeout: Duration) -> anyhow::Result<Checked> {
     let dir = tempfile::tempdir()?;
@@ -423,8 +423,8 @@ pub(crate) async fn run_ink_check_importing(ink_bin: &Path, model_path: &Path, d
             let report = std::fs::read_to_string(checked)?;
             let mut search = tokio::task::JoinSet::new();
             let output = tokio::time::timeout(timeout, process.output());
-            search.spawn(async move { output.await.context("ink require timed out")? });
-            return Ok((parse_ink_check_output(&report, "", true), Some(PendingSearch(search))));
+            search.spawn(async move { output.await.ok().transpose() });
+            return Ok((parse_ink_check_output(&report, "", true), Some(PendingSearch(search, dir))));
         }
         let (stdout, stderr, status) = process.output().await?;
         Ok((parse_ink_check_output(&stdout, &stderr, status.success()), None))
@@ -434,8 +434,10 @@ pub(crate) async fn run_ink_check_importing(ink_bin: &Path, model_path: &Path, d
 
 impl PendingSearch {
     pub(crate) async fn requirements(mut self, names: &[String]) -> anyhow::Result<CheckRun> {
-        let (stdout, stderr, status) = self.0.join_next().await.context("missing requirement search")???;
-        requirement_output(stdout, stderr, status, names)
+        match self.0.join_next().await.context("missing requirement search")??? {
+            Some((stdout, stderr, status)) => requirement_output(stdout, stderr, status, names),
+            None => interrupted(self.1.path(), names),
+        }
     }
 }
 
@@ -447,8 +449,23 @@ pub async fn run_ink_require(ink: &Path, model: &Path, names: &[String], dirs: &
     let mut args = vec!["require".to_owned(), "--timeout=10".to_owned()];
     args.extend(names.iter().map(|name| format!("--name={name}")));
     let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
-    let (stdout, stderr, status) = run_ink(ink, &args, model, dirs, timeout).await?;
-    requirement_output(stdout, stderr, status, names)
+    let dir = tempfile::tempdir()?;
+    let process = launch(ink, &args, model, dirs, Some(dir.path()))?;
+    match tokio::time::timeout(timeout, process.output()).await {
+        Ok(result) => {
+            let (stdout, stderr, status) = result?;
+            requirement_output(stdout, stderr, status, names)
+        }
+        Err(_) => interrupted(dir.path(), names),
+    }
+}
+
+// Only newline-terminated rows survived the kill. The usual caller still
+// verifies all fingerprints before these answers can reach the scene.
+fn interrupted(dir: &Path, names: &[String]) -> anyhow::Result<CheckRun> {
+    let bytes = std::fs::read(dir.join("answers")).context("ink require timed out")?;
+    let doc = ink_cli::interrupted_requirements(&bytes).context("ink require timed out")?;
+    parse_require_doc(&doc, names)
 }
 
 fn requirement_output(stdout: String, stderr: String, status: ExitStatus, names: &[String]) -> anyhow::Result<CheckRun> {
@@ -477,17 +494,25 @@ pub fn unfinished_requirements(names: &[String], stopped: bool) -> CheckRun {
 }
 
 fn parse_require(stdout: &str, names: &[String]) -> anyhow::Result<CheckRun> {
-    use CheckOutcome::{Fail, Pass, Warn};
+    parse_require_doc(&serde_json::from_str(stdout)?, names)
+}
 
-    let doc: Value = serde_json::from_str(stdout)?;
+fn parse_require_doc(doc: &Value, names: &[String]) -> anyhow::Result<CheckRun> {
+    use CheckOutcome::{Fail, Pass, Warn};
     let rows = doc["requirements"].as_array().filter(|_| doc["ok"] == true).context("invalid ink require report")?;
     if doc["stopped"] == true && rows.is_empty() && sources_of(&doc["sources"]).is_none() {
         anyhow::bail!("ink require timed out");
     }
-    let by_name: HashMap<_, _> = rows.iter().filter_map(|row| Some((row["name"].as_str()?, row))).collect();
-    let mut run = CheckRun { sources: sources_of(&doc["sources"]), case_sources: case_sources(&doc)?, stopped: doc["stopped"] == true, ..Default::default() };
-    for name in names {
-        let row = by_name.get(name.as_str()).copied().unwrap_or(&Value::Null);
+    // The search of the wiring finds faults no one asked about by name: crossed signals, a supply on the wrong pin.
+    let (found, asked): (Vec<_>, Vec<_>) = rows.iter().partition(|r| r["searched_for_faults"] == true);
+    let by_name: HashMap<_, _> = asked.into_iter().filter_map(|row| Some((row["name"].as_str()?, row))).collect();
+    let found = found.into_iter().filter(|r| r["verdict"] == "no").filter_map(|row| Some((row["name"].as_str()?, row)));
+    let mut run = CheckRun { sources: sources_of(&doc["sources"]), case_sources: case_sources(doc)?, stopped: doc["stopped"] == true, ..Default::default() };
+    let asked = names.iter().map(|name| (name.as_str(), by_name.get(name.as_str()).copied().unwrap_or(&Value::Null)));
+    for (name, row) in asked.chain(found) {
+        let searched = row["searched_for_faults"] == true;
+        // (A design may give a requirement of its own the name of one of the search's.)
+        let same = if searched && names.iter().any(|n| n == name) { "#found" } else { "" };
         let verdict = row["verdict"].as_str().unwrap_or("not checked");
         // The time ran out before this one was settled. That says nothing about the design: with no row it stays
         // among the declared requirements still to run, not a warning.
@@ -515,7 +540,9 @@ fn parse_require(stdout: &str, names: &[String]) -> anyhow::Result<CheckRun> {
                 Warn if verdict == "yes" => "Not proven",
                 Warn => verdict,
             };
-            let reason = row["why"].as_str().or_else(|| row["hint"].as_str()).or(omitted).unwrap_or(reason);
+            // What the search found, and what mends it, stand in its notes.
+            let notes = row["notes"].as_array().filter(|_| searched).into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
+            let reason = Some(notes.as_str()).filter(|n| !n.is_empty()).or_else(|| row["why"].as_str()).or_else(|| row["hint"].as_str()).or(omitted).unwrap_or(reason);
             match row["accuracy"].as_f64().filter(|&v| v > 0.) {
                 Some(accuracy) if reason == "proven to its accuracy" => format!("Proven to {accuracy}"),
                 Some(accuracy) => format!("{reason} · accuracy {accuracy}"),
@@ -535,7 +562,7 @@ fn parse_require(stdout: &str, names: &[String]) -> anyhow::Result<CheckRun> {
         } else {
             CheckTarget::default()
         };
-        run.results.push(CheckResult { id: format!("require:{name}"), name: name.clone(), status, detail, part: None, target });
+        run.results.push(CheckResult { id: format!("require:{name}{same}"), name: name.to_owned(), status, detail, part: None, target });
         run.passed += usize::from(status == Pass);
         run.failed += usize::from(status == Fail);
     }
@@ -569,6 +596,13 @@ fn launch(ink_bin: &Path, args: &[&OsStr], model_path: &Path, dirs: &[PathBuf], 
     let mut command = Command::new(ink_bin);
     if let Some(dir) = session {
         command.env("INK_CHECK_SESSION", dir);
+    }
+    // Checks with a session and weighing run automatically, often together.
+    // A proof requested by the user has no session and keeps its usual budget.
+    if (session.is_some() || what == "mass")
+        && let Some(threads) = std::env::var_os("INK_BACKGROUND_RAYON_THREADS")
+    {
+        command.env("RAYON_NUM_THREADS", threads);
     }
     // Plugins inherit this group, separate from the viewer's own processes.
     #[cfg(unix)]

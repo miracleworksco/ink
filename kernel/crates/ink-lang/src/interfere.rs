@@ -11,8 +11,10 @@ use std::sync::Arc;
 mod judging;
 mod looks;
 mod planning;
+mod posed;
 mod run;
 mod spacing;
+mod spun;
 #[cfg(test)]
 mod tests;
 mod turn;
@@ -20,7 +22,7 @@ mod turn;
 pub use self::judging::Row;
 pub use self::planning::{Excuse, at_one_moment, default_items, plan, plan_where};
 pub use self::run::{Watch, shared_volume};
-pub use self::spacing::{Ask, KeepOut, Near, Spacing, gap_accuracy, keep_apart, keep_out_item};
+pub use self::spacing::{Ask, KeepOut, Near, Spacing, gap_accuracy, keep_apart, keep_out_item, knowing};
 
 /// The accuracy asked where none is given, mm: a micron, or finer where the file's own dimensions are. A pin 0.02 mm too big
 /// for its hole does not go in, at rest or at any moment of a motion.

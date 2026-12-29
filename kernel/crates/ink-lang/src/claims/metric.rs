@@ -105,6 +105,9 @@ fn metric_claim_at(v: &mut ModelView, m: &FormMetric, c: Comparison, res: Option
     let mut exact = measured.proven;
     if let Ok(x) = measured.value.clone() {
         let measured_status = status;
+        // Offer an alternative only when it covers every disputed reading. An unread material, for
+        // instance, still prevents a verdict after a user leaves out the bound between samples.
+        let mut optional = Some(Vec::new());
         for ex in &measured.excluded {
             let (e, side) = match &ladder {
                 Some(Ok(l)) if !ex.singular => l.excluded_error(ex.key),
@@ -140,20 +143,21 @@ fn metric_claim_at(v: &mut ModelView, m: &FormMetric, c: Comparison, res: Option
                 refused = true;
                 let u = undecided.get_or_insert_with(Default::default);
                 u.0.push(format!("it {} on a value that leaves out {}. {effect}", measured_status.as_str(), ex.what));
-                let offered = v.doc.registry.exclusions(m.metric).iter().any(|(key, _)| *key == ex.key);
-                u.1.push(if offered {
-                    format!(
-                        "{}; or leave it out on purpose, inside the claim after its bound: (require NAME ({} {} ...{} (excluding {}))), and the claim is then on what is read without it",
-                        ex.decide,
-                        m.metric,
-                        m.form,
-                        m.of_clause(),
-                        ex.key
-                    )
-                } else {
-                    ex.decide.clone()
-                });
+                u.1.push(ex.decide.clone());
+                if let Some(keys) = &mut optional {
+                    if v.doc.registry.exclusions(m.metric).iter().any(|(key, _)| *key == ex.key) {
+                        if !keys.contains(&ex.key) {
+                            keys.push(ex.key);
+                        }
+                    } else {
+                        optional = None;
+                    }
+                }
             }
+        }
+        if let (Some(u), Some(keys)) = (&mut undecided, optional) {
+            let keys = [excluding, &keys].concat().join(" ");
+            u.1.push(format!("to check only what remains, write (require NAME ({} {} ...{} (excluding {keys})))", m.metric, m.form, m.of_clause()));
         }
     }
     let mut grid: Option<String> = None;
@@ -177,7 +181,7 @@ fn metric_claim_at(v: &mut ModelView, m: &FormMetric, c: Comparison, res: Option
         let u = undecided.get_or_insert_with(Default::default);
         u.0.push(format!("{read_as} on a grid that cannot see the part: {why}"));
         u.1.push(format!(
-            "refine (res r){where_res}: to under four times the width of a gap or wall it cannot see (split to an eighth, two of its cells across it), or as it says for a curve; or close the gap, thicken the wall or round the curve in the model"
+            "refine (res r){where_res} to less than four times the width of a gap, wall or material layer so at least two cells span it after subdivision. For a curve, use the suggested resolution or round it. For a flat material interface, turn the part until that face lines up with a grid plane. Finer cells alone cannot resolve a tilted or curved interface"
         ));
     }
     if (status != Status::Unknown || banded(&measured) && !refused)

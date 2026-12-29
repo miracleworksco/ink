@@ -3,6 +3,7 @@ use crate::providers::{FIXED_SHORTFALL, Shared, unmeasured, unseparated};
 use crate::supports::Support;
 use crate::{Ctx, Model, Moment, Serve, V3, command, model, split};
 use ink_core::graph::{NodeId, Var};
+use ink_core::interval::{I, mag};
 use ink_lang::{Doc, Form, ParamProvider, Reader, Refused, Steps, Xf};
 use std::sync::Arc;
 
@@ -114,17 +115,27 @@ impl ParamProvider for Reacting {
     }
 
     fn error(&self, params: &[f64], t: f64) -> Option<Vec<f64>> {
+        Some(self.error_intervals(params, t)?.into_iter().map(mag).collect())
+    }
+
+    fn error_intervals(&self, params: &[f64], t: f64) -> Option<Vec<I>> {
         let (model, _) = self.shared.model().ok()?;
-        let m = model.at(t);
-        let (_, map) = self.values(&m, params, t).ok()?;
-        let (force, moment) = model.reaction_rounding(self.index, &m, self.origin(&m, params, t, map.is_some()));
-        let mass = match &map {
-            None => m.mass_reach(self.index, &self.frame_at(&m, params, t)).to_vec(),
-            Some(map) => m.mass_reach_mapped(self.index, &map.iter().flatten().copied().collect::<Vec<_>>()),
-        };
-        let widths: Vec<f64> = spread(map.as_deref(), force, moment).iter().zip(mass).map(|(r, x)| ink_core::interval::add_up(*r, x)).collect();
-        let widths = with_coupled(widths, &self.coupled(model, &m, params, t, model.span, |b| b.0));
-        widths.iter().any(|x| *x != 0.0).then_some(widths)
+        if model.omitted_reaction_load(self.index).is_some() {
+            return Some(vec![I::ENTIRE; self.owns.len()]);
+        }
+        model.bearing_errors(t, |m| {
+            if model.reaction_refused(self.index, m).is_some() {
+                return None;
+            }
+            let (values, map) = self.values(m, params, t).ok()?;
+            let (force, moment) = model.reaction_rounding(self.index, m, self.origin(m, params, t, map.is_some()));
+            let mass = match &map {
+                None => m.mass_reach(self.index, &self.frame_at(m, params, t)).to_vec(),
+                Some(map) => m.mass_reach_mapped(self.index, &map.iter().flatten().copied().collect::<Vec<_>>()),
+            };
+            let widths = spread(map.as_deref(), force, moment).iter().zip(mass).map(|(r, x)| ink_core::interval::add_up(*r, x)).collect();
+            Some((values, with_coupled(widths, &self.coupled(model, m, params, t, model.span, |b| b.0))))
+        })
     }
 
     fn note(&self) -> Option<String> {
@@ -154,8 +165,18 @@ impl ParamProvider for Reacting {
         let pulled = unseparated(model).filter(|_| model.coupled(self.index));
         let fixed = model.fixed_reaches(self.index).then(|| FIXED_SHORTFALL.to_string());
         let loose = model.bears_unpaired(self.index).then(|| UNPAIRED.to_string());
-        let notes: Vec<String> =
-            with.into_iter().chain(line).chain(pulled).chain(table).chain(fixed).chain(loose).chain(model.spin_centre_note(self.index)).chain(model.moved_by_t_note()).collect();
+        let hub = model.bearing_open(self.index).then(|| BEARING_OPEN.to_string());
+        let notes: Vec<String> = with
+            .into_iter()
+            .chain(line)
+            .chain(pulled)
+            .chain(table)
+            .chain(fixed)
+            .chain(loose)
+            .chain(hub)
+            .chain(model.spin_centre_note(self.index))
+            .chain(model.moved_by_t_note())
+            .collect();
         (!notes.is_empty()).then(|| notes.join("; "))
     }
 }
@@ -218,13 +239,14 @@ impl Reacting {
     }
 
     fn values(&self, m: &Moment, params: &[f64], t: f64) -> Result<(Vec<f64>, Option<Vec<[[f64; 6]; 6]>>), String> {
+        let w = &m.reactions[self.index];
         if self.supports.is_empty() {
-            let (f, mo) = self.wrench(m, params, t);
+            let (f, mo) = self.wrench(w, params, t);
             return Ok((f.into_iter().chain(mo).collect(), None));
         }
         let model = &self.shared.model()?.0;
         let parts = self.parts(model, m, params, t, false);
-        let (shares, map, _) = split::split_located(&m.reactions[self.index], &parts, self.drive, self.named).map_err(|why| format!("its split among its supports: {why}"))?;
+        let (shares, map, _) = split::split_located(w, &parts, self.drive, self.named).map_err(|why| format!("its split among its supports: {why}"))?;
         Ok((shares.into_iter().flatten().collect(), Some(map)))
     }
 
@@ -248,8 +270,7 @@ impl Reacting {
             .collect()
     }
 
-    fn wrench(&self, m: &Moment, params: &[f64], t: f64) -> (V3, V3) {
-        let w = &m.reactions[self.index];
+    fn wrench(&self, w: &model::Wrench, params: &[f64], t: f64) -> (V3, V3) {
         match &self.frame {
             Some((frame, _)) => {
                 let ctx = Ctx::new(t, params.to_vec());
@@ -305,17 +326,21 @@ impl Divided {
         let o = [w.frame[9], w.frame[10], w.frame[11]];
         m.mass_w
             .of(index)
+            .chain(run.model.bearing_moves(index, t))
             .filter_map(|(ref df, ref dm)| {
                 if !model::known_change(df, dm) {
                     return Some((vec![[f64::INFINITY; 6]; base.len()], f64::INFINITY));
                 }
-                let moved = model::Wrench::of(std::array::from_fn(|k| w.force[k] + df[k]), std::array::from_fn(|k| w.moment[k] + dm[k]), w.frame);
-                let (shares, ..) = split::split_located(&moved, &parts, self.by.drive, true).ok()?;
+                let (shares, ..) = split::split_located(&moved(w, df, dm), &parts, self.by.drive, true).ok()?;
                 let d = shares.iter().zip(&base).map(|(a, b)| std::array::from_fn(|i| a[i] - b[i])).collect();
                 Some((d, thrust_move(thrust.as_ref().map(|t| &t.1), o, df, dm)))
             })
             .collect()
     }
+}
+
+fn moved(w: &model::Wrench, df: &V3, dm: &V3) -> model::Wrench {
+    model::Wrench::of(ink_core::v3::add(w.force, *df), ink_core::v3::add(w.moment, *dm), w.frame)
 }
 
 fn thrust_move(row: Option<&[f64; 6]>, o: [f64; 3], df: &[f64; 3], dm: &[f64; 3]) -> f64 {
@@ -373,6 +398,7 @@ pub fn reaction_moves(run: &command::Read, path: &str, t: f64, local: Option<&[f
     let frame = m.reactions[index].frame;
     m.mass_w
         .of(index)
+        .chain(run.model.bearing_moves(index, t))
         .map(|(ref df, ref dm)| {
             if !model::known_change(df, dm) {
                 return ([f64::INFINITY; 3], [f64::INFINITY; 3]);
@@ -460,6 +486,9 @@ pub fn reaction_in(run: &command::Read, path: &str, t: f64, local: &[f64; 12]) -
 
 const UNPAIRED: &str = "a routed belt's loss is friction at the parts power enters it by (DYNAMICS.md, Couplings), in the reactions carrying them; \
      what reacts it through the belt's other parts' supports, shares the belt's bending sets, is not found and not in them";
+
+pub const BEARING_OPEN: &str = "while a turning part carries a belt's or cord's wheels past one off it that drives them, efficiency does not say whether that \
+     wheel loses in its own bearing or against the turning part (DYNAMICS.md, Couplings): it reads the second, and a claim holds only where both do";
 
 #[cfg(test)]
 mod tests {

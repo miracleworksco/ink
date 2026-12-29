@@ -127,6 +127,8 @@ const LAST: f64 = 4.0;
 /// never timed.
 const LOOKS: usize = 64;
 const ALL_LOOKS: usize = 512;
+/// How many clashes are looked into beside each other, by as many looks each.
+const WAVE: usize = 16;
 
 /// [`describe`] on its own allowance: running out leaves rows not settled, and never marks the answer stopped.
 /// Without `settled`, only what stays open is explained.
@@ -151,34 +153,51 @@ pub(super) fn explain(
 /// One it could not say this of says why.
 fn first_clashes(s: &mut Session, items: &[Item], pairs: &[Pair], zones: &[Option<u32>], rows: &mut [J], accuracy: f64) {
     let mut left = ALL_LOOKS;
-    for (p, row) in pairs.iter().zip(rows) {
-        let Answer::Moving { check } = &p.answer else { continue };
-        if check.status != Status::Fails {
-            continue;
-        }
-        let named = |k: usize| items.iter().find(|it| it.label == p.items[k]);
-        let alone = format!("ask this one alone: --target {},{}", p.items[0], p.items[1]);
-        let not_looked_for = if ink::stop::reached() {
-            format!("the time limit passed first. Give a larger --timeout, or {alone}")
-        } else if left == 0 {
-            format!("the clashes listed before this one were looked into first. Mend those, or {alone}")
-        } else if let (Some(a), Some(b), Some(t), false) = (named(0), named(1), check.motion.as_ref().and_then(|m| m.motion.t), p.set_aside) {
-            let zone = p.zones.iter().filter_map(|&k| zones[k]).reduce(|x, y| s.doc.g.min(x, y));
-            let looks = Cell::new(left.min(LOOKS));
-            left -= looks.get();
-            over_the_motion(s, (a, b), zone, (t, check.asked.unwrap_or(accuracy)), row, &looks, &ink::stop::reached);
-            left += looks.get();
-            match ink::stop::reached() {
-                true => format!("the time limit passed on the way. Give a larger --timeout, or {alone}"),
-                false => "the clash was not found again where it was found: its own row says all that is known of it".to_string(),
-            }
-        } else {
-            "it is no plain overlap at a moment of the motion: its own row says what it is".to_string()
-        };
-        if row["first_clash"].is_null() {
-            row["first_clash"] = json!({ "not_looked_for": not_looked_for });
-        }
+    let fails = |p: &Pair| matches!(&p.answer, Answer::Moving { check } if check.status == Status::Fails);
+    let clashes: Vec<usize> = (0..pairs.len()).filter(|&k| fails(&pairs[k])).collect();
+    if clashes.is_empty() {
+        return;
     }
+    let named: std::collections::HashSet<&str> = clashes.iter().flat_map(|&k| &pairs[k].items).map(String::as_str).collect();
+    let met: Vec<Item> = items.iter().filter(|it| named.contains(it.label.as_str())).cloned().collect();
+    ink::lang::interfere::knowing(s, &met, |s| {
+        // Some beside each other, as many on any machine: what is said must not depend on it.
+        for now in clashes.chunks(WAVE) {
+            let each = (left / now.len()).min(LOOKS);
+            let looked = s.on_copies(now, |s, &k| first_clash(s, items, &pairs[k], zones, &rows[k], accuracy, each));
+            for (&k, (row, looks)) in now.iter().zip(looked) {
+                rows[k] = row;
+                left = left.saturating_sub(looks);
+            }
+        }
+    });
+}
+
+/// `row` of a pair that clashes in motion with what [`first_clashes`] adds, and how many of the `most` moments it may look
+/// at it did.
+fn first_clash(s: &mut Session, items: &[Item], p: &Pair, zones: &[Option<u32>], row: &J, accuracy: f64, most: usize) -> (J, usize) {
+    let (mut row, looks) = (row.clone(), Cell::new(most));
+    let Answer::Moving { check } = &p.answer else { return (row, 0) };
+    let named = |k: usize| items.iter().find(|it| it.label == p.items[k]);
+    let alone = format!("ask this one alone: --target {},{}", p.items[0], p.items[1]);
+    let not_looked_for = if ink::stop::reached() {
+        format!("the time limit passed first. Give a larger --timeout, or {alone}")
+    } else if most == 0 {
+        format!("the clashes listed before this one were looked into first. Mend those, or {alone}")
+    } else if let (Some(a), Some(b), Some(t), false) = (named(0), named(1), check.motion.as_ref().and_then(|m| m.motion.t), p.set_aside) {
+        let zone = p.zones.iter().filter_map(|&k| zones[k]).reduce(|x, y| s.doc.g.min(x, y));
+        over_the_motion(s, (a, b), zone, (t, check.asked.unwrap_or(accuracy)), &mut row, &looks, &ink::stop::reached);
+        match ink::stop::reached() {
+            true => format!("the time limit passed on the way. Give a larger --timeout, or {alone}"),
+            false => "the clash was not found again where it was found: its own row says all that is known of it".to_string(),
+        }
+    } else {
+        "it is no plain overlap at a moment of the motion: its own row says what it is".to_string()
+    };
+    if row["first_clash"].is_null() {
+        row["first_clash"] = json!({ "not_looked_for": not_looked_for });
+    }
+    (row, most - looks.get())
 }
 
 /// Adds to the still rows of `rows`: `allowed_overlap` where a declared contact holds an overlap, `overlap` and a hint
@@ -221,6 +240,8 @@ fn describe(s: &mut Session, items: &[Item], pairs: &[Pair], rows: &mut [J], acc
         tell.push((k, check.status, frame, tol, ask));
     }
     let turn = |r: &Rigid, v: V3| std::array::from_fn(|i| (0..3).map(|k| r.r[i][k] * v[k]).sum());
+    // They stand to each other at every moment as at this one: asked at it alone, over no motion they ride together.
+    let motion = s.motion.take();
     let found = s.side_by_side(&asks, |s, (a, b, frame, tol, clash)| {
         if ink::stop::reached() || std::time::Instant::now() >= until {
             return Found::Overlap(None);
@@ -232,6 +253,7 @@ fn describe(s: &mut Session, items: &[Item], pairs: &[Pair], rows: &mut [J], acc
             None => Found::Overlap(bare(s, fa, fb, *tol).filter(|o| o.is_none() || !ink::stop::reached()).map(|o| o.map(|(at, depth)| (home.apply(at), depth)))),
         }
     });
+    s.motion = motion;
     for (k, status, frame, tol, ask) in tell {
         let (p, row, found) = (&pairs[k], &mut rows[k], found[ask]);
         // Proven clear without its contacts, they hold nothing here.

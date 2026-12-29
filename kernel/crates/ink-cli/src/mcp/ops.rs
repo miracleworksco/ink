@@ -96,9 +96,7 @@ pub(super) fn schema(cmd: &str, k: &str) -> J {
         ("share", "verify") => (json!({"type":"string"}), "Read the verification badge from a JSON report."),
         ("share", "grid") => (json!({"type":["number","string"],"exclusiveMinimum":0}), "Grid cells across the longest scene dimension."),
         ("share", "no-fit") => (json!({"type":"boolean"}), "Disable fitting for the shared scene."),
-        ("interfere", "accuracy") => {
-            (json!({"type":["number","string"]}), "How deep the parts may share a point and still pass, mm (default 0.001). Flat faces pass up to twice this.")
-        }
+        ("interfere", "accuracy") => (json!({"type":["number","string"]}), help),
         ("ray", "accuracy") => (json!({"type":["number","string"]}), "Material a ray is in for less than this may be passed over, mm (default 1e-9 of its length)."),
         ("distance", "accuracy") => (json!({"type":["number","string"]}), "How closely the two bounds meet, mm."),
         (_, "accuracy") => (json!({"type":["number","string"]}), "Max simplification error, mm (0 = uniform)."),
@@ -124,6 +122,7 @@ pub(super) fn schema(cmd: &str, k: &str) -> J {
             | "load"
             | "verbose"
             | "clean"
+            | "load-pose"
             | "no-labels"
             | "no-note"
             | "no-contact-zones"

@@ -378,6 +378,7 @@ type ShowModel<'a> = dyn FnMut(Opened) -> Result<(), String> + Send + 'a;
 /// motion, once known, with the frame that tells of it where that is still to be sent.
 struct Playing<'a, 'b> {
     publish: &'a mut ShowFrame<'b>,
+    rejected: Option<String>,
     up: bool,
     lacking: Option<String>,
     moves: Option<(motion::BuiltMotion, Vec<String>)>,
@@ -385,11 +386,21 @@ struct Playing<'a, 'b> {
 }
 
 impl Playing<'_, '_> {
+    fn offer(&mut self, frame: PreviewFrame, cx: &OpenCtx) -> Result<(), String> {
+        // The motion and fit workers can both publish. Once rejected, neither may send another frame.
+        cx.check()?;
+        (self.publish)(frame).inspect_err(|e| {
+            // A fit may see the stop before the motion thread returns this error.
+            self.rejected = Some(e.clone());
+            cx.abandoned.store(true, Ordering::Relaxed);
+        })
+    }
+
     /// The motion, on the picture that is up.
-    fn send(&mut self) -> Result<(), String> {
+    fn send(&mut self, cx: &OpenCtx) -> Result<(), String> {
         let Some(mut moving) = self.unsent.take_if(|_| self.up) else { return Ok(()) };
         moving.notes.extend(self.lacking.clone());
-        (self.publish)(PreviewFrame::Moving(moving))
+        self.offer(PreviewFrame::Moving(moving), cx)
     }
 }
 
@@ -500,7 +511,12 @@ pub fn open_doc(doc: ink::lang::Doc, path: &Path, o: &Options) -> Result<Opened,
     open_doc_cached(doc, path, o, None)
 }
 
-pub fn open_doc_cached(mut doc: ink::lang::Doc, path: &Path, o: &Options, cache: Option<&BodyCache>) -> Result<Opened, String> {
+pub fn open_doc_cached(doc: ink::lang::Doc, path: &Path, o: &Options, cache: Option<&BodyCache>) -> Result<Opened, String> {
+    open_doc_until(doc, path, o, cache, None)
+}
+
+/// As `open_doc_cached`, with the cancellation of the load that read this document.
+pub fn open_doc_until(mut doc: ink::lang::Doc, path: &Path, o: &Options, cache: Option<&BodyCache>, cancel: Option<&AtomicBool>) -> Result<Opened, String> {
     // As `open_here` loads it: with the values asked, then knowing the sweep. What it was loaded with is stale.
     let from = doc.reloader();
     if o.sweep.is_some() || from.as_ref().is_some_and(|f| f.sweep().is_some()) {
@@ -512,7 +528,7 @@ pub fn open_doc_cached(mut doc: ink::lang::Doc, path: &Path, o: &Options, cache:
             doc = from.given(&o.params, Some(&known)).map_err(|e| format!("sweep: {}", said(e)))?;
         }
     }
-    open_loaded(doc, path, o, cache, FitNow::All, None, Instant::now(), &mut Vec::new(), None, Follow::Nobody)
+    open_loaded(doc, path, o, cache, FitNow::All, cancel, Instant::now(), &mut Vec::new(), None, Follow::Nobody)
 }
 
 /// The sweep a load has to know of. A routed cable the param moves is laid out at one value of it, unless the load
@@ -602,6 +618,8 @@ struct OpenCtx<'a> {
     cache: Option<&'a BodyCache>,
     generation: Option<u64>,
     cancel: Option<&'a AtomicBool>,
+    /// This attempt failed, even if its caller still wants other work.
+    abandoned: Arc<AtomicBool>,
     on_progress: Option<&'a (dyn Fn(OpenProgress) + Sync)>,
     phase: Phases,
 }
@@ -612,7 +630,13 @@ impl OpenCtx<'_> {
     }
 
     fn stopped(&self) -> bool {
-        self.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+        self.abandoned.load(Ordering::Relaxed) || self.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+    }
+
+    /// Detached workers can outlive both the document and this open.
+    fn stop_proofs(&self, doc: &ink::lang::Doc) -> impl Fn() -> bool + Clone + use<> {
+        let (abandoned, cancelled) = (self.abandoned.clone(), doc.cancelled());
+        move || abandoned.load(Ordering::Relaxed) || cancelled()
     }
 }
 
@@ -636,9 +660,8 @@ fn open_loaded(
     on_progress: Option<&(dyn Fn(OpenProgress) + Sync)>,
     mut follow: Follow<'_>,
 ) -> Result<Opened, String> {
-    let check_cancelled = || {
-        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) { Err("cancelled".to_string()) } else { Ok(()) }
-    };
+    let stopped = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    let check_cancelled = || if stopped() { Err("cancelled".to_string()) } else { Ok(()) };
     let generation = cache.map(|c| c.begin_in(Layers::of(path)));
     check_cancelled()?;
     file_keys.extend(doc.files_to_watch().cloned());
@@ -647,7 +670,7 @@ fn open_loaded(
     let studies = studies(&doc);
     let document_studies = document_studies(&doc);
     check_cancelled()?;
-    let (mut items, what) = items_for(&mut doc, o.target.as_deref())?;
+    let (mut items, what) = bodies::items_until(&mut doc, o.target.as_deref(), &stopped)?;
     let guesses = doc.show_guesses(&mut items);
     // (Before anything asks after them.)
     let laying = doc.drop_unlaid(&mut items, &guesses);
@@ -682,12 +705,16 @@ fn open_loaded(
     let windows = ((o.windows_per_s * (t1 - t0)).ceil().min(o.most_windows as f64) as usize).max(1);
     let window_ends = bodies::window_ends(t0, t1, windows);
     let windows = window_ends.len() - 1;
-    let runs = match &o.strands {
-        Some(make) => make.0(&doc),
-        None if o.pieces => crate::strands::wires(&doc),
-        None => Vec::new(),
+    let (runs, timeline) = match &o.strands {
+        Some(make) => (make.0(&doc), None),
+        None if o.pieces => {
+            let pose = (o.sweep.is_none() && guessed == 0 && laying == 0 && guesses.is_empty()).then_some(&ctx0);
+            let (groups, key) = doc.live_wires_at(pose);
+            (crate::strands::wires(groups), key)
+        }
+        None => (Vec::new(), None),
     };
-    let back = if o.strands.is_none() && !runs.is_empty() { crate::strands::wires(&doc) } else { Vec::new() };
+    let back = if o.strands.is_none() && !runs.is_empty() { crate::strands::wires(doc.live_wires()) } else { Vec::new() };
     let live_params = if runs.is_empty() || o.strands.is_some() {
         Vec::new()
     } else {
@@ -718,39 +745,33 @@ fn open_loaded(
         runs: Arc::new(std::sync::Mutex::new(runs)),
         back: Arc::new(std::sync::Mutex::new(back)),
         slots: Vec::new(),
+        timeline,
         params: doc.params.iter().map(|p| p.name.clone()).collect(),
         base: ctx0.clone(),
         swept: o.sweep.as_ref().and_then(|s| Some((doc.param_index(&s.name)?, s.clone()))),
         span: (o.sweep.is_some() || doc.t_span.is_some()).then_some((t0, t1)),
     });
     let load_s = began.elapsed().as_secs_f64();
-    let cx = OpenCtx { o, sweep, ctx0, all, t0, t1, windows, cache, generation, cancel, on_progress, phase: Phases::new(began) };
+    let cx = OpenCtx { o, sweep, ctx0, all, t0, t1, windows, cache, generation, cancel, abandoned: Arc::default(), on_progress, phase: Phases::new(began) };
+    let attempt = crate::load::Stopper::new(cx.abandoned.clone());
     cx.phase.mark("load");
 
     let began = Instant::now();
+    // (The model is opened behind a first picture, or a guess, and proves them.)
+    let prove = match now {
+        FitNow::For(s) if s <= 0.0 => bodies::Prove::Later,
+        FitNow::For(_) => bodies::Prove::Beside,
+        // (Opened again for what its proofs came to, they are waited for: taken to end within the window where one is
+        // not read back in time, as a busy or slow machine's is not, it would be opened again for as long as that is so.)
+        _ if matches!(follow, Follow::Viewer(_, true) | Follow::App(_, _, true)) => bodies::Prove::Now,
+        // (Over the model as it was, a save is to be one step, its proofs and all.)
+        _ if matches!(follow, Follow::App(..)) && !o.over_whole => bodies::Prove::After,
+        _ if matches!(follow, Follow::Viewer(..) | Follow::App(..)) || guessed > 0 => bodies::Prove::Beside,
+        _ => bodies::Prove::Now,
+    };
     // A progressive open draws its first picture still: a body whose shape reads t is bounded
     // there where the span starts, and over the whole span alongside (`Settling`).
-    let extracted = bodies::extract_bodies(
-        &mut doc,
-        path,
-        items,
-        item_products,
-        &window_ends,
-        matches!(follow, Follow::App(..)),
-        // (The model is opened behind a first picture, or a guess, and proves them.)
-        match now {
-            FitNow::For(s) if s <= 0.0 => bodies::Prove::Later,
-            FitNow::For(_) => bodies::Prove::Beside,
-            // (Opened again for what its proofs came to, they are waited for: taken to end within the window where one is
-            // not read back in time, as a busy or slow machine's is not, it would be opened again for as long as that is so.)
-            _ if matches!(follow, Follow::Viewer(_, true) | Follow::App(_, _, true)) => bodies::Prove::Now,
-            // (Over the model as it was, a save is to be one step, its proofs and all.)
-            _ if matches!(follow, Follow::App(..)) && !o.over_whole => bodies::Prove::After,
-            _ if matches!(follow, Follow::Viewer(..) | Follow::App(..)) || guessed > 0 => bodies::Prove::Beside,
-            _ => bodies::Prove::Now,
-        },
-        &cx,
-    );
+    let extracted = bodies::extract_bodies(&mut doc, path, items, item_products, &window_ends, matches!(follow, Follow::App(..)), prove, &cx);
     // (To weigh a part or run a solve may have loaded the file again since, at another size: what that read is behind the model too.)
     note_reads(&reads, file_keys, &mut files);
     let bodies::ExtractedBodies { mut bodies, placed, labels, placed_on, products, undrawn, left_out, mut whole, finish_notes, unsolved, settling, mut unproven, at_item } =
@@ -789,6 +810,7 @@ fn open_loaded(
     let strands = strands.map(|s| crate::strands::Opened { slots, ..s });
     let instances: Vec<_> = placed.iter().zip(&starts).map(|(&(body, _), &xf)| crate::scene::Instance { body, xf }).collect();
     let reach = |bodies: &[bodies::Source], i: usize| if i < n_placed { (bodies[placed[i].0 as usize].lo, bodies[placed[i].0 as usize].hi) } else { frames[i - n_placed].reach };
+    let stop_proofs = cx.stop_proofs(&doc);
     // The motion reads each body's bounds. Once it has them, `doc` (the full kernel graph, ~650 MiB
     // on large assemblies such as a 1,155-body robot) is dropped and trimmed before the exact `fit_stream` runs: beside
     // the rest, as that alone takes 0.07 s of a printer.
@@ -948,10 +970,12 @@ fn open_loaded(
     let beside = motion::Beside::default();
     let (app, mut viewer) = match &mut follow {
         Follow::Nobody => (None, None),
-        Follow::App(publish, ..) => (Some(Mutex::new(Playing { publish, up: false, lacking: None, moves: None, unsent: None })), None),
+        Follow::App(publish, ..) => (Some(Mutex::new(Playing { publish, rejected: None, up: false, lacking: None, moves: None, unsent: None })), None),
         Follow::Viewer(on_model, _) => (None, Some(on_model)),
     };
     std::thread::scope(|s| {
+        // Stop the searches on an early return, before joining the thread that bounds moving bodies.
+        let guard = attempt;
         let found = std::sync::mpsc::channel();
         if !settling.is_empty() {
             let (settling, cx, tx) = (&settling, &cx, found.0);
@@ -1036,7 +1060,7 @@ fn open_loaded(
         // picture, or else to play on what of the model is up by then.
         let play = |(inputs, doc), bodies: &[bodies::Source], at: &Layout| -> Result<_, String> {
             let reaches: Vec<(V, V)> = (0..n_placed + frames.len()).map(|i| reach(bodies, i)).collect();
-            let (app, motion_for, beside) = (app.as_ref().expect("an app follows"), &motion_for, &beside);
+            let (app, motion_for, beside, cx) = (app.as_ref().expect("an app follows"), &motion_for, &beside, &cx);
             let (mut lo, mut hi) = (at.lo, at.hi);
             let made = move || {
                 let (built, notes) = motion_for((inputs, doc), false, Some(beside));
@@ -1046,8 +1070,7 @@ fn open_loaded(
                 });
                 let mut app = app.lock().unwrap();
                 (app.moves, app.unsent) = (Some((built, notes)), moving);
-                // (Whoever wants no more of it says so to the fits too.)
-                _ = app.send();
+                app.send(cx)
             };
             std::thread::Builder::new()
                 .name("ink-open-motion".into())
@@ -1055,7 +1078,6 @@ fn open_loaded(
                 .spawn_scoped(s, made)
                 .map_err(|e| format!("a thread for the motion of {}: {e}", path.display()))
         };
-        let _leaving = beside.leave();
         let mut playing = match motion.take_if(|_| app.is_some()) {
             Some(inputs) => Some(play(inputs, &bodies, &at)?),
             None => None,
@@ -1065,7 +1087,7 @@ fn open_loaded(
         let mut proved = true;
         if settled && pass.fit_later == 0 {
             if app.is_some() {
-                bodies::Unproven::begin(&mut unproven, &cx);
+                bodies::Unproven::begin(&mut unproven, &cx, stop_proofs.clone());
             }
             let by = began.checked_add(budget);
             for u in unproven.iter().filter(|_| app.is_some()) {
@@ -1086,7 +1108,7 @@ fn open_loaded(
             let still = motion::BuiltMotion { motion: None, motion_off: (0., 0), motion_kept: false, motion_s: 0., cut: false };
             if let Some(playing) = playing.take_if(|_| again) {
                 beside.end();
-                playing.join().map_err(|_| "following the motion panicked")?;
+                playing.join().map_err(|_| "following the motion panicked")??;
             }
             let moves = {
                 let mut app = app.lock().unwrap();
@@ -1112,19 +1134,19 @@ fn open_loaded(
             let shown = !o.over_whole || preview.fit.lacking.is_empty();
             if shown {
                 let mut app = app.lock().unwrap();
-                (app.publish)(PreviewFrame::First(Box::new(preview)))?;
+                app.offer(PreviewFrame::First(Box::new(preview)), &cx)?;
                 (app.up, app.lacking) = (true, lacking);
                 // (Where it was known only while that was made.)
-                app.send()?;
+                app.send(&cx)?;
             }
             cx.check()?;
-            bodies::Unproven::begin(&mut unproven, &cx);
+            bodies::Unproven::begin(&mut unproven, &cx, stop_proofs.clone());
             if !settled {
                 motion = settle(&mut bodies, &mut whole, &mut held, true)?;
                 at = Layout::of(&instances, &bodies, o.grid);
                 playing = Some(play(motion.take().ok_or("the bodies' bounds were never settled")?, &bodies, &at)?);
             }
-            let mut patched = |frame: PreviewFrame| (app.lock().unwrap().publish)(frame);
+            let mut patched = |frame: PreviewFrame| app.lock().unwrap().offer(frame, &cx);
             pass = match done {
                 Some(pass) => pass,
                 None => fit_pass::fit_bodies(&mut bodies, &instances, at.size, FitNow::All, true, &cx, shown.then_some(fit_pass::Updates::Patches(&layout, &mut patched)))?,
@@ -1133,7 +1155,7 @@ fn open_loaded(
         let is_preview = matches!(now, FitNow::PreviewFor(_));
         beside.end();
         if let Some(playing) = playing {
-            playing.join().map_err(|_| "following the motion panicked")?;
+            playing.join().map_err(|_| "following the motion panicked")??;
         }
         let (moves, notes) = match app.as_ref().and_then(|app| app.lock().unwrap().moves.take()) {
             Some(moves) => moves,
@@ -1146,8 +1168,13 @@ fn open_loaded(
         if let (Some(c), Some(g)) = (cache, generation) {
             c.end(g);
         }
+        // A successful provisional save or guess hands these proofs on to the next open.
+        if left > 0 && prove == bodies::Prove::Beside {
+            _ = guard.take();
+        }
         Ok(opened)
     })
+    .map_err(|e| app.and_then(|a| a.into_inner().unwrap().rejected).unwrap_or(e))
 }
 
 /// Bounds over the span never settle within a preview's budget (the only progressive opens tests make).

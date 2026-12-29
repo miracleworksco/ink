@@ -2,12 +2,16 @@
 //! read as a reaction is. Where the lines of declared couplings may pass a load from one to another and statics leaves
 //! open how much, those share it by their limits (`split_efforts`). A part that moves with them and that nothing declared
 //! carries could load any of them, and neither reading says which: theirs are refused.
+//!
+//! And a motor whose drive moves with no coordinate at a moment, an arm waiting while others move: what the coordinates need
+//! says nothing of what it holds, which is its own joint's load.
 
 use super::couplings::times_up;
 use super::drives::{dot_n, effort_split};
 use super::{Actuator, Model, Moment, Num, Sets, V3, Wrench};
 use ink_core::eval::Ctx;
 use ink_core::interval::add_up;
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 /// The motors of one set of coordinates, more of them, with its drives of a fixed effort, than the coordinates they move.
@@ -17,14 +21,20 @@ pub(super) struct Drives {
     pub(super) held: Vec<usize>,
     /// Some a simulation commands and some not.
     mixed: bool,
-    /// Their joints' reactions, as `motors` and then `held`.
-    joints: Vec<(usize, usize)>,
     /// What moves with them that no joint, balance or belt carries.
     pub(super) loose: Vec<String>,
     reading: OnceLock<Reading>,
     /// Taken as joined by a test (`joined`).
     #[cfg(test)]
     taken: bool,
+}
+
+/// The joint of an actuator that may be read there: one of `Drives`, or one that may stand still while its coordinates move.
+pub(super) struct Joint {
+    reaction: usize,
+    axis: usize,
+    /// What is placed or moved with its coordinates, or on it by a formula of t, and may be carried by it or not.
+    loose: Vec<String>,
 }
 
 enum Reading {
@@ -108,7 +118,6 @@ pub(super) fn sharing(actuators: &[Actuator], simulated: &[usize], nq: usize, at
                 axes,
                 motors,
                 held,
-                joints: Vec::new(),
                 loose: Vec::new(),
                 reading: OnceLock::new(),
                 #[cfg(test)]
@@ -118,15 +127,34 @@ pub(super) fn sharing(actuators: &[Actuator], simulated: &[usize], nq: usize, at
         .collect()
 }
 
+/// Whether an actuator reads coordinates, and may move with none of them at some moment.
+pub(super) fn may_stand(a: &Actuator) -> bool {
+    !a.coupled.is_empty() && a.along.iter().all(|n| !matches!(n, Num::C(x) if *x != 0.0))
+}
+
+impl Joint {
+    /// Once the reactions are known, each carrying `carried`.
+    pub(super) fn of(model: &Model, a: usize, axis: usize, carried: &[HashSet<String>], adrift: &[(String, Vec<usize>)]) -> Option<Joint> {
+        let path = &model.actuators[a].path;
+        let reaction = model.reactions.iter().position(|r| r.path == *path)?;
+        let mut loose: Vec<String> = adrift.iter().filter(|(_, on)| model.own_coords(a).any(|k| on.contains(&k))).map(|(l, _)| l.clone()).collect();
+        let on = &carried[reaction];
+        loose.extend(model.unlinked.iter().filter(|(p, by)| by.contains(path) && !on.contains(p)).map(|(p, _)| p.clone()));
+        // One a formula of t places on it may be elsewhere at some moment: a part a gripper picks up.
+        loose.extend(model.driven_by_nothing.iter().filter(|l| on.contains(*l)).cloned());
+        loose.sort_unstable();
+        loose.dedup();
+        Some(Joint { reaction, axis, loose })
+    }
+}
+
 impl Drives {
-    /// Once the reactions are known: `axis` is each actuator's joint's.
-    pub(super) fn finish(&mut self, model: &Model, axis: &[usize], adrift: &[(String, Vec<usize>)]) {
+    /// Once the reactions are known.
+    pub(super) fn finish(&mut self, model: &Model, adrift: &[(String, Vec<usize>)]) {
         #[cfg(test)]
         if self.taken {
             let _ = self.reading.set(Reading::Linked);
         }
-        let on = |a: usize| model.reactions.iter().position(|r| r.path == model.actuators[a].path).expect("a motor's joint is among the reactions");
-        self.joints = self.motors.iter().chain(&self.held).map(|&a| (on(a), axis[a])).collect();
         let mut add = |l: &String| {
             if !self.loose.contains(l) {
                 self.loose.push(l.clone());
@@ -135,14 +163,10 @@ impl Drives {
         let mut own = adrift.iter().filter(|(_, on)| on.iter().any(|k| self.axes.contains(k))).peekable();
         match own.peek() {
             Some(_) => own.for_each(|(l, _)| add(l)),
-            None => self.joints.iter().flat_map(|&(r, _)| &model.reactions[r].moves_with).for_each(&mut add),
+            None => self.motors.iter().chain(&self.held).flat_map(|&a| &model.reactions[model.joint(a).0].moves_with).for_each(&mut add),
         }
         let mine = |by: &[String]| self.motors.iter().any(|&a| by.contains(&model.actuators[a].path));
         model.unlinked.iter().filter(|(_, by)| mine(by)).for_each(|(p, _)| add(p));
-    }
-
-    fn joint(&self, a: usize) -> (usize, usize) {
-        self.joints[self.motors.iter().chain(&self.held).position(|&b| b == a).expect("one of its drives")]
     }
 }
 
@@ -157,6 +181,17 @@ pub(super) struct Read {
 }
 
 impl Model {
+    /// The reaction and axis of the joint actuator `a` is read at.
+    pub(super) fn joint(&self, a: usize) -> (usize, usize) {
+        let j = self.joints[a].as_ref().expect("a motor read at its joint");
+        (j.reaction, j.axis)
+    }
+
+    /// Whether actuator `a`, moving by `along` with each coordinate, moves with none of them here: nothing they need is its.
+    fn stands(&self, a: usize, along: &[f64]) -> bool {
+        self.joints[a].is_some() && !self.commanded(a) && along.iter().all(|x| *x == 0.0)
+    }
+
     pub(super) fn drives_of(&self, a: usize) -> Option<&Drives> {
         self.drives.iter().find(|d| d.motors.contains(&a))
     }
@@ -165,7 +200,7 @@ impl Model {
         ink_kernel::once::get_or_compute(&d.reading, || {
             let at = self.span.map_or(vec![t], |(a, b)| [0.137, 0.5, 0.811].map(|x| a + x * (b - a)).to_vec());
             let still = vec![false; self.groups.len()];
-            let moments: Vec<Moment> = at.iter().map(|&t| self.compute_raw(t, self.ctx(t), &still, None, &[]).0).collect();
+            let moments: Vec<Moment> = at.iter().map(|&t| self.compute_raw(t, self.ctx(t), &still, None, &[], &[]).0).collect();
             let apart = "give each group of motors that moves on its own a coordinate of its own (an argument of its own, passed the same motion)";
             let all = self.named(&d.motors);
             if d.mixed {
@@ -192,7 +227,7 @@ impl Model {
                 .iter()
                 .map(|m| {
                     let all: Vec<usize> = d.motors.iter().chain(&d.held).copied().collect();
-                    let by = self.open_shares(m, &all.iter().map(|&a| self.joint_of(d, a)).collect::<Vec<_>>());
+                    let by = self.open_shares(m, &all.iter().map(|&a| self.joint_of(a)).collect::<Vec<_>>());
                     let reached: Vec<usize> = all.iter().zip(&by).filter(|(_, r)| r.iter().any(|x| *x != 0.0)).map(|x| *x.0).collect();
                     let open = rank(&by, &(0..by.first().map_or(0, Vec::len)).collect::<Vec<_>>());
                     let joined: Vec<usize> = reached.iter().copied().filter(|a| d.motors.contains(a)).collect();
@@ -227,14 +262,15 @@ impl Model {
     /// The motors read at their own joints at `t`, from the loads there and what each coordinate asks for.
     pub(super) fn read_own(&self, t: f64, reactions: &[Wrench], f: &[f64], bm: &[Vec<f64>], (lo, hi): (&[f64], &[f64])) -> Vec<Read> {
         let nq = self.coords.len();
-        let mut out = Vec::new();
+        let own = |a: usize| {
+            let (r, axis) = self.joint(a);
+            let (force, moment) = reactions[r].local();
+            if self.actuators[a].turn { moment[axis] } else { force[axis] }
+        };
+        let standing = (0..bm.len()).filter(|&a| self.stands(a, &bm[a]));
+        let mut out: Vec<Read> = standing.map(|a| Read { a, effort: own(a), joints: vec![(a, 1.0)], pm: vec![0.0; nq] }).collect();
         for d in &self.drives {
             let Reading::Own { joined: sharing } = self.reading(d, t) else { continue };
-            let own = |a: usize| {
-                let (r, axis) = d.joint(a);
-                let (force, moment) = reactions[r].local();
-                if self.actuators[a].turn { moment[axis] } else { force[axis] }
-            };
             let read: Vec<usize> = d.motors.iter().copied().filter(|a| !sharing.contains(a)).collect();
             let loads: Vec<f64> = read.iter().map(|&a| own(a)).collect();
             let rest: Vec<f64> = (0..nq)
@@ -250,7 +286,7 @@ impl Model {
                 let split = effort_split(&rows, &span, &vec![0.0; rows.len()], nq).0;
                 sharing.iter().zip(split).for_each(|(&a, row)| pm[a] = row);
             }
-            for &a in &d.motors {
+            for &a in d.motors.iter().filter(|&&a| !self.stands(a, &bm[a])) {
                 let share = if sharing.contains(&a) { dot_n(&pm[a], &rest) } else { 0.0 };
                 let here = read.iter().position(|&b| b == a);
                 let joints = read.iter().map(|&b| (b, f64::from(u8::from(a == b)) - dot_n(&pm[a], &bm[b]))).filter(|x| x.1 != 0.0).collect();
@@ -260,10 +296,10 @@ impl Model {
         out
     }
 
-    /// `m`, its motors that nothing joins read at their own joints. `rounded` and `mass_f` are how far a coordinate's need is
-    /// rounded by its couplings, and how far its bodies' measures may move it.
+    /// `m`, its motors that nothing joins, and those standing still, read at their own joints. `rounded` and `mass_f` are how
+    /// far a coordinate's need is rounded by its couplings, and how far its bodies' measures may move it.
     pub(super) fn own_joints(&self, m: &mut Moment, (rounded, mass_f): (&[f64], &[f64])) {
-        if self.drives.is_empty() || m.unsolved.is_some() {
+        if m.unsolved.is_some() {
             return;
         }
         for r in self.read_own(m.t, &m.reactions, &m.f, &m.bm, (&m.lo, &m.hi)) {
@@ -283,9 +319,9 @@ impl Model {
         }
     }
 
-    fn at_joints(&self, joints: &Joints, band: impl Fn(usize, usize, bool) -> f64) -> f64 {
+    pub(super) fn at_joints(&self, joints: &Joints, band: impl Fn(usize, usize, bool) -> f64) -> f64 {
         joints.iter().fold(0.0, |s, &(b, w)| {
-            let (r, axis) = self.drives_of(b).expect("a motor read at its joint").joint(b);
+            let (r, axis) = self.joint(b);
             add_up(s, times_up(w.abs(), band(r, axis, self.actuators[b].turn)))
         })
     }
@@ -312,21 +348,57 @@ impl Model {
         if let Some(why) = self.unsplit(a, m) {
             return Some(why);
         }
-        let Some(d) = self.drives_of(a) else { return self.unshared(a, m) };
+        let stands = self.stands(a, &m.bm[a]);
+        let Some(d) = self.drives_of(a) else { return if stands { self.standing_refusal(a, m, lossless) } else { self.unshared(a, m) } };
         if self.commanded(a) {
             return None;
         }
         if let Reading::Unknown(why) = self.reading(d, m.t) {
             return Some(why.clone());
         }
+        if stands {
+            return self.standing_refusal(a, m, lossless);
+        }
         if d.motors.len() == 1 {
             return self.helped_out(d, a, m);
         }
         let unfound = m.joints[a].iter().find_map(|&(b, _)| {
-            let r = d.joint(b).0;
+            let r = self.joint(b).0;
             self.static_refusal(r).map(String::from).or_else(|| self.moved_by_t(r)).or_else(|| self.reaction_unfound(r, m, lossless))
         });
         unfound.or_else(|| self.unborne(d, m))
+    }
+
+    /// Why what motor `a` holds, standing still, is not known: that is its joint's load alone, whatever the coordinates need.
+    fn standing_refusal(&self, a: usize, m: &Moment, lossless: bool) -> Option<String> {
+        let loose = &self.joints[a].as_ref()?.loose;
+        if !loose.is_empty() {
+            return Some(format!(
+                "at t = {} its drive stands still whatever the coordinates it reads do, so it gives what its joint holds, and nothing declared says whether that joint \
+                 carries {} then, placed or moved by a formula: place each on the frame of the part that carries it, or give it a joint of its own and declare what \
+                 drives that (relate A B KIND)",
+                m.t,
+                loose.join(", ")
+            ));
+        }
+        // How much of what a wheel loses reaches a part that carries it and stands still is not settled: a moving one's share has
+        // a jump at rest.
+        let ctx = Ctx::new(m.t, self.params.clone());
+        let runs = |c: &super::Coupled| c.ends.iter().flat_map(super::End::chain).any(|i| i.rate.at(&ctx) != 0.0);
+        let (r, path) = (self.joint(a).0, &self.actuators[a].path);
+        let carries = |c: &super::Coupled| c.side[r] != 0 && c.ends.iter().flat_map(|e| &e.carriers).any(|i| i.joint == *path);
+        if let Some(c) = self.losing(&self.actuators[a].coupled, m.t).find(|c| carries(c) && runs(c)) {
+            return Some(format!(
+                "at t = {} its drive stands still and carries an end of {}, which runs and loses some of what it passes: how much of that loss it holds is not known. \
+                 For an answer, {}",
+                m.t,
+                c.name,
+                super::refusal::LOSS_AS_LOAD
+            ));
+        }
+        // What rides a motion nothing supplies is not held as written, whatever this motor gives.
+        let unsupplied = || self.reactions[r].coords.iter().find_map(|&k| m.unpowered[k].map(|u| self.unsupplied(m, k, u)));
+        self.static_refusal(r).map(String::from).or_else(|| self.moved_by_t(r)).or_else(|| self.couplings_unfound(r, m, lossless)).or_else(unsupplied)
     }
 
     /// Whether motor `a` is past its limits by its share of a load that is past what all the motors on it can give together, though
@@ -343,8 +415,9 @@ impl Model {
         if !found
             || !known
             || self.springs.is_some()
+            || self.stands(a, &m.bm[a])
             || matches!(self.reading(d, m.t), Reading::Unknown(_))
-            || super::refusal::within(m.effort[a], self.effort_band(a, m), m.lo[a], m.hi[a], tol) != Some(false)
+            || self.effort_within(a, m, tol) != Some(false)
         {
             return false;
         }
@@ -370,7 +443,7 @@ impl Model {
             return None;
         }
         let alone = d.held.iter().fold(m.effort[a], |x, &h| x + m.lo[h] * dot_n(&m.pm[a], &m.bm[h]));
-        let holds = |x: f64| super::refusal::within(x, self.effort_band(a, m), m.lo[a], m.hi[a], 0.0);
+        let holds = |x: f64| self.within_limits(a, m, x, 0.0);
         (holds(alone) != holds(m.effort[a])).then(|| {
             let of = if self.actuators[a].turn { "N mm" } else { "N" };
             let (it, held) = (self.named(&[a]), self.named(&d.held));
@@ -384,8 +457,8 @@ impl Model {
     }
 
     /// Drive `a`'s joint: its reaction, axis and whether it turns.
-    fn joint_of(&self, d: &Drives, a: usize) -> (usize, usize, bool) {
-        let (r, axis) = d.joint(a);
+    fn joint_of(&self, a: usize) -> (usize, usize, bool) {
+        let (r, axis) = self.joint(a);
         (r, axis, self.actuators[a].turn)
     }
 
@@ -400,7 +473,7 @@ impl Model {
         let all: Vec<usize> = d.held.iter().chain(&d.motors).copied().collect();
         let alone = d.motors.iter().all(|&a| self.reads_joint_alone(a, m));
         if !(alone && d.held.is_empty()) {
-            let joints: Vec<_> = all.iter().map(|&a| (self.joint_of(d, a), gives(a))).collect();
+            let joints: Vec<_> = all.iter().map(|&a| (self.joint_of(a), gives(a))).collect();
             if let Some((i, off)) = self.unmet_joint(m, &joints) {
                 let of = |a: usize| if self.actuators[a].turn { "N mm" } else { "N" };
                 let motors = self.named(&d.motors);
@@ -477,7 +550,7 @@ impl Model {
 
     /// Whether the joint effort `a` is read at, no reflected inertia being found for it, carries any mass.
     pub(crate) fn carries_mass(&self, a: usize) -> bool {
-        self.drives_of(a).is_some_and(|d| self.bodies.iter().any(|b| b.mass > 0.0 && b.of.contains(&d.joint(a).0)))
+        self.joints[a].as_ref().is_some_and(|j| self.bodies.iter().any(|b| b.mass > 0.0 && b.of.contains(&j.reaction)))
     }
 
     /// Whether effort `a` is read at its joint alone, its coordinates' balance no part of it.
@@ -485,9 +558,9 @@ impl Model {
         !m.joints[a].is_empty() && m.pm[a].iter().all(|x| *x == 0.0)
     }
 
-    /// Every motor that may be read at its own joint: its reaction, axis and whether it turns.
+    /// Every actuator that may be read at its own joint: its reaction, axis and whether it turns.
     pub(super) fn own_rows(&self) -> impl Iterator<Item = (usize, usize, bool)> + '_ {
-        self.drives.iter().flat_map(|d| d.motors.iter().zip(&d.joints).map(|(&a, &(r, axis))| (r, axis, self.actuators[a].turn)))
+        (0..self.actuators.len()).filter(|&a| self.joints[a].is_some()).map(|a| self.joint_of(a))
     }
 
     /// Which of `own_rows` bounds effort `a` over a step; None where its coordinates' need shared out does.
@@ -496,18 +569,23 @@ impl Model {
         match self.reading(d, self.span.map_or(0.0, |s| s.0)) {
             Reading::Linked | Reading::Helped => return Ok(None),
             Reading::Unknown(why) => return Err(why.clone()),
-            Reading::Own { joined } if !joined.contains(&a) && !(0..self.couplings.len()).any(|c| self.reaches(c, d.joint(a).0)) => {}
+            Reading::Own { joined } if !joined.contains(&a) && !(0..self.couplings.len()).any(|c| self.reaches(c, self.joint(a).0)) => {}
             Reading::Own { .. } => {
                 let others = "other motors read its coordinate, and it is read at its own joint, which couplings load";
                 return Err(format!("{others}: give each motor a coordinate of its own, passed the same motion, to have it bounded between its moments"));
             }
         }
-        Ok(self.drives.iter().flat_map(|d| &d.motors).position(|&b| b == a))
+        Ok(Some(self.own_place(a)))
+    }
+
+    /// Where actuator `a` is among `own_rows`.
+    pub(super) fn own_place(&self, a: usize) -> usize {
+        self.joints[..a].iter().flatten().count()
     }
 
     /// Whether a coupling given a (share WEIGHT) loads the joint motor `a` turns.
     fn shares(&self, d: &Drives, a: usize) -> bool {
-        d.motors.contains(&a) && (0..self.couplings.len()).any(|c| self.couplings[c].share.is_some() && self.reaches(c, d.joint(a).0))
+        d.motors.contains(&a) && (0..self.couplings.len()).any(|c| self.couplings[c].share.is_some() && self.reaches(c, self.joint(a).0))
     }
 
     /// What effort `a`'s reading takes for granted, where other motors read its coordinates.
@@ -548,6 +626,15 @@ impl Model {
     }
 }
 
+impl super::step_key::InputKey for Joint {
+    fn put(&self, fp: &mut ink_core::graph::Fingerprint) {
+        let Self { reaction, axis, loose } = self;
+        reaction.put(fp);
+        axis.put(fp);
+        loose.put(fp);
+    }
+}
+
 impl super::step_key::InputKey for Drives {
     fn put(&self, fp: &mut ink_core::graph::Fingerprint) {
         let Self {
@@ -555,7 +642,6 @@ impl super::step_key::InputKey for Drives {
             motors,
             held,
             mixed,
-            joints,
             loose,
             reading: _,
             #[cfg(test)]
@@ -565,7 +651,6 @@ impl super::step_key::InputKey for Drives {
         motors.put(fp);
         held.put(fp);
         mixed.put(fp);
-        joints.put(fp);
         loose.put(fp);
         #[cfg(test)]
         taken.put(fp);

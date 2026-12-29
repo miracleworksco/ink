@@ -37,7 +37,7 @@ pub(super) struct ExtractedBodies {
     pub(super) finish_notes: Vec<String>,
     pub(super) unsolved: Unsolved,
     pub(super) settling: Settling,
-    /// Still bodies taken to end within the kernel's window while that is proved (`proved_soon`).
+    /// Still bodies taken to end within the kernel's window while that is proved (`Unproven`).
     pub(super) unproven: Vec<Unproven>,
     /// Which of `placed` each item is, if it is drawn.
     pub(super) at_item: Vec<Option<usize>>,
@@ -184,6 +184,16 @@ fn clear_somewhere(t: &Tape, ctx: &Ctx, lo: V, hi: V) -> Option<f32> {
 /// The items opening `target` shows (the file's default when `None`), and what it is: `root`,
 /// `assembly NAME`, `body NAME` or the target as given.
 pub fn items_for(doc: &mut ink::lang::Doc, target: Option<&str>) -> Result<(Vec<ink::lang::Item>, String), String> {
+    let stop = doc.cancelled();
+    items_until(doc, target, &stop)
+}
+
+#[cfg(test)]
+pub(crate) fn items(doc: &mut ink::lang::Doc) -> Result<(Vec<ink::lang::Item>, String), String> {
+    items_for(doc, None)
+}
+
+pub(super) fn items_until(doc: &mut ink::lang::Doc, target: Option<&str>, stop: &(dyn Fn() -> bool + Sync)) -> Result<(Vec<ink::lang::Item>, String), String> {
     if let Some(name) = target.map(str::trim).filter(|s| !s.is_empty()) {
         let items = doc.items(name)?;
         let what = if name == "root" {
@@ -197,10 +207,6 @@ pub fn items_for(doc: &mut ink::lang::Doc, target: Option<&str>) -> Result<(Vec<
         };
         return Ok((items, what));
     }
-    items(doc)
-}
-
-pub(crate) fn items(doc: &mut ink::lang::Doc) -> Result<(Vec<ink::lang::Item>, String), String> {
     if doc.body("root").is_some() || doc.assembly("root").is_some() {
         return Ok((doc.items("root")?, "root".into()));
     }
@@ -218,16 +224,19 @@ pub(crate) fn items(doc: &mut ink::lang::Doc) -> Result<(Vec<ink::lang::Item>, S
         g.reachable(&[f]).iter().any(|&n| matches!(g.nodes[n as usize], Node::Var(Var::X | Var::Y | Var::Z)))
     };
     let names: Vec<String> = doc.defs.iter().filter(|(n, v)| !n.contains('.') && matches!(v, ink::lang::Value::Field(f, _) if space(&doc.g, *f))).map(|(n, _)| n.clone()).collect();
-    for name in names.iter().rev() {
-        let items = doc.items(name)?;
-        let bounded = items.iter().all(|it| {
-            let tape = Arc::new(Tape::new(&doc.g, it.shape));
-            let reach = ink::lang::reach_of(&tape, doc.domain(), &ctx);
-            reach.whole && ink::query::bounds_quick(&tape, &ctx, reach.lo, reach.hi).is_some()
-        });
-        if bounded {
-            return Ok((items, format!("definition {name}")));
+    'field: for name in names.iter().rev() {
+        if stop() {
+            return Err("cancelled".into());
         }
+        let items = doc.items(name)?;
+        for it in &items {
+            let tape = Arc::new(Tape::new(&doc.g, it.shape));
+            let reach = ink::lang::reach_until(&tape, doc.domain(), &ctx, stop).ok_or("cancelled")?;
+            if !reach.whole || ink::query::bounds_quick(&tape, &ctx, reach.lo, reach.hi).is_none() {
+                continue 'field;
+            }
+        }
+        return Ok((items, format!("definition {name}")));
     }
     Err(if names.is_empty() {
         "no body, assembly or field definition that reads space to draw".into()
@@ -271,7 +280,7 @@ pub(super) fn window_ends(t0: f64, t1: f64, mut windows: usize) -> Vec<f64> {
 /// dependency blow-up (e.g. `trapezoid-position` or piecewise `select` over a multi-second span).
 fn body_bounds(tape: &Arc<Tape>, domain: (V, V), timed: bool, cx: &OpenCtx) -> Result<Option<(V, V, bool)>, String> {
     if !spans(timed, cx) {
-        return Ok(bounds_within(tape, domain, ink::lang::reach_of(tape, domain, &cx.all), &cx.all));
+        return Ok(bounds_within(tape, domain, body_reach(tape, domain, &cx.all, cx)?, &cx.all));
     }
     // Stationary-envelope deforming bodies (e.g. circulating chains and belts on fixed pulleys)
     // have no full-span interval blow-up: check whether full-span `bounds_quick` stays within 5%
@@ -300,6 +309,7 @@ fn body_bounds(tape: &Arc<Tape>, domain: (V, V), timed: bool, cx: &OpenCtx) -> R
     let in_window = |sub: &Ctx| window_specialize_tape(tape, sub);
     let long = tape.len() > LONG_IN_TIME;
     let diag = |lo: V, hi: V| ((hi[0] - lo[0]).powi(2) + (hi[1] - lo[1]).powi(2) + (hi[2] - lo[2]).powi(2)).sqrt();
+    let extent = |tape: &Arc<Tape>, ctx: &Ctx| ink::stop::until(&|| cx.stopped(), |limit| ink::query::extent_with_limit(tape, ctx, domain, limit));
     let prove_slab = |s: usize| -> Result<SlabReach, String> {
         cx.check()?;
         let a = s * slab_size;
@@ -313,7 +323,7 @@ fn body_bounds(tape: &Arc<Tape>, domain: (V, V), timed: bool, cx: &OpenCtx) -> R
         if own.is_none() && long {
             return Ok(SlabReach::Fallback);
         }
-        Ok(match ink::query::extent(own.as_ref().unwrap_or(tape), &sub, domain) {
+        Ok(match extent(own.as_ref().unwrap_or(tape), &sub) {
             ink::query::Extent::Empty => SlabReach::Empty,
             ink::query::Extent::Bounded(rlo, rhi) => {
                 let (wlo, whi) = domain;
@@ -358,7 +368,7 @@ fn body_bounds(tape: &Arc<Tape>, domain: (V, V), timed: bool, cx: &OpenCtx) -> R
                     }
                     b
                 };
-                let reach = ink::lang::reach_of(tape, domain, &sub);
+                let reach = body_reach(tape, domain, &sub, cx)?;
                 let b = ink::query::bounds_quick(tape, &sub, reach.lo, reach.hi).map(|(lo, hi, _)| narrower((lo, hi)));
                 Ok((reach.whole, (reach.lo, reach.hi), b))
             }
@@ -423,7 +433,7 @@ fn body_bounds(tape: &Arc<Tape>, domain: (V, V), timed: bool, cx: &OpenCtx) -> R
             _ => false,
         };
     if full_span_tight {
-        let reach_all = match ink::query::extent(tape, &cx.all, domain) {
+        let reach_all = match extent(tape, &cx.all) {
             ink::query::Extent::Empty => return Ok(None),
             ink::query::Extent::Bounded(lo, hi) if (0..3).any(|k| lo[k] < domain.0[k] || hi[k] > domain.1[k]) => Some((lo, hi)),
             ink::query::Extent::Bounded(..) => Some(domain),
@@ -483,6 +493,14 @@ fn body_bounds(tape: &Arc<Tape>, domain: (V, V), timed: bool, cx: &OpenCtx) -> R
     Ok(any.then_some((lo, hi, whole)))
 }
 
+/// An open that waits for the proof itself, including when a worker could not be started.
+fn body_reach(tape: &Arc<Tape>, window: (V, V), ctx: &Ctx, cx: &OpenCtx) -> Result<ink::lang::Reach, String> {
+    if cx.cancel.is_none() {
+        return Ok(ink::lang::reach_of(tape, window, ctx));
+    }
+    ink::lang::reach_until(tape, window, ctx, &|| cx.stopped()).ok_or_else(|| "cancelled".into())
+}
+
 /// A still body's bounds, given how far it may reach: found in the kernel's window where nothing of
 /// it lies past that, however far its proof had to allow for, so they are the same before the proof
 /// (`Unproven`) and after.
@@ -500,8 +518,6 @@ pub(super) struct Unproven {
     window: (V, V),
     /// On its way, or not begun.
     proof: Option<std::sync::mpsc::Receiver<ink::lang::Reach>>,
-    /// Held while somebody waits for it (`begin`).
-    wanted: Option<Arc<()>>,
     found: std::cell::OnceCell<ink::lang::Reach>,
 }
 
@@ -522,13 +538,13 @@ pub(super) enum Prove {
 impl Unproven {
     /// The proofs not begun of these, on their way from now, a few at a time: as many threads as a printer has parts, all
     /// at once, held up whatever else the program was to answer. None is begun once nobody waits for it.
-    pub(super) fn begin(all: &mut [Unproven], cx: &OpenCtx) {
-        let wanted = Arc::new(());
+    pub(super) fn begin(all: &mut [Unproven], cx: &OpenCtx, cancelled: impl Fn() -> bool + Clone + Send + Sync + 'static) {
+        let mut waiting = Vec::new();
         let mut asked = std::collections::VecDeque::new();
         for u in all.iter_mut().filter(|u| u.proof.is_none() && u.found.get().is_none()) {
             let (tx, rx) = std::sync::mpsc::channel();
             asked.push_back((u.tape.clone(), u.window, tx));
-            (u.proof, u.wanted) = (Some(rx), Some(wanted.clone()));
+            waiting.push((u, rx));
         }
         if asked.is_empty() {
             return;
@@ -536,21 +552,25 @@ impl Unproven {
         let hands = rayon::current_num_threads().div_ceil(4).min(asked.len());
         let (asked, ctx) = (Arc::new(std::sync::Mutex::new(asked)), Arc::new(cx.all.clone()));
         let hand = |_: &usize| {
-            let (asked, ctx, wanted) = (asked.clone(), ctx.clone(), Arc::downgrade(&wanted));
+            let (asked, ctx, stop) = (asked.clone(), ctx.clone(), cancelled.clone());
             let prove = move || {
                 crate::load::give_way();
                 let next = || asked.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
-                while let Some((tape, window, tx)) = next().filter(|_| wanted.strong_count() > 0) {
+                while let Some((tape, window, tx)) = next().filter(|_| !stop()) {
                     // (Whoever waits for one that panicked is told so by its end of the channel.)
-                    let reach = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ink::lang::reach_of(&tape, window, &ctx)));
-                    _ = reach.map(|reach| tx.send(reach));
+                    let reach = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ink::lang::reach_until(&tape, window, &ctx, &stop)));
+                    if let Ok(Some(reach)) = reach {
+                        _ = tx.send(reach);
+                    }
                 }
             };
             std::thread::Builder::new().name("ink-open-reach".into()).stack_size(16 << 20).spawn(prove).is_ok()
         };
-        if (0..hands).filter(hand).count() == 0 {
-            // (No thread to be had: `settle` proves them itself.)
-            all.iter_mut().filter(|u| u.wanted.is_some()).for_each(|u| u.proof = None);
+        // With no thread to be had, leave these for `settle` to prove itself.
+        if (0..hands).filter(hand).count() > 0 {
+            for (u, rx) in waiting {
+                u.proof = Some(rx);
+            }
         }
     }
 
@@ -562,7 +582,10 @@ impl Unproven {
                 Ok(r) => _ = self.found.set(r),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) if left.is_zero() => return Ok(false),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => cx.check()?,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err("how far a body reaches could not be proved".into()),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    cx.check()?;
+                    return Err("how far a body reaches could not be proved".into());
+                }
             }
         }
         Ok(true)
@@ -574,7 +597,10 @@ impl Unproven {
         let mut proved = Vec::with_capacity(all.len());
         for u in all {
             while !u.wait(std::time::Instant::now() + std::time::Duration::from_secs(1), cx).map_err(|e| format!("{}: {e}", bodies[u.k].name))? {}
-            let reach = u.found.get().copied().unwrap_or_else(|| ink::lang::reach_of(&u.tape, u.window, &cx.all));
+            let reach = match u.found.get() {
+                Some(&reach) => reach,
+                None => body_reach(&u.tape, u.window, &cx.all, cx)?,
+            };
             proved.push((u.k, &u.tape, u.window, reach));
         }
         let whole = |(k, tape, window, reach): (usize, &Arc<Tape>, _, _)| {
@@ -605,11 +631,10 @@ fn prove_late() -> bool {
     false
 }
 
-/// Proves how far a still body reaches, on a thread of its own (none: there is no thread to be had). A formula of 4,000
-/// steps took 14 s to prove, and 0.03 s to bound in the kernel's window. Bound it there first: what the two share is worked
-/// out once, by whichever comes first, and one that gives way holds the other up (a printer's bodies took 0.45 s to bound
-/// beside their proofs, 0.13 s before them).
-fn proving(tape: &Arc<Tape>, domain: (V, V), ctx: &Ctx) -> Option<std::sync::mpsc::Receiver<ink::lang::Reach>> {
+/// Prove how far a still body reaches on a thread of its own, once bounded in the window.
+/// What the two share is worked out once by whichever comes first, and one that gives way holds
+/// the other up (a printer's bodies took 0.45 s to bound beside their proofs, 0.13 s before them).
+fn proving(tape: &Arc<Tape>, domain: (V, V), ctx: &Ctx, stop: impl Fn() -> bool + Sync + Send + 'static) -> Option<std::sync::mpsc::Receiver<ink::lang::Reach>> {
     let (tx, rx) = std::sync::mpsc::channel();
     let (tape, ctx) = (tape.clone(), ctx.clone());
     std::thread::Builder::new()
@@ -617,7 +642,9 @@ fn proving(tape: &Arc<Tape>, domain: (V, V), ctx: &Ctx) -> Option<std::sync::mps
         .stack_size(16 << 20)
         .spawn(move || {
             crate::load::give_way();
-            tx.send(ink::lang::reach_of(&tape, domain, &ctx))
+            if let Some(reach) = ink::lang::reach_until(&tape, domain, &ctx, &stop) {
+                _ = tx.send(reach);
+            }
         })
         .ok()?;
     Some(rx)
@@ -661,6 +688,7 @@ pub(super) fn extract_bodies(
     cx.check()?;
     let timed: Vec<bool> = named.iter().map(|&(_, shape)| reads_t_any(doc, &[shape])).collect();
     let (g, domain) = (&doc.g, doc.domain());
+    let stop = cx.stop_proofs(doc);
     let mut bounded = named
         .par_iter()
         .zip(&timed)
@@ -694,7 +722,7 @@ pub(super) fn extract_bodies(
                 // (An app shows no body cut at the window's side, where it likely goes on: that is proved first.)
                 && !(defer && (0..3).any(|a| lo[a] <= domain.0[a] + EDGE || hi[a] >= domain.1[a] - EDGE))
             {
-                let proof = if prove == Prove::Beside { proving(&tape, domain, &cx.all).map(Some) } else { Some(None) };
+                let proof = if prove == Prove::Beside { proving(&tape, domain, &cx.all, stop.clone()).map(Some) } else { Some(None) };
                 if let Some(proof) = proof {
                     return Ok((tape, Some((lo, hi, true)), false, Some(proof)));
                 }
@@ -759,7 +787,7 @@ pub(super) fn extract_bodies(
             };
             settling.bodies.push(Unsettled { k: bodies.len(), tape: tape.clone(), grain, clear: look[5] });
         }
-        unproven.extend(proof.map(|proof| Unproven { k: bodies.len(), tape: tape.clone(), window: domain, proof, wanted: None, found: Default::default() }));
+        unproven.extend(proof.map(|proof| Unproven { k: bodies.len(), tape: tape.clone(), window: domain, proof, found: Default::default() }));
         body_of.push(Some(bodies.len() as u32));
         painted.push(paint);
         bodies.push(Source { name: key, tape, timed, lo, hi, look, finish, paint: Vec::new(), info });

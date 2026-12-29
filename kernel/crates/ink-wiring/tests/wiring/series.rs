@@ -1,6 +1,6 @@
 //! Sources in series, one after the other from the - of a load to its +, are one source to it.
 use crate::build::*;
-use ink_claims::Verdict;
+use ink_claims::{Unsettled, Verdict};
 use ink_wiring::*;
 
 /// Batteries `b0`, `b1`... of so many volts, amps and trip each, and loads `l0`... of so many volts and amps, each between the pins it says.
@@ -647,12 +647,63 @@ fn halves(x: f64, y: f64) -> Bench {
 #[test]
 fn a_typical_draw_cannot_clear_a_shared_return_by_cancellation() {
     let mut b = halves(20.0, 12.0);
+    // Two steady loads really do leave only 8 A. The same running draws can put 20 A through a 10 A wire if y idles.
+    for load in &mut b.w.loads {
+        load.load = Some(LoadKind::Resistive);
+    }
     assert_eq!(b.check().fine("current", "middle").value, Some(8.0));
+    for load in &mut b.w.loads {
+        load.load = None;
+    }
+    assert_eq!(b.check().unless("current", "middle", "it carries 8 A").value, Some(20.0));
+    // 9 A is too much where it is as warm as elsewhere in the design, just as with nothing against it.
+    let mut warm = halves(9.0, 3.0);
+    warm.check().fine("current", "middle");
+    warm.w.ambient_c = Some([25.0, 50.0]);
+    warm.check().open("current", "middle", "up to 9 A go through here");
+    // A heater of a typical 5 A may take less, and leave the other 11 A as they are.
+    let mut heaters = halves(11.0, 5.0);
+    heaters.port("z", "in", "+ -");
+    heaters.takes("z/in/+ -", Some(Volts::of(24.0)), Some(6.0));
+    heaters.wire("z+", "t/k/a", "z/in/+", &awg(8, 200.0));
+    heaters.wire("z-", "z/in/-", "n/o/-", &awg(8, 200.0));
+    heaters.w.loads[..2].iter_mut().for_each(|l| l.load = Some(LoadKind::Resistive));
+    heaters.check().fine("current", "middle");
+    heaters.w.loads[1].typical = Some((String::new(), None));
+    assert_eq!(heaters.check().unless("current", "middle", "always draw enough").value, Some(11.0));
     for (i, high) in [(0, 12.0), (1, 20.0)] {
         b.w.loads[i].typical = Some((String::new(), None));
         assert_eq!(b.check().unless("current", "middle", "typical").value, Some(high));
         b.w.loads[i].typical = None;
     }
+}
+
+/// Twelve contacts that share a limit, and a lamp of 1 mA against the first: still one load alone is at its peak.
+#[test]
+fn an_idle_lamp_does_not_put_every_load_at_its_peak() {
+    let mut b = halves(1.0, 0.001);
+    let names = (0..12).map(|i| format!("a{i}")).collect::<Vec<_>>().join(" ");
+    b.port("c", "k", &names);
+    b.w.loads[0].peak = Some(2.0);
+    b.cut("middle");
+    b.wire("in0", "t/k/b", "c/k/a0", &awg(8, 200.0));
+    b.wire("out0", "c/k/a0", "p/o/-", &awg(8, 200.0));
+    for i in 1..12 {
+        let l = format!("l{i}");
+        b.port(&l, "in", "+ -");
+        b.takes(&format!("{l}/in/+ -"), Some(Volts::of(24.0)), Some(1.0)).peak = Some(2.0);
+        for (name, from, to) in [("p", "p/o/+", &*format!("{l}/in/+")), ("m", &format!("{l}/in/-"), &format!("c/k/a{i}")), ("h", &format!("c/k/a{i}"), "p/o/-")] {
+            b.wire(&format!("{l}{name}"), from, to, &awg(8, 200.0));
+        }
+    }
+    let pins = b.pins(&format!("c/k/{names}"));
+    let mut limited = |amps: f64| {
+        b.w.limits = vec![Limit { pins: pins.clone(), amps, ..Limit::default() }];
+        let said = b.check();
+        said.0.iter().find(|f| f.about.what == "current" && f.about.on.starts_with("c/k/(")).unwrap().clone()
+    };
+    is(&limited(14.0), Verdict::NotSettled(Unsettled::NoFault), "13 A with one load at its peak");
+    assert_eq!(limited(12.9995).held, Some(HANGS));
 }
 
 #[test]
@@ -950,4 +1001,148 @@ fn a_standalone_charger_must_match_the_whole_string() {
     b.check().no("charge-voltage", on, "too low");
     b.w.sources[1].pins.reverse();
     assert!(!b.check().0.iter().any(|f| f.about.what == "charge-voltage"));
+}
+
+/// Two equal currents cancel on the middle wire. If y idles, that fourth loaded wire cuts the rating of its neighbours.
+#[test]
+fn an_idle_load_can_leave_the_other_wires_in_the_loom_warmer() {
+    let mut b = halves(9.0, 9.0);
+    for name in ["w0", "w1", "middle"] {
+        let c = b.core(name);
+        (c.size, c.length_mm) = (Some(Size::Awg(16)), Some(2000.0));
+    }
+    b.port("z", "in", "+ -");
+    b.takes("z/in/+ -", Some(Volts::of(24.0)), Some(9.0));
+    b.wire("live", "p/o/+", "z/in/+", &awg(16, 2000.0));
+    b.wire("return", "z/in/-", "p/o/-", &awg(16, 2000.0));
+    b.w.bundles.push(Bundle { cores: vec![0, 1, 5, 6], length_mm: Some(2000.0) });
+    b.w.loads[1].load = Some(LoadKind::Resistive);
+    b.w.loads[0].load = Some(LoadKind::Resistive);
+    b.check().fine("current", "live");
+    b.w.loads[1].load = None;
+    b.check().unless("current", "live", "4 loaded conductors");
+}
+
+#[test]
+fn size_protection_for_a_shared_return_even_with_one_load_idle() {
+    let mut b = halves(12.0, 3.0);
+    let said = b.check();
+    let f = said.unless("protected", "middle", "up to 12 A while a load is idle");
+    assert!(!f.notes.concat().contains("take one that melts"));
+    assert!(f.notes.concat().contains("no resettable fuse"));
+    b.w.joins[0].how = How::Opens { hold: Some(6.0.into()), trip: Some(8.0.into()), volts: Figure::one(48.0) };
+    b.check().no("current", "t/k/(a b)", "up to 12 A while a load is idle");
+}
+
+#[test]
+fn a_shared_return_with_an_unknown_rating_still_gives_the_load() {
+    let mut b = halves(12.0, 3.0);
+    b.core("middle").insulation_c = None;
+    b.core("middle").size = Some(Size::Awg(20));
+    b.check().open("current", "middle", "up to 12 A while a load is idle");
+}
+
+#[test]
+fn a_peak_on_a_steady_load_is_not_an_idle_load() {
+    let mut b = halves(12.0, 3.0);
+    for load in &mut b.w.loads {
+        load.load = Some(LoadKind::Resistive);
+    }
+    b.w.loads[0].peak = Some(20.0);
+    let said = b.check();
+    let f = said.of("protected", "middle");
+    assert!(!f.notes.concat().contains("while a load is idle"));
+}
+
+/// Equal loads leave nothing on this plug contact at work, and all of either one's current while the other idles.
+#[test]
+fn a_balanced_return_still_counts_on_its_connector() {
+    let mut b = halves(3.5, 3.5);
+    for port in ["back", "face"] {
+        b.port("plug", port, "1 2 3");
+    }
+    b.cut("middle");
+    b.wire("home", "t/k/b", "plug/back/1", &awg(8, 200.0));
+    b.wire("middle", "plug/face/1", "p/o/-", &awg(8, 200.0));
+    b.port("z", "in", "+ -");
+    b.takes("z/in/+ -", Some(Volts::of(24.0)), Some(1.0));
+    for (k, p) in [(2, "+"), (3, "-")] {
+        b.wire(&format!("to-{k}"), &format!("p/o/{p}"), &format!("plug/back/{k}"), &awg(8, 200.0));
+        b.wire(&format!("on-{k}"), &format!("plug/face/{k}"), &format!("z/in/{p}"), &awg(8, 200.0));
+    }
+    for k in 1..4 {
+        b.join(&format!("plug/back/{k}"), &format!("plug/face/{k}"), How::Copper, vec![]);
+    }
+    b.check().open("current", "plug/back", "up to 3.5 A");
+    b.w.loads[2].amps = Some(3.5);
+    b.w.limits.push(Limit { pins: b.pins("plug/back/1"), amps: 3.0, ..Limit::default() });
+    b.check().unless("current", "plug/back/1", "up to 3.5 A");
+    b.w.limits.clear();
+    let table = std::sync::Arc::new(ContactLoading {
+        at_awg: None,
+        source: "table".into(),
+        wire_port: "plug/back".into(),
+        single: vec![],
+        awg: vec![8],
+        loaded: vec![(2, vec![4.0]), (3, vec![3.0])],
+    });
+    for port in ["back", "face"] {
+        b.limit(&format!("plug/{port}"), 5.0);
+    }
+    b.w.pins.iter_mut().filter(|p| p.part == "plug").for_each(|p| p.loading = Some(table.clone()));
+    let said = b.check();
+    said.unless("current", "plug/back/1", "3 loaded here");
+    said.open("current", "plug/back/2", "3 loaded here");
+}
+
+/// A three-phase motor on the other contacts does not keep a shared DC return at its running current.
+#[test]
+fn a_shared_return_beside_a_motor_on_one_connector() {
+    let mut b = halves(12.0, 3.0);
+    b.port("drive", "out", "a b c");
+    b.gives("drive/out/a b c", 24.0, 5.0).ac = true;
+    b.port("motor", "in", "a b c");
+    b.takes("motor/in/a b c", Some(Volts::of(24.0)), Some(1.0)).ac = true;
+    b.port("plug", "k", "a b c g");
+    for p in ["a", "b", "c"] {
+        b.wire(&format!("to-{p}"), &format!("drive/out/{p}"), &format!("plug/k/{p}"), &awg(16, 200.0));
+        b.wire(&format!("from-{p}"), &format!("plug/k/{p}"), &format!("motor/in/{p}"), &awg(16, 200.0));
+    }
+    b.cut("middle");
+    b.wire("back", "t/k/b", "plug/k/g", &awg(8, 200.0));
+    b.wire("middle", "plug/k/g", "p/o/-", &awg(8, 200.0));
+    b.w.limits.push(Limit { pins: b.pins("plug/k/a b c g"), amps: 13.0, ..Limit::default() });
+    assert_eq!(b.check().unless("current", "plug/k/(a b c g)", "up to 15 A").value, Some(15.0));
+    b.w.limits[0].amps = 15.0;
+    b.check().fine("current", "plug/k/(a b c g)");
+}
+
+/// Two 1 A lamps on different pairs of phases draw √3 A on the shared leg. A DC return shares its connector limit.
+#[test]
+fn a_shared_return_beside_two_lamps_on_one_phase() {
+    let mut b = halves(12.0, 3.0);
+    b.port("ac", "out", "u v w");
+    b.gives("ac/out/u v w", 24.0, 5.0).ac = true;
+    b.port("plug", "k", "u g");
+    b.wire("to-u", "ac/out/u", "plug/k/u", &awg(16, 200.0));
+    b.port("tee", "out", "u");
+    b.wire("u", "plug/k/u", "tee/out/u", &awg(16, 200.0));
+    for p in ["v", "w"] {
+        b.port(p, "in", "+ -");
+        let load = b.takes(&format!("{p}/in/+ -"), Some(Volts::of(24.0)), Some(1.0));
+        load.ac = true;
+        load.either_way = true;
+        b.wire(&format!("to-{p}"), &format!("ac/out/{p}"), &format!("{p}/in/-"), &awg(16, 200.0));
+        b.wire(&format!("from-{p}"), "tee/out/u", &format!("{p}/in/+"), &awg(16, 200.0));
+    }
+    b.cut("middle");
+    b.wire("back", "t/k/b", "plug/k/g", &awg(8, 200.0));
+    b.wire("middle", "plug/k/g", "p/o/-", &awg(8, 200.0));
+    b.w.limits.push(Limit { pins: b.pins("plug/k/u g"), amps: 12.0, ..Limit::default() });
+    let expected = 12.0 + 3f64.sqrt();
+    let said = b.check();
+    let amps = said.unless("current", "plug/k/(g u)", "up to").value.unwrap();
+    assert!((amps - expected).abs() < 1e-9, "{amps}");
+    b.w.limits[0].amps = expected;
+    b.check().fine("current", "plug/k/(g u)");
 }

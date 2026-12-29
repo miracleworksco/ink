@@ -1,6 +1,6 @@
 use super::couplings::times_up;
 use super::drives::UNCERTAIN_DRIVES;
-use super::{Model, Moment, NO_MASS, Num, dot_n};
+use super::{InBearings, Model, Moment, NO_MASS, Num, dot_n};
 use ink_core::eval::Ctx;
 use ink_core::interval::{add_up, sum_up};
 use ink_lang::Refused;
@@ -264,8 +264,49 @@ impl Model {
         if b.is_nan() { f64::INFINITY } else { b }
     }
 
+    /// How far below and above effort `a` of `m` it would be with the losses in their wheels' own bearings, as in `there`
+    /// (`Model::in_bearings`), past what `m` is itself read to.
+    fn effort_moves(&self, a: usize, m: &Moment, there: &InBearings) -> [f64; 2] {
+        let band = self.effort_band(a, m);
+        there.0.iter().fold([0.0; 2], |[less, more], lot| {
+            let [below, above] = lot.ends(2.0 * m.noise[a], |x| {
+                // Not found there, or not all given by a motor. No refusal by its limits is asked: those read this.
+                let lost = self.coupling_refusal(&self.actuators[a].coupled, x, false).or_else(|| self.unmet(a, x)).is_some();
+                (if lost { f64::INFINITY } else { x.effort[a] - m.effort[a] }, (self.effort_band(a, x) - band).max(0.0))
+            });
+            [add_up(less, below), add_up(more, above)]
+        })
+    }
+
+    /// How far below and above what effort `a` reads, past its band, it may be: efficiency does not say whether a wheel that a
+    /// turning part turns past loses against that part, as read, or in its own bearing, which that part does not feel.
+    pub fn effort_open(&self, a: usize, m: &Moment) -> [f64; 2] {
+        if self.commanded(a) || m.frictions.iter().all(|fr| fr.open.is_none()) {
+            return [0.0; 2];
+        }
+        let (at, there) = self.bearings(m.t);
+        self.effort_moves(a, &at, &there)
+    }
+
+    /// The least and the most of those efforts, less its band.
+    pub fn effort_ends(&self, a: usize, m: &Moment) -> [f64; 2] {
+        let [less, more] = self.effort_open(a, m);
+        [m.effort[a] - less, m.effort[a] + more]
+    }
+
     pub fn effort_within(&self, a: usize, m: &Moment, tol: f64) -> Option<bool> {
-        within(m.effort[a], self.effort_band(a, m), m.lo[a], m.hi[a], tol)
+        self.within_limits(a, m, m.effort[a], tol)
+    }
+
+    /// Whether actuator `a` giving `effort`, known as far as the effort of `m` is, is within its limits.
+    pub(super) fn within_limits(&self, a: usize, m: &Moment, effort: f64, tol: f64) -> Option<bool> {
+        let [less, more] = self.effort_open(a, m);
+        within(effort + 0.5 * (more - less), add_up(self.effort_band(a, m), 0.5 * add_up(less, more)), m.lo[a], m.hi[a], tol)
+    }
+
+    pub(crate) fn eased_margin(&self, a: usize, m: &Moment, tol: f64) -> f64 {
+        let [least, most] = self.effort_ends(a, m);
+        eased_margin(least, m.lo[a], m.hi[a], tol).min(eased_margin(most, m.lo[a], m.hi[a], tol))
     }
 
     pub fn point_effort(&self, a: usize, t: f64, tol: f64) -> Result<PointEffort, Refused> {
@@ -275,6 +316,9 @@ impl Model {
             return if self.past_them_all(a, &m, tol) { Ok(reading(&m, false)) } else { Err(why) };
         }
         if let Some(holds) = self.effort_within(a, &m, tol) {
+            if holds && let Some(why) = self.wires_may_take(a, &m, tol) {
+                return Err(why.into());
+            }
             return match self.held_by_friction(a, &m, tol).filter(|_| !holds) {
                 Some(why) => Err(Refused::from(why)),
                 None => Ok(reading(&m, holds)),
@@ -304,8 +348,10 @@ impl Model {
         let lossy = self.losing(&self.actuators[a].coupled, m.t).next()?;
         let creeping = |way: f64| {
             let creep: Vec<f64> = m.bm[a].iter().map(|b| if *b == 0.0 { 0.0 } else { way * 1e-9 * b.signum() }).collect();
-            let x = self.compute_creeping(m.t, &creep);
-            (self.refused(a, &x).is_none() && x.effort[a].is_finite()).then(|| (x.effort[a], self.effort_band(a, &x)))
+            let x = self.compute_creeping(m.t, &creep, &[]);
+            let [less, more] = self.effort_moves(a, &x, &self.in_bearings(&x, &creep));
+            let band = self.effort_band(a, &x);
+            (self.refused(a, &x).is_none() && x.effort[a].is_finite()).then(|| (x.effort[a], x.effort[a] - less - band, x.effort[a] + more + band))
         };
         let of = if self.actuators[a].turn { "N mm" } else { "N" };
         let friction = format!(
@@ -314,8 +360,8 @@ impl Model {
         );
         // More than one coordinate may creep each its own way.
         let ways = (m.bm[a].iter().filter(|b| **b != 0.0).count() == 1).then(|| (creeping(1.0), creeping(-1.0)));
-        let Some((Some((x, dx)), Some((y, dy)))) = ways else { return Some(friction) };
-        let (least, most) = ((x - dx).min(y - dy), (x + dx).max(y + dy));
+        let Some((Some((x, least, most)), Some((y, l, h)))) = ways else { return Some(friction) };
+        let (least, most) = (least.min(l), most.max(h));
         (!(least > m.hi[a] + tol) && !(most < m.lo[a] - tol))
             .then(|| format!("{friction}. Creeping one way it would need {x:.6} {of} and the other {y:.6}, and it can give {:.6} to {:.6}", m.lo[a], m.hi[a]))
     }
@@ -327,6 +373,19 @@ impl Model {
         }
         if lo.is_nan() || hi.is_nan() {
             return format!("its limits here are not numbers ([{lo}, {hi}]): its effort, {e:.6}, has no margin to them");
+        }
+        if within(e, self.effort_band(a, m), lo, hi, tol).is_some() {
+            let [least, most] = self.effort_ends(a, m);
+            let range = match least.is_finite() && most.is_finite() {
+                true => format!("its effort may be {least:.6} to {most:.6}, reading {e:.6}, and its limits [{lo:.6}, {hi:.6}] hold only some of that"),
+                false => format!(
+                    "its effort reads {e:.6}, and how far from that it may be is not found (with one of those losses in its bearing no motor gives it, or too many of them move the same line's pull)"
+                ),
+            };
+            return format!(
+                "a wheel off a turning part drives what that part carries, and efficiency does not say whether it loses against that part or in its own bearing: \
+                 {range}: undecided here. For an answer, {LOSS_AS_LOAD}"
+            );
         }
         let loss = format!(
             "its couplings' loss, which rests on tensions that leave out what {} exert, moving with its coordinates through nothing a joint or \
@@ -580,16 +639,18 @@ impl Model {
 
     /// Why what a joint carries is not found, whatever moves beside it.
     pub(super) fn reaction_unfound(&self, r: usize, m: &Moment, lossless: bool) -> Option<String> {
+        self.couplings_unfound(r, m, lossless).or_else(|| self.unpowered(&self.reactions[r].coords, m))
+    }
+
+    /// Why what the couplings put on a joint is not found.
+    pub(super) fn couplings_unfound(&self, r: usize, m: &Moment, lossless: bool) -> Option<String> {
         let trains = self.trains_reaching(r);
         if !trains.is_empty()
             && let Some(why) = self.tension_refusal_in(m, &trains)
         {
             return Some(format!("its couplings' tensions are not found: {why}"));
         }
-        if !lossless && let Some(why) = self.loss_unknown(m, &trains) {
-            return Some(why);
-        }
-        self.unpowered(&self.reactions[r].coords, m)
+        if lossless { None } else { self.loss_unknown(m, &trains) }
     }
 
     pub fn spin_centre_note(&self, r: usize) -> Option<String> {
@@ -621,13 +682,17 @@ impl Model {
     }
 
     /// The coordinates a joint reads itself: not all that moves with it.
-    fn own_coords(&self, a: usize) -> impl Iterator<Item = usize> + '_ {
+    pub(super) fn own_coords(&self, a: usize) -> impl Iterator<Item = usize> + '_ {
         (0..self.coords.len()).filter(move |&k| !matches!(self.actuators[a].along[k], Num::C(x) if x == 0.0))
     }
 
     /// Those an effort leaves out: that its joint, or one a coupling joins to it, bends or carries.
     pub fn effort_wires(&self, a: usize) -> Option<String> {
-        self.wires_note(|w| w.joints.contains(&self.actuators[a].path) || self.own_coords(a).any(|k| w.coords.contains(&k)))
+        self.wires_note(|w| self.wire_on(a, w))
+    }
+
+    pub(super) fn wire_on(&self, a: usize, w: &super::WireLeft) -> bool {
+        w.joints.contains(&self.actuators[a].path) || self.own_coords(a).any(|k| w.coords.contains(&k))
     }
 
     /// Whose friction an effort leaves out: of what turns, slides or bends as its joint moves.
@@ -660,9 +725,16 @@ impl Model {
         }
     }
 
+    /// The joint effort's allowance cannot be assigned to a support
+    /// reaction without knowing the contact point and load split.
+    pub fn omitted_reaction_load(&self, r: usize) -> Option<String> {
+        let a = self.actuators.iter().position(|a| a.path == self.reactions[r].path)?;
+        self.effort_wires_off(a)
+    }
+
     /// Those a reaction leaves out: of what it carries, and of what the couplings that act on it join to that.
     pub fn reaction_wires(&self, r: usize) -> Option<String> {
-        self.wires_note(|w| w.reactions.contains(&r) || w.lines.iter().any(|&c| self.reaches(c, r)))
+        self.wires_note(|w| w.reactions.contains(&r) || w.lines.iter().any(|&c| self.reaches(c, r))).or_else(|| self.omitted_reaction_load(r))
     }
 
     /// Those the lines of these couplings leave out.

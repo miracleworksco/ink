@@ -58,9 +58,12 @@ pub(super) fn pressure_load(
         }
         _ => None,
     };
+    let walls = if exact_surface { crate::surface::WallMasks::default() } else { crate::surface::WallMasks::new(s, &l.region, ctx, h) };
+    let masks = walls.select(&l.region, &s.shape, ctx, samples, h);
     let (pts, mut inside) = match clipped.as_deref() {
         Some(facets) => (facets, facets.iter().map(|f| (1.0, f.at)).collect()),
-        None => (pts, l.region.on_surface(ctx, pts, samples, h)),
+        None if walls.empty => (&pts[..0], Vec::new()),
+        None => (pts, l.region.surface_shares(ctx, pts, samples, h, &masks)),
     };
     let reach_box = |fc: &Facet| -> [interval::I; 3] {
         let pad = fc.step.max(1e-9 * h);
@@ -311,7 +314,7 @@ pub(super) fn pressure_load(
                 }
                 let carry = carrier(fc, local_shape, ctx, h);
                 let carried = |x: V3| if exact_surface { x } else { carry(x) };
-                let (pieces, edge): (Option<Vec<Facet>>, Vec<Strip>) = match &l.region {
+                let (pieces, edge): (Option<Vec<Facet>>, Vec<Strip>) = match masks.get(i).copied().unwrap_or(&l.region) {
                     _ if rims[i].is_some() => (None, Vec::new()),
                     _ if reg >= 1.0 => (Some(land.in_cells(fc, fc.normal)), strips[i].clone()),
                     RegionSel::Field(rt) => {
@@ -319,7 +322,8 @@ pub(super) fn pressure_load(
                         let (mut within, mut without) = (Vec::new(), Vec::new());
                         facet_cut_tape(fc, rt, ctx, &carried, CUT_DEPTH, &mut within, &mut without);
                         let cut: f64 = within.iter().map(|p| p.area).sum();
-                        if (cut - w * reg).abs() <= SHARE_READ * w {
+                        // A narrow strip can miss every coarse point. Keep its measured share.
+                        if !within.is_empty() && (cut - w * reg).abs() <= SHARE_READ * w {
                             let (mut edge, mut off) = (Vec::new(), Vec::new());
                             strips[i].iter().for_each(|st| st.cut(&on, &mut edge, &mut off));
                             (Some(within.iter().flat_map(|p| land.in_cells(p, fc.normal)).collect()), edge)

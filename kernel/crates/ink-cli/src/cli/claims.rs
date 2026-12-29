@@ -187,6 +187,9 @@ pub(crate) fn interfere_prefetch_items(s: &mut Session, all: &[Item]) -> Vec<Ite
 
 pub(crate) fn cmd_interfere(s: &mut Session, a: &Args) -> Result<J, InkError> {
     let mut out = clearance(s, a, true, &|_| {})?;
+    if out["motion_at_one_pose"] == true {
+        out["all_pairs_proven_clear"] = json!(false);
+    }
     if let Some(springs) = s.doc.spring_motion_for(ink::lang::command::targets(a)) {
         out["spring_motion"] = json!(springs.warning());
     }
@@ -253,11 +256,17 @@ pub(crate) fn clearance(s: &mut Session, a: &Args, full: bool, told: &dyn Fn(J))
         let names = param_names(s);
         let kept = keep_outs.iter().map(|k| kept_out(s, &items, k, res, accuracy, &names)).collect::<Result<Vec<_>, _>>()?;
         let clear = kept.iter().all(|k| k["status"] == "holds");
+        let reads = s.doc.placed_reads(&items);
+        let one_moment: Vec<(String, f64)> = ink::claims::one_moment_of(s, &reads).map(|t| (format!("instance {}", items[0].label), t)).into_iter().collect();
         let accuracy = accuracy.unwrap_or_else(|| interfere::accuracy(s));
         let mut out = json!({"all_pairs_proven_clear": clear, "verification_scope": scope, "sources": sources, "accuracy": n(accuracy), "overlap_passed": n(2.0 * accuracy), "pairs": [],
             "overlapping_pairs": 0, "undecided_pairs": 0, "near_pairs": 0, "keepouts": kept});
         scope_fields(&mut out, s);
-        near_note(&mut out, 0.0, accuracy);
+        if let Some(note) = ink::claims::one_moment_note(&one_moment) {
+            out["motion_at_one_pose"] = json!(true);
+            out["note"] = json!(note);
+        }
+        near_note(&mut out);
         return Ok(out);
     }
     let plan = super::fastener::plan(s, all, target.as_ref(), res, accuracy)?;
@@ -399,9 +408,12 @@ pub(crate) fn clearance(s: &mut Session, a: &Args, full: bool, told: &dyn Fn(J))
     }
     let met: std::collections::HashSet<[String; 2]> = fastened.iter().map(|f| checked[f.pair].items.clone()).collect();
     let before_gap = pairs.len();
-    let spaced = match gap {
-        Some(gap) => Some(spacing(s, &items, gap, &zoned, &met, &mut pairs, res, accuracy, &names)?),
-        None => None,
+    let (spaced, spacing_one_moment) = match gap {
+        Some(gap) => {
+            let (m, ones) = spacing(s, &items, gap, &zoned, &met, &mut pairs, res, accuracy, &names)?;
+            (Some(m), ones)
+        }
+        None => (None, Vec::new()),
     };
     // Count only proven boxes against the original selection. An omitted body or
     // estimated box leaves a gap even if all the rows we got are proven.
@@ -414,6 +426,12 @@ pub(crate) fn clearance(s: &mut Session, a: &Args, full: bool, told: &dyn Fn(J))
         r["status"] == "holds" && r["accuracy"].as_f64().is_some_and(|a| a <= asked)
     });
     let kept = keep_outs.iter().map(|k| kept_out(s, &items, k, res, accuracy, &names)).collect::<Result<Vec<_>, _>>()?;
+    if out["motion_at_one_pose"] != true
+        && let Some(note) = ink::claims::one_moment_note(&spacing_one_moment)
+    {
+        out["motion_at_one_pose"] = json!(true);
+        out["note"] = json!(note);
+    }
     let apart_as_asked = spaced.as_ref().is_none_or(|m| m["all_pairs_proven"] == true) && kept.iter().all(|k| k["status"] == "holds");
     out["all_pairs_proven_clear"] = json!(covered && proven && apart_as_asked);
     if let Some(m) = spaced {
@@ -431,9 +449,8 @@ pub(crate) fn clearance(s: &mut Session, a: &Args, full: bool, told: &dyn Fn(J))
             out["pairs_unchecked_by_springs"] = json!(n as usize - named);
         }
     }
-    let deepest = pairs.iter().map(near_depth).fold(0.0, f64::max);
     finish_pairs(&mut out, pairs);
-    near_note(&mut out, deepest, asked_accuracy);
+    near_note(&mut out);
     if let Some(items) = loose_items {
         loose_fields(&mut out, s, &items, &related);
     }
@@ -447,21 +464,24 @@ pub(crate) fn told_unlaid(out: &mut J, unlaid: &[ink::lang::NotLaid]) {
     }
 }
 
-/// Says what passes only by the accuracy: `deepest` of the pairs, and of the parts in a keep-out.
-fn near_note(out: &mut J, deepest: f64, accuracy: f64) {
-    let entered = out["keepouts"].as_array().into_iter().flatten().flat_map(|k| k["parts"].as_array().into_iter().flatten()).map(near_depth).fold(0.0, f64::max);
+/// A pair's parts can set a different allowance from the run's default.
+fn near_note(out: &mut J) {
+    let pairs = out["pairs"].as_array().into_iter().flatten();
+    let parts = out["keepouts"].as_array().into_iter().flatten().flat_map(|k| k["parts"].as_array().into_iter().flatten());
+    let deepest = pairs.clone().map(near_depth).fold(0.0, f64::max);
+    let entered = parts.clone().map(near_depth).fold(0.0, f64::max);
     let who = match (deepest > 0.0, entered > 0.0) {
         (false, false) => return,
-        (true, false) => "near_pairs overlap",
+        (true, false) => "Some parts overlap",
         (false, true) => "Parts enter a keep-out",
-        (true, true) => "near_pairs overlap, and parts enter a keep-out",
+        (true, true) => "Some parts overlap, and parts enter a keep-out",
     };
-    out["near_note"] = json!(format!(
-        "{who}, no point of it deeper than the accuracy asked: {} mm, which passes one flat face pushed {} mm into another. The deepest found is {} mm. They pass because of it: a smaller --accuracy is stricter",
-        ink::claims::sig(accuracy),
-        ink::claims::sig(2.0 * accuracy),
-        ink::claims::sig_down(deepest.max(entered))
-    ));
+    let mut limits = pairs.chain(parts).filter(|r| near_depth(r) > 0.0).map(|r| r["accuracy"].as_f64());
+    let why = match limits.next() {
+        Some(Some(a)) if limits.all(|x| x == Some(a)) => format!("The allowed depth is {a} mm. Flat faces may overlap by {} mm.", 2.0 * a),
+        _ => "Allowances vary. See each pair or keep-out row in the full report. Flat faces may overlap by twice the listed accuracy.".into(),
+    };
+    out["near_note"] = json!(format!("{who}. {why} The deepest point found is {} mm inside. With ink interfere, a smaller --accuracy is stricter.", deepest.max(entered)));
 }
 
 /// Asks each pair to keep `gap` apart, puts what it finds in the pair's row under `clearance`, and sums it up. A pair
@@ -479,7 +499,7 @@ fn spacing(
     res: Option<f64>,
     accuracy: Option<f64>,
     names: &[String],
-) -> Result<J, InkError> {
+) -> Result<(J, Vec<(String, f64)>), InkError> {
     let covers =
         |end: &str| -> Vec<usize> { (0..items.len()).filter(|&i| items[i].label.strip_prefix(end).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))).collect() };
     let ordered = |i: usize, j: usize| (i.min(j), i.max(j));
@@ -513,6 +533,7 @@ fn spacing(
     };
     let found = interfere::keep_apart(s, items, gap, &asked, res, accuracy)?;
     let (mut close, mut unknown, mut level) = (0, found.spring_unchecked, 0);
+    let mut one_moment = Vec::new();
     for near in &found.near {
         let mut row = match &near.check {
             Some(check) => check_json(check, names),
@@ -527,6 +548,11 @@ fn spacing(
             row["ms"] = n(ms);
         }
         let [i, j] = near.items;
+        if let Some(interfere::Ask::Outside(zones)) = meet.get(&ordered(i, j))
+            && let Some(t) = ink::claims::one_moment_of(s, zones)
+        {
+            one_moment.push((format!("pair {} & {}", items[i].label, items[j].label), t));
+        }
         match at.get(&ordered(i, j)) {
             Some(&k) => rows[k]["clearance"] = row,
             None if near.spring_motion => rows.push(json!({"status": "unknown", "accuracy": null, "unavailable": ink::lang::SPRING_WARNING, "pair": [items[i].label, items[j].label], "clearance": row})),
@@ -549,7 +575,7 @@ fn spacing(
             "Two parts that touch are too close, unless the file says where they meet: (contact A B ZONE), or a zone in the kind they (relate) by. Outside the zone the gap counts."
         );
     }
-    Ok(out)
+    Ok((out, one_moment))
 }
 
 /// A `--keepout-box` or `--keepout-cyl`, and how far parts keep from it.

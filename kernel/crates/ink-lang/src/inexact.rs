@@ -18,6 +18,18 @@ pub(crate) fn estimate(tag: &str) -> Option<&str> {
     tag.strip_prefix(ESTIMATED)
 }
 
+const EITHER: &str = "\u{1}either ";
+
+/// A number that may be another, as a record holds it until something reads it, and as it is read.
+pub(crate) fn either_said(x: f64, why: &str) -> String {
+    format!("{EITHER}{x:?} {why}")
+}
+
+pub(crate) fn either_read(text: &str) -> Option<(f64, &str)> {
+    let (x, why) = text.strip_prefix(EITHER)?.split_once(' ')?;
+    Some((x.parse().ok()?, why))
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Inexact {
     pub samples: Vec<Arc<crate::grid::Source>>,
@@ -58,6 +70,8 @@ impl Doc {
         if self.as_measured() {
             x.estimated.extend(self.built_on());
         }
+        // One of two designs may be meant, and what is measured is measured of one.
+        x.estimated.extend(self.either.clone().filter(|_| self.unfounded.is_some()));
         x
     }
 
@@ -228,8 +242,110 @@ impl Doc {
     }
 
     pub(super) fn load_number(&self, e: &Sexp, f: NodeId) -> R<Option<f64>> {
+        let (value, either) = self.load_settled(e, f)?;
+        either.into_iter().for_each(|why| self.load_reads.note_either(why));
+        Ok(value)
+    }
+
+    /// A number as the model loads, and why it may be another: a shape read at a point is known within its allowance. The load goes
+    /// by one of its values, and what it makes of that one is shown for no other.
+    pub(super) fn load_settled(&self, e: &Sexp, f: NodeId) -> R<(Option<f64>, Option<String>)> {
         self.exact_at_load(e, f)?;
-        Ok(self.load_value(f))
+        let value = self.load_value(f);
+        let either = value
+            .and_then(|_| self.within_allowance(f))
+            .filter(|(all, _)| all.lo != all.hi)
+            .map(|(all, k)| self.at_an_edge(&format!("a number the file goes by as it loads is anything from {} to {}", all.lo, all.hi), k));
+        Ok((value, either))
+    }
+
+    /// Whether an `if` takes its first value: where that turns on such an allowance, nothing is shown of what it chose.
+    pub(super) fn load_condition(&self, e: &Sexp, f: NodeId) -> R<Option<bool>> {
+        self.exact_at_load(e, f)?;
+        let Some(value) = self.load_value(f) else { return Ok(None) };
+        if let Some((_, k)) = self.within_allowance(f).filter(|(all, _)| all.lo <= 0. && all.hi >= 0. && all.lo != all.hi) {
+            self.load_reads.note_either(self.at_an_edge("an if the file goes by as it loads may go either way", k));
+        }
+        Ok(Some(value != 0.))
+    }
+
+    /// `f` jumps where it goes through 0 (a `select` by it, a comparison), or at every whole number. A claim is asked on both sides
+    /// where an allowance may take it to either, but a wire is laid by one, and a box found by one.
+    pub(super) fn jumps(&self, f: NodeId, at_wholes: bool) {
+        if self.allowances.is_empty() || self.g.depends_on_spatial(f) {
+            return;
+        }
+        if let Some((_, k)) = self.within_allowance(f).filter(|(all, _)| if at_wholes { all.lo.floor() != all.hi.floor() } else { all.lo < 0. && all.hi >= 0. }) {
+            self.load_reads.note_jump(k, self.at_an_edge("a choice may go either way", k));
+        }
+    }
+
+    /// `jumps`, of each choice in `f`.
+    pub(super) fn jumps_in(&self, f: NodeId) {
+        use crate::graph::Node;
+        if self.allowances.is_empty() {
+            return;
+        }
+        for n in self.g.reachable(&[f]) {
+            match self.g.nodes[n as usize] {
+                Node::Select(by, ..) => self.jumps(by, false),
+                Node::Un(crate::graph::UnOp::Floor, of) => self.jumps(of, true),
+                _ => {}
+            }
+        }
+    }
+
+    /// Why a wire may be laid by one side of a choice (`Doc::either`): one that something the design places reads, or that the load
+    /// went by. What is only defined is no part of the design.
+    pub(super) fn laid_by_one(&self) -> Option<String> {
+        if self.assemblies.iter().all(|a| a.wirings.is_empty()) {
+            return None;
+        }
+        let read = || {
+            let placed = self.assemblies.iter().flat_map(|a| a.instances.iter().flat_map(|i| i.at.entries()));
+            let parts = self.bodies.iter().flat_map(|b| std::iter::once(b.shape).chain(b.frames.iter().flat_map(|(_, f)| f.entries())));
+            self.params_read(&placed.chain(parts).collect::<Vec<_>>())
+        };
+        self.load_reads.laid_by_one(read)
+    }
+
+    /// Why nothing, or nothing of its wires, is shown of this design: it is drawn by one of the values of a number.
+    pub fn doubt(&self) -> Option<&str> {
+        self.unfounded.as_deref().or(self.either.as_deref())
+    }
+
+    /// What is found at load of a shape that such a choice may change is found of one of its values.
+    pub(super) fn found_by_one(&self, f: NodeId) {
+        if let Some(why) = self.load_reads.jumped(&self.params_read(&[f])) {
+            self.load_reads.note_either(why);
+        }
+    }
+
+    fn at_an_edge(&self, what: &str, k: usize) -> String {
+        format!(
+            "{what}, at {}, within the '{}' it reads. Write the number in or, where a point on or very near a shape's edge picks a side of it, move the point clear of the edge",
+            self.form_at, self.params[k].name
+        )
+    }
+
+    /// What the number `f` may be as the model loads over the allowances it reads, and one of them. None where it reads none, for
+    /// all that a decided `select`, `min` or `max` leaves out.
+    fn within_allowance(&self, f: NodeId) -> Option<(ink_core::interval::I, usize)> {
+        if self.allowances.is_empty() || self.g.constant_value(f).is_some() {
+            return None;
+        }
+        let read = self.params_read(&[f]);
+        let band: Vec<_> = self.allowances.iter().copied().filter(|(k, w)| *w != 0. && read.contains(k)).collect();
+        if band.is_empty() {
+            return None;
+        }
+        let tape = Tape::new(&self.g, f);
+        let mut choices = vec![ink_core::tape::BOTH; tape.len()];
+        let over = crate::claims::over_band_in(&self.load_reads.quietly(|| self.ctx_for(&[f])), &band);
+        let all = crate::eval::eval_interval(&tape, &over, [ink_core::interval::I::point(0.); 3], Some(&mut choices));
+        let left = tape.simplify(&choices);
+        let reads = |k: usize| left.code.iter().any(|i| matches!(i.op, ink_core::tape::Op::Var(Var::Param(p)) if p as usize == k));
+        band.iter().find(|b| reads(b.0)).map(|b| (all, b.0))
     }
 
     pub(super) fn exact_at_load(&self, e: &Sexp, f: NodeId) -> R<()> {

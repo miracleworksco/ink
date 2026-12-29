@@ -63,7 +63,7 @@ pub struct Search {
 
 /// What is left to ask of a claim answered for now.
 pub struct Upgrade {
-    pub start: Box<dyn FnOnce(&mut ModelView) -> Result<Check, InkError>>,
+    pub start: Box<dyn FnOnce(&mut ModelView) -> Result<Check, InkError> + Send>,
 }
 
 pub struct Found {

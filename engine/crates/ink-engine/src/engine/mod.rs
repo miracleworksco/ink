@@ -10,7 +10,7 @@ use ink_viewport::viewer::watch;
 use tokio::sync::{Notify, broadcast};
 
 use crate::dto::{EngineEvent, EvidenceState};
-use crate::inner::EngineInner;
+use crate::inner::{CheckRetry, EngineInner};
 use crate::model_mass::MassStatus;
 use crate::viewer_mcp::CameraPose;
 use crate::{catalog, model_checks, model_mass};
@@ -36,6 +36,7 @@ const CATALOG_POLL_STRIDE: u8 = 20;
 pub(crate) struct Engine {
     pub(crate) inner: Arc<Mutex<EngineInner>>,
     pub(crate) body_cache: Arc<BodyCache>,
+    pub(crate) library: Option<Arc<crate::load::history::Library>>,
     pub(crate) events: broadcast::Sender<EngineEvent>,
     pub(crate) build_notify: Arc<Notify>,
     pub(crate) watch_notify: Arc<Notify>,
@@ -85,6 +86,7 @@ impl Engine {
             evidence_notify,
             inner: Arc::new(Mutex::new(inner)),
             body_cache,
+            library: crate::load::history::Library::installed().map(Arc::new),
             events,
             build_notify: Arc::new(Notify::new()),
             watch_notify: Arc::new(Notify::new()),
@@ -320,16 +322,11 @@ impl Engine {
                     {
                         // Clear the full report in the browser viewer along with the automatic checks.
                         // The displayed geometry, pose and mass are unchanged.
-                        let file = g.assembly.file.clone();
                         g.case_revision = g.case_revision.wrapping_add(1);
                         self.build_notify.notify_waiters();
                         g.case_files = Arc::new(vec![edited]);
                         notify_watch = true;
-                        g.requirements.stop();
-                        g.checks.clear();
-                        g.set_check_metadata(None);
-                        g.checks_retried = false;
-                        g.start_checks(file);
+                        g.restart_checks();
                         changed = true;
                     }
                 }
@@ -377,37 +374,48 @@ impl Engine {
             if let Some(done) = g.model_checks.poll().filter(|_| eligible)
                 && done.asked == g.assembly.file
             {
-                // Retry an unverified answer once in case files raced the CLI.
-                // A process error (including a timeout) has no answer to retry.
+                // A stale answer can race a save. A timed-out wire load can still
+                // finish in the mass process, which keeps the same motion solve.
                 let answered = done.result.is_ok();
                 let mut process = None;
                 let result = done.result.and_then(|(run, next)| {
                     process = next;
                     model_checks::verify(run, sources)
                 });
-                if answered && result.is_err() && !g.checks_retried {
-                    g.checks_retried = true;
+                let can_retry = matches!(g.check_retry, CheckRetry::Available);
+                if answered && result.is_err() && can_retry {
+                    g.check_retry = CheckRetry::Spent;
                     g.start_checks(done.asked);
                     changed |= g.checks_meta.is_some();
                 } else {
-                    let watched = g.watched.clone();
-                    g.checks_state = match &result {
-                        Ok(run) if run.reported_error => EvidenceState::Failed,
-                        Ok(run) if g.requirements.start_for(run, &assembly, process.take(), watched.clone()) => EvidenceState::Pending,
-                        Ok(_) => EvidenceState::Ready,
-                        Err(_) => EvidenceState::Failed,
-                    };
-                    g.checks = model_checks::results(&result, &g.assembly);
-                    // A first open can time out even when later edits finish.
-                    // A stopped inventory from a short retry is still incomplete.
-                    if g.mass_after_check || g.reload_timed_out {
-                        g.reload_timed_out = match &result {
-                            Ok(run) => run.stopped,
-                            Err(error) => g.reload_timed_out || error.contains("timed out"),
-                        };
+                    // Only a first attempt on changed sources can tell us that
+                    // holding mass back on the next edit is worthwhile again.
+                    if g.mass_after_check || g.timed_out_sources.is_some() {
+                        match &result {
+                            Ok(run) if run.stopped => g.timed_out_sources = sources,
+                            Err(error) if error.contains("timed out") => g.timed_out_sources = sources,
+                            Ok(run) if can_retry && !run.reported_error && g.timed_out_sources != sources => g.timed_out_sources = None,
+                            _ => {}
+                        }
                     }
                     if std::mem::take(&mut g.mass_after_check) {
                         g.start_mass();
+                    }
+                    if let Err(error) = &result
+                        && error.contains("timed out")
+                        && can_retry
+                        && g.shown.as_ref().is_some_and(|s| s.has_moving_wires())
+                    {
+                        g.check_retry = CheckRetry::AfterMass(error.clone());
+                    } else {
+                        let watched = g.watched.clone();
+                        g.checks_state = match &result {
+                            Ok(run) if run.reported_error => EvidenceState::Failed,
+                            Ok(run) if g.requirements.start_for(run, &assembly, process.take(), watched.clone()) => EvidenceState::Pending,
+                            Ok(_) => EvidenceState::Ready,
+                            Err(_) => EvidenceState::Failed,
+                        };
+                        g.checks = model_checks::results(&result, &g.assembly);
                     }
                     changed = true;
                 }
@@ -428,14 +436,20 @@ impl Engine {
                 g.checks.extend(model_checks::results(&result, &assembly));
                 changed = true;
             }
+            let mut solved = matches!(g.mass_status, MassStatus::Done(_));
             if let Some(done) = g.model_mass.poll().filter(|_| eligible)
                 && done.asked.model == g.assembly.file
             {
                 let answered = done.result.is_ok();
-                match done.result.and_then(|run| model_checks::verify_sources(run.sources, sources).map(|_| run)) {
+                let result = done.result.and_then(|run| model_checks::verify_sources(run.sources, sources).map(|_| run));
+                solved = result.is_ok();
+                match result {
+                    // A verified solve covers the motion. Its weight and centre
+                    // belong only to the pose at which they were measured.
+                    Ok(_) if done.asked.time != assembly.moment(g.mass_time()) => g.start_mass(),
                     Err(_) if answered && !g.mass_retried => {
+                        g.start_mass();
                         g.mass_retried = true;
-                        g.model_mass.start(done.asked);
                     }
                     Err(e) => {
                         g.mass_status = MassStatus::Failed(e);
@@ -451,6 +465,20 @@ impl Engine {
                         changed = true;
                     }
                 }
+            }
+            // Only a verified mass on this revision can release the retry.
+            if let CheckRetry::AfterMass(timeout) = &g.check_retry
+                && eligible
+                && (solved || !matches!(g.mass_status, MassStatus::Weighing))
+            {
+                if solved {
+                    g.start_checks(assembly.file.clone());
+                } else {
+                    g.checks = model_checks::results(&Err(timeout.clone()), &assembly);
+                    g.checks_state = EvidenceState::Failed;
+                }
+                g.check_retry = CheckRetry::Spent;
+                changed = true;
             }
         }
         if notify_watch {

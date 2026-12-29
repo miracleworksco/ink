@@ -158,6 +158,7 @@ fn distance_takes_two_names_an_accuracy_and_a_least_gap() {
     assert!(width(&named) > 0.02 && width(&finer) <= 0.01 + 1e-9, "{}{}", pretty(&named), pretty(&finer));
 
     let asked = |m: &str, more: &[&str]| run(&s, &[&["distance", m, "root/a", "root/b"], more].concat())["clearance"].clone();
+    assert_eq!(asked(&gap, &["--min-clearance", "200um"])["required"], 0.2);
     for (least, status) in [("0.2", "holds"), ("0.31", "fails"), ("0.3", "unknown")] {
         let c = asked(&gap, &["--min-clearance", least]);
         assert_eq!((c["status"].as_str(), f(&c["required"])), (Some(status), least.parse().unwrap()), "{}", pretty(&c));
@@ -212,12 +213,15 @@ fn interfere_asks_for_a_gap_over_the_motion() {
             pretty(&d)
         );
     }
-    let d = ask("0.31");
-    let row = &d["pairs"][0]["clearance"];
-    assert!(d["pairs"][0]["pair"] == json!(["root/a", "root/b"]) && row["status"] == "fails" && (0.29..0.31).contains(&f(&row["gap"])), "{}", pretty(&d));
-    let said = d["blockers"][0]["detail"].as_str().unwrap();
-    assert!(said.contains("root/a and root/b come within 0.3") && said.contains("(contact A B ZONE)"), "{said}");
-    for bad in ["0", "-1", "wide"] {
+    for least in ["0.31", "310um"] {
+        let d = ask(least);
+        assert_eq!(d["min_clearance"]["required"], 0.31);
+        let row = &d["pairs"][0]["clearance"];
+        assert!(d["pairs"][0]["pair"] == json!(["root/a", "root/b"]) && row["status"] == "fails" && (0.29..0.31).contains(&f(&row["gap"])), "{}", pretty(&d));
+        let said = d["blockers"][0]["detail"].as_str().unwrap();
+        assert!(said.contains("root/a and root/b come within 0.3") && said.contains("(contact A B ZONE)"), "{said}");
+    }
+    for bad in ["0", "-1", "wide", "310s"] {
         s.ink(["interfere", &slide, "--min-clearance", bad]).err();
     }
 }
@@ -948,4 +952,28 @@ fn bought_cables_keep_their_length_and_clear_as_the_far_board_moves() {
     let short = s.model("short.ink", &std::fs::read_to_string(&m).unwrap().replace("(length 150mm)", "(length 60)"));
     let d = refused(&s, &["check", &short, "--name", "cuts"]);
     assert!(msg(&d).starts_with("cable length 60.0 mm is too short: the shortest clear route found needs "), "{}", pretty(&d));
+}
+
+/// Which side of a polygon's edge a point on it lies chose the design as it loaded. Neither a part kept out of a volume nor a gap
+/// is shown by the one it was drawn at, and the other of the two is in the way of both.
+#[test]
+fn a_design_drawn_by_one_side_of_an_edge_clears_nothing() {
+    let s = sc("edge-drawn");
+    let model = |name: &str, on: &str, root: &str| {
+        let src = format!("(import \"std\")\n(def face (polygon (vec (vec 0 0) (vec 3 4) (vec 0 4))))\n(def on (warp face {on} 0))\n{root}\n");
+        s.model(&format!("{name}.ink"), &src)
+    };
+    let alone = "(body root (shape (sphere (if (> on 0) 1 6))))";
+    let two = "(body ball (shape (sphere 1)))\n(assembly root (instance a ball) (instance b ball (at (move (if (> on 0) 6 1) 0 0))))";
+    let kept = |m: &str| run(&s, &["interfere", m, "--keepout-box", "hand:3,-1,-1:4,1,1"]);
+    let apart = |m: &str| run(&s, &["distance", m, "root/a", "root/b", "--min-clearance", "1"]);
+    // Well outside, it is the one drawn.
+    let (k, d) = (kept(&model("alone-out", "-5 2", alone)), apart(&model("two-out", "-5 2", two)));
+    assert!(k["all_pairs_proven_clear"] == true && d["clearance"]["status"] == "holds" && d["distance"]["lower_proven"].as_f64() > Some(3.9), "{} {}", pretty(&k), pretty(&d));
+    let on = model("alone-on", "0.1875 0.25", alone);
+    let e = refused(&s, &["interfere", &on, "--keepout-box", "hand:3,-1,-1:4,1,1"]);
+    let why = msg(&e);
+    assert!(why.contains("may go either way, at") && why.contains("alone-on.ink:4"), "{why}");
+    let d = apart(&model("two-on", "0.1875 0.25", two));
+    assert!(d["clearance"]["status"] == "unknown" && d["distance"]["lower_proven"] == 0.0 && d["overlapping"].is_null(), "{}", pretty(&d));
 }

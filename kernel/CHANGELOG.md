@@ -1,5 +1,27 @@
 # Changes
 
+## 0.3.12
+
+**Check a fit through a full turn.** Ink can now follow two parts rotating about the same axis and factor out motion they share. For example, it can distinguish a keyed shaft that turns freely in a hole from one that catches a flat once per turn. When several pairs collide, Ink can tell you why it could not locate the first contact and which pair to check with `--target`.
+
+- **Get useful results from a short check.** A timed proof can report a broken requirement or wiring fault even while clearance checks are still running. Interrupted checks retain the failures they found and identify unfinished work. A plain `ink check FILE` tells you when it skipped requirements and wiring.
+- **Try a tight wire route before changing the design.** Ink now finds more ways to leave a socket and untangle crossed leads. It can reuse settled wire paths after a cosmetic edit while checking changed requirements again.
+- **See what weighs on a motor.** A wire can rest on a moving part even when both ends attach elsewhere. `ink effort` lists these possible loads under `wires_not_counted`. Their weight can leave a close motor rating open, including while the motor holds still.
+- **Check the load as well as the battery.** Ink warns when a charger could exceed the voltage rating of another input on the same rails. A 4.2 V charger can match the pack and still exceed a connected device’s 4.1 V limit.
+
+### Rechecking earlier results
+
+- **Power and wiring.** Check the voltage at light load as well as at full load. A camera rated for 5.25 V may see all 5.5 V from its supply when it idles. With a shared return, switching off one load can raise the current in the wire or the voltage at another device. Recheck connectors and fuses in each operating state. A wire between open clamp jaws can still miss both contacts.
+- **Strength.** Recheck parts with narrow grooves or layers of different strengths. Ink now compares stress with each layer’s strength and can withhold a safety factor when the mesh misses a feature. For loads applied to a thin rim, compare the loaded area and force against the drawing at several mesh sizes. A mesh can miss part of the load without a warning.
+- **Drive loads.** A stopped motor may still be holding up an arm. Ink checks holding effort, changes of direction and loads between sampled positions. It leaves more limits open when it cannot determine how the drive shares a loss.
+- **Moving assemblies.** If `ink interfere FILE` previously passed without a declared range of motion, rerun it over the intended travel. Set `(t-span A B)` in the design or pass `--t-span A:B`. An implicit check at one pose can miss a collision and now returns `incomplete` with exit code 3 when it finds no clash. A clash still fails. Use `--t` for a deliberate single-pose check.
+- **Wire and motor loads.** The nominal effort omits the possible wire loads listed above. For continuous ratings, inspect `motion.partial` and compare the upper estimate `rms + rms_band` with the motor limit. Check how the real cable is supported and how hard it pulls through travel. Before cutting a lead, verify the bend and reach at both ends.
+- **Decisions at an edge.** If a point on a polygon boundary selects a port, obstacle or wire gauge, one possible outcome can hide a collision or a poor fit. Ink now leaves more of these cases open. Specify the intended value or check both alternatives.
+
+### In the desktop app
+
+The desktop package also includes the catalog and tools for drawings, ordering and fabrication. You can export the same sheet as a vector PDF and a 300 dpi PNG, keep first- and third-angle versions side by side, and see warnings for missing dimensions. Parts checks saved lists against the requested design and accounts for stock once. These tools are distributed separately from the public kernel source.
+
 ## 0.3.11
 
 **Before running the 0.3.10 OSH Cut drive again, reduce the belt tension from 15 to 3 lbf (13.3 N) per run.** The old tension overloads the motor shaft. Change both the real machine and your saved design. An update leaves existing copies unchanged.

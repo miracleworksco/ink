@@ -1,6 +1,6 @@
 //! `unwired`, `power`, `unpowered` and `earthed`.
 
-use crate::flow::{Edge, Feed, Flows, On, flows, stands};
+use crate::flow::{Draw, Edge, Feed, Flows, On, Split, flows, stands};
 use crate::game::Counts;
 use crate::line;
 use crate::row::{Between, between, two_ways, unidentified_ever, unidentified_source};
@@ -1137,7 +1137,11 @@ fn from(world: &World, name: &str, f: &Feed, s: usize, on: &On, flows: &Flows) -
         }
         return set_right(change(fact("power", name, Verdict::No, format!("{gives}, and it takes {takes}")), "a source of one of its volts"));
     }
-    let mut answer = at_volts(world, name, f, flows, &from, given, wants);
+    let drop = lost(world, f, flows);
+    let mut answer = at_volts(world, name, f, flows, &drop, &from, given, wants);
+    if drop.possible_rise() > 0.0 {
+        answer = raised(world, name, f, &drop, &from, given, wants, answer);
+    }
     if f.through_ohms
         && let Some(on) = &f.typical
     {
@@ -1392,16 +1396,106 @@ fn on_typical<'a>(answer: &mut Fact, on: impl Iterator<Item = &'a String>) {
     answer.notes[0].push_str(&format!(", based on {on}"));
 }
 
-fn at_volts(world: &World, name: &str, f: &Feed, flows: &Flows, from: &str, given: Volts, wants: Volts) -> Fact {
+/// A current flowing back through a shared return can lift the voltage at this load.
+/// Keep any fault already found when checking the load on its own.
+#[allow(clippy::too_many_arguments)]
+fn raised(world: &World, name: &str, f: &Feed, drop: &Loss, from: &str, given: Volts, wants: Volts, mut answer: Fact) -> Fact {
+    // Of each volt the source gives, what comes to a tap between resistors.
+    let part = if f.through_ohms { f.at_tap(world, Volts::of(1.)).1 } else { 1. };
+    let (supply, given) = (given.1, Volts(given.0 * part, given.1 * part));
+    let (bears, load) = (wants.borne(), &world.w.loads[f.load().expect("a load is fed")]);
+    // A coil or a heater always draws, and loses some of it on its own way.
+    let always = load.amps.filter(|_| matches!(load.load, Some(crate::LoadKind::Resistive | crate::LoadKind::Coil)));
+    let keeps = always.map_or(1., |amps| wants.1 / (wants.1 + amps * f.resistance(world)));
+    let most = (given.1 + drop.rise) * keeps;
+    let asks = !crate::at_most(most + drop.unsaid * keeps, bears.1);
+    // Neither a fault nor cleared: how much of it there is when this load draws nothing, nobody can tell.
+    let beside = drop.tied + if asks { 0. } else { drop.unsaid };
+    let left = (drop.tied > 0. && crate::at_most(given.1, bears.1) && !crate::at_most(most + beside * keeps, bears.1))
+        .then(|| format!("whether the draw of {}, which may go with this load's own, can lift this over {} V through the shared return", drop.tied_by.join(" and "), n(bears.1)));
+    let why = drop.unsaid_by.iter().map(|u| &*u.why).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(", and ");
+    if crate::at_most(most, bears.1) {
+        if answer.held == Some(NO_FAULT) && asks {
+            let says = format!("the shared return carries another current in the opposite direction, which may lift this over {} V: {why}", n(bears.1));
+            answer = lacking("power", name, drop.unsaid_by.iter().map(|u| u.lack.clone()).collect::<BTreeSet<_>>(), says);
+        } else if asks {
+            answer.left_out.push(format!("whether another current in the shared return can lift this over {} V: {why}", n(bears.1)));
+        }
+        answer.left_out.extend(left);
+        return answer;
+    }
+    if drop.raised_by.is_empty() {
+        // The source alone is already high. Do not attribute it to a draw that nobody stated.
+        if drop.unsaid > 0. {
+            answer.left_out.push(format!("how much further the shared return can raise the voltage: {why}"));
+        }
+        answer.left_out.extend(left);
+        return answer;
+    }
+    // Compare before formatting. Even a 0.4 V rise can disappear when displayed above 100 V.
+    let least = given.1 - drop.worst;
+    let (show, rating) = crate::voltage_words([most, least].into_iter(), [bears.1, supply].into_iter());
+    // Those that add the most. A machine's other rail may have a dozen small loads.
+    let by = match &drop.raised_by[..] {
+        [first, second, rest @ ..] if !rest.is_empty() => format!("{first}, {second} and less from {} more", rest.len()),
+        few => few.join(" and "),
+    };
+    let little = if always.is_some() { "" } else { " while it draws little" };
+    let more = if n(most) == n(most + drop.unsaid * keeps) { String::new() } else { format!(", and more may reach it: {why}") };
+    let up = format!("up to {} V reach it{little} because the shared return carries {by} in the opposite direction{more}", show(most));
+    // Include the resistance of the common lead. Never round a proposed upper limit up, nor propose one that leaves too little at full draw,
+    // with the others off.
+    let ceiling = ((bears.1 / keeps - drop.possible_rise()) / part * 1000.).floor() / 1000.;
+    let source = (ceiling * part - drop.worst - drop.relief >= bears.0).then(|| format!("a source of at most {ceiling} V at these currents"));
+    if answer.held == Some(Verdict::No) || !crate::at_most(given.1, bears.1) {
+        // (What suits a lamp behind its resistor needs no lower source.)
+        let to = source.filter(|_| answer.held != Some(NO_FAULT) && !crate::at_most(given.1, bears.1)).map_or(String::new(), |source| format!(". That leaves room for {source}"));
+        answer.notes.push(up + &to);
+        answer.left_out.extend(left);
+        return answer;
+    }
+    let source = source.map_or(String::new(), |source| format!(". Another option is {source}"));
+    // (A return of its own for the others is no way out where they are one inside a part, as the grounds of a board.)
+    let to = format!("run two wires of its own from this load to the part that gives {from}, or reduce the shared resistance{source}");
+    let says = format!("{up}. {from} gives {} V and the load takes at most {} V", show(supply), rating(bears.1));
+    let mut high = if drop.tied > 0. || crate::at_most(least, bears.1) {
+        let when = if always.is_some() { "the other loads draw less" } else { "this load always draws enough to stay in range or the others draw less" };
+        change(fact("power", name, HANGS, format!("a fault, unless {when}. {says}")), to)
+    } else {
+        change(fact("power", name, Verdict::No, format!("{} V reach it with all at full draw, and {says}", show(least))), to)
+    };
+    on_typical(&mut high, drop.typical.union(&drop.raised_typical).filter(|&on| !f.through_ohms || f.typical.as_ref() != Some(on)));
+    if answer.held != Some(NO_FAULT) {
+        high.notes.append(&mut answer.notes);
+    }
+    high.left_out.extend(left);
+    (high.value, high.unit, high.margin) = (Some(most), "V".into(), Some(bears.1 - most));
+    high
+}
+
+#[allow(clippy::too_many_arguments)]
+fn at_volts(world: &World, name: &str, f: &Feed, flows: &Flows, drop: &Loss, from: &str, given: Volts, wants: Volts) -> Fact {
     let bears = wants.borne();
     let takes = if wants.0 == wants.1 { format!("{} V, 90 to 110 % (IEC 60204-1, 4.3)", n(wants.0)) } else { format!("{} to {} V", n(wants.0), n(wants.1)) };
     let no = |says: String, to: String| change(fact("power", name, Verdict::No, says), to);
+    // A ceiling at the load is not a ceiling at the source when return current can lift the load.
+    // Only `raised` knows whether a lower source would still be enough at full draw.
+    let source = || {
+        if drop.possible_rise() > 0. { "a supply that stays in range at the load with the other loads on and off".into() } else { format!("a source of at most {} V", n(bears.1)) }
+    };
     if f.through_ohms {
         let given = f.at_tap(world, given);
         // A resistor in its way sets the point it works at: near what a plain resistance would do, or what a lamp that keeps its volts
         // would. It is a fault where it is one for both.
-        let (ohms, Some(amps)) = (f.resistance(world), world.w.loads[f.load().expect("a load is fed")].amps.as_ref()) else {
-            return lacking("power", name, [lack(Whose::Measured, "the current {} draws", name)], "it is fed through a resistor, and nothing says what it draws");
+        let load = &world.w.loads[f.load().expect("a load is fed")];
+        // The volts lost in a resistor go with what is drawn: while the load draws little, all that is given reaches it. (A coil or a heater always
+        // draws.)
+        let always = matches!(load.load, Some(crate::LoadKind::Resistive | crate::LoadKind::Coil));
+        let idle = !always && !crate::at_most(given.1, bears.1);
+        let (ohms, Some(amps)) = (f.resistance(world), load.amps.as_ref()) else {
+            let high = if idle { format!(". While that is little, up to {} V from {from} reach it, and it takes {takes}", n(given.1)) } else { String::new() };
+            let says = format!("it is fed through a resistor, and nothing says what it draws{high}");
+            return lacking("power", name, [lack(Whose::Measured, "the current {} draws", name)], says);
         };
         if !f.ohms_known(world.w) {
             return lacking(
@@ -1439,40 +1533,108 @@ fn at_volts(world: &World, name: &str, f: &Feed, flows: &Flows, from: &str, give
             }
             return fact("power", name, NO_FAULT, says);
         }
-        if overdriven {
-            return no(
-                format!("{from} drives {} through {} ohm in its way, and it takes {}", amperes(through(given.1)), n(ohms), amperes(*amps)),
-                format!("a resistor of {} ohm or more", n((given.1 - mid) / amps)),
+        // One figure, behind a resistor that by itself holds the current to its rating, is how a lamp is said.
+        let source = source();
+        let peak = given.1 + drop.possible_rise();
+        let held = through(peak) <= 1.1 * amps;
+        let resistor = |e: &Edge| matches!(e, Edge::Join(i) if matches!(world.w.joins[*i].how, How::Ohms(_)));
+        // A divider's unloaded voltage and resistance both change with the replacement.
+        let limit = if f.shares.iter().any(|(edge, share)| resistor(edge) && share.how != Split::Whole) {
+            "recalculate the peak load current with the new resistor in the full circuit".into()
+        } else if *amps > 0.0 && peak.is_finite() && peak > wants.0 {
+            // Current peaks at the lowest forward voltage. Never round a minimum down.
+            let minimum = ((peak - wants.0) / amps * 1000.).ceil() / 1000.;
+            let resistor = format!("a resistor of {minimum} ohm or more");
+            if always { resistor } else { format!("if current drives it, as it does an LED, {resistor}. Otherwise use {source}") }
+        } else {
+            source.clone()
+        };
+        // A nominal lamp can suit its own supply and still be overdriven by the other rail.
+        if idle && !trickle && wants.0 == wants.1 && !held && through(given.1) <= 1.1 * amps {
+            if !peak.is_finite() {
+                return change(
+                    fact("power", name, HANGS, "a fault unless the shared return keeps the current within its rating"),
+                    "bound the opposing current before sizing the resistor",
+                );
+            }
+            let says = format!(
+                "a fault, unless the opposing current in the shared return stays low enough. At {} V, {} ohm can pass {} and it takes {}",
+                n(peak),
+                n(ohms),
+                amperes(through(peak)),
+                amperes(*amps)
             );
+            return change(fact("power", name, HANGS, says), limit);
+        }
+        if idle && !trickle && (wants.0 != wants.1 || !held && !overdriven) {
+            // (`lost` reckons an overdriven load as a short.)
+            let full = given.1 - if overdriven { amps * ohms } else { drop.worst };
+            let sure = !crate::at_most(full, bears.1);
+            let most = f.most.as_ref().map(|m| m.peak).or(f.amps.as_ref().ok().map(|a| a.1)).unwrap_or(*amps);
+            let others = f.shares.iter().any(|(e, mine)| resistor(e) && flows.on[e].iter().filter(|(_, o)| o.part * mine.part > 0.).count() > 1);
+            let still = if sure { "still " } else { "" };
+            let at = if overdriven {
+                "at its own full draw"
+            } else if others {
+                "with all on that resistance at full draw"
+            } else {
+                "at full draw"
+            };
+            let at_full = if full > 0.0 { format!(", {still}{} V {at}", n(full)) } else { String::new() };
+            let says = format!("up to {} V from {from} come through {} ohm while it draws little{at_full}, and it takes {takes}", n(given.1), n(ohms));
+            // Its own draw may not be enough, where that of others on the same resistor is.
+            let together = others && !sure && !crate::at_most(given.1 - most * ohms, bears.1);
+            let who = if together { "the loads that share its resistance together" } else { "it" };
+            let mut answer = if sure {
+                no(says, limit)
+            } else {
+                let led = if held { "current drives it, as it does an LED, or " } else { "" };
+                let says = format!("a fault, unless {led}{who} always draw{} enough to keep its volts down: {says}", if together { "" } else { "s" });
+                let to = if held { format!("for a current-driven load only, omit volts from (takes ...). Otherwise use {source}") } else { limit };
+                change(fact("power", name, HANGS, says), to)
+            };
+            if let Some((why, _)) = drop.shortfall(name, given.0, bears.0).filter(|_| !overdriven && given.0 <= bears.1) {
+                answer.notes.push(format!("it may also get less than {} V: {why}", n(bears.0)));
+            }
+            // (Overdriven, it is judged by its own draw alone.)
+            on_typical(&mut answer, drop.typical.iter().chain(&drop.typical_peaks).filter(|&on| !overdriven && f.typical.as_ref() != Some(on)));
+            (answer.value, answer.unit) = (Some(given.1), "V".into());
+            return answer;
+        }
+        if overdriven {
+            return no(format!("{from} drives {} through {} ohm in its way, and it takes {}", amperes(through(given.1)), n(ohms), amperes(*amps)), limit);
         }
         if trickle {
             let mut f = no(
                 format!("{} ohm in its way leave it {} V of {from}'s {} V, and it takes {takes}", n(ohms), n(plain(given.1)), n(given.1)),
-                "take the resistor out of its way".into(),
+                if idle { format!("take the resistor out of its way, and give it {source}") } else { "take the resistor out of its way".into() },
             );
             f.terms = vec![(TRICKLE.into(), bears.0)];
             return f;
         }
-        if given.0 <= bears.1 {
-            let drop = lost(world, f, flows);
-            if let Some((why, lacks)) = drop.shortfall(name, given.0, bears.0) {
-                let mut answer = lacking("power", name, lacks, format!("it may get less than {} V: {why}", n(bears.0)));
-                // (Its own running draw is named where every answer of it is.)
-                on_typical(&mut answer, drop.typical.iter().chain(&drop.typical_peaks).filter(|&on| f.typical.as_ref() != Some(on)));
-                return answer;
-            }
+        if given.0 <= bears.1
+            && let Some((why, lacks)) = drop.shortfall(name, given.0, bears.0)
+        {
+            let mut answer = lacking("power", name, lacks, format!("it may get less than {} V: {why}", n(bears.0)));
+            // (Its own running draw is named where every answer of it is.)
+            on_typical(&mut answer, drop.typical.iter().chain(&drop.typical_peaks).filter(|&on| f.typical.as_ref() != Some(on)));
+            return answer;
         }
         if f.load().is_some_and(|l| world.w.loads[l].load == Some(crate::LoadKind::Resistive)) {
             return lacking("power", name, [lack(Whose::Measured, "the voltage across {} under load", name)], "the voltage across this load through its resistor is not known");
         }
-        return fact("power", name, NO_FAULT, format!("{from} feeds it through {} ohm", n(ohms)));
+        let lamp = if idle {
+            format!(". That suits a load that current drives, as an LED. Any other gets up to {} V while it draws little, and it takes {takes}", n(given.1))
+        } else {
+            String::new()
+        };
+        return fact("power", name, NO_FAULT, format!("{from} feeds it through {} ohm{lamp}", n(ohms)));
     }
     if given.1 > bears.1 * (1.0 + 1e-9) {
-        let f = no(format!("{from} gives {} V, and it takes {takes}", n(given.1)), format!("a source of at most {} V", n(bears.1)));
+        let f = no(format!("{from} gives {} V, and it takes {takes}", n(given.1)), source());
         // (Told before what is too little in another state.)
         return Fact { value: Some(given.1), unit: "V".into(), ..f };
     }
-    let drop = lost(world, f, flows);
     // Lost for certain, whatever the loads whose typical draw alone is stated take.
     let independent = given.1 - drop.firm < bears.0 * (1.0 - 1e-9);
     let lost = if independent { drop.firm } else { drop.least };
@@ -1523,15 +1685,31 @@ struct Loss {
     firm: f64,
     cold: f64,
     worst: f64,
+    /// What of the loss in `worst` the currents that run against it make up for.
+    relief: f64,
     unknown: Vec<NotSaid>,
     typical: BTreeSet<String>,
     /// Those of them that `firm` lets run against it by no more than what feeds them gives.
     bounded: BTreeSet<String>,
     /// The typical peaks `worst` allows for.
     typical_peaks: BTreeSet<String>,
+    /// The most that others can add to the volts of a dc load that draws nothing, by what draws of whom, the most first, and the typical figures in that.
+    rise: f64,
+    raised_by: Vec<String>,
+    raised_typical: BTreeSet<String>,
+    /// The most that draws nobody states could add, by what their supplies give and the resistors in their way let through.
+    unsaid: f64,
+    unsaid_by: Vec<NotSaid>,
+    /// The most that could be added by what goes up and down with its own draw, and whose that is.
+    tied: f64,
+    tied_by: Vec<String>,
 }
 
 impl Loss {
+    fn possible_rise(&self) -> f64 {
+        self.rise + self.unsaid + self.tied
+    }
+
     /// Why less than it needs may be left of the supply's volts, and the figures that lacks.
     fn shortfall(&self, name: &str, supply: f64, needs: f64) -> Option<(String, Vec<Lack>)> {
         let left = supply - self.worst;
@@ -1569,12 +1747,59 @@ fn no_ohms(core: &crate::Core, wire: String) -> NotSaid {
     NotSaid { why: format!("the ohms of wire {wire} are not known: {is_not}"), lack: lack(Whose::Design, figure, &wire) }
 }
 
+/// The draws, of the `feeds`, that power comes to this one by: the input its source names in `(when (powered ...))`, what feeds that input, and so
+/// on. Another input of that part goes its own way. A source that names none may live on any of them.
+pub fn upstream(world: &World, flows: &Flows, f: &Feed) -> BTreeSet<usize> {
+    let (w, mut all) = (world.w, BTreeSet::new());
+    let mut next = vec![f];
+    while let Some(f) = next.pop() {
+        for &(s, _) in &f.by {
+            for source in world.row(s).map_or(&[s][..], |r| &r.of).iter().map(|&s| &w.sources[s]) {
+                let named = |l: usize| source.when.iter().any(|c| matches!(c, Condition::Powered(pins) if same_pins(pins, &w.loads[l].pins)));
+                let any = !(0..w.loads.len()).any(named);
+                let input = |l: usize| if any { w.part(w.loads[l].pins[0]) == w.part(source.pins[0]) } else { named(l) };
+                for (g, feed) in flows.feeds.iter().enumerate() {
+                    let is = match feed.draw {
+                        Draw::Load(l) => input(l),
+                        Draw::Line(_) => flows.lines.iter().any(|line| line.feed == g && line.of.iter().any(|o| input(o.0))),
+                        Draw::Ohms(_) => false,
+                    };
+                    if is && all.insert(g) {
+                        next.push(feed);
+                    }
+                }
+            }
+        }
+    }
+    all
+}
+
 /// By Tellegen, each edge contributes its drop times the share of this load going that way.
 /// Keep the cold running figure for a definite fault. For clearance use warm copper and add
 /// the largest single load's increase, summed over its whole path including shared returns.
 fn lost(world: &World, f: &Feed, flows: &Flows) -> Loss {
     let w = world.w;
-    let mut drop = Loss { least: 0., firm: 0., cold: 0., worst: 0., unknown: vec![], typical: BTreeSet::new(), bounded: BTreeSet::new(), typical_peaks: BTreeSet::new() };
+    let mut drop = Loss {
+        least: 0.,
+        firm: 0.,
+        cold: 0.,
+        worst: 0.,
+        relief: 0.,
+        unknown: vec![],
+        typical: BTreeSet::new(),
+        bounded: BTreeSet::new(),
+        typical_peaks: BTreeSet::new(),
+        rise: 0.,
+        raised_by: vec![],
+        raised_typical: BTreeSet::new(),
+        unsaid: 0.,
+        unsaid_by: vec![],
+        tied: 0.,
+        tied_by: vec![],
+    };
+    // The most volts that one ampere of each other draw adds to this load.
+    let mut against = BTreeMap::<usize, f64>::new();
+    let dc = |f: &Feed| !f.by.is_empty() && f.by.iter().all(|&(s, _)| !world.source(s).ac && world.source(s).pins.len() == 2);
     let mut rises = BTreeMap::<usize, f64>::new();
     for (&e, mine) in &f.shares {
         let (cold, hot) = match e {
@@ -1604,6 +1829,9 @@ fn lost(world: &World, f: &Feed, flows: &Flows) -> Loss {
         for (g, share) in &flows.on[&e] {
             let along = along(share);
             let feed = &flows.feeds[*g];
+            if share.how != crate::flow::Split::Unknown && mine.how != crate::flow::Split::Unknown {
+                *against.entry(*g).or_default() -= along * if along < 0. { hot } else { cold };
+            }
             let (amps, peak) = match feed.least() {
                 Ok(pair) => pair,
                 Err(why) if along > 0. => {
@@ -1657,6 +1885,8 @@ fn lost(world: &World, f: &Feed, flows: &Flows) -> Loss {
                 drop.firm += surely;
             }
             running += high * along * if along < 0. { amps } else { run };
+            // (Resistors across a supply always draw.)
+            drop.relief -= if matches!(feed.draw, Draw::Ohms(_)) { 0. } else { cold * along.min(0.) * amps };
             if top > run && along > 0. {
                 peaks.push((*g, hot * along * (top - run)));
                 drop.typical_peaks.extend(feed.typical_peak.clone());
@@ -1685,6 +1915,51 @@ fn lost(world: &World, f: &Feed, flows: &Flows) -> Loss {
         }
         drop.worst += running;
     }
+    let mut raise: Vec<(f64, f64, f64, String)> = vec![];
+    let mut unsaid = BTreeMap::<usize, (f64, f64)>::new();
+    let above = if against.values().any(|&volts| volts > 1e-9) { upstream(world, flows, f) } else { BTreeSet::new() };
+    for (g, volts) in against.into_iter().filter(|&(g, volts)| volts > 1e-9 && dc(f) && dc(&flows.feeds[g])) {
+        let feed = &flows.feeds[g];
+        let known = match (&feed.amps, &feed.most, feed.peak.and_then(|p| p.most)) {
+            (Ok(_), Some(most), _) => Some((most.running, most.peak)),
+            (Ok(pair), ..) => Some(*pair),
+            (_, _, Some(peak)) => Some((peak, peak)),
+            _ => None,
+        };
+        let bound = || feed.by.iter().map(|&(s, _)| world.source(s).at_most()).sum::<f64>().min(feed.most.as_ref().map_or(f64::INFINITY, |m| m.peak));
+        let most = volts * known.map_or_else(bound, |k| k.1);
+        // What a converter takes goes by what is on it: with the one idle the other is no longer at its full draw.
+        if above.contains(&g) || upstream(world, flows, feed).iter().any(|&up| std::ptr::eq(&flows.feeds[up], f)) {
+            if most > 0. {
+                drop.tied += most;
+                drop.tied_by.push(crate::current::drawer(w, feed.draw));
+            }
+            continue;
+        }
+        let Some((run, peak)) = known else {
+            for &(s, _) in &feed.by {
+                let (highest, all) = unsaid.entry(s).or_default();
+                (*highest, *all) = (volts.max(*highest), *all + most);
+            }
+            drop.unsaid_by.extend(feed.amps.as_ref().err().into_iter().flatten().cloned());
+            continue;
+        };
+        if peak <= 0. {
+            continue;
+        }
+        raise.push((volts, run, peak, crate::current::drawer(w, feed.draw)));
+        drop.raised_typical.extend(feed.typical.iter().chain(&feed.typical_peak).cloned());
+    }
+    // All that nobody states is together no more than its supply gives.
+    drop.unsaid = unsaid.into_iter().map(|(s, (volts, all))| all.min(volts * world.source(s).at_most())).sum();
+    raise.sort_by(|a, b| a.3.cmp(&b.3));
+    // One of them at its peak, as for what is lost.
+    if let Some(one) = raise.iter_mut().max_by(|a, b| (a.0 * (a.2 - a.1)).total_cmp(&(b.0 * (b.2 - b.1)))) {
+        one.1 = one.2;
+    }
+    drop.rise = raise.iter().map(|(volts, amps, ..)| volts * amps).sum();
+    raise.sort_by(|a, b| (b.0 * b.1).total_cmp(&(a.0 * a.1)).then_with(|| a.3.cmp(&b.3)));
+    drop.raised_by = raise.into_iter().filter(|r| r.1 > 0.).map(|(_, amps, _, of)| format!("the {} of {of}", crate::amperes(amps))).collect();
     let phases = if w.loads[f.load().expect("a load is fed")].pins.len() == 3 { 1.0 / 3f64.sqrt() } else { 1.0 };
     drop.least = phases * drop.least.max(0.);
     drop.firm = phases * drop.firm.max(0.);

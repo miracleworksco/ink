@@ -97,6 +97,33 @@ impl Doc {
         self.g.constant_value(n).unwrap_or_else(|| if self.reads_none(n, ctx) { f64::NAN } else { eval_point(&Tape::new(&self.g, n), ctx, [0.0; 3]) })
     }
 
+    fn belt_shape(&self, mut shape: NodeId) -> NodeId {
+        use ink_core::graph::Node;
+        while let Node::Tag(_, n) | Node::Lipschitz(n, _, _) = self.g.nodes[shape as usize] {
+            shape = n;
+        }
+        shape
+    }
+
+    /// Including a belt that has since been cut or distorted.
+    pub fn contains_closed_belt(&self, shape: NodeId) -> bool {
+        !self.belt_origins.is_empty() && self.g.reachable(&[shape]).iter().any(|n| self.belt_origins.contains_key(n))
+    }
+
+    /// A whole belt drawn by std, possibly translated or rotated.
+    pub fn closed_belt(&self, shape: NodeId, ctx: &Ctx) -> Option<BeltLoop<'_>> {
+        let origin = self.belt_origins.get(&self.belt_shape(shape))?.as_ref()?;
+        let drawn = self.drawn.get(origin)?;
+        let (profile, width, length, phase) = drawn.belt.as_ref()?;
+        Some(BeltLoop {
+            profile: profile.value(),
+            width: self.scalar(*width, ctx),
+            teeth: self.scalar(drawn.row?.round?, ctx),
+            length: self.scalar(*length, ctx),
+            end_phase: phase.map_or(0., |n| self.scalar(n, ctx)),
+        })
+    }
+
     pub fn reduce(&mut self, op: BinOp, ids: &[NodeId]) -> NodeId {
         if ids.is_empty() {
             assert!(matches!(op, BinOp::Min | BinOp::Max), "{op:?} of no fields");
@@ -384,6 +411,10 @@ impl Doc {
             }
             J::Bool(b) => Value::Field(self.g.constant(if *b { 1.0 } else { 0.0 }), None),
             J::String(s) => {
+                if let Some((x, why)) = crate::inexact::either_read(s) {
+                    self.load_reads.note_either(why.to_string());
+                    return Ok(Value::Field(self.g.constant(x), None));
+                }
                 self.text(s.len(), e)?;
                 Value::Str(s.clone())
             }
@@ -502,9 +533,22 @@ impl Doc {
         args.iter().for_each(|a| a.fields_into(&mut given, true));
         args.first().into_iter().for_each(|a| a.fields_into(&mut shape, true));
         let row = self.row_of(name, &args);
+        let belt = match (name, args.as_slice(), row.and_then(|r| r.round)) {
+            ("belt-parts", [Value::Data(profile), _, Value::Vec(path), Value::Field(width, _), _, _, Value::Vec(end)], Some(_)) => match path.get(4) {
+                Some(Value::Field(length, _)) => {
+                    let phase = end.first().and_then(|v| if let Value::Field(n, _) = v { Some(*n) } else { None });
+                    Some((profile.clone(), *width, *length, phase))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
         let drawn = self.call_recorded(name, d, args, at)?;
         if let Value::Field(n, _) = &drawn {
-            self.drawn.insert(*n, crate::model::AlongPath { given, shape, row });
+            if belt.is_some() {
+                self.belt_origins.insert(self.belt_shape(*n), Some(*n));
+            }
+            self.drawn.insert(*n, crate::model::AlongPath { given, shape, row, belt });
         }
         Ok(drawn)
     }

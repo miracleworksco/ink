@@ -1,8 +1,8 @@
-use crate::Setup;
 use crate::eval::{Ctx, eval_interval};
 use crate::hold;
 use crate::octree::{Cell, Grid, root_for};
 use crate::tape::Tape;
+use crate::{RegionSel, Setup};
 use ink_core::{V3, eval, interval, v3};
 use rayon::prelude::*;
 use std::sync::Arc;
@@ -18,6 +18,115 @@ pub(crate) use cut::{
 use measure::centroid;
 pub(crate) use measure::{Patch, SHARE_READ, facet_samples, region_facets, region_share, surface_measure, surface_samples};
 pub(crate) use strips::{RIM, Strip, face_strips, onto_face, onto_surface, rim_pieces};
+
+/// Restrict a region to the part before clipping its facets. On a wall
+/// F = c the mask must read exactly c for F, even between projected samples.
+/// Keep the other coordinates free, so a trim can cut between all four samples.
+#[derive(Default)]
+pub(crate) struct WallMasks {
+    walls: Vec<(Tape, RegionSel)>,
+    pub(crate) empty: bool,
+}
+
+impl WallMasks {
+    pub(crate) fn new(s: &Setup, region: &RegionSel, ctx: &Ctx, h: f64) -> Self {
+        use ink_core::{graph::BinOp, interval::I, tape::Op};
+        // Subdivide only to separate unrelated components whose boxes overlap
+        // the field range. An inconclusive bound always falls back to clipping.
+        fn air(shape: &Tape, ctx: &Ctx, b: [I; 3], side: (usize, I), depth: u8, vals: &mut Vec<I>) -> bool {
+            eval::eval_interval_clamped(shape, ctx, b, &[side], vals).is_none_or(I::none_inside)
+                || depth > 0 && (0..8).all(|o| air(shape, ctx, interval::octant(b, o), side, depth - 1, vals))
+        }
+        let mut masks = Self::default();
+        let RegionSel::Field(t) = region else { return masks };
+        let domain = std::array::from_fn(|a| I::new(s.lo[a], s.hi[a]));
+        // Literal levels need no evaluation. Resolve parameter expressions in
+        // this study, never freezing a time or parameter range at one value.
+        let instant = s.transient.is_none() && ctx.t_span.is_none() && ctx.p_spans.is_empty();
+        let levels = std::cell::OnceCell::new();
+        let level = |k: u32| {
+            let k = k as usize;
+            match s.shape.ssa[k].op {
+                Op::Const(c) => Some(c),
+                _ if s.shape.fixed[k] => {
+                    let v = levels.get_or_init(|| eval::eval_interval_every(&s.shape, ctx, domain))[k];
+                    (v.lo == v.hi).then_some(v.lo)
+                }
+                _ if instant && s.shape.axes_read(k) == 0 => Some(eval::eval_point(&s.shape.cone(k), ctx, [0.0; 3])),
+                _ => None,
+            }
+        };
+        for &(index, sign) in ink_core::sign::faces(&s.shape) {
+            let (i, positive) = (index as usize, sign > 0.0);
+            let ins = s.shape.ssa[i];
+            if !matches!(ins.op, Op::Bin(BinOp::Sub)) {
+                continue;
+            }
+            let (j, c, below) = match (level(ins.a), level(ins.b)) {
+                (None, Some(c)) => (ins.a, c, positive),
+                (Some(c), None) => (ins.b, c, !positive),
+                _ => continue,
+            };
+            if !c.is_finite() || matches!(s.shape.ssa[j as usize].op, Op::Var(_)) {
+                continue;
+            }
+            // Tape::many interns identical expressions. A wall already present in
+            // the region has an instruction no later than the region's root.
+            let wall = s.shape.cone(j as usize);
+            let both = Tape::many(&[t, &wall]);
+            let ids = both.output_ids();
+            let (mask, f) = (ids[0], ids[1]);
+            if f > mask {
+                continue;
+            }
+            // A wall of a union or a cutter need not bound the entire part.
+            // Exclude the mask only if it misses one side and the *whole*
+            // shape has no interior on the other, even across a rim.
+            let (low, high) = (I::new(f64::NEG_INFINITY, c), I::new(c, f64::INFINITY));
+            let (inside, outside) = if below { (low, high) } else { (high, low) };
+            let mut vals = Vec::new();
+            if eval::eval_interval_clamped(&both, ctx, domain, &[(f, inside)], &mut vals).is_some()
+                && vals[mask].lo > 1e-9 * h
+                && air(&s.shape, ctx, domain, (j as usize, outside), 2, &mut vals)
+            {
+                masks.empty = true;
+                break;
+            }
+            let mut trim = both.with_consts(&[(f, c)]).cone(mask);
+            // A constant negative limit clips the values used to interpolate
+            // each crossing, even though it cannot clip the region itself.
+            let cuts = trim.conjuncts();
+            if cuts.len() > 1 {
+                let bounds = eval::eval_interval_every(&trim, ctx, domain);
+                let keep: Vec<_> = cuts.iter().filter(|&&(k, up, _)| !(if up { bounds[k].hi } else { -bounds[k].lo } < 0.0)).map(|&(k, up, _)| (k, up)).collect();
+                if !keep.is_empty() && keep.len() < cuts.len() {
+                    trim = trim.cone_terms(&keep);
+                }
+            }
+            masks.walls.push((s.shape.cone_terms(&[(i, positive)]), RegionSel::Field(Arc::new(trim))));
+        }
+        masks
+    }
+
+    pub(crate) fn select<'a>(&'a self, region: &'a RegionSel, shape: &Tape, ctx: &Ctx, samples: &[V3], h: f64) -> Vec<&'a RegionSel> {
+        if self.walls.is_empty() {
+            return Vec::new();
+        }
+        samples
+            .par_chunks_exact(4)
+            .map(|ps| {
+                // Samples identify the active wall, never membership in its trim.
+                let active = |wall: &Tape| {
+                    ps.iter().all(|&p| {
+                        let v = eval::eval_point(wall, ctx, p);
+                        v.abs() <= 1e-9 * h && v == eval::eval_point(shape, ctx, p)
+                    })
+                };
+                self.walls.iter().find(|(wall, _)| active(wall)).map_or(region, |x| &x.1)
+            })
+            .collect()
+    }
+}
 
 pub(crate) fn surface_facets(shape: &Arc<Tape>, ctx: &Ctx, lo: V3, hi: V3, h: f64) -> Vec<Facet> {
     let m = crate::mesh::mesh(shape, ctx, lo, hi, 0.5 * h);

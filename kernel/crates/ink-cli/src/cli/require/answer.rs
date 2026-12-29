@@ -209,6 +209,10 @@ fn answers(view: &RefCell<Session>, only: &[String]) -> Result<(Vec<Node>, Vec<(
             node.fact.strength = Some(ink_claims::Strength::Estimated);
             node.fact.notes.push(why);
         }
+        // A solver cut off by the call's limit has not looked: its answer is not one that could not be settled. (One found before is.)
+        if node.fact.held == Some(Verdict::NotSettled(ink_claims::Unsettled::Undecided)) && ink::stop::reached() {
+            node.fact.held = Some(Verdict::Stopped);
+        }
         node.covered = Some(covered);
         nodes.push(node);
     }

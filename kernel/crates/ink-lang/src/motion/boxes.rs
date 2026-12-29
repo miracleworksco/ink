@@ -101,6 +101,8 @@ pub(crate) fn boxes_of(v: &mut ModelView, items: &[crate::Item], motions: &[Fiel
     let mut moving: Vec<(usize, u32, Option<(u32, Sweep)>)> = Vec::new();
     let mut world = Vec::new();
     let mut local_banded: Vec<(usize, crate::view::Local)> = Vec::new();
+    // Those that read params with bands, by which: one question of the machine for each such set, and not for each item.
+    let mut banded: std::collections::BTreeMap<Vec<(usize, u64)>, Vec<Banded>> = std::collections::BTreeMap::new();
     let mut turns: HashMap<Xf, Option<TurnBounds>> = HashMap::new();
     for (k, (it, &motion)) in items.iter().zip(motions).enumerate() {
         // A nominal box can discard a pair before the claim sees its
@@ -127,23 +129,13 @@ pub(crate) fn boxes_of(v: &mut ModelView, items: &[crate::Item], motions: &[Fiel
                     world.push((k, at));
                     continue;
                 }
-                let b = over_bands(v, &[f], |v, _| {
-                    if motion == FieldMotion::UnboundedSpeed || v.doc.solves_read(&[f]).iter().any(|&i| v.doc.solves[i].on_t) {
-                        return None;
-                    }
-                    let ctx = Ctx { t_span: v.motion.or(v.ctx.t_span), ..v.ctx.clone() };
-                    // A rigid placement carries the shape's own box, bounded once over the band: the
-                    // world search below ranges every tooth of a turning wheel over the whole span.
-                    if motion == FieldMotion::Moving
-                        && let Some(pieces) = swept_over_band(v, it, f, &ctx)
-                    {
-                        let (lo, hi) = pieces.iter().map(|p| p.1).reduce(ink_core::v3::box_union).expect("pieces");
-                        return Some((true, Some((lo, hi, 0.0)), pieces));
-                    }
-                    v.at_point(ctx, |v| found(v, &[at]).pop()).map(|(whole, bounds)| (whole, bounds, Vec::new()))
-                });
-                let (whole, bounds, pieces) = b.unwrap_or((false, None, Vec::new()));
-                out[k] = Some((bounds, whole, pieces));
+                if motion == FieldMotion::UnboundedSpeed || v.doc.solves_read(&[f]).iter().any(|&i| v.doc.solves[i].on_t) {
+                    out[k] = Some((None, false, Vec::new()));
+                } else {
+                    let mut same: Vec<(usize, u64)> = bands.iter().map(|b| (b.0, b.1.to_bits())).collect();
+                    same.sort_unstable();
+                    banded.entry(same).or_default().push(Banded { k, f, at, moving: motion == FieldMotion::Moving });
+                }
                 continue;
             }
         }
@@ -168,6 +160,12 @@ pub(crate) fn boxes_of(v: &mut ModelView, items: &[crate::Item], motions: &[Fiel
                 }
             }
         };
+    }
+    for asked in banded.into_values() {
+        let boxed = over_bands(v, &[asked[0].f], |v, _| Some(boxed_over_band(v, items, &asked)));
+        for (n, a) in asked.iter().enumerate() {
+            out[a.k] = Some(boxed.as_ref().map_or((None, false, Vec::new()), |b| b[n].clone()));
+        }
     }
     if let Some(over) = over.as_ref().filter(|_| !moving.is_empty()) {
         let span = over.t_span.expect("over a span");
@@ -274,19 +272,63 @@ pub(crate) fn boxes_of(v: &mut ModelView, items: &[crate::Item], motions: &[Fiel
     out.into_iter().map(|b| b.expect("every item boxed")).collect()
 }
 
-/// A moving item's boxes over the pieces of its span, every banded param it reads ranged over its band
-/// (`over_bands`: `v.ctx` holds them): the shape's own box over the bands, carried by its placement.
-fn swept_over_band(v: &mut ModelView, it: &crate::Item, f: u32, over: &Ctx) -> Option<Vec<((f64, f64), (V3, V3))>> {
-    let span = over.t_span?;
-    let (shape, at) = v.doc.placed.get(&f).map(|p| (p.shape, p.at))?;
-    if v.inexact(&[f], &[]).inexact_geometry() {
-        return None;
+/// An item that reads params with bands: its placed field, and that at the moment asked.
+struct Banded {
+    k: usize,
+    f: u32,
+    at: u32,
+    moving: bool,
+}
+
+/// The boxes of items that read the same params with bands, each of those ranged over its band (`over_bands`: `v.ctx` holds
+/// them).
+fn boxed_over_band(v: &mut ModelView, items: &[crate::Item], asked: &[Banded]) -> Vec<ItemBox> {
+    let ctx = Ctx { t_span: v.motion.or(v.ctx.t_span), ..v.ctx.clone() };
+    let mut out: Vec<Option<ItemBox>> = swept_over_band(v, items, asked, &ctx)
+        .into_iter()
+        .map(|pieces| {
+            let pieces = pieces?;
+            let (lo, hi) = pieces.iter().map(|p| p.1).reduce(ink_core::v3::box_union)?;
+            Some((Some((lo, hi, 0.0)), true, pieces))
+        })
+        .collect();
+    let left: Vec<usize> = (0..asked.len()).filter(|&n| out[n].is_none()).collect();
+    let fields: Vec<u32> = left.iter().map(|&n| asked[n].at).collect();
+    for (n, (whole, bounds)) in left.into_iter().zip(v.at_point(ctx, |v| found(v, &fields))) {
+        out[n] = Some((bounds, whole, Vec::new()));
     }
-    // Turn bounds read the bands this item ranges: none is another item's.
-    let sweep = sweep(v, it, &at, over, &mut HashMap::new())?;
-    let (whole, own) = v.at_point(over.clone(), |v| found(v, &[shape]).pop())?;
-    let own = own.filter(|_| whole)?;
-    swept(&v.doc.g, over, &sweep, (own.0, own.1), span, true)
+    out.into_iter().map(|b| b.expect("every item boxed")).collect()
+}
+
+/// Each moving item's boxes over the pieces of its span. A rigid placement carries the shape's own box, bounded once over
+/// the bands: a search in the world ranges every tooth of a turning wheel over the whole span.
+fn swept_over_band(v: &mut ModelView, items: &[crate::Item], asked: &[Banded], over: &Ctx) -> Vec<Option<Vec<((f64, f64), (V3, V3))>>> {
+    use rayon::prelude::*;
+    let Some(span) = over.t_span else { return vec![None; asked.len()] };
+    let mut turns = HashMap::new();
+    let sweeps: Vec<Option<(u32, Sweep)>> = asked
+        .iter()
+        .map(|a| {
+            let (shape, at) = v.doc.placed.get(&a.f).filter(|_| a.moving).map(|p| (p.shape, p.at))?;
+            if v.inexact(&[a.f], &[]).inexact_geometry() {
+                return None;
+            }
+            Some((shape, sweep(v, &items[a.k], &at, over, &mut turns)?))
+        })
+        .collect();
+    let mut shapes: Vec<u32> = sweeps.iter().flatten().map(|s| s.0).collect();
+    shapes.sort_unstable();
+    shapes.dedup();
+    let boxes = v.at_point(over.clone(), |v| found(v, &shapes));
+    let own: HashMap<u32, (V3, V3)> = shapes.into_iter().zip(boxes).filter_map(|(s, (whole, b))| Some((s, b.filter(|_| whole).map(|b| (b.0, b.1))?))).collect();
+    let g = &v.doc.g;
+    sweeps
+        .into_par_iter()
+        .map(|s| {
+            let (shape, sweep) = s?;
+            swept(g, over, &sweep, *own.get(&shape)?, span, true)
+        })
+        .collect()
 }
 
 // Placed field reads R^T(p - T), so its solid lies in T + R(q + d) with |d| <= slack * max|q|.
@@ -321,8 +363,13 @@ fn composed_slack(v: &mut ModelView, it: &crate::Item, at: &Xf, over: &Ctx, turn
     if it.links.is_empty() || it.links.iter().fold(id, |x, l| v.doc.compose(&l.at, &x)) != *at {
         return None;
     }
-    let mut factors = Vec::with_capacity(3 * it.links.len());
-    for l in &it.links {
+    linked_turn(v, &it.links, over, turns)?.slack()
+}
+
+/// How near a turn a run of links comes to, by each of them.
+pub(crate) fn linked_turn(v: &mut ModelView, links: &[crate::Link], over: &Ctx, turns: &mut HashMap<Xf, Option<TurnBounds>>) -> Option<TurnBounds> {
+    let mut factors = Vec::with_capacity(3 * links.len());
+    for l in links {
         match &l.joint {
             Some(j) => {
                 let moved = v.doc.compose(&j.below, &j.motion);
@@ -337,7 +384,7 @@ fn composed_slack(v: &mut ModelView, it: &crate::Item, at: &Xf, over: &Ctx, turn
     let g = &v.doc.g;
     let read = |f: &Xf| ink_kernel::rigid::finite_over(g, f.r.iter().flatten().chain(&f.t), over).then(|| ink_kernel::rigid::turn_bounds(g, &f.r, over)).flatten();
     let bounds: Vec<TurnBounds> = factors.iter().map(|f| *turns.entry(*f).or_insert_with(|| read(f))).collect::<Option<_>>()?;
-    TurnBounds::composed(&bounds).slack()
+    Some(TurnBounds::composed(&bounds))
 }
 
 fn found(v: &mut ModelView, fs: &[u32]) -> Vec<(bool, Option<(V3, V3, f64)>)> {

@@ -308,6 +308,7 @@ impl Outcome for SolvedFlow {
             unbounded: Some(NOT_CLASSIFIED.to_string()),
             extent: None,
             widely: None,
+            clear: [None, None, None],
             round: None,
             read_error: None,
             proven: false,

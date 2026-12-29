@@ -446,6 +446,9 @@ fn a_heat_interface_turned_off_the_planes_holds_no_bound_its_bar_breaks() {
     for x in a.values() {
         assert!(x["status"] == "unknown" && has(&x["undecided"], "not flat along the cells"), "{}", pretty(x));
     }
+    // The bare solve gives the same temperature with no claim to refuse: it says so itself.
+    let d = ink(["solve", &fixture("stress-reads/heat-turned.ink")]);
+    assert!(any_has(&d["warnings"], "not flat along the cells"), "{}", pretty(&d["warnings"]));
 }
 
 fn heat_bands(turn: f64, w: f64, bands: &[f64], body: Option<&str>) -> String {
@@ -487,6 +490,7 @@ fn a_heat_interface_flat_along_the_cells_in_a_turned_frame_is_decided() {
             let d = s.ink(["require", &s.model(&format!("{name}-{turn}.ink"), &src)]).any();
             let x = &d["requirements"][0];
             assert!(x["status"] == "holds", "{name} turned {turn}: {}", pretty(x));
+            assert!(!x.to_string().contains("an interface between materials"), "{name} turned {turn}: {}", pretty(x));
         }
     }
     let src = "(def part (max (neg x) (- x 20) (- (sqrt (+ (* y y) (* z z))) 1)))

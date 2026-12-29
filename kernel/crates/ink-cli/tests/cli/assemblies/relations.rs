@@ -454,7 +454,13 @@ fn a_mesh_needs_positive_tooth_overlap_throughout_the_turn() {
     let moving = related().replace("(param turn 0)", "(t-span 0 1s) (def turn (* 360 (/ t 1s)))").replace("0 lift)", "0 (* lift (sin (* pi (/ t 1s)))))");
     let m = s.model("moving.ink", &moving);
     assert_eq!(short(&s, &[&m, "--param", "lift=7.84"]), all_hold());
-    assert_eq!(short(&s, &[&m, "--param", "lift=8.01"])["faces-meet"], "fails");
+    // The axes stay parallel even at the instant the overlap vanishes.
+    let separated = short(&s, &[&m, "--param", "lift=8.01"]);
+    assert_eq!(separated["faces-meet"], "fails");
+    assert_eq!(separated["parallel-axes"], "holds");
+    let tight = s.model("tight.ink", &moving.replace("1 20 0.2)", "1 20 0)"));
+    assert_eq!(short(&s, &[&tight, "--param", "lift=8.01"])["parallel-axes"], "holds");
+    assert_eq!(short(&s, &[&tight, "--param", "lift=8.01", "--param", "tilt=0.01"])["parallel-axes"], "fails");
 }
 
 #[test]

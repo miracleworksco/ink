@@ -66,6 +66,8 @@ pub struct WireHeld {
     pub by: Vec<String>,
     /// Its bodies, each with what it alone goes along with (`Wiring::rides`): none said of one in a cable chain.
     pub bodies: Vec<(String, Vec<String>)>,
+    /// What it weighs from end to end, g: none where it was not laid, or its make says nothing of it.
+    pub grams: Option<f64>,
 }
 
 #[derive(Default)]
@@ -119,7 +121,14 @@ impl Doc {
                     by.dedup();
                     let on = |b: &str| rides.get(b).into_iter().flatten().map(|p| format!("{path}/{p}")).collect::<Vec<_>>();
                     let bodies = x.bodies().map(|b| (format!("{path}/{}/{b}", w.name), on(b))).collect();
-                    out.push(WireHeld { wire: format!("{path}/{}/{}", w.name, x.name), by, bodies });
+                    // A cable's loose cores may have a different linear density.
+                    // A refused route or unknown make supplies no usable mass.
+                    let runs = x.stretches.iter().map(|s| (s.length, x.make.weight)).chain(x.loose.iter().map(|l| (l.length, l.make.weight)));
+                    let grams = runs
+                        .map(|(mm, per_m)| (mm >= 0.0 && per_m > 0.0).then_some(mm * per_m / 1000.0))
+                        .sum::<Option<f64>>()
+                        .filter(|g| x.refused.is_none() && g.is_finite() && *g > 0.0);
+                    out.push(WireHeld { grams, wire: format!("{path}/{}/{}", w.name, x.name), by, bodies });
                 }
             }
             a.instances.iter().for_each(|i| under(doc, &i.child, &format!("{path}/{}", i.name), out));

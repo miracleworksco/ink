@@ -138,7 +138,7 @@ fn sealed(t: &Tape, cut: [usize; 3], stop: Limit) -> bool {
 struct Clamped<'a> {
     t: &'a Tape,
     ctx: &'a Ctx,
-    stop: Limit,
+    stop: Limit<'a>,
     clamps: Vec<(usize, I)>,
     proven: usize,
     values: Vec<I>,

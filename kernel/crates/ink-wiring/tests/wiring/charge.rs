@@ -480,6 +480,72 @@ fn voltage_is_checked_independently_of_current() {
 }
 
 #[test]
+fn a_charge_target_can_exceed_the_load_rating_on_the_same_two_rails() {
+    let mut b = bench(Some(0.5), None);
+    charger(&mut b, 0.2);
+    b.wire("cp", "charger/out/+", "cell/plug/+", &RED);
+    b.wire("cm", "charger/out/-", "cell/plug/-", &RED);
+    for pin in ["charger/out/+", "cell/plug/+"] {
+        let p = b.pin(pin);
+        b.w.pins[p].charge_volts = Some(4.2);
+    }
+    b.w.loads[0].volts = Some(Volts(3.2, 4.1));
+    let on = "charger/out/(+ -) to load board/battery/(+ -)";
+    let said = b.check();
+    said.fine("power", "board/battery/(+ -)");
+    said.fine("charge-voltage", "charger/out/(+ -) to cell/plug/(+ -)");
+    said.unless("charge-voltage", on, "4.1 V");
+    same_in_any_order(&b.w, &[]);
+
+    // Another applicable rating on those pins can cover the target.
+    let absent = |b: &Bench| assert!(!b.check().0.iter().any(|f| f.about.on == on));
+    b.takes("board/battery/+ -", Some(Volts(9., 12.)), Some(0.1));
+    b.check().unless("charge-voltage", on, "4.1 V");
+    b.w.loads.last_mut().unwrap().volts = None;
+    absent(&b);
+    b.w.loads.last_mut().unwrap().volts = Some(Volts(3.2, 4.2));
+    absent(&b);
+    let p = b.pin("charger/out/+");
+    b.w.pins[p].charge_tolerance_percent = Some(1.0);
+    b.check().unless("charge-voltage", on, "1% tolerance");
+    b.set("charger/out", 0.0, None);
+    absent(&b);
+    b.w.sets.clear();
+    // A common positive alone is not a circuit.
+    b.cut("m");
+    absent(&b);
+    // Both rails must be connected in the state where the charger is enabled.
+    b.states("charger", &["run", "charge"]);
+    let when = |state: &str| vec![Condition::State { part: "charger".into(), state: state.into() }];
+    b.w.sources.last_mut().unwrap().when = when("charge");
+    b.join("cell/plug/-", "board/battery/-", How::Copper, when("run"));
+    absent(&b);
+    b.w.joins.last_mut().unwrap().when = when("charge");
+    b.check().unless("charge-voltage", on, "1% tolerance");
+}
+
+#[test]
+fn a_load_on_a_dual_role_port_keeps_its_charge_question() {
+    let mut b = bench(Some(0.5), None);
+    charger(&mut b, 0.2);
+    b.port("charger", "aux", "+ -");
+    b.takes("charger/aux/+ -", Some(Volts(3., 4.1)), Some(0.1));
+    for rail in ["+", "-"] {
+        let out = format!("charger/out/{rail}");
+        b.join(&out, &format!("charger/aux/{rail}"), How::Copper, vec![]);
+        b.wire(&format!("c{rail}"), &out, &format!("cell/plug/{rail}"), &RED);
+    }
+    let p = b.pin("charger/out/+");
+    b.w.pins[p].charge_volts = Some(4.2);
+    b.gives("board/battery/+ -", 3.7, 0.5);
+    b.w.loads[0].volts = Some(Volts::of(3.7));
+    let said = b.check();
+    assert!(!said.0.iter().any(|f| f.about.what == "charge-voltage" && f.about.on.contains("charger/aux")));
+    assert_eq!(said.open("charge-voltage", "charger/out/(+ -) to board/battery/(+ -)", "unknown").lacks.len(), 1);
+    said.unless("charge-voltage", "charger/out/(+ -) to load board/battery/(+ -)", "3.7 V nominal (assuming 110%");
+}
+
+#[test]
 fn a_mains_charger_can_sense_a_pack() {
     let mut b = bench(Some(2.), None);
     charger(&mut b, 1.);

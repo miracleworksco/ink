@@ -415,6 +415,85 @@ fn convecting_fin_matches_fin_theory() {
 }
 
 #[test]
+fn pressure_on_a_bore_keeps_the_full_projected_area() {
+    let tube = "(extrude-z (ring-2d 10 16) -8 8)";
+    let study = |shape: &str, r: f64, band: &str| {
+        format!(
+            "(study s (shape {shape}) (elastic (E 200000MPa) (nu 0.3))
+           (fix root (+ z 7))
+           (load bore (pressure 1MPa) (region (max (- (len2 x y) {r}) {band} (neg x) (neg y)))) (res 1))"
+        )
+    };
+    // An 8 mm tall quarter of the bore projects to 10 x 8 mm² along each axis.
+    for shape in [tube, "(subtract (box 36 36 16) (hole-cutter 10 20))"] {
+        let f = solve(&study(shape, 10.000001, "(- (abs z) 4)"), "s", 1.0).report.applied[0].1;
+        assert!((f[0] - 80.0).abs() < 0.4 && (f[1] - 80.0).abs() < 0.4, "{f:?}");
+        assert!(study_error(&study(shape, 9.999999, "(- (abs z) 4)")).contains("touches none"));
+    }
+    // The coarse cut misses this band completely. Each projected area is 10 x 0.002 mm².
+    let strip = solve(&study(tube, 10.000001, "(- (abs (- z 0.119)) 0.001)"), "s", 1.0);
+    let f = strip.report.applied[0].1;
+    assert!((f[0] - 0.02).abs() < 0.001 && (f[1] - 0.02).abs() < 0.001, "{f:?}");
+}
+
+#[test]
+fn pressure_on_a_bore_sized_by_diameter() {
+    let study = |gap: f64| {
+        format!(
+            "(param dia 6)
+           (study s (shape (subtract (box 12 12 6) (hole-cutter (/ dia 2) 5)))
+             (elastic (E 200000MPa) (nu 0.3)) (fix root (+ z 2))
+             (load bore (pressure 1MPa) (region (max (- (len2 x y) (+ (/ dia 2) {gap})) (- (abs z) 1) (neg x) (neg y)))) (res 0.5))"
+        )
+    };
+    let f = solve(&study(0.000001), "s", 0.5).report.applied[0].1;
+    assert!((f[0] - 6.0).abs() < 0.03 && (f[1] - 6.0).abs() < 0.03, "{f:?}");
+    assert!(study_error(&study(-0.000001)).contains("touches none"));
+}
+
+#[test]
+fn convection_on_a_union_only_cools_the_selected_walls() {
+    let study = |other: &str, region: &str| {
+        format!(
+            "(study s (shape (min (extrude-z (ring-2d 10 16) -8 8) {other}))
+           (heat (k 167W/m/K)) (temperature held -1 100degC)
+           (convection air {region} (coefficient 25W/m2/K) (ambient 0)) (res 1))"
+        )
+    };
+    let slab = "(move (box 4 8 16) 22 0 0)";
+    // Include the mixed facets at both rims.
+    assert!(study_error(&study(slab, "(- (len2 x y) 9.999999)")).contains("touches none"));
+    // A mask clear of the bore can still cool a post inside it.
+    for (other, limit, radius) in [(slab, 10.000001, 10.0), ("(cylinder-z 5 16)", 9.999999, 5.0)] {
+        let quarter = format!("(max (- (len2 x y) {limit}) (- (abs z) 4) (neg x) (neg y))");
+        let s = solve(&study(other, &quarter), "s", 1.0);
+        let want = 25e-6 * 100.0 * 0.25 * std::f64::consts::TAU * radius * 8.0;
+        let removed = -s.report.reactions[1].1[0];
+        assert!((removed / want - 1.0).abs() < 0.005, "{removed} vs {want} W");
+    }
+}
+
+#[test]
+fn convection_on_a_curved_wall_preserves_trims_between_samples() {
+    let pin = |region: &str| {
+        format!(
+            "(study s (shape (cylinder-z 1.5 10)) (heat (k 167W/m/K)) (temperature held -1 100degC)
+           (convection air {region} (coefficient 25W/m2/K) (ambient 0)) (res 0.5))"
+        )
+    };
+    // The reaction at fixed temperature measures the assembled area independently of the footprint.
+    for (region, length) in [("(- 1.499999 (len2 x y))", 10.0), ("(max (- 1.499999 (len2 x y)) (- (abs (- z 0.119)) 0.01))", 0.02)] {
+        let s = solve(&pin(region), "s", 0.5);
+        let want = 3.0 * std::f64::consts::PI * length;
+        let area = s.report.fix_footprints[1].as_ref().unwrap().area;
+        let removed = -s.report.reactions[1].1[0];
+        assert!((area / want - 1.0).abs() < 0.005, "{area} vs {want}");
+        assert!((removed / (25e-6 * 100.0 * want) - 1.0).abs() < 0.005, "{removed} W");
+    }
+    assert!(study_error(&pin("(- 1.500001 (len2 x y))")).contains("touches none"));
+}
+
+#[test]
 fn convection_takes_the_surface_s_area_wherever_the_grid_sits() {
     let (r, l, hc) = (1.5, 20.0, 25e-6);
     let area = 2.0 * std::f64::consts::PI * r * (l + r);

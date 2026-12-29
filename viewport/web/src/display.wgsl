@@ -215,14 +215,23 @@ fn apply_selection(color: vec3f, nearest_src: vec2i, p: vec2f, ratio: vec2f) -> 
     return color;
   }
   let is_1d = disp.src_size.x <= 1u || disp.src_size.y <= 1u;
-  if selected_at(nearest_src) {
+  // At 1:1, centre the moving outline on the display pixel between the
+  // jittered rays. The nearest ray still picks the part.
+  let native_taa = (disp.flags & FLAG_TAA) != 0u && all(disp.src_size == disp.dst_size) && !is_1d;
+  let offset = select(vec2f(0.0), p - vec2f(nearest_src), native_taa);
+  let sx = vec2i(select(-1, 1, offset.x > 0.0), 0);
+  let sy = vec2i(0, select(-1, 1, offset.y > 0.0));
+  let inside = selected_at(nearest_src);
+  if inside {
     if is_1d {
       return mix(color, vec3f(0.18, 0.56, 0.96), 0.48);
     }
-    return color;
+    if !native_taa || (selected_at(nearest_src + sx) && selected_at(nearest_src + sy) && selected_at(nearest_src + sx + sy)) {
+      return color;
+    }
   }
   // Probe every other display pixel before gathering the full mask.
-  var near_sel = is_1d;
+  var near_sel = is_1d || inside;
   for (var y = -2; y <= 2 && !near_sel; y += 2) {
     for (var x = -2; x <= 2; x += 2) {
       if (x != 0 || y != 0) && selected_at(selection_sample(p, ratio, x, y)) {
@@ -264,7 +273,8 @@ fn apply_selection(color: vec3f, nearest_src: vec2i, p: vec2f, ratio: vec2f) -> 
       if ((fr >> b) & 1u) == 0u {
         continue;
       }
-      let w = exp(-0.42 * f32(dx * dx + dy * dy));
+      let d = vec2f(f32(dx), f32(dy)) - offset;
+      let w = exp(-0.42 * dot(d, d));
       tot_w += w;
       if ((sr >> b) & 1u) != 0u {
         let solid = is_1d
@@ -291,7 +301,18 @@ fn apply_selection(color: vec3f, nearest_src: vec2i, p: vec2f, ratio: vec2f) -> 
       out = mix(out, accent, core * 0.96);
     }
   }
-  return out;
+  // Paint only the fraction outside the selection. The four bracketing
+  // rays are already in the mask, centred at column and row 3.
+  if !native_taa { return out; }
+  let x = u32(3 + sx.x);
+  let y = 3 + sy.y;
+  // An unfinished neighbour says nothing about the boundary. Keep it on
+  // the centre ray's side so a missing sample cannot paint a blue speck.
+  let row0 = srow[3] | select(0u, ~frow[3], inside);
+  let row1 = srow[y] | select(0u, ~frow[y], inside);
+  let a = mix(f32((row0 >> 3u) & 1u), f32((row0 >> x) & 1u), abs(offset.x));
+  let b = mix(f32((row1 >> 3u) & 1u), f32((row1 >> x) & 1u), abs(offset.x));
+  return mix(out, color, mix(a, b, abs(offset.y)));
 }
 
 fn rgb_to_ycocg(c: vec3f) -> vec3f {
@@ -439,6 +460,9 @@ const MAX_ACCUM: f32 = 24.0;
 const MAX_HIST_W_FAST: f32 = 4.2;
 const MAX_HIST_W_SLOW: f32 = 8.0;
 const MAX_HIST_W_SLOW_EDGE: f32 = 10.0;
+// At 1:1 every pixel has a ray of its own. A longer history smears fine
+// detail across a turn. Keep some extra history when moving slowly for shadows.
+const MAX_HIST_W_NATIVE: f32 = 2.0;
 // How many standard deviations of the source's neighbourhood a moving history may stray from
 // its mean (variance clipping, Salvi 2016), beyond the 2x2 footprint's own extremes.
 const CLIP_GAMMA: f32 = 1.25;
@@ -684,6 +708,7 @@ fn composite(@builtin(global_invocation_id) id: vec3u) {
   let d_cur = pixel_ray(id.xy);
   let ft_cur = floor_hit_t(d_cur);
   let near = surface_at_ft(nearest_src, ft_cur);
+  let native = all(disp.src_size == disp.dst_size);
   var key = near;
   var resolved = curr_rgb;
   var out_w = select(0.25, g_near, in_pixel);
@@ -798,7 +823,7 @@ fn composite(@builtin(global_invocation_id) id: vec3u) {
             let s01 = same_fast_surface(i0 + vec2i(0, 1), ft_cur, surf);
             let s11 = same_fast_surface(i0 + vec2i(1, 1), ft_cur, surf);
             is_edge = is_edge || !(s00 && s10 && s01 && s11);
-            if is_edge {
+            if is_edge && !native {
               // Clipped toward the taps of the history's own surface alone, so what lies past
               // a silhouette never drags a thin feature's valid history to its own colour.
               var cnt = 0.0;
@@ -842,8 +867,9 @@ fn composite(@builtin(global_invocation_id) id: vec3u) {
         // (How far, in display pixels, the history moved under this pixel.)
         let motion_px = length(r.uv * vec2f(disp.dst_size) - (vec2f(id.xy) + 0.5));
         let slow = 1.0 - smoothstep(0.75, 4.5, motion_px);
-        let max_hist_w = mix(MAX_HIST_W_FAST, select(MAX_HIST_W_SLOW, MAX_HIST_W_SLOW_EDGE, is_edge), slow);
-        let w_hist = min(hist.a * MAX_ACCUM, max_hist_w);
+        let fast_limit = select(MAX_HIST_W_FAST, MAX_HIST_W_NATIVE, native);
+        let slow_limit = select(select(MAX_HIST_W_SLOW, MAX_HIST_W_SLOW_EDGE, is_edge), MAX_HIST_W_FAST, native);
+        let w_hist = min(hist.a * MAX_ACCUM, mix(fast_limit, slow_limit, slow));
         // Steady on flat interiors (effective alpha ~0.04..0.2 as the motion slows), the clip
         // keeping it from ghosting; gentle on off-pixel silhouette taps, so a slow orbit's
         // jitter never tugs a thin edge back and forth.
@@ -851,11 +877,18 @@ fn composite(@builtin(global_invocation_id) id: vec3u) {
         resolved = mix(h_rgb, sample_rgb, w_sample / max(w_hist + w_sample, 1e-6));
         out_w = min(w_hist + w_sample, MAX_ACCUM);
         key = surf;
-      } else {
+        // At 1:1 the four current rays bracket the display pixel. Their weights
+        // estimate coverage across a silhouette. Keeping just the nearest ray's
+        // surface makes the whole pixel jump sides with the subpixel jitter.
+        if native && is_edge {
+          resolved = curr_rgb;
+          out_w = g_near;
+        }
+      } else if !native {
         resolved = edge_aware(i0, vec4f(w00, w10, w01, w11), c00, c10, c01, c11, near, ft_cur, nearest_rgb);
       }
     }
-  } else {
+  } else if !native {
     resolved = edge_aware(i0, vec4f(w00, w10, w01, w11), c00, c10, c01, c11, near, ft_cur, nearest_rgb);
   }
 

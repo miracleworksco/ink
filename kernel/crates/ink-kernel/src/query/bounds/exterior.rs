@@ -163,7 +163,7 @@ fn an_empty_cover_must_read_every_number_in_a_band() {
 pub(super) struct RoundedCover<'a> {
     pub(super) tape: &'a Tape,
     pub(super) ctx: &'a Ctx,
-    pub(super) limit: Limit,
+    pub(super) limit: Limit<'a>,
     pub(super) clamps: Vec<(usize, I)>,
     pub(super) values: Vec<I>,
 }

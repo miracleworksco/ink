@@ -21,6 +21,7 @@ mod flow;
 mod flyback;
 mod game;
 mod heat;
+mod idle;
 mod insulated;
 mod line;
 mod machines;
@@ -129,6 +130,8 @@ pub struct PinAt {
     pub pack_role: PackRole,
     /// Published charge setpoint, separate from both the discharge voltage and the current limit.
     pub charge_volts: Option<f64>,
+    /// The charger's stated tolerance on that setpoint, in percent.
+    pub charge_tolerance_percent: Option<f64>,
     pub termination: Termination,
     /// `(unused ...)`: may stay unwired.
     pub unused: bool,

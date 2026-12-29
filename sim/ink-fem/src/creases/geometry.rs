@@ -11,7 +11,7 @@ use rayon::prelude::*;
 use std::sync::atomic::AtomicUsize;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub(crate) struct Surface {
     pub(super) pts: Vec<(V3, V3, f64)>,
@@ -42,6 +42,8 @@ pub(crate) struct Geometry {
     pub(super) kept_at: Option<u128>,
     pub(super) n_cells: usize,
     pub(super) surveyed: AtomicUsize,
+    /// Each candidate's groove, once read: a study's claims ask in turn.
+    pub(super) grooves: Vec<OnceLock<Option<V3>>>,
     pub(super) kept: Mutex<usize>,
     #[cfg(test)]
     pub(super) creased_calls: AtomicUsize,
@@ -172,6 +174,7 @@ impl Geometry {
             kept_at,
             n_cells,
             surveyed: AtomicUsize::new(0),
+            grooves: (0..n).map(|_| OnceLock::new()).collect(),
             kept: Mutex::new(0),
             #[cfg(test)]
             creased_calls: AtomicUsize::new(0),

@@ -117,10 +117,17 @@ pub(super) fn measured(v: &mut ModelView, claim: Claim, bound: Option<u32>, span
     }
     let mut m = Motion::none(S::Proven, span);
     let mut deciding: Option<Check> = None;
-    let ahead = !v.doc.solves_read(&roots).iter().any(|&i| v.doc.solves[i].on_t);
+    // One of many hard questions, once open at a moment, is open: the rest of its motion is not asked after, so its moments are
+    // asked in turn.
+    let hurried = super::span::hurried(v);
+    let ahead = !hurried && !v.doc.solves_read(&roots).iter().any(|&i| v.doc.solves[i].on_t);
     for (n, &t) in moments.iter().enumerate() {
         if ink_kernel::stop::reached() {
             past_limit(&mut m, (t, t));
+            continue;
+        }
+        if hurried && m.status == S::Unknown {
+            m.undecided.push((t, t));
             continue;
         }
         let refused = match v.set_moment(t) {
@@ -331,7 +338,7 @@ fn measured_at(v: &mut ModelView, claim: &Claim, bound: Option<u32>, roots: &[u3
                 if reads_t && s.0 < s.1 {
                     let over = match asked >= BETWEEN_FIRST && shown == 0 {
                         true => Over::Not,
-                        false => shown_over(v, claim, bound, s, opts),
+                        false => shown_over(v, claim, bound, s, span, opts),
                     };
                     asked += 1;
                     match over {

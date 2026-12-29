@@ -91,13 +91,14 @@ impl Doc {
         shared(&self.g, both, ctx, b, self.finest())
     }
 
-    /// Every hold has room where it is: what it grips of each wire is clear of the parts and of what holds are made of,
+    /// Each hold in `which` has room where it is: what it grips of each wire is clear of the parts and of what holds are made of,
     /// and those are clear of the parts and of each other.
     /// Else which wires have none, and why.
-    pub(super) fn route_stands(&mut self, e: &Sexp, all: &holds::Loom) -> R<Vec<(Vec<usize>, InkError)>> {
+    pub(super) fn route_stands(&mut self, e: &Sexp, all: &holds::Loom, which: std::ops::Range<usize>) -> R<Vec<(Vec<usize>, InkError)>> {
         let holds::Loom { wires, holds, solids, places, nodes, ctx, .. } = all;
         let mut out = Vec::new();
-        for (h, hold) in holds.iter().enumerate() {
+        for h in which {
+            let hold = &holds[h];
             let on: Vec<(usize, holds::Place)> = places.range((h, 0)..(h + 1, 0)).map(|(&(_, w), (p, _))| (w, *p)).collect();
             let gap = on.iter().map(|(w, _)| wires[*w].gap).fold(0., f64::max);
             let own: Vec<usize> = (0..solids.len()).filter(|&s| solids[s].holds.contains(&h)).collect();

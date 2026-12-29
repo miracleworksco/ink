@@ -43,7 +43,7 @@ pub mod meshes {
 
 static DISTRIBUTION: std::sync::OnceLock<(&'static Registry, &'static str, &'static str, Option<Plug>)> = std::sync::OnceLock::new();
 
-pub use cli::require::{Coverage, Plug, Solvers};
+pub use cli::require::{Coverage, Plug, Solvers, interrupted_requirements};
 
 pub(crate) fn solvers() -> Option<Plug> {
     DISTRIBUTION.get().and_then(|d| d.3)
@@ -364,13 +364,19 @@ fn finish_answer(a: &Args, t0: Instant, request: &stage::Request, answer: Result
         Err(e) if e.open == Some(ink::lang::Open::Stopped) => {
             let mut v = json!({"stopped": true, "reason": e.message});
             if a.cmd == "require" {
-                extend(&mut v, inputs);
                 extend(&mut v, json!({"requirements": [], "all_yes": false}));
+                extend(&mut v, inputs);
             } else if a.cmd == "interfere" {
                 extend(&mut v, json!({"pairs": [], "planning_incomplete": true}));
             }
             if a.cmd == "require" && a.get("plain").is_some() {
-                v["plain"] = json!(format!("{}\n", e.message));
+                let mut text = format!("{}\n", e.message);
+                for row in v["requirements"].as_array().into_iter().flatten().filter(|row| row["verdict"] == "no") {
+                    let name = row["name"].as_str().unwrap_or("requirement");
+                    let why = row["detail"].as_str().or_else(|| row["notes"][0].as_str()).unwrap_or("failed");
+                    text += &format!("no  {name}  {why}\n");
+                }
+                v["plain"] = json!(text);
             }
             finish(v, 0)
         }
@@ -432,6 +438,21 @@ fn publish(mut v: J, a: &Args, ms: f64, request: &stage::Request) -> J {
         // Includes a stop while loading, a late deadline, and MCP's partial progress log.
         if a.cmd == "interfere" && out.get("stopped") == Some(&J::Bool(true)) {
             out.insert("all_pairs_proven_clear".into(), json!(false));
+        }
+        // Run and older clients count the rows. Use the same stopped
+        // rows as a cooperative return for every known open question.
+        if a.cmd == "require" && out.get("stopped") == Some(&J::Bool(true)) {
+            if let Some(J::Array(open)) = out.get("unfinished_requirements").cloned()
+                && let Some(J::Array(rows)) = out.get_mut("requirements")
+            {
+                rows.extend(open.into_iter().map(|name| json!({"name":name,"verdict":"stopped","proven":false})));
+            }
+            let left = out.get("counts").and_then(|c| c["stopped"].as_u64()).unwrap_or_default();
+            if left > 0
+                && let Some(J::String(text)) = out.get_mut("plain")
+            {
+                text.push_str(&format!("{left} unfinished requirement{}\n", if left == 1 { "" } else { "s" }));
+            }
         }
         out.insert("ms".into(), round_ms(ms));
         v = J::Object(out);
@@ -596,6 +617,32 @@ mod tests {
         assert_eq!(code, 3);
         assert_eq!(answer["sources"], inputs["sources"]);
         assert_eq!(answer["stopped"], true);
+    }
+
+    #[test]
+    fn a_stopped_run_lists_unfinished_requirements_and_the_failing_case() {
+        let answer = |plain| {
+            let mut a = Args::parse(&["require".into(), "model.ink".into()]);
+            if plain {
+                a.opts.insert("plain".into(), vec!["true".into()]);
+            }
+            let inputs = json!({"counts":{"no":1,"stopped":2}, "all_proven":false, "unfinished_requirements":["a","b"],
+                "requirements":[{"name":"bad","verdict":"no","detail":r#"case {"p":1.0}, t = 2, value 3"#,"witness_on_inputs":false}]});
+            let (text, code) = finish_answer(&a, Instant::now(), &stage::Request::new(&a), Err(InkError::time_limit("case")), inputs);
+            assert_eq!(code, 3);
+            text
+        };
+        let report: J = serde_json::from_str(&answer(false)).unwrap();
+        assert_eq!(report["verdict"], "failed");
+        assert_eq!(report["requirements"].as_array().unwrap().iter().filter(|r| r["verdict"] == "stopped").count(), 2);
+        let a = Args::parse(&["check".into(), "model.ink".into(), "--stage".into(), "proof".into()]);
+        let mut proof = json!({"stopped":true, "checks":{"requirements":report}});
+        proof["checks"]["requirements"]["verdict"] = json!("stopped");
+        stage::Request::new(&a).reconcile(&a, &mut proof);
+        let blocker = proof["blockers"].as_array().unwrap().iter().find(|b| b["check"] == "requirements" && b["reason"] == "failed").unwrap();
+        assert!(blocker["detail"].as_str().unwrap().contains(r#"case {"p":1.0}"#), "{blocker}");
+        let plain = answer(true);
+        assert!(plain.contains("2 unfinished requirements") && plain.contains(r#"case {"p":1.0}"#), "{plain}");
     }
 
     struct Echo;

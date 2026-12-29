@@ -3,10 +3,12 @@
 
 use crate::flow::{Draw, Edge, Flows, Peak, Share, Split, driven};
 use crate::heat::Heat;
+use crate::idle::or_idle;
 use crate::world::World;
 use crate::{ByHeat, Condition, Contact, HANGS, How, LoadKind, NO_FAULT, NOT_SAID, NotSaid, Pin, Termination, Wiring, amperes, at_most, change, copper, fact, lacking, n};
 use ink_claims::{Fact, Lack, Verdict, Whose, lack};
 use std::collections::{BTreeMap, BTreeSet};
+use std::slice::from_ref;
 
 /// What one thing carries: its shares of every draw, as phasors.
 #[derive(Default)]
@@ -348,12 +350,11 @@ pub fn on_edge(flows: &Flows, e: Edge) -> Carries {
     carries(flows, &[flows.on.get(&e).map_or(&[], |on| on)])
 }
 
-/// What goes through a contact: what comes in, which is half of all that goes on at it, by its wires, its other half and its own part,
-/// which takes what they leave.
-pub fn at_pin(flows: &Flows, p: Pin) -> Carries {
-    let ways: Vec<&[(usize, Share)]> = flows.at[p].iter().map(|(e, _)| &*flows.on[e]).collect();
+/// What goes on at a contact: its wires, its other half and its own part, which takes what they leave.
+pub fn ways(flows: &Flows, p: Pin) -> Vec<Vec<(usize, Share)>> {
+    let mut ways: Vec<Vec<(usize, Share)>> = flows.at[p].iter().map(|(e, _)| flows.on[e].clone()).collect();
     // (Of a share nobody knows, one that comes in alone goes on into the part.)
-    let alone = |f: usize| ways.iter().flat_map(|way| way.iter()).filter(|s| s.0 == f).count() == 1;
+    let alone = |f: usize| ways.iter().flatten().filter(|s| s.0 == f).count() == 1;
     let rest = flows.at[p].iter().zip(&ways).flat_map(|((_, comes), way)| way.iter().map(move |(f, s)| (*f, Share { part: s.part * comes, ..*s })));
     // (What a load brings by one wire and takes away by another is no draw of the part.)
     let mut own: Vec<(usize, Share)> = vec![];
@@ -364,7 +365,13 @@ pub fn at_pin(flows: &Flows, p: Pin) -> Carries {
         }
     }
     own.retain(|(_, s)| s.part.abs() > 1e-9);
-    carries(flows, &ways.iter().copied().chain([&*own]).collect::<Vec<_>>())
+    ways.push(own);
+    ways
+}
+
+/// What goes through a contact: what comes in, which is half of all that goes on at it.
+pub fn at_pin(flows: &Flows, p: Pin) -> Carries {
+    carries(flows, &ways(flows, p).iter().map(Vec::as_slice).collect::<Vec<_>>())
 }
 
 pub fn drawer(w: &Wiring, d: Draw) -> String {
@@ -398,7 +405,7 @@ pub fn on_wire(world: &World, flows: &Flows, i: usize, check: impl Fn(copper::Iz
 
 fn on_wire_at(world: &World, flows: &Flows, i: usize, ambient_c: Option<f64>, check: &impl Fn(copper::Iz) -> Fact) -> Result<Fact, String> {
     let w = world.w;
-    let copper::Heating { few, many, hold, uncertain_load } = among(w, flows, i);
+    let copper::Heating { few, many, hold, uncertain_load } = among(world, flows, i);
     let rate = |group| copper::rating(&w.cores[i], ambient_c, group);
     let best = rate(few)?;
     let amps = best.amps;
@@ -443,11 +450,11 @@ fn on_wire_at(world: &World, flows: &Flows, i: usize, ambient_c: Option<f64>, ch
 
 /// A size of its kind that carries so much there.
 pub fn thick_enough(world: &World, flows: &Flows, i: usize, amps: f64) -> Option<String> {
-    copper::thick_enough(&world.w.cores[i], world.w.warmest(i), among(world.w, flows, i).many, amps)
+    copper::thick_enough(&world.w.cores[i], world.w.warmest(i), among(world, flows, i).many, amps)
 }
 
-fn among<'a>(w: &'a Wiring, flows: &Flows, i: usize) -> copper::Heating<'a> {
-    copper::among(w, i, |j| {
+fn among<'a>(world: &World<'a>, flows: &Flows, i: usize) -> copper::Heating<'a> {
+    copper::among(world.w, i, |j| {
         let c = on_edge(flows, Edge::Core(j));
         let least = c.running_min();
         // Even with no running current stated, a peak may rule out heating.
@@ -463,7 +470,8 @@ fn among<'a>(w: &'a Wiring, flows: &Flows, i: usize) -> copper::Heating<'a> {
                 })
                 .sum()
         });
-        (least, most)
+        // A shared return can heat its neighbours even when the running currents cancel.
+        (least, most.map(|peak| peak.max(crate::idle::on_edge(world, flows, Edge::Core(j)))))
     })
 }
 
@@ -1308,11 +1316,13 @@ fn timing(s: f64) -> String {
 
 /// A hold rating is continuous. A pulse tests a different claim, at a point on
 /// the fuse's opening curve. Do not interpolate it or add the times of loads.
-fn fuse(w: &Wiring, flows: &Flows, i: usize, hold: f64, from: &str, carries: &Carries) -> Fact {
+fn fuse(w: &Wiring, flows: &Flows, i: usize, hold: f64, from: &str, carries: &Carries, idle: f64) -> Fact {
     let name = w.join_name(i);
     if !carries.pulse_only(hold) {
         let mut to = "a bigger fuse if the wires after it allow, or less on it".to_string();
-        if let Some((run, _)) = carries.known().filter(|(run, _)| *run > 0.) {
+        if !at_most(idle, carries.running) {
+            to = format!("{}, or reduce the load", crate::idle::before_sizing(idle));
+        } else if let Some((run, _)) = carries.known().filter(|(run, _)| *run > 0.) {
             let wire = crate::protected::RESETS / crate::protected::OVER * run;
             // A rounded-down minimum can still leave the wire unprotected.
             let (value, unit) = crate::amp_units(wire);
@@ -1384,13 +1394,19 @@ pub fn current(world: &World, flows: &Flows) -> Vec<Fact> {
             }
             carries.pulse_fact(name.clone(), held, says, iz.amps)
         };
+        // At each warmth and with each number of neighbours that it may have.
+        let check = |iz| or_idle(world, flows, from_ref(&flows.on[&Edge::Core(i)]), "a thicker wire, or less on it", check(iz));
         facts.push(match on_wire(world, flows, i, check) {
             Ok(mut f) => {
                 f.notes.insert(1, w.core_said(i));
                 f
             }
             Err(why) => {
-                let amount = carries.amount().map_or_else(|| carries.why(), |amps| format!("it carries {amps}"));
+                let idle = crate::idle::on_edge(world, flows, Edge::Core(i));
+                let mut amount = carries.amount().map_or_else(|| carries.why(), |amps| format!("it carries {amps}"));
+                if !at_most(idle, carries.most()) {
+                    amount += &format!(" with all at work, up to {} while a load is idle", amperes(idle));
+                }
                 let mut f = lacking("current", &*name, [lack(Whose::Maker, CONDUCTOR, &name)], format!("{amount}, and what it is good for is not known: {why}"));
                 if w.cores[i].amps.is_none()
                     && carries.more == 0.
@@ -1411,7 +1427,8 @@ pub fn current(world: &World, flows: &Flows) -> Vec<Fact> {
         let carries = at_pin(flows, p);
         let against = |r: &Rating, limit| Some(loaded_contact(world, flows, p, limit, r.from(limit), |amps, from| carries.against(w.pins[p].name.clone(), amps, from, to)));
         let found = contact.rating(world, flows, false).map_or_else(Some, |r| r.judge("current", w.name(p), |limit| against(&r, limit)));
-        facts.extend(found.map(|mut f| {
+        facts.extend(found.map(|f| {
+            let mut f = or_idle(world, flows, &ways(flows, p), to, f);
             f.safety_critical = f.held == Some(NOT_SAID) && on_mains(world, flows, p);
             after(f, &carries.open)
         }));
@@ -1455,12 +1472,15 @@ pub fn current(world: &World, flows: &Flows) -> Vec<Fact> {
         if let Some(&(edge, amps)) = outputs.get(&p) {
             // Add the currents as they meet inside the source. Loads between
             // different pairs of phases do not peak at the same instant.
-            facts.push(on_edge(flows, edge).against(pin.name.clone(), amps, "what the source gives through this terminal", "a bigger source, or less on it"));
+            let to = "a bigger source, or less on it";
+            let f = on_edge(flows, edge).against(pin.name.clone(), amps, "what the source gives through this terminal", to);
+            facts.push(or_idle(world, flows, flows.on.get(&edge).map_or(&[], from_ref), to, f));
             continue;
         }
         let (carries, (most, open, mains)) = (at_pin(flows, p), unlimited.entry(&pin.port).or_default());
         *mains |= on_mains(world, flows, p);
-        *most = [*most, carries.amount().map(|_| carries.most())].into_iter().flatten().reduce(f64::max);
+        let idle = crate::idle::through(world, flows, &ways(flows, p));
+        *most = [*most, carries.amount().map(|_| carries.most().max(idle))].into_iter().flatten().reduce(f64::max);
         open.extend(carries.open);
     }
     for (port, (most, open, safety_critical)) in unlimited {
@@ -1477,9 +1497,11 @@ pub fn current(world: &World, flows: &Flows) -> Vec<Fact> {
             facts.extend(match hold {
                 Some(hold) => {
                     let name = w.join_name(i);
-                    let bigger = format!("a fuse that holds {} or more there, if every wire it protects allows that", amperes(carries.most()));
+                    let idle = crate::idle::on_edge(world, flows, Edge::Join(i));
+                    let bigger = format!("a fuse that holds {} or more there, if every wire it protects allows that", amperes(carries.most().max(idle)));
                     let rating = Rating::by_heat(hold, || Heat::at(world, &[j.a, j.b]), "what it holds without opening", "what {} holds", &name).or(bigger);
-                    rating.judge("current", &name, |amps| Some(fuse(w, flows, i, amps, rating.from(amps), &carries)))
+                    let f = rating.judge("current", &name, |amps| Some(fuse(w, flows, i, amps, rating.from(amps), &carries, idle)));
+                    f.map(|f| or_idle(world, flows, from_ref(&flows.on[&Edge::Join(i)]), "a bigger fuse if the wires after it allow, or less on it", f))
                 }
                 None => Some(lacking(
                     "current",
@@ -1492,12 +1514,15 @@ pub fn current(world: &World, flows: &Flows) -> Vec<Fact> {
     }
     for limit in rated.together {
         let all = at_pins(flows, &limit.pins);
-        if all.most() > 0.0 || !all.open.is_empty() {
+        let ways: Vec<_> = limit.pins.iter().flat_map(|&p| ways(flows, p)).collect();
+        // Equal loads can cancel here until one of them is idle.
+        if all.most() > 0.0 || !all.open.is_empty() || crate::idle::through(world, flows, &ways) > 0.0 {
             let name = w.names(&limit.pins);
             let found = limit
                 .rating(world, flows, false)
                 .map_or_else(Some, |r| r.judge("current", &name, |amps| Some(all.against(name.clone(), amps, r.from(amps), "less on them together"))));
-            if let Some(mut f) = found {
+            if let Some(f) = found {
+                let mut f = or_idle(world, flows, &ways, "less on them together", f);
                 f.safety_critical = f.held == Some(NOT_SAID) && limit.pins.iter().any(|&p| on_mains(world, flows, p));
                 facts.push(f);
             }
@@ -1561,7 +1586,7 @@ pub fn current(world: &World, flows: &Flows) -> Vec<Fact> {
         };
         let by_phase = phases.filter_map(|e| {
             let carries = on_edge(flows, e);
-            match gives.as_ref().map(|g| g.most).into_iter().chain(set).reduce(f64::min) {
+            let f = match gives.as_ref().map(|g| g.most).into_iter().chain(set).reduce(f64::min) {
                 Some(_) => share.judge("current", &name, |of| {
                     let amps = gives.as_ref().map(|g| of * g.most).into_iter().chain(set).reduce(f64::min)?;
                     let (peak, least) = (carries.most(), gives.as_ref().map_or(amps, |g| of * g.least));
@@ -1579,7 +1604,8 @@ pub fn current(world: &World, flows: &Flows) -> Vec<Fact> {
                     [lack(Whose::Maker, "the most current {} is rated to give", &name)],
                     format!("nothing says what it gives{}", carries.amount().map_or(", nor what is taken".into(), |amps| format!("; {amps} are taken"))),
                 )),
-            }
+            };
+            f.map(|f| or_idle(world, flows, from_ref(&flows.on[&e]), "a bigger source, or less on it", f))
         });
         facts.extend(crate::worst(by_phase.collect()));
     }

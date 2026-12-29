@@ -37,7 +37,7 @@ mod reports;
 mod span;
 
 use ink_claims::{About, Claims, Covers, Fact, Strength, Tool, Unavailable, Unsettled, Verdict};
-use ink_dynamics::{Moment, OFF_LINE, Read};
+use ink_dynamics::{BEARING_OPEN, Moment, OFF_LINE, Read};
 use ink_lang::view::ModelView;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
@@ -372,7 +372,8 @@ impl<'a> Effort<'a> {
             left.extend(unsettled_masses(run));
             left
         });
-        fact.left_out.extend(left.iter().cloned().chain([run.model.effort_wires(k), run.model.effort_friction(k)].into_iter().flatten().filter(|_| effort)));
+        fact.left_out
+            .extend(left.iter().cloned().chain([run.model.effort_wires(k), run.model.effort_wires_off(k), run.model.effort_friction(k)].into_iter().flatten().filter(|_| effort)));
         fact.notes.push(run.method.into());
         Ok((run, k, fact))
     }
@@ -515,10 +516,22 @@ impl Tool for Effort<'_> {
             fact.value = Some(peak.abs());
             let off = run.at.iter().map(|(_, m)| run.model.effort_band(k, m)).fold(0.0, f64::max);
             let between = if run.span.is_some() { OFF_LINE * peak.abs() } else { 0.0 };
-            fact.band = (off > 0.0 || between > 0.0).then(|| ((peak.abs() - off).max(0.0), peak.abs() + off + between));
-            fact.notes.extend((between > 0.0).then(between_note));
+            // Only an opposing moment can reduce the observed peak.
+            // A vertical lift already over its rating stays overloaded.
+            let mut lower = 0.0f64;
+            let (mut wires, mut open) = (0.0f64, peak.abs());
+            for (_, m) in &run.at {
+                let [less, more] = run.model.wire_effect(k, m).unwrap_or_default();
+                let [least, most] = run.model.effort_ends(k, m);
+                lower = lower.max((least - less).max(-most - more) - off);
+                open = open.max(-least).max(most);
+                wires = wires.max(less).max(more);
+            }
+            fact.band = (off > 0.0 || between + wires > 0.0 || open > peak.abs()).then_some((lower, open + off + between + wires));
+            fact.notes.extend((between > 0.0).then(between_note).into_iter().chain((wires > 0.0).then(|| wires_note(wires))));
+            fact.notes.extend((open - peak.abs() > off).then(|| BEARING_OPEN.into()));
             if let Some(why) = unfollowed {
-                fact.band = Some(((peak.abs() - off).max(0.0), f64::INFINITY));
+                fact.band = Some((lower, f64::INFINITY));
                 fact.notes.push(format!("its band has no top: the peak may lie where the run does not read it, at any size: {why}"));
             }
         }
@@ -528,6 +541,14 @@ impl Tool for Effort<'_> {
 
 fn between_note() -> String {
     format!("between the moments read nothing is bounded: they are chosen so that a peak is read at most {}% low, which its band's upper end allows", 100.0 * OFF_LINE)
+}
+
+/// Describe the largest change in either direction, including the case of unknown support.
+fn wires_note(wires: f64) -> String {
+    if wires.is_infinite() {
+        return "No finite allowance for omitted wire weight is available.".into();
+    }
+    format!("The largest estimated change from the omitted wire load is {} in the effort units.", ink_lang::claims::sig(wires))
 }
 
 fn within(on: &str, path: &str) -> bool {

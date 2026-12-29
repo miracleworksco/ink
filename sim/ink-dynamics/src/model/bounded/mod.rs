@@ -245,10 +245,30 @@ impl Model {
         Some(Swept { f, mid: middle, mass, noise })
     }
 
+    /// Which of `own_rows` bounds effort `a` over a step its drive stands still through: what the coordinates need, shared out,
+    /// says nothing of it then. `Some(None)` where it moves all through it. No bound where it may stand still for a part of it,
+    /// or where couplings load its joint.
+    fn standing_over(&self, a: usize, over: &Ctx, at: &Ctx, r: f64) -> Option<Option<usize>> {
+        if self.joints[a].is_none() {
+            return Some(None);
+        }
+        let along: Vec<I> = self.actuators[a].along.iter().map(|n| Some(read(n, over, at)?.bound(r))).collect::<Option<_>>()?;
+        if along.iter().any(|x| x.lo > 0.0 || x.hi < 0.0) {
+            return Some(None);
+        }
+        let joint = self.joint(a).0;
+        let still = along.iter().all(|x| x.lo == 0.0 && x.hi == 0.0) && !(0..self.couplings.len()).any(|c| self.reaches(c, joint));
+        still.then(|| Some(self.own_place(a)))
+    }
+
     pub(crate) fn effort_over(&self, plan: &Plan, step: (f64, f64)) -> Option<(I, I, f64)> {
         let sw = self.swept(step)?;
         let (r, over, at) = self.step_frames(step);
-        if let Some(row) = plan.own {
+        let own = match plan.own {
+            None => self.standing_over(plan.block.drives[plan.i], &over, &at, r)?,
+            row => row,
+        };
+        if let Some(row) = own {
             let k = self.coords.len() + self.balances.len() + row;
             let wide = |x: I| add_o(x, I::new(-sw.noise[k], sw.noise[k]));
             return Some((wide(sw.f[k].bound(r)), wide(sw.mid[k]), sw.mass[k]));
@@ -440,7 +460,15 @@ impl Model {
         let Some((over, at, mass)) = self.effort_over(plan, step) else {
             return if fails() { Judged::Fails } else { Judged::Short };
         };
-        let band = |x: I| add_o(x, I::new(-mass, mass));
+        // Only the modelled loads have interval bounds. Leave a step
+        // unsettled if even the midpoint wire allowance consumes its margin.
+        let mut uncertainty = I::new(-mass, mass);
+        if self.wires_off.get(a).is_some_and(Option::is_some)
+            && let Some([less, more]) = self.wire_effect(a, &self.read(mid))
+        {
+            uncertainty = add_o(uncertainty, I::new(-less, more));
+        }
+        let band = |x: I| add_o(x, uncertainty);
         let (_, over_ctx, at_ctx) = self.step_frames(step);
         if self.inside(a, plan, band(over), tol, &over_ctx) {
             return Judged::Proven;

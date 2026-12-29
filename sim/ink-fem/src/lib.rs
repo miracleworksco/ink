@@ -40,7 +40,7 @@ pub use crate::report::{
     material_left_warning, material_left_what, parting_cell, settling_res, sig_down, spread_of, thin_left_warning, thin_left_what, told_gap,
 };
 pub use crate::solution::{
-    Extreme, GridFields, Landing, Mixed, MixedCell, NearestSupport, RESOLVED_RADIUS_CELLS, RHS_SOURCE_MULTI, SUPPORT_MARGIN_MM, Solution, buckle_of_sum, merge_rhs_source,
+    Extreme, GridFields, Landing, Mixed, MixedCell, NearestSupport, Own, RESOLVED_RADIUS_CELLS, RHS_SOURCE_MULTI, SUPPORT_MARGIN_MM, Solution, buckle_of_sum, merge_rhs_source,
     von_mises, von_mises_bounds,
 };
 pub use crate::solve::{Assembly, SampledCells, SolveError, buckled_warning, crease_margin, set_up, solve, solve_checked, solve_redesigned};
@@ -148,12 +148,16 @@ impl RegionSel {
     /// Each facet's share of the region and its centroid. The facet's share, not a box's round
     /// its centroid: that box is half outside the part, so a thin slab caught half the face.
     fn on_surface(&self, ctx: &Ctx, facets: &[Facet], samples: &[V3], h: f64) -> Vec<(f64, V3)> {
+        self.surface_shares(ctx, facets, samples, h, &[])
+    }
+
+    fn surface_shares(&self, ctx: &Ctx, facets: &[Facet], samples: &[V3], h: f64, masks: &[&RegionSel]) -> Vec<(f64, V3)> {
         match self {
             RegionSel::Face { .. } => {
                 let pts: Vec<V3> = facets.iter().map(|f| f.at).collect();
                 self.holds_on_surface(ctx, &pts, h).into_iter().zip(pts).map(|(b, p)| (f64::from(b), p)).collect()
             }
-            RegionSel::Field(t) => {
+            RegionSel::Field(_) => {
                 const W: [[f64; 3]; 4] =
                     [[4.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0], [1.0 / 6.0, 4.0 / 6.0, 1.0 / 6.0], [1.0 / 6.0, 1.0 / 6.0, 4.0 / 6.0], [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]];
                 let tie = 1e-9 * h;
@@ -171,6 +175,7 @@ impl RegionSel {
                         let mean = (off[0] + off[1] + off[2]) / 3.0;
                         let corner: [V3; 3] = std::array::from_fn(|k| v3::add(f.corners[k], v3::scale(f.normal, 2.0 * off[k] - mean)));
                         let slack = (off[3] - mean).abs() + tie;
+                        let Self::Field(t) = masks.get(i).copied().unwrap_or(self) else { unreachable!() };
                         region_share(t, ctx, corner, slack, tie)
                     })
                     .collect()

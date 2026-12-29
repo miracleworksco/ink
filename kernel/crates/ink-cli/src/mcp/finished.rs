@@ -15,6 +15,7 @@ pub struct Finished {
     answer: serde_json::Map<String, J>,
     estimates: serde_json::Map<String, J>,
     left_running: Vec<String>,
+    requirements: Option<J>,
 }
 
 fn label(r: &J) -> String {
@@ -71,7 +72,8 @@ pub fn limited(f: Option<&Finished>, secs: f64) -> String {
 
 impl Finished {
     pub fn read(path: &std::path::Path) -> Option<Finished> {
-        let text = std::fs::read_to_string(path).ok()?;
+        let text = std::fs::read(path).ok()?;
+        let pending = crate::cli::require::Pending::default();
         let mut f = Finished {
             status: None,
             total: None,
@@ -84,13 +86,26 @@ impl Finished {
             answer: Default::default(),
             estimates: Default::default(),
             left_running: Vec::new(),
+            requirements: None,
         };
         let mut running: Vec<(J, Option<f64>, Vec<String>)> = Vec::new();
-        for l in text.lines().filter_map(|l| serde_json::from_str::<J>(l).ok()) {
+        for mut l in text.split(|&b| b == b'\n').filter_map(|l| serde_json::from_slice::<J>(l).ok()) {
+            if let Some(update) = l.get_mut("requirement_update") {
+                pending.replay(update.take());
+                continue;
+            }
             if let Some(s) = l["status"].as_str() {
                 f.status = Some(s.to_string());
             }
             if let Some(of) = l["of"].as_str() {
+                // A staged proof can switch from requirements to pairs.
+                // A new total for more cases still belongs to the same stage.
+                if f.of != of {
+                    f.done.clear();
+                    f.loaded.clear();
+                    f.estimates.clear();
+                    running.clear();
+                }
                 (f.total, f.of, f.kept) = (l["total"].as_u64(), of.to_string(), l["kept"] == true);
             } else if let J::Object(a) = &l["answer"] {
                 f.answer.extend(a.clone());
@@ -116,11 +131,12 @@ impl Finished {
                 list.push(l);
             }
         }
+        f.requirements = pending.report();
         f.left_running = running.iter().map(|r| label(&r.0)).collect();
         if let Some((r, at, ranged)) = running.into_iter().next() {
             (f.running, f.ranged) = (Some((r, at)), ranged);
         }
-        (f.total.is_some() || !f.done.is_empty() || f.status.is_some()).then_some(f)
+        (f.total.is_some() || !f.done.is_empty() || f.status.is_some() || f.requirements.is_some()).then_some(f)
     }
 
     pub fn count(&self) -> String {
@@ -152,12 +168,28 @@ impl Finished {
         };
         let mut o = J::Object(self.answer.clone());
         o["stopped"] = json!(true);
+        if let Some(rows) = &self.requirements {
+            // (A fault can be told of them while the pairs are asked, after the last snapshot said that none was.)
+            let was = o["checks"]["requirements"]["verdict"].as_str().filter(|v| ["stopped", "skipped"].contains(v)).map(str::to_owned);
+            if let Some(was) = was {
+                crate::extend(&mut o["checks"]["requirements"], rows.clone());
+                o["checks"]["requirements"]["verdict"] = json!("stopped");
+                for (verdict, by) in [(was.as_str(), -1), ("stopped", 1)] {
+                    if let Some(n) = o["counts"][verdict].as_i64() {
+                        o["counts"][verdict] = json!(n + by);
+                    }
+                }
+            } else if !o["checks"].is_object() {
+                crate::extend(&mut o, rows.clone());
+            }
+        }
         if self.total.is_none() && self.done.is_empty() {
             o["status_when_stopped"] = json!(self.status);
             return o;
         }
         let rows: Vec<J> = self.done.iter().filter_map(|l| l.get("row")).cloned().collect();
-        if !rows.is_empty() {
+        // A raw done event can describe a single case, not the whole question.
+        if !rows.is_empty() && (self.of != "requirements" || self.requirements.is_none()) {
             o[&self.of] = J::Array(rows);
         }
         o["finished"] = json!({"done": self.done.len(), "total": self.total, "of": self.of, "counts": counts,
@@ -179,6 +211,68 @@ impl Finished {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_whole_questions_count_as_answers_in_an_interrupted_proof() {
+        let log = std::env::temp_dir().join(format!("ink-case-cutoff-{}", std::process::id()));
+        std::fs::write(
+            &log,
+            r#"{"answer":{"checks":{"requirements":{"verdict":"stopped"}}}}
+{"of":"requirements","total":4}
+{"requirement_update":{"scope":{"sources":"1234"}}}
+{"requirement_update":{"asked":["ok-so-far","failed"]}}
+{"done":"ok-so-far","status":"yes","row":{"name":"ok-so-far","verdict":"yes"}}
+{"requirement_update":{"row":{"name":"failed","verdict":"no"}}}
+{"requirement_update":{"row":{"name":"ok-so-far","verdi"#,
+        )
+        .unwrap();
+        let answer = Finished::read(&log).unwrap().json();
+        let _ = std::fs::remove_file(&log);
+        assert!(answer["requirements"].is_null());
+        let report = &answer["checks"]["requirements"];
+        assert_eq!(report["requirements"], json!([{"name":"failed","verdict":"no"}]));
+        assert_eq!(report["unfinished_requirements"], json!(["ok-so-far"]));
+        assert_eq!(report["counts"], json!({"no":1,"stopped":1}));
+        assert_eq!(report["verdict"], "stopped");
+        assert_eq!(report["all_proven"], false);
+    }
+
+    /// A fault found while the pairs are asked, after a snapshot in which no requirement was.
+    #[test]
+    fn a_fault_found_after_the_last_snapshot_is_told_and_counted() {
+        let log = std::env::temp_dir().join(format!("ink-late-fault-{}", std::process::id()));
+        std::fs::write(
+            &log,
+            r#"{"answer":{"counts":{"stopped":1,"skipped":5},"checks":{"requirements":{"verdict":"skipped"}}}}
+{"requirement_update":{"scope":{"sources":"1234"}}}
+{"requirement_update":{"asked":["crossed","open"]}}
+{"requirement_update":{"row":{"name":"crossed","verdict":"no"}}}
+"#,
+        )
+        .unwrap();
+        let answer = Finished::read(&log).unwrap().json();
+        let _ = std::fs::remove_file(&log);
+        let report = &answer["checks"]["requirements"];
+        assert_eq!((&report["verdict"], &report["counts"]), (&json!("stopped"), &json!({"no":1,"stopped":1})));
+        assert_eq!(answer["counts"], json!({"stopped":2,"skipped":4}));
+    }
+
+    #[test]
+    fn a_saved_requirement_is_not_a_finished_pair() {
+        let log = std::env::temp_dir().join(format!("ink-stage-change-{}", std::process::id()));
+        std::fs::write(
+            &log,
+            r#"{"of":"requirements","total":1}
+{"done":"bad","status":"no","row":{"name":"bad","verdict":"no"}}
+{"of":"pairs","total":1}
+"#,
+        )
+        .unwrap();
+        let f = Finished::read(&log).unwrap();
+        let _ = std::fs::remove_file(&log);
+        assert_eq!(f.count(), "0 of 1 pairs done");
+        assert!(f.json()["pairs"].is_null());
+    }
 
     #[test]
     fn a_claim_running_at_a_later_case_is_left() {

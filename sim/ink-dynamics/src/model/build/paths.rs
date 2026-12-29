@@ -1,5 +1,6 @@
 use super::super::kinematics::{nums, xf_entries};
 use super::super::{Num, ROUNDING, V3, mul, split, tr, vee};
+use super::AlongCache;
 use ink_core::eval::Ctx;
 use ink_core::graph::{Graph, Node, NodeId, Var};
 use ink_core::v3::{add, cross, norm, sub};
@@ -402,6 +403,34 @@ pub(super) fn moments(now: &Ctx, span: Option<(f64, f64)>, n: usize) -> Vec<Ctx>
         (0..n).map(|k| a + (b - a) * at(k)).collect()
     });
     std::iter::once(now.t).chain(across).map(|t| Ctx { t, ..now.clone() }).collect()
+}
+
+/// Which joints and moving parts are placed by a formula of coordinates that no joint carrying them reads, with those: what
+/// `adrift` tells by how they move, told as well of what stands still at every moment.
+pub(super) fn by_formula(
+    v: &mut ModelView,
+    items: &[ink_lang::Item],
+    target: &str,
+    joints: &[(String, ink_lang::Joint)],
+    moving: &[(String, Vec<usize>)],
+    env: &AlongCache,
+) -> Vec<(String, Vec<usize>)> {
+    let paths: Vec<String> = joints.iter().map(|(p, _)| p.clone()).collect();
+    let (sets, _) = carried(items, &paths);
+    let parts = moving.iter().map(|(l, _)| l).filter(|l| !paths.contains(l));
+    let placed = paths.iter().chain(parts).filter_map(|p| {
+        let place = match paths.contains(p) {
+            true => end_outside_joint(v, items, p, p).map(|(base, below)| [base, below].concat())?,
+            false => path_frame(v, items, target, p)?.to_vec(),
+        };
+        let mut reads = env.along_all(&v.doc, &place);
+        for ((_, j), _) in joints.iter().zip(&sets).filter(|((q, _), set)| q != p && set.contains(p)) {
+            let by = env.along_of(&v.doc, j.drive);
+            reads.retain(|k| !by.contains(k));
+        }
+        (!reads.is_empty()).then(|| (p.clone(), reads))
+    });
+    placed.collect()
 }
 
 /// Which of the moving parts (`moving`, each with the coordinates that move it) move other than as the joints carrying them

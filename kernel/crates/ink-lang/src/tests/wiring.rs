@@ -197,6 +197,24 @@ fn a_preview_finds_the_models_rest_beside_a_slider() {
     assert_eq!(preview.guessed(), 0);
 }
 
+#[test]
+fn changing_only_an_obstacles_allowance_invalidates_the_timeline() {
+    let dir = Scratch::new("wire-allowance");
+    let file = dir.join("moving.ink");
+    let text = r#"(import "std") (t-span 0s 1s)
+        (body socket (shape (box-bounds -2 2 -2 2 -4 0)) (port p (at) (pins pin) (lead 4)))
+        (assembly root (instance a socket (at (rot-y 90))) (instance b socket (at (rot-y -90) (move (+ 100 (* 40 (/ t 1s))) 0 0)))
+          (wiring w (wire lead a/p b/p (fep-wire 24) (length 170))))"#;
+    std::fs::write(&file, text).unwrap();
+    let mut d = Doc::load_live_drawing(&CORE, &file, &[], &[], None, None).unwrap();
+    let part = d.placed_wires[0].parts[0];
+    d.placed_wires[0].parts[0] = d.allowed(part, 1e-6, "polygon allowance");
+    let ctx = d.load_ctx();
+    let key = d.live_wires_at(Some(&ctx)).1.unwrap();
+    d.allowances.last_mut().unwrap().1 *= 2.;
+    assert_ne!(d.live_wires_at(Some(&ctx)).1, Some(key));
+}
+
 /// Loaded again it is not asked again which way they hang, and what is round them: a slider someone takes hold of waits for
 /// that load. They lie as they did.
 #[test]
@@ -744,11 +762,11 @@ fn a_wire_ends_on_the_one_body_its_port_is_of() {
         ("(body thin (shape (box-bounds -2 2 -2 2 -0.018 0)))", format!("(instance part thin) {far} {}", port(0.)), 0.),
         ("(body tab (shape (box-bounds 0.2 0.35 -0.08 0.08 -2 0)))", format!("(instance part tab (at (rot-z 22.5))) {}", port(0.)), 0.),
         ("(body faint (shape (* 0.01 (box-bounds -6 6 -3 3 -14 0))))", format!("(instance part faint) {}", port(10.)), -10.),
-        // (Not right yet: it can leave between these two half rings, and is 0.9 mm off them.)
+        // It can leave between two half rings, one behind the other, and is 0.9 mm off them.
         (
             "(fn half (r side) (max (- (abs (- (len2 x y) r)) 0.1) side (- (abs (+ z 2)) 2))) (body stagger (shape (min (half 1.3 (neg y)) (half 3.4 y))))",
             format!("(instance part stagger) {}", port(-1.)),
-            0.,
+            -0.9,
         ),
         // Through a frame between, though another is where the wire ends.
         (
@@ -840,9 +858,9 @@ fn a_wire_ends_on_the_one_body_its_port_is_of() {
 /// Where nothing says that what a wire touches is its contact, whether it is on it is not settled; and what it may have missed is named.
 #[test]
 fn a_wire_on_what_may_be_plastic_is_not_settled() {
-    let block = |case: &str, port: &str| {
+    let shaped = |shape: &str, case: &str, port: &str| {
         let src = format!(
-            "{PARTS} (t-span 0s 1s) (body case (shape (box-bounds -6 6 -3 3 -14 0)) {case}) (body bar (shape (box-bounds 8 12 -3 3 -14 0)) (attr material \"brass\") (frame top (at (move 10 0 0))))
+            "{PARTS} (t-span 0s 1s) (body case (shape {shape}) {case}) (body bar (shape (box-bounds 8 12 -3 3 -14 0)) (attr material \"brass\") (frame top (at (move 10 0 0))))
              (assembly pole (instance case case) (instance bar bar) (port w {port} (pins a) (lead 3))) (assembly block (instance p pole) (port w (frame-of p w)))
              (assembly root (instance h block (at (rot-x 90) (move -20 0 10))) (instance b box2 (at (move 50 30 0))) (wiring w (wire x h/w/a b/p/+ (fep-wire 24))))"
         );
@@ -852,6 +870,7 @@ fn a_wire_on_what_may_be_plastic_is_not_settled() {
         let settled = claims::check(&mut view::ModelView::new(d, ctx), claim.claim.clone(), None, Default::default()).unwrap().status;
         (settled, claim.text)
     };
+    let block = |case: &str, port: &str| shaped("(box-bounds -6 6 -3 3 -14 0)", case, port);
     for (case, why) in [
         ("", "which is not said to be metal there"),
         ("(attr material \"nylon\")", "which states that it is of nylon"),
@@ -870,6 +889,27 @@ fn a_wire_on_what_may_be_plastic_is_not_settled() {
     for (from, status) in [("-1.5", claims::Status::Holds), ("2", claims::Status::Unknown)] {
         let (found, said) = block(&format!("(attr material (data density 2g/cm3)) (attr metallic (min 1 (max 0 (- x {from}))))"), "(at)");
         assert_eq!((found, said.contains("At h/p/w/a on metal, as it is drawn (no material stated)")), (status, status == claims::Status::Holds), "{said}");
+    }
+    // In a hole of metal it is on it, though that is wider or slit. Between a bar and a spring it is in none, though they leave it no way out.
+    let clamp = |foot: f64| format!("(min (box-bounds -2 2 -1.5 -0.7 -14 0) (subtract (box-bounds -2 2 {foot} 1.5 -14 0) (box-bounds -1.2 1.2 -3 1 -15 1)))");
+    let barrel = "(subtract (cylinder-z 1.1 28) (cylinder-z 0.8 40) (slab-z -1 9)";
+    use claims::Status::{Fails, Holds, Unknown};
+    let slit = format!("{barrel} (box-bounds 0 2 -0.15 0.15 -20 1))");
+    for (shape, looks, brass) in [(format!("{barrel})"), Holds, Holds), (slit, Holds, Holds), (clamp(-0.7), Holds, Holds), (clamp(-0.4), Unknown, Fails)] {
+        for (case, status) in [("(attr metallic 1)", looks), ("(attr material \"brass\")", brass)] {
+            let (found, said) = shaped(&shape, case, "(at (move 0 0 -2))");
+            assert_eq!(found, status, "{shape} {case}: {said}");
+        }
+    }
+    // Nor in a hook of one piece that it can slip out of, or between two halves of a ring, one lower than the other.
+    let half = |r: f64, side: &str| format!("(subtract (cylinder-z {} 28) (cylinder-z {r} 40) (slab-z -1 9) (box-bounds {side} -9 9 -20 20))", r + 0.3);
+    let hook = format!("(min {} {} (box-bounds -0.2 0.2 0.8 2.2 -14 -1))", half(0.8, "0 9"), half(1.9, "-9 0"));
+    let step = format!("(min (max {} (+ z 2.02)) (max {} (- -1.98 z)))", half(0.8, "0.05 9"), half(0.8, "-9 -0.05"));
+    for shape in [hook, step] {
+        for (case, status) in [("(attr metallic 1)", Unknown), ("(attr material \"brass\")", Fails)] {
+            let (found, said) = shaped(&shape, case, "(at (move 0 0 -2))");
+            assert_eq!(found, status, "{shape} {case}: {said}");
+        }
     }
     // It is to look it at every moment.
     let (status, said) = block("(attr metallic (min 1 (max 0 (- x 2 (* 8 (/ t 1s))))))", "(at (move 4 0 0))");

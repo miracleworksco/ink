@@ -46,6 +46,24 @@ fn deadline(secs: f64) -> String {
 }
 
 #[test]
+fn a_hub_cut_beyond_the_face_does_not_cost_the_exact_width() {
+    let sc = Scratch::new("hub-run");
+    // SS6-46 section with the hub welded across the 60 mm end plane.
+    let file = sc.model(
+        "hub.ink",
+        r#"(import "std")
+        (def blank (min (extrude-z (circle-2d 144) 0 60)
+                        (extrude-z (circle-2d 90) 60 83)
+                        (extrude-z (circle-2d 90) 59 61)))
+        (def run (nth (mesh-teeth blank 46 6 1e-7) 0))
+        (require full (value (- (nth run 1) (nth run 0)) >= 60))"#,
+    );
+    let row = first(&fresh(&sc, ["require", &file]).ok());
+    assert_eq!(row["verdict"], "yes");
+    assert_eq!(row["value"], 60.0);
+}
+
+#[test]
 fn a_material_run_cannot_reuse_the_outer_ends() {
     let sc = Scratch::new("runs");
     // Material on 0..2 and 6..8, without an explicit cut plane in the gap.
@@ -1845,4 +1863,62 @@ fn every_value_and_range_end_given_lies_within_the_params_limits() {
     refused("check", &count, "n=50000000", "n", "not 50000000");
     refused("bounds", &count, "n=6", "n", "not 6");
     assert!(sc.ink(["check", count.as_str(), "--param", "n=5"]).ok()["params"].as_array().unwrap().iter().any(|p| p["name"] == "n" && p["value"] == 5.0));
+}
+
+#[test]
+fn a_cutoff_keeps_the_counterexample_but_never_a_pass_from_one_case() {
+    let sc = Scratch::new("require-kept");
+    let file = sc.model("cases.ink", "(t-span 0 2s) (param p 0 (cases 1 2)) (require always (value p < 3)) (require sometimes (value (+ p (/ t 1s)) < 3))");
+    let answer = sc.ink(["require", &file, "--timeout", "60"]).env("INK_CHECK_SESSION", sc.path("")).any();
+    assert_eq!(answer["verdict"], "failed");
+    // Read the same search at every publication point, including one byte
+    // short of its last write. A wall-clock sleep would race the kernel.
+    let bytes = std::fs::read(sc.path("answers")).unwrap();
+    let mut failed = false;
+    let mut held = false;
+    for (k, _) in bytes.iter().enumerate().filter(|(_, c)| **c == b'\n') {
+        let before = ink_cli::interrupted_requirements(&bytes[..k]);
+        let partial = ink_cli::interrupted_requirements(&bytes[..=k]).unwrap();
+        assert!(partial["stopped"] == true && partial["all_yes"] == false && partial["all_proven"] == false);
+        assert!(!partial["requirements"].as_array().unwrap().iter().any(|r| r["name"] == "sometimes" && r["verdict"] == "yes"));
+        if partial["counts"]["no"] == 1 && !failed {
+            let row = &partial["requirements"][0];
+            assert_eq!(row["cases"][0]["case"]["p"], 1.0);
+            assert_eq!(row["witness_on_inputs"], false);
+            assert!(row["detail"].as_str().unwrap().contains(r#"case {"p":1.0}, t = 2, value 3"#), "{row}");
+            assert_eq!(row["covers"]["p"], 2);
+            let full = answer["requirements"].as_array().unwrap().iter().find(|r| r["name"] == "sometimes").unwrap();
+            for key in ["strength", "witness_on_inputs", "detail", "notes", "verdict"] {
+                assert_eq!(row[key], full[key], "{key}");
+            }
+            assert_eq!(partial["unfinished_requirements"], json!(["always"]));
+            assert!(before.unwrap()["requirements"].as_array().unwrap().is_empty());
+            failed = true;
+        }
+        if partial["counts"]["yes"] == 1 {
+            assert!(failed);
+            held = true;
+        }
+    }
+    assert!(failed && held);
+    let retained = ink_cli::interrupted_requirements(&bytes).unwrap();
+    for full in answer["requirements"].as_array().unwrap() {
+        assert!(retained["requirements"].as_array().unwrap().contains(full), "{full}");
+    }
+    // Ratings at the given inputs come after the alternatives. The
+    // requirement is there, even though it has no default answer yet.
+    sc.model("limit.json", r#"{"load-limit":{"ordered":[{"read":"load"},{"number":100,"unit":"N"}],"from":"test"}}"#);
+    let rating = sc.model(
+        "rating.ink",
+        r#"(param p 0 (cases 1))
+        (body pin (shape -1) (attr ratings (read-json "limit.json")))
+        (assembly root (instance a pin (fact load 150N)))
+        (require rated (within-ratings root))"#,
+    );
+    let dir = sc.path("rating");
+    std::fs::create_dir(&dir).unwrap();
+    sc.ink(["require", &rating, "--timeout", "60"]).env("INK_CHECK_SESSION", &dir).any();
+    let updates = std::fs::read_to_string(sc.path("rating/answers")).unwrap();
+    let early = updates.lines().find_map(|line| serde_json::from_str::<Value>(line).unwrap().get("row").cloned()).unwrap();
+    assert!(early["verdict"] == "no" && early["at_values"].is_null() && early["notes"].to_string().contains("not yet checked at the given inputs"), "{early}");
 }

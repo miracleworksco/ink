@@ -8,7 +8,7 @@ usage: cpu-test.sh [--quick] [--all] [--contract] [--slow]
   --contract  the kernel's contract: every target compiled, and the fast tests that pin what the
               kernel's measures give (what a change to the kernel alone runs)
   --slow      every test, the slow ones too (`cfg_attr(not(feature = "slow"), ignore = ...)`),
-              one program at a time
+              sharing the cores as the everyday ones do; then ALONE_TESTS, one at a time
 
 What a change runs (SIM_TEST_SINCE, the commit the change is measured from):
   - nothing here, only the kernel's (or anything else upstream): the contract;
@@ -138,11 +138,13 @@ DEFAULT_TIMES: dict[str, float] = {
 SHARDS: dict[tuple[str, str], int] = {
     ("ink-ext", "cli"): 6,
     ("ink-ext", "sim"): 8,
+    ("ink-ext", "missed_beside_seen"): 4,
     ("ink-dynamics", "ink_dynamics"): 3,
 }
 # Cold-run test weights (seconds, one test of four sharing four cores; the longest matching prefix
 # wins), used only for LPT shard balancing; every kept test is still assigned to exactly one shard
-# (zero tests skipped or duplicated). Read off a cold run of every test, 16 cores, 2026-12-20.
+# (zero tests skipped or duplicated). Read off a cold run of every test, 16 cores, 2026-12-20; the slow
+# ones, each alone, 2026-12-27.
 TEST_WEIGHTS: dict[str, float] = {
     # ink-ext::cli
     "docs::the_docs_open_with_models_that_run_and_show_what_ink_answers": 100.0,
@@ -167,6 +169,9 @@ TEST_WEIGHTS: dict[str, float] = {
     "studies::loads::": 3.5,
     "topology::a_layout_says_where_its_part_buckles": 40.0,
     "benchmarks::b30_": 27.0,
+    "benchmarks::b15_": 185.0,
+    "benchmarks::b13_": 48.0,
+    "benchmarks::b08_": 34.0,
     # ink-ext::sim
     "holds_and_lips::a_block_hold_reads_alike": 156.0,
     "holds_and_lips::a_thin_lips_face": 93.0,
@@ -205,6 +210,20 @@ TEST_WEIGHTS: dict[str, float] = {
     "load_bands::": 4.0,
     "yield_and_split_cells::": 4.5,
     "slivers::": 2.5,
+    "hold_claims::a_held_claims_band_covers": 306.0,
+    "gaps::many_gaps_drawn_at_random": 150.0,
+    "missed_material::a_foil_the_samples_miss_tying_a_slot_is_told_whatever": 95.0,
+    "missed_material::a_foil_the_samples_miss_tying_a_slot_is_told_at_every": 55.0,
+    "buckling::a_thin_tube_pressed": 90.0,
+    "skins::a_skin_under_a_curved_face_is_found": 55.0,
+    "yield_and_split_cells::a_thin_fins_displacement": 45.0,
+    "materials::no_placement_of_a_film": 40.0,
+    # ink-ext::missed_beside_seen (slow; one test at a time, four solves)
+    "a_layer_under_a_narrow_bar_is_told_at": 98.0,
+    "a_rod_across_a_slot_is_told_at": 91.0,
+    "a_tie_finer_than_the_walks_finest_readings_is_told_at": 46.0,
+    "a_layer_the_sample_centres_lie_in_is_told_at": 41.0,
+    "a_layer_under_a_bar_with_rounded_edges_is_told_at": 37.0,
     # ink-dynamics
     "answers::bounded_couplings::what_a_balances_masses": 36.0,
     "answers::bounded_couplings::two_stages": 21.0,
@@ -229,6 +248,22 @@ TEST_WEIGHTS: dict[str, float] = {
 # (115). It was 372 s (119) in a job's share with lavapipe on every core.
 SOLO_TESTS: set[str] = {
     "docs::the_docs_open_with_models_that_run_and_show_what_ink_answers",
+}
+# The slow tests that take 2 GB or more, by function, and what each takes alone (2026-12-27). A grid is solved only
+# within 0.3 of the memory free as it starts, so beside others a claim's finest was refused on a 32 GB box (6.0 GB of
+# 6.0, 2026-12-24): these run after the rest, one at a time on every core.
+ALONE_TESTS: set[str] = {
+    "a_hold_slab_claims_band_holds_its_truth_or_says_why",  # 12.6 GB
+    "slow_models_pass_the_model_rule",  # 7.3 GB
+    "a_peak_claim_near_its_reference_never_answers_against_it",  # 6.7 GB
+    "a_peak_on_a_curve_its_cells_do_not_resolve_is_unknown_until_they_do",  # 5.5 GB
+    "b21_gyroid_block_is_one_open_solid_of_sheet_stiffness",  # 3.8 GB
+    "b12_truss_chords_and_midspan_match_the_pin_jointed_calc",  # 3.2 GB
+    "b36_supports_match_beam_theory_and_mechanisms_are_named",  # 3.1 GB
+    "a_thin_region_takes_the_whole_face_it_lies_under",  # 2.5 GB
+    "a_bonded_rings_safety_factor_is_not_decided_across_its_curved_interface",  # 2.1 GB
+    "b24_snap_fit_bends_by_the_hand_force_and_takes_it_to_press",  # 2.0 GB
+    "the_snap_fit_passes_the_model_rule_alone",  # 2.0 GB
 }
 
 
@@ -413,12 +448,10 @@ class Budget:
         return self.tests or max(1, share // INNER.get(target, 1)), self.rayon or share
 
 
-def budget(n: int, slow: bool, env: dict[str, str]) -> Budget:
+def budget(n: int, alone: bool, env: dict[str, str]) -> Budget:
     rayon = int(env["RAYON_NUM_THREADS"]) if env.get("RAYON_NUM_THREADS") else None
     tests = int(env["TEST_THREADS"]) if env.get("TEST_THREADS") else None
-    if slow:
-        # One test at a time: a grid is solved only within 0.3 of the memory free as it starts, so beside another test
-        # a claim's finest was refused on a 32 GB box (6.0 GB of 6.0, 2026-12-24), and its answer was the neighbour's.
+    if alone:
         return Budget(1, n, rayon, tests or 1)
     default_jobs = 1 if n <= 4 else (4 if n >= 16 else 2)
     return Budget(max(1, int(env.get("SIM_JOBS") or default_jobs)), n, rayon, tests)
@@ -490,8 +523,17 @@ def build(args: list[str], overlap: bool) -> Iterator[list[Program]]:
 
 
 def list_tests(p: Program) -> list[str]:
-    out = subprocess.run([p.exe, "--list", "--format", "terse"], cwd=p.cwd, check=True, capture_output=True, text=True).stdout
-    return [ln[: -len(": test")] for ln in out.splitlines() if ln.endswith(": test")]
+    """The tests a run of the program runs: an ignored one's weight would unbalance the shards."""
+    def named(*which: str) -> list[str]:
+        out = subprocess.run([p.exe, "--list", "--format", "terse", *which], cwd=p.cwd, check=True, capture_output=True, text=True).stdout
+        return [ln[: -len(": test")] for ln in out.splitlines() if ln.endswith(": test")]
+
+    ignored = set(named("--ignored"))
+    return [t for t in named() if t not in ignored]
+
+
+def is_alone(test: str) -> bool:
+    return test.rsplit("::", 1)[-1] in ALONE_TESTS
 
 
 def test_weight(test: str) -> float:
@@ -522,16 +564,21 @@ def partition_tests(tests: list[str], n_bins: int) -> list[tuple[str, float, lis
     return out
 
 
-def shard_programs(progs: list[Program], s: Scope, b: Budget, slow: bool) -> list[Program]:
+def shard_programs(progs: list[Program], s: Scope, b: Budget, alone: list[Program] | None = None) -> list[Program]:
     """Replaces monolithic binaries in `SHARDS` with disjoint LPT-balanced shards when running
-    multiple jobs so long suites overlap shorter crates and eliminate tail stragglers."""
+    multiple jobs. In the slow suite, collect the memory-heavy tests separately in `alone`."""
     out: list[Program] = []
     for p in progs:
-        n_bins = SHARDS.get((p.crate, p.target), 1) if not slow and b.jobs >= 2 else 1
+        n_bins = SHARDS.get((p.crate, p.target), 1) if b.jobs >= 2 else 1
         cli = p.crate == EXT and p.target == "cli"
-        if cli or n_bins > 1:
+        if cli or n_bins > 1 or (alone is not None and p.crate == EXT):
             all_tests = list_tests(p)
-            keep = [t for t in all_tests if s.keeps(t)] if cli else all_tests
+            keep = [t for t in all_tests if not cli or s.keeps(t)]
+            if alone is not None and p.crate == EXT:
+                big = [t for t in keep if is_alone(t)]
+                if big:
+                    alone.append(Program(p.crate, p.target, p.kind, p.cwd, p.exe, ["--exact", *big], shard="#alone"))
+                    keep = [t for t in keep if not is_alone(t)]
             if all_tests and not keep:
                 continue  # --exact without names would run every test
             parts = partition_tests(keep, n_bins)
@@ -742,18 +789,20 @@ def main(argv: list[str]) -> int:
     else:
         s = scope(graph, git_changed(since), sim_rel())
     n = cores()
-    b = budget(n, slow, env)
+    b = budget(n, False, env)
     log(f"scope: {s.describe()}")
     log(f"{n} cores: {b.jobs} program(s) at once")
     t0 = time.time()
-    overlap = not slow and n >= 16 and b.jobs > 1 and s.runs(EXT, "cli") and s.runs(EXT, "sim")
+    overlap = n >= 16 and b.jobs > 1 and s.runs(EXT, "cli") and s.runs(EXT, "sim")
     batches = build(["--features", SLOW_FEATURES] if slow else [], overlap)
+
+    alone: list[Program] = []
 
     def selected(batch: list[Program]) -> list[Program]:
         chosen = [p for p in batch if s.runs(p.crate, p.target)]
         if batch:
             log(f"running {len(chosen)} of {len(batch)}: {', '.join(sorted(p.name for p in chosen))}")
-        return shard_programs(chosen, s, b, slow)
+        return shard_programs(chosen, s, b, alone if slow else None)
 
     first = next(batches)
     times_file = Path(first[0].exe).parent.parent / ("sim-test-times-slow.json" if slow else "sim-test-times.json") if first else None
@@ -761,6 +810,9 @@ def main(argv: list[str]) -> int:
         # Drain Cargo's pipe while running the first batch with the usual budget and watchdog.
         remaining = pool.submit(lambda: selected(next(batches, []))) if overlap else None
         failed = run(selected(first), b, slow, env, times_file, remaining)
+    if slow:
+        log(f"{time.time() - t0:.0f}s: now {sum(len(p.args) - 1 for p in alone)} tests, one at a time")
+        failed += run(alone, budget(n, True, env), slow, env)
     if failed:
         log(f"FAILED ({time.time() - t0:.0f}s): {' '.join(failed)}")
         return 1

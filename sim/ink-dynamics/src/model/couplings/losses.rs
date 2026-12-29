@@ -3,7 +3,7 @@ use super::validate::CouplingGeom;
 use super::{Acts, Felt, Friction, Linear, PartActs, Site, along_joint, attach_component_error, joint_of, rate_of, unit_of};
 use crate::couple::{Balance, Blocks, Lift, Line as CoupleLine, Moved, Slopes};
 use crate::model::refusal::LOSS_AS_LOAD;
-use crate::model::{Input, Model, Num, ROUNDING, V3, mul, rot, tr, vee};
+use crate::model::{InBearing, Input, Model, Num, ROUNDING, V3, mul, rot, tr, vee};
 use ink_core::eval::Ctx;
 use ink_core::interval::add_up;
 use ink_core::v3::{add, cross, dot, norm, scale, sub};
@@ -106,6 +106,9 @@ pub(super) struct FrictionUnits {
     /// Per site, where a turning part carries a wheel: whether the loss is charged on a part with no bearing for it (one its
     /// lines are tied to or that slides; for a span, `Acts::still` too).
     pub(super) off_wheels: Vec<bool>,
+    /// Per site, the work its unit friction does along each coordinate past its weights, which are as the arm sees it: the
+    /// arm's own turning, where a wheel off the arm loses it in its own bearing.
+    pub(super) with_arm: Vec<Vec<f64>>,
 }
 
 /// The sites whose losses move the pull site `j` is charged on. Of one coupling's two ends one is charged: a self-locking
@@ -207,7 +210,6 @@ impl Model {
                 None => groups.push((key, vec![l])),
             }
         }
-        let moves = |inp: &Input| rate_of(inp, ctx, creep) != 0.0 || inp.along.iter().any(|(_, d)| d.at(ctx) != 0.0);
         let (mut lossless, mut unsplit) = (Vec::new(), Vec::new());
         for (stage, (_, group)) in groups.iter().enumerate() {
             let mut cs: Vec<usize> = group.iter().map(|&l| owner[l]).collect();
@@ -225,7 +227,8 @@ impl Model {
                 // carriage), the loss is charged on the ends' motion in that carrier's frame.
                 let own = |e: usize| c.ends[e].input.as_ref().map(|i| i.joint.as_str());
                 let shared = |e: usize, inp: &Input| c.ends[1 - e].chain().any(|o| o.joint == inp.joint);
-                let apart = [0, 1].map(|e| c.ends[e].chain().filter(|inp| Some(inp.joint.as_str()) != own(e) && moves(inp) && !shared(e, inp)).collect::<Vec<_>>());
+                let apart = [0, 1].map(|e| c.ends[e].chain().filter(|inp| Some(inp.joint.as_str()) != own(e) && inp.moves(ctx) && !shared(e, inp)).collect::<Vec<_>>());
+                let past = apart.iter().flatten().next().map(|cr| cr.joint.as_str());
                 let relative = match (apart[0].as_slice(), apart[1].as_slice()) {
                     ([], []) => Some([None, None]),
                     (&[cr], []) | ([], &[cr]) => {
@@ -292,8 +295,8 @@ impl Model {
                             all: vec![(*ci, 0), (*ci, 1)],
                             partner: Some(((*ci, 1 - end), moved_by(1 - end).map(|i| joint_of(i, ctx)))),
                             still: relative.as_ref().is_some_and(|r| r[end].is_some()) && c.ends[end].input.as_ref().is_none_or(|m| shared(end, m)),
-                            arm: None,
-                            framed: false,
+                            arm: past.filter(|_| turn && relative.as_ref().is_some_and(|r| r[end].is_some())).and_then(|p| Some(((*ci, 1 - end), c.ends[1 - end].at(p)?))),
+                            framed: None,
                         };
                         let own = relative.as_ref().and_then(|r| r[end].as_ref()).is_none();
                         site(inp, coef, eff, worst, stage, true, act, own);
@@ -311,7 +314,7 @@ impl Model {
                 continue;
             }
             let all: Vec<(usize, usize)> = cs.iter().flat_map(|&c| [(c, 0), (c, 1)]).collect();
-            let framed = self.framed(ctx, creep, &all);
+            let framed = self.framed(ctx, &all);
             let mut parts: Vec<(Cow<Input>, f64, Vec<(usize, f64)>, Vec<PartActs>)> = Vec::new();
             let on_ground = moving(&cs).into_iter().filter(|(inp, ends)| framed.as_ref().is_none_or(|f| f.arm != inp.joint && f.carried.contains(&ends[0])));
             let seen = framed.iter().flat_map(|f| f.off.iter().map(|(inp, ends)| (Cow::Owned(inp.clone()), ends.clone())));
@@ -356,7 +359,7 @@ impl Model {
                     return Err((why, lossless, sites));
                 }
                 // Each wheel loses as it turns on the part that carries it, and these are charged as they turn against the ground.
-                let turning = parts.iter().find(|p| framed.is_none() && p.0.turn && moves(&p.0) && p.3.iter().any(|on| on.2.is_some()));
+                let turning = parts.iter().find(|p| framed.is_none() && p.0.turn && p.0.moves(ctx) && p.3.iter().any(|on| on.2.is_some()));
                 if let Some((arm, ..)) = turning.filter(|_| e != 1.0) {
                     let why = format!(
                         "{} tighten together as one belt, and {}, which turns, carries only some of the parts it passes, so what the belt loses there is not \
@@ -368,7 +371,10 @@ impl Model {
                 }
                 for (inp, _, coef, parts) in parts {
                     let inp = &*inp;
-                    let arm = framed.as_ref().filter(|f| !f.carried.contains(&parts[0].0[0])).map(|f| f.carried[0]);
+                    let arm = framed.as_ref().filter(|f| !f.carried.contains(&parts[0].0[0])).and_then(|f| {
+                        let (c, e) = f.carried[0];
+                        Some(((c, e), self.couplings[c].ends[e].at(&f.arm)?))
+                    });
                     let still = arm.is_some() && all.iter().all(|&(c, e)| self.couplings[c].ends[e].chain().all(|i| i.joint != inp.joint));
                     site(
                         inp,
@@ -377,7 +383,16 @@ impl Model {
                         stage_worst(e, true),
                         stage,
                         false,
-                        Acts { by: inp.joint.clone(), joint: joint_of(inp, ctx), parts, all: all.clone(), partner: None, still, arm, framed: framed.is_some() },
+                        Acts {
+                            by: inp.joint.clone(),
+                            joint: joint_of(inp, ctx),
+                            parts,
+                            all: all.clone(),
+                            partner: None,
+                            still,
+                            arm,
+                            framed: framed.as_ref().map(|f| f.arm.clone()),
+                        },
                         false,
                     );
                 }
@@ -395,12 +410,11 @@ impl Model {
     /// Where one turning part carries some of the wheels a belt passes and the others stand or turn about its own axis, that
     /// belt as the turning part sees it: Willis's method, of any number of wheels. None where no such part is, or a wheel off
     /// it lies off its axis.
-    fn framed(&self, ctx: &Ctx, creep: &[f64], all: &[(usize, usize)]) -> Option<Framed> {
+    fn framed(&self, ctx: &Ctx, all: &[(usize, usize)]) -> Option<Framed> {
         let end = |&(c, e): &(usize, usize)| &self.couplings[c].ends[e];
         let has = |at: &(usize, usize), joint: &str| end(at).chain().any(|i| i.joint == joint);
-        let moves = |inp: &Input| rate_of(inp, ctx, creep) != 0.0 || inp.along.iter().any(|(_, d)| d.at(ctx) != 0.0);
         let every = |joint: &str| all.iter().all(|at| has(at, joint));
-        let mut arms = all.iter().flat_map(|at| end(at).carriers.iter().filter(|i| i.turn && moves(i) && !every(&i.joint)));
+        let mut arms = all.iter().flat_map(|at| end(at).carriers.iter().filter(|i| i.turn && i.moves(ctx) && !every(&i.joint)));
         let arm = arms.next()?;
         if arms.any(|i| i.joint != arm.joint) {
             return None;
@@ -465,6 +479,8 @@ impl Model {
         discovery: &LossDiscovery,
         lossy: Option<&Lossy>,
         both_sides: bool,
+        creep: &[f64],
+        in_bearing: &[InBearing],
     ) -> FrictionUnits {
         let vals = |n: &[Num]| -> Vec<f64> { n.iter().map(|e| e.at(ctx)).collect() };
         let acts = &discovery.acts;
@@ -476,14 +492,16 @@ impl Model {
                 stage_of[l] = g;
             }
         }
-        let straight = |j: usize| acts[j].all.iter().all(|&(c, e)| self.couplings[c].ends[e].carriers.iter().all(|i| !i.turn));
+        // A part that turns but stands at this moment, whatever moves, holds what it carries as a bracket does.
+        let turning = |i: &Input| i.turn && i.moves(ctx);
+        let straight = |j: usize| acts[j].all.iter().all(|&(c, e)| !self.couplings[c].ends[e].carriers.iter().any(turning));
         let wound = |k: usize| acts[k].joint.0 && acts[k].parts.iter().any(|p| p.2.is_none() && !p.0.iter().all(|&(c, e)| self.couplings[c].ends[e].tied(ctx)));
         let spans = |j: usize| acts[j].all.iter().any(|&(c, e)| self.couplings[c].ends[e].meets.is_some());
         // A wheel loses in its own bearing: its joint feels that, and nothing that carries it or that its lines are tied to does
         // (a carriage's guide). Not where a turning joint carries only some of its coupling's ends.
         let borne_level = |j: usize| {
             let ends = || acts[j].all.iter().map(|&(c, e)| &self.couplings[c].ends[e]);
-            ends().all(|end| end.carriers.iter().filter(|i| i.turn).all(|i| ends().all(|o| o.chain().any(|x| x.joint == i.joint))))
+            ends().all(|end| end.carriers.iter().filter(|i| turning(i)).all(|i| ends().all(|o| o.chain().any(|x| x.joint == i.joint))))
         };
         let part_friction = |j: usize, i: usize, xi: f64| -> Option<Friction> {
             let a = &acts[j];
@@ -515,11 +533,12 @@ impl Model {
                 force,
                 moment,
                 paired: false,
-                felt: match (axle.is_none() && wound(j) && (a.framed || borne_level(j)), a.framed) {
-                    (true, _) => Felt::Bearing,
-                    (_, true) => Felt::PastArm,
+                felt: match a.framed.as_deref().map(|arm| self.couplings[on[0].0].ends[on[0].1].at(arm)) {
+                    framed if axle.is_none() && wound(j) && (framed.is_some() || borne_level(j)) => Felt::Bearing,
+                    Some(Some(arm)) => Felt::PastArm(arm),
                     _ => Felt::All,
                 },
+                open: None,
             })
         };
         let own_pulls = |j: usize| -> Vec<Vec<(usize, f64)>> { acts[j].parts.iter().map(|p| p.1.clone()).collect() };
@@ -546,35 +565,44 @@ impl Model {
                         let m = sites[j].weights[k] / rel(k);
                         let moment = u.map(|v| m * v);
                         return vec![
-                            Friction { on: vec![(c, 1)], all: a.all.clone(), force: [0.0; 3], moment, paired: true, felt: Felt::All },
-                            Friction { on: vec![(c, 0)], all: a.all.clone(), force: [0.0; 3], moment: moment.map(|v| -v), paired: true, felt: Felt::All },
+                            Friction { on: vec![(c, 1)], all: a.all.clone(), force: [0.0; 3], moment, paired: true, felt: Felt::All, open: None },
+                            Friction { on: vec![(c, 0)], all: a.all.clone(), force: [0.0; 3], moment: moment.map(|v| -v), paired: true, felt: Felt::All, open: None },
                         ];
                     }
                 }
+            }
+            let turned = |on: Vec<(usize, usize)>, m: f64, felt| Friction { on, all: a.all.clone(), force: [0.0; 3], moment: axis.map(|v| m * v), paired: true, felt, open: None };
+            // One line pulls along itself alone, so what a drum loses to its cord is a moment on the drum, whatever the other
+            // end is on. A closed belt's two runs hold it as a couple between its shafts, where both turn.
+            let cord = a.partner.is_some_and(|((c, _), other)| spans(j) && wound(j) && (self.couplings[c].lines.len() == 1 || other.is_none_or(|q| !q.0)));
+            // What a wheel an arm turns past loses, it loses as it turns on the arm: a moment on it, and its opposite on the arm.
+            // An arm parked at this moment holds what it carries as a bracket does, and the wheel loses that in its own bearing.
+            // While the arm turns, that bearing could take it as well, wherever the wheel turns in it the same way.
+            if let Some((on, arm)) = a.arm.filter(|_| cord || a.partner.is_none()) {
+                let hub = a.parts[0].0[0];
+                let past = self.arm_past(a).expect("an arm of its chain");
+                let bearing = self.couplings[hub.0].ends[hub.1].input.as_ref().filter(|_| !a.still);
+                let turns_so = |i: &Input| rate_of(i, ctx, creep) * dot(joint_of(i, ctx).1, axis) * sites[j].rate > 0.0;
+                let parked = rate_of(past, ctx, creep) == 0.0 && !past.along.iter().any(|(k, _)| self.simulated.iter().any(|s| s.0 == *k));
+                let could = bearing.is_some_and(turns_so);
+                let share = if parked { 1.0 } else { in_bearing.iter().find(|x| x.0 == hub).map_or(0.0, |x| x.1) };
+                let open = could.then_some(hub);
+                let on_arm = |m: f64| [Friction { open, ..turned(a.parts[0].0.clone(), m, Felt::All) }, Friction { open, ..turned(vec![on], -m, Felt::Arm(arm)) }];
+                return match share {
+                    s if s == 0.0 || !could => on_arm(1.0).into(),
+                    1.0 => vec![turned(a.parts[0].0.clone(), 1.0, Felt::Bearing)],
+                    s => [turned(a.parts[0].0.clone(), s, Felt::Bearing)].into_iter().chain(on_arm(1.0 - s)).collect(),
+                };
+            }
+            if cord {
+                return vec![turned(a.parts[0].0.clone(), 1.0, Felt::Bearing)];
             }
             let level = a.partner.map(|((c, _), _)| geom.lines[self.couplings[c].first].0);
             if let Some((q, other)) = a.partner
                 && let Some((force, moment)) = pair((turn, axis, o), other, level)
             {
-                // A drum's cord to a part that slides or stands: lost in the drum's bearing, where no turning joint carries either.
-                let drum = spans(j) && wound(j) && other.is_none_or(|q| !q.0);
-                let mut both = vec![Friction {
-                    on: a.parts[0].0.clone(),
-                    all: a.all.clone(),
-                    force: force.map(|v| -v),
-                    moment: moment.map(|v| -v),
-                    paired: true,
-                    felt: if drum && borne_level(j) { Felt::Bearing } else { Felt::All },
-                }];
-                if !(drum && borne_level(j)) {
-                    both.push(Friction { on: vec![q], all: a.all.clone(), force, moment, paired: true, felt: if drum { Felt::PastSlide } else { Felt::All } });
-                }
-                return both;
-            }
-            // What a wheel an arm turns past loses, it loses as it turns on the arm: a moment on it, and its opposite on the arm.
-            if let Some(arm) = a.arm {
-                let on = |on: Vec<(usize, usize)>, m: f64, felt| Friction { on, all: a.all.clone(), force: [0.0; 3], moment: axis.map(|v| m * v), paired: true, felt };
-                return vec![on(a.parts[0].0.clone(), 1.0, Felt::All), on(vec![arm], -1.0, Felt::Arm)];
+                let on = |on, force, moment| Friction { on, all: a.all.clone(), force, moment, paired: true, felt: Felt::All, open: None };
+                return vec![on(a.parts[0].0.clone(), force.map(|v| -v), moment.map(|v| -v)), on(vec![q], force, moment)];
             }
             // Unpaired: shared by the size of each part's pull.
             let pulls = pulls_of(&own_pulls(j), tensions);
@@ -630,9 +658,11 @@ impl Model {
             let does = rows.iter().zip(&want).all(|(r, x)| (on.iter().zip(&m).map(|(&k, m)| w(k, r) * m).sum::<f64>() - x).abs() <= 1e-9);
             does.then(|| on.into_iter().zip(m).filter(|x| x.1 != 0.0).collect())
         };
-        let wheels: Vec<Option<Option<Vec<(usize, f64)>>>> = (0..acts.len()).map(|j| ((straight(j) || acts[j].framed) && !wound(j) && !threads(j)).then(|| at_wheels(j))).collect();
-        let off_wheels =
-            (0..acts.len()).map(|j| !acts[j].framed && !straight(j) && !threads(j) && if spans(j) { acts[j].still || !wound(j) } else { !acts[j].still && !wound(j) }).collect();
+        let wheels: Vec<Option<Option<Vec<(usize, f64)>>>> =
+            (0..acts.len()).map(|j| ((straight(j) || acts[j].framed.is_some()) && !wound(j) && !threads(j)).then(|| at_wheels(j))).collect();
+        let off_wheels = (0..acts.len())
+            .map(|j| acts[j].framed.is_none() && !straight(j) && !threads(j) && if spans(j) { acts[j].still || !wound(j) } else { !acts[j].still && !wound(j) })
+            .collect();
         // On the part power enters by: what the stages past it carry, its lines' slope taking the friction to them alike.
         let on_part: Vec<Vec<Friction>> = (0..acts.len()).map(unit_wrenches).collect();
         // A belt's wheel of one part or of several on one shaft: a moment about it, however its lines share it.
@@ -643,6 +673,7 @@ impl Model {
             moment: acts[k].joint.1.map(|v| m * v),
             paired: false,
             felt: Felt::Bearing,
+            open: None,
         };
         let on_wheel = |k: usize, m: f64| -> Vec<Friction> {
             let own = |fr: &Friction| Friction { force: fr.force.map(|v| m * v), moment: fr.moment.map(|v| m * v), ..fr.clone() };
@@ -650,6 +681,34 @@ impl Model {
         };
         let moved: Vec<Option<Vec<Friction>>> = wheels.iter().map(|w| Some(w.as_ref()?.as_ref()?.iter().flat_map(|&(k, m)| on_wheel(k, m)).collect())).collect();
         let unit: Vec<Vec<Friction>> = moved.iter().zip(&on_part).map(|(m, p)| m.as_ref().unwrap_or(p).clone()).collect();
+        // A wheel an arm turns past is charged as it turns on the arm: lost in its own bearing, it is lost as the arm turns too.
+        let ncoords = self.coords.len();
+        let turned_with = |k: usize| -> f64 {
+            let own = |fr: &&Friction| fr.felt == Felt::Bearing;
+            match &on_part[k] {
+                _ if acts[k].arm.is_none() => 0.0,
+                on if on.iter().all(|fr| own(&fr)) => 1.0,
+                on => on.iter().filter(own).map(|fr| dot(fr.moment, acts[k].joint.1)).sum(),
+            }
+        };
+        let by_arm = |k: usize, m: f64, w: &mut Vec<f64>| {
+            let share = turned_with(k);
+            for (c, d) in self.arm_past(&acts[k]).filter(|_| share != 0.0).iter().flat_map(|i| &i.along) {
+                w[*c] += share * m * unit_of(true) * d.at(ctx);
+            }
+        };
+        let with_arm: Vec<Vec<f64>> = wheels
+            .iter()
+            .enumerate()
+            .map(|(j, w)| {
+                let mut out = vec![0.0; ncoords];
+                match w {
+                    Some(Some(on)) => on.iter().for_each(|&(k, m)| by_arm(k, m, &mut out)),
+                    _ => by_arm(j, 1.0, &mut out),
+                }
+                out
+            })
+            .collect();
         let need_of = |fr: &[Friction]| -> Vec<f64> {
             self.balances
                 .iter()
@@ -706,7 +765,12 @@ impl Model {
         let at_the_wheels: Vec<Option<Vec<f64>>> =
             wheels.iter().map(|w| w.as_ref()?.as_ref().map(|on| (0..eqs.len()).map(|b| on.iter().map(|&(k, m)| m * dirs[k][b]).sum()).collect())).collect();
         dirs.iter_mut().zip(at_the_wheels).filter_map(|(d, by)| Some((d, by?))).for_each(|(d, by)| *d = by);
-        FrictionUnits { unit, unit_needs, pulls, pulled, parts_unit, parts_needs, dirs, stage_of, wheels, tensions: tensions.to_vec(), gross, off_wheels }
+        FrictionUnits { unit, unit_needs, pulls, pulled, parts_unit, parts_needs, dirs, stage_of, wheels, tensions: tensions.to_vec(), gross, off_wheels, with_arm }
+    }
+
+    /// The turning part this wheel turns past.
+    fn arm_past(&self, a: &Acts) -> Option<&Input> {
+        a.arm.and_then(|((c, e), i)| self.couplings[c].ends[e].chain().nth(i))
     }
 
     /// What wheel `k`'s lines pass, as a moment on it, to lose the power of site `j` from: what the tighter side of them pulls,

@@ -418,6 +418,28 @@ pub(crate) async fn handle_bundle_with_headers(State(engine): State<Engine>, uri
 /// The header a bundle's revision is in (`EngineStateDto::bundle_revision`).
 const BUNDLE_REVISION: HeaderName = HeaderName::from_static("x-ink-bundle-revision");
 
+/// Let a background job wait for its scene to expire without becoming a viewer on /events.
+pub(crate) async fn handle_bundle_retired(State(engine): State<Engine>, Path(revision): Path<u64>) -> StatusCode {
+    let mut shutdown = engine.shutdown.subscribe();
+    loop {
+        // Register before checking, including when the edit raced the initial request.
+        let changed = engine.build_notify.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        {
+            let g = engine.inner.lock().unwrap();
+            // A rebuild (even a failed one) can leave the last good picture on screen.
+            if !matches!(g.build, BuildStatus::Ok { .. }) || g.shown.as_ref().is_none_or(|s| s.revision != revision) {
+                return StatusCode::NO_CONTENT;
+            }
+        }
+        tokio::select! {
+            _ = changed => {}
+            _ = shutdown.wait_for(|stopping| *stopping) => return StatusCode::NO_CONTENT,
+        }
+    }
+}
+
 pub(crate) async fn handle_events(State(engine): State<Engine>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let (initial, rx) = {
         let g = engine.inner.lock().unwrap();
@@ -524,6 +546,10 @@ pub(crate) async fn handle_project(State(engine): State<Engine>, body: Bytes) ->
             _ => format!("cannot read project directory {}: {error}", scan_dir.display()),
         })?;
         let explicit_resolved = explicit_model.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|model| project_model(&scan_dir, model)).transpose()?;
+        let explicit_resolved = explicit_resolved.map(|model| {
+            let stamp = catalog::parts_stamp(&model);
+            (model, stamp)
+        });
         let project_changed = canonical_clean(&prev_project) != canonical_clean(&scan_dir);
         let fresh_examples = need_examples.then(|| catalog::list_examples(&[scan_dir.as_path()]));
         let file_in_project = prev_file.as_deref().is_some_and(|f| path_is_inside_dir(&scan_dir, f));
@@ -552,8 +578,16 @@ pub(crate) async fn handle_project(State(engine): State<Engine>, body: Bytes) ->
         if project_changed && !file_in_project {
             g.clear_loaded_model(&engine.events);
         }
-        if let Some(resolved) = explicit_resolved {
-            Some(resolved)
+        if let Some((resolved, stamp)) = explicit_resolved {
+            let same_parts = stamp.is_some() && g.project_parts_stamp == stamp;
+            g.project_parts_stamp = stamp;
+            if same_parts && g.already_showing_project_model(&resolved) {
+                g.retire_view_commands();
+                g.retry_unfinished_evidence();
+                None
+            } else {
+                Some(resolved)
+            }
         } else if project_changed && req.auto_open.unwrap_or(true) && g.file.is_none() {
             g.catalog.first().map(|m| m.path.clone())
         } else {

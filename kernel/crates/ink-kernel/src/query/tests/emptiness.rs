@@ -161,6 +161,7 @@ fn a_cross_section_holds_only_in_the_scope_it_was_proven_in() {
         finest: 0.01,
         sections: Default::default(),
         room: crate::memory::Held::new,
+        brief: false,
     };
     assert!(q.by_section(&tape, &Arc::new(Ctx::new(0.0, vec![0.0])), region));
     let other = Arc::new(Ctx::new(0.0, vec![0.4]));
@@ -535,6 +536,7 @@ fn boxes_waiting_share_their_parents_tapes() {
         finest: 0.01,
         sections: Default::default(),
         room: crate::memory::Held::new,
+        brief: false,
     };
     let root = search::Node { b: lattice(lo, hi, 0.01).unwrap(), ctx: Arc::new(Ctx::new(0.0, vec![])), state: (Kept::of(&tape), Kept::of(&tape), None) };
     let mut s = search::Search::new(&q, vec![root], search::Precision::holds(0.015));
@@ -588,7 +590,7 @@ fn a_search_with_no_room_answers_as_one_with_room() {
     let region = std::array::from_fn(|k| I::new(lo[k], hi[k]));
     for tol in [0.0, 0.01] {
         let told = [crate::memory::Held::new as Room, |_| None].map(|room| {
-            let q = Empty { tol, region, asked: region, loose: Default::default(), t_band: None, read: [true; 3], finest: 0.01, sections: Default::default(), room };
+            let q = Empty { tol, region, asked: region, loose: Default::default(), t_band: None, read: [true; 3], finest: 0.01, sections: Default::default(), room, brief: false };
             let root = search::Node { b: lattice(lo, hi, 0.01).unwrap(), ctx: Arc::new(Ctx::new(0.0, vec![])), state: (Kept::of(&tape), Kept::of(&tape), None) };
             let mut s = search::Search::new(&q, vec![root], search::Precision::holds(0.015));
             let end = (0..64).find_map(|_| s.round(&q, BOXES));
@@ -662,6 +664,7 @@ fn a_step_a_ranged_param_moves_is_halved_where_its_seam_reaches() {
             finest: 0.025,
             sections: Default::default(),
             room: crate::memory::Held::new,
+            brief: false,
         };
         let tape = field(travel, step);
         let ctx = Ctx { p_spans: ink_core::eval::ParamSpans::new([(0, whole)]), ..Ctx::new(0.0, vec![0.125]) };
@@ -814,6 +817,7 @@ fn a_parameter_root_keeps_priority_beside_a_finite_seam() {
         finest: 0.025,
         sections: Default::default(),
         room: crate::memory::Held::new,
+        brief: false,
     };
     let cell = search::Node { b: region, ctx: Arc::new(ctx), state: (Kept::of(&tape), Kept::of(&tape), None) };
     let search::Test::Open { smear, .. } = query.test(&cell) else { panic!("expected an undecided cell") };
@@ -899,6 +903,7 @@ fn a_flat_zero_in_b_blocks_the_subset_before_select_cases() {
         finest: 0.025,
         sections: Default::default(),
         room: crate::memory::Held::new,
+        brief: false,
     };
     let state = (Kept::of(&h), Kept::of(&h), Some((Kept::of(&a), Kept::of(&b))));
     let cell = search::Node { b: region, state, ctx: Arc::new(Ctx::new(0.0, vec![])) };

@@ -370,6 +370,8 @@ pub(crate) struct Prepared {
     /// The claim where its allowances add least to what breaks it, where each only ever adds: broken there, it is broken
     /// at every value.
     thinnest: Option<Claim>,
+    /// Where `claims` was written with allowances at one end of their bands, each and that end.
+    ends: Vec<(u32, f64)>,
 }
 
 impl Prepared {
@@ -402,11 +404,12 @@ impl Prepared {
         let inside = field.map(|f| (f, over.clone()));
         // Where each allowance only ever adds to what breaks the claim, all of it at once is every value.
         Some(match field.and_then(|f| extremes(v, &claims[0], f, &bands)) {
-            Some((full, thin)) => {
+            Some((full, ends, thin)) => {
                 let thinnest = super::deciding::at_ends(v, &claims[0], &bands, &thin);
-                Prepared { claims: vec![full], roots, tol, over: v.ctx.clone(), at_one_value, inside, thinnest }
+                let ends = bands.iter().zip(ends).map(|(b, x)| (b.0 as u32, x)).collect();
+                Prepared { claims: vec![full], roots, tol, over: v.ctx.clone(), at_one_value, inside, thinnest, ends }
             }
-            None => Prepared { claims, roots, tol, over, at_one_value, inside, thinnest: None },
+            None => Prepared { claims, roots, tol, over, at_one_value, inside, thinnest: None, ends: Vec::new() },
         })
     }
 
@@ -432,6 +435,10 @@ impl Prepared {
 
     pub(crate) fn thinnest(&self) -> Option<&Claim> {
         self.thinnest.as_ref()
+    }
+
+    pub(crate) fn ends(&self) -> &[(u32, f64)] {
+        &self.ends
     }
 
     pub(crate) fn claims(&self) -> &[Claim] {

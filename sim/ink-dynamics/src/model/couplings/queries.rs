@@ -258,13 +258,12 @@ impl Model {
     pub(in crate::model) fn bears(&self, fr: &Friction, r: usize) -> bool {
         let has = |&(c, e): &(usize, usize)| self.couplings[c].carries[r][e];
         let own = |&(c, e): &(usize, usize)| self.couplings[c].ends[e].input.as_ref().is_some_and(|i| i.joint == self.reactions[r].path);
-        let turns = |&(c, e): &(usize, usize)| self.couplings[c].ends[e].carriers.iter().any(|i| i.turn && i.joint == self.reactions[r].path);
+        let holds = |i: usize| fr.on.iter().all(|&(c, e)| self.couplings[c].holds[r][e][i]);
         let felt = match fr.felt {
             Felt::All => true,
             Felt::Bearing => fr.on.iter().all(own),
-            Felt::PastSlide => !fr.on.iter().all(own),
-            Felt::Arm => fr.on.iter().all(turns),
-            Felt::PastArm => !fr.on.iter().all(turns),
+            Felt::Arm(i) => holds(i),
+            Felt::PastArm(i) => !holds(i),
         };
         felt && fr.on.iter().all(has) && !fr.all.iter().all(has)
     }
@@ -277,6 +276,31 @@ impl Model {
                         && self.couplings.iter().any(|d| !std::ptr::eq(c, d) && d.ends.iter().any(|x| x.path == c.ends[e].path))
                         && !self.couplings.iter().filter(|d| d.ends.iter().any(|x| x.path == c.ends[e].path)).all(|d| d.carries[r] == [true, true])
                 })
+        })
+    }
+
+    /// Whether what a wheel off a turning part loses may be in reaction `r` or not (`Friction::open`), at some moment.
+    pub fn bearing_open(&self, r: usize) -> bool {
+        self.past_hubs().any(|(c, e, i, hub)| hub.joint != self.reactions[r].path && c.holds[r][e][i] != c.carries[r][1 - e])
+    }
+
+    /// And in the effort of actuator `a`: what turns the part it turns past.
+    pub(crate) fn effort_bearing_open(&self, a: usize) -> bool {
+        self.past_hubs().any(|(c, e, i, hub)| {
+            let arm = c.ends[e].chain().nth(i).expect("of its chain");
+            hub.joint != self.actuators[a].path && self.own_coords(a).any(|k| arm.along.iter().any(|x| x.0 == k))
+        })
+    }
+
+    /// Each coupling that may lose, the end of it that a turning part carries, that part's place in the end's `chain`, and the
+    /// joint of the wheel off that part.
+    fn past_hubs(&self) -> impl Iterator<Item = (&crate::model::Coupled, usize, usize, &crate::model::Input)> {
+        let each = self.couplings.iter().filter(|c| c.efficiency.is_some()).flat_map(|c| [(c, 0), (c, 1)]);
+        each.filter(|(c, e)| c.ends[*e].meets.is_some()).flat_map(|(c, e)| {
+            let hub = &c.ends[1 - e];
+            let past = move |i: &crate::model::Input| i.turn && !i.along.is_empty() && !hub.chain().any(|o| o.joint == i.joint);
+            let turned = hub.input.as_ref().filter(|i| i.turn);
+            turned.into_iter().flat_map(move |h| c.ends[e].carriers.iter().filter(move |i| past(i)).filter_map(move |i| Some((c, e, c.ends[e].at(&i.joint)?, h))))
         })
     }
 
@@ -481,7 +505,7 @@ impl Model {
                     .flat_map(|i| i.along.iter().filter(|x| x.0 == k).map(|(_, d)| dot(fr.moment, super::joint_of(i, &ctx).1) * super::unit_of(true) * d.at(&ctx)));
                 each.sum()
             };
-            if fr.felt == Felt::Arm {
+            if matches!(fr.felt, Felt::Arm(_)) {
                 return arms();
             }
             let carried = if fr.felt == Felt::Bearing { arms() } else { 0.0 };

@@ -58,19 +58,27 @@ fn a_kept_cover_is_of_its_own_question() {
     let (mut v, plan) = planned(src, Some((0.0, 1.0)));
     let plan = plan.unwrap();
     v.known = looks::known(&mut v, &plan.items, &plan.over);
-    let mut asked = plan.askable(&mut v, &[0], None).pop().flatten().expect("two boxed cubes");
+    let mut asked = {
+        let mut rigids = looks::Rigids::of(&v, &plan.items);
+        plan.askable(&mut v, &[0], &mut rigids, None)
+    }
+    .pop()
+    .flatten()
+    .expect("two boxed cubes");
+    // The cover of both fields as one, which is all there is of parts that are not rigid.
+    asked.posed = None;
     let everywhere = ([-10.0; 3], [10.0; 3]);
     let mut seen = Vec::new();
     for (span, gap, strict) in [((0.0, 0.4), 0.0, false), ((0.0, 1.0), 0.0, false), ((0.0, 0.4), 1.0, false), ((0.0, 0.5), 0.0, false), ((0.0, 0.5), 0.0, true)] {
         asked.met = vec![(span, everywhere)];
         for side in &mut asked.sides {
-            side.grown = Some(side.covered.clone()).filter(|_| gap > 0.0);
+            side.grown = (gap > 0.0).then(|| side.covered.clone());
             (side.gap, side.strict) = (gap, strict);
         }
-        let now = looks::covered_now(&asked);
+        let now = looks::covered_now(&asked, posed::Until::SHOWN);
         // Worked out, then as it was kept.
-        assert_eq!([looks::covered(&asked), looks::covered(&asked)], [now; 2], "{span:?} {gap} {strict}");
-        seen.push(now);
+        assert_eq!([looks::covered_alone(&asked), looks::covered_alone(&asked)], [now; 2], "{span:?} {gap} {strict}");
+        seen.push(now == posed::Clear::Outright);
     }
     assert!(seen.contains(&true) && seen.contains(&false), "{seen:?}");
 }
@@ -581,6 +589,29 @@ fn a_joint_that_jumps_past_a_post_is_not_settled() {
     assert!(arm("(select (- t 0.5s) 0 (* 40 (/ (- t 0.5s) 1s)))").is_none_or(|c| c.status == Status::Holds));
 }
 
+/// The sphere sits outside a corner but inside its swept box. A clear answer needs the face
+/// to move continuously, including where the warp reads the section at z = 0.
+#[test]
+fn a_jump_inside_a_section_prevents_clearance_by_cells() {
+    for (face, want) in [("(- x (* 2 u))", Status::Holds), ("(select (- (+ z u) 0.5) x (- x 2))", Status::Unknown)] {
+        let src = format!(
+            r#"(import "std")
+            (t-span 0 2s)
+            (def u (/ t 2s))
+            (body a (shape (max (warp {face} x y (- z (clamp z -2 2))) (box 8 8 (+ 8 (- u 0.5))))))
+            (body b (shape (sphere 1)))
+            (assembly root (instance a a) (instance b b (at (move 2.8 4.8 0))))"#
+        );
+        let (mut v, plan) = planned(&src, Some((0.0, 2.0)));
+        let pairs = plan.unwrap().run(&mut v, None, &|_| None).unwrap();
+        let Answer::Moving { check } = &pairs[0].answer else { panic!("{face}") };
+        assert_eq!(check.status, want, "{face}: {check:?}");
+        if want == Status::Unknown {
+            assert!(matches!(&check.evidence, claims::Evidence::NotCovered(why) if why.contains("jump")), "{check:?}");
+        }
+    }
+}
+
 /// The plan's first pair, asked by the search over all of t alone: no moment is looked at first.
 fn over_t(v: &mut ModelView, plan: &Plan) -> claims::Check {
     let fields = placed_fields(v, &plan.items, plan.candidates[0]);
@@ -590,6 +621,20 @@ fn over_t(v: &mut ModelView, plan: &Plan) -> claims::Check {
         motion::Ranged::Decided(c) => c,
         _ => panic!("not decided over t"),
     }
+}
+
+#[test]
+fn room_inside_a_contact_zone_is_not_space_between_the_parts() {
+    let src = r#"(import "std")
+        (t-span 0 1s)
+        (body block (shape (box 2 2 2)))
+        (assembly root (instance a block)
+            (instance b block (at (move (* 1mm/s t) 0 0)))
+            (contact a b (box 6 6 6)))"#;
+    let (mut v, plan) = planned(src, Some((0.0, 1.0)));
+    let pairs = plan.unwrap().run(&mut v, None, &|_| None).unwrap();
+    assert_eq!(pairs[0].status(), Status::Holds);
+    assert_eq!(pairs[0].near, None, "the two blocks overlap throughout the motion");
 }
 
 #[test]
@@ -1582,6 +1627,121 @@ fn a_wire_carried_on_a_slide_has_an_estimated_box() {
     let plan = plan.unwrap();
     assert_eq!(plan.boxed_apart, plan.apart);
     assert!(plan.unbounded_items.iter().any(|p| p.ends_with("/lead")) || plan.unsolved_items.iter().any(|p| p.0.ends_with("/lead")));
+}
+
+/// What cells of space and time show of a design's one pair, what those about the axis it turns by do, and its answer.
+fn by_cells(src: &str) -> (posed::Clear, posed::Clear, Status) {
+    let (mut v, plan) = planned(src, Some((0.0, 1.0)));
+    let plan = plan.unwrap();
+    assert_eq!(plan.candidates.len(), 1, "{src}");
+    v.known = looks::known(&mut v, &plan.items, &plan.over);
+    let mut rigids = looks::Rigids::of(&v, &plan.items);
+    let asked = plan.askable(&mut v, &[0], &mut rigids, None).pop().flatten().expect("two boxed parts");
+    assert!(asked.posed.is_some(), "not two rigid parts: {src}");
+    let over = looks::covered_alone(&asked);
+    let about = asked.axis().map_or(posed::Clear::No, |(axis, fields)| {
+        let parts = [0, 1].map(|n| {
+            let f = ink_core::symmetry::polar(&mut v.doc.g, fields[n], axis.at[n].0, axis.at[n].1);
+            Arc::new(ink_core::tape::Tape::new(&v.doc.g, f))
+        });
+        asked.about(&axis, &parts)
+    });
+    let pairs = plan.run(&mut v, None, &|_| None).unwrap();
+    (over, about, pairs[0].status())
+}
+
+/// Parts a hair apart all through a motion are shown so by cells of it, and none that meet are: at one moment, at one
+/// angle, or by less than what they are seen apart by at every other.
+#[test]
+fn cells_of_a_motion_show_parts_a_hair_apart_and_never_a_clash() {
+    let turning = |a: &str, b: &str, place: &str| {
+        format!(
+            "(import \"std\")\n(t-span 0 1s)\n(body a (shape {a}))\n(body b (shape {b}))\n\
+             (assembly root (instance a a) (instance b b (at {place}) (turn z (* 360deg/s t))))"
+        )
+    };
+    // A plate with a hole of 5, and a shaft in it.
+    let plate = |hole: f64| format!("(subtract (box 30 30 4) (cylinder-z {hole} 10))");
+    let keyed = |r: f64| format!("(min (cylinder-z 4.99 12) (move (box 1 0.2 2) {} 0 0))", r - 0.5);
+    // Turned about its own axis, which stands beside the hole's.
+    let aside = |x: f64| format!("(move {x} 0 0)");
+    let still = "(move 0 0 0)";
+    for (src, apart) in [
+        (turning(&plate(5.0), "(cylinder-z 4.99 12)", still), true),
+        (turning(&plate(5.0), "(cylinder-z 5 12)", still), true),
+        (turning(&plate(5.0), "(cylinder-z 5.002 12)", still), false),
+        // A key that fits all the way round, and one that would not at any angle.
+        (turning(&plate(5.0), &keyed(4.997), still), true),
+        (turning(&plate(5.0), &keyed(5.004), still), false),
+        // A hole with a flat that only the key strikes, once a turn.
+        (turning(&format!("(min {} (move (box 1 0.1 2) 5.493 0 0))", plate(5.0)), &keyed(4.996), still), false),
+        (turning(&plate(5.0), "(cylinder-z 4.99 12)", &aside(0.006)), true),
+        (turning(&plate(5.0), "(cylinder-z 4.99 12)", &aside(0.014)), false),
+    ] {
+        let (over, about, answer) = by_cells(&src);
+        assert_eq!(over.max(about) != posed::Clear::No, apart, "{over:?} {about:?}: {src}");
+        assert_eq!(answer == Status::Holds, apart, "{answer:?}: {src}");
+    }
+}
+
+/// Two motions that go as far at other times are two questions where a shape moves in itself: how one is told is not kept for
+/// the other.
+#[test]
+fn a_shape_that_reads_t_is_asked_by_when_it_is_where_it_is() {
+    let key = |ahead: &str| {
+        let src = format!(
+            "(import \"std\")\n(t-span 0 1s)\n(def p (* 360deg/s t))\n(body a (shape (move (box 2 2 2) 0 (* 10 (sin p)) 0)))\n(body b (shape (box 2 2 2)))\n\
+             (assembly root (instance a a) (instance b b (at (move 0 5 0)) (slide y (* 10 (sin (+ p {ahead}))))))"
+        );
+        let (mut v, plan) = planned(&src, Some((0.0, 1.0)));
+        let plan = plan.unwrap();
+        v.known = looks::known(&mut v, &plan.items, &plan.over);
+        let mut rigids = looks::Rigids::of(&v, &plan.items);
+        let asked = plan.askable(&mut v, &[0], &mut rigids, None).pop().flatten().expect("two boxed parts");
+        (looks::key(&asked).expect("a key"), plan.run(&mut v, None, &|_| None).unwrap()[0].status())
+    };
+    let (together, apart) = (key("0"), key("90deg"));
+    assert_eq!((together.1, apart.1), (Status::Holds, Status::Fails));
+    assert_ne!(together.0, apart.0);
+}
+
+/// A part placed by a number known to within an allowance is clear only where it is at every value of that: how fast it turns,
+/// how far out it is carried, and which way its axis leans.
+#[test]
+fn cells_of_a_motion_range_what_places_are_known_to_within() {
+    let arm = |out: &str, turn: &str, post: &str| {
+        format!(
+            "(import \"std\")\n(t-span 0 1s)\n(param off 0)\n(body pin (shape (cylinder-z 1 4)))\n(body post (shape {post}))\n\
+             (assembly crank (instance pin pin (at (move {out} 0 0))))\n(assembly root (instance p post) (instance c crank (at) {turn}))"
+        )
+    };
+    let round = "(turn z (* 360deg/s t))";
+    let post = "(move (box 1 1 4) 8.6 8.6 0)";
+    let leaning = "(import \"std\")\n(t-span 0 1s)\n(param off 0)\n(body rod (shape (cylinder-z 1 20)))\n(body post (shape (move (box 2 2 2) 4.6 0 5)))\n\
+        (assembly root (instance p post) (instance r rod (at (rot-y (* 1deg (+ 20 off)))) (turn z (* 360deg/s t))))";
+    let wheel = "(import \"std\")\n(t-span 0 1s)\n(param off 0)\n(body wheel (shape (cylinder-z 10 4)))\n(body post (shape (move (box 2 0.2 4) 28 0 0)))\n\
+        (assembly crank (instance wheel wheel (at (move (+ 10 off) (+ 10 off) 0))))\n(assembly root (instance p post) (instance c crank (at) (turn z (* 360deg/s t))))";
+    for (src, off, clear) in [
+        (arm("(+ 10 off)", round, post), 0.0, true),
+        (arm("(+ 10 off)", round, post), 0.1, true),
+        (arm("(+ 10 off)", round, post), 2.0, false),
+        (arm("10", "(turn z (* t (+ 90 off) 1deg/s))", "(move (box 1 1 4) (* 10 (cos 112deg)) (* 10 (sin 112deg)) 0)"), 30.0, false),
+        // On its crank's own joint, where the drum it turns in is no drum at every value.
+        (wheel.to_string(), 0.0, true),
+        (wheel.to_string(), 3.0, false),
+        (leaning.to_string(), 0.0, true),
+        (leaning.to_string(), 10.0, false),
+    ] {
+        let (mut v, _) = planned(&src, Some((0.0, 1.0)));
+        let k = v.doc.params.iter().position(|p| p.name == "off").unwrap();
+        v.doc.allowances.push((k, off));
+        let plan = again(&mut v);
+        v.known = looks::known(&mut v, &plan.items, &plan.over);
+        let mut rigids = looks::Rigids::of(&v, &plan.items);
+        let shown = plan.askable(&mut v, &[0], &mut rigids, None).pop().flatten().map_or(posed::Clear::No, |a| looks::covered_alone(&a));
+        let answer = plan.run(&mut v, None, &|_| None).unwrap()[0].status();
+        assert_eq!((shown != posed::Clear::No && shown != posed::Clear::Spent, answer == Status::Holds), (clear, clear), "{off} {shown:?} {answer:?}: {src}");
+    }
 }
 
 #[test]

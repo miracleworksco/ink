@@ -3,7 +3,7 @@ use super::*;
 use ink_core::eval::eval_interval;
 use ink_core::interval::{I, add_o, mul_o};
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 /// How fine a wire's end is told from what it is on, mm.
 const FINE: f64 = 0.005;
@@ -22,8 +22,9 @@ const MOST: usize = 200_000;
 /// What each kind of end touches, found once: most are the same crimp again.
 pub(super) type Kinds = HashMap<EndOn, Result<Option<Vec<V3>>, ()>>;
 
-/// A body, where a wire's end stands in it, to a millionth of a mm, how thick that is and how far off a wall is looked for.
-type EndOn = (NodeId, [[i64; 3]; 4], [u64; 2]);
+/// A body, where a wire's end stands in it, to a millionth of a mm, how thick that is and how far off a wall is looked for, and
+/// whether it is of metal.
+type EndOn = (NodeId, [[i64; 3]; 4], [u64; 2], bool);
 
 /// What a wiring's claim names already: a wire that may end on no metal, and how far the farthest is off. It names one of each,
 /// and what is near that wire is asked for no other.
@@ -288,20 +289,59 @@ impl Seen<'_> {
         Some(places)
     }
 
+    /// Whether these places all round a wire are on the wall of a hole in metal: past one piece of that alone, in one plane across
+    /// its end, the wire cannot get out. A wire between a bar and the spring over it, two pieces there, is in no hole and may touch
+    /// neither. (Looked at in squares of `ON`: a wall thinner than that may not be found, nor a gap so narrow.)
+    fn one_wall(&self, places: &[V3], radius: f64, most: f64) -> bool {
+        let square = |p: [f64; 2]| p.map(|v| (v / ON).round() as i32);
+        let far = |[i, j]: [i32; 2]| ON * f64::from(i).hypot(f64::from(j));
+        let round = |[i, j]: [i32; 2], by: i32| (-by..=by).flat_map(move |a| (-by..=by).map(move |b| [i + a, j + b]));
+        // Where the wire's middle cannot be, about a square of the wall: the rim of that is enough to stop it.
+        let rim: Vec<[i32; 2]> = round([0; 2], (radius / ON) as i32).filter(|&o| far(o) <= radius && far(o) > radius - 2.0 * ON).collect();
+        [0.0, -ON, ON, places[0][2]].iter().any(|&z| {
+            let mut known = HashMap::new();
+            let mut of_it = |at: [i32; 2]| *known.entry(at).or_insert_with(|| far(at) <= most + ON && self.at([ON * f64::from(at[0]), ON * f64::from(at[1]), z]) <= 0.0);
+            let mut walls: HashSet<[i32; 2]> = HashSet::new();
+            places.iter().any(|p| {
+                let out = (0..=(most / ON) as i32).map(|k| square([p[0], p[1]].map(|v| v * ON * f64::from(k) / p[0].hypot(p[1]))));
+                let Some(from) = out.into_iter().find(|&at| of_it(at)).filter(|&at| walls.insert(at)) else { return false };
+                let (mut wall, mut next) = (vec![from], 0);
+                while let Some(&at) = wall.get(next) {
+                    next += 1;
+                    for to in round(at, 1) {
+                        if !walls.contains(&to) && of_it(to) && round(to, 1).any(|by| !of_it(by)) {
+                            walls.insert(to);
+                            wall.push(to);
+                        }
+                    }
+                }
+                let mut shut: HashSet<[i32; 2]> = wall.iter().flat_map(|w| rim.iter().map(move |o| [w[0] + o[0], w[1] + o[1]])).collect();
+                let mut left = vec![[0; 2]];
+                while let Some([i, j]) = left.pop() {
+                    if far([i, j]) >= most {
+                        return false;
+                    }
+                    left.extend([[i + 1, j], [i - 1, j], [i, j + 1], [i, j - 1]].into_iter().filter(|&to| shut.insert(to)));
+                }
+                true
+            })
+        })
+    }
+
     /// Where a wire this thick touches it at its end.
     fn on(&self, radius: f64) -> Option<V3> {
         if let Near::By(_, p) = self.by(radius, I::new(-ON, ON)) { Some(p) } else { None }
     }
 
     /// What kind of end this is, on what is of this shape.
-    fn ends_on(&self, shape: NodeId, radius: f64, most: f64) -> EndOn {
-        (shape, self.pin.map(|v| v.map(|x| (1e6 * x).round() as i64)), [radius, most].map(f64::to_bits))
+    fn ends_on(&self, shape: NodeId, radius: f64, most: f64, metal: bool) -> EndOn {
+        (shape, self.pin.map(|v| v.map(|x| (1e6 * x).round() as i64)), [radius, most].map(f64::to_bits), metal)
     }
 
-    /// The places where a wire so thick is on it, or that are all round it. An error where neither is settled.
-    fn touched(&self, radius: f64, most: f64) -> Result<Option<Vec<V3>>, ()> {
+    /// The places where a wire so thick is on it, or that are all round it: of metal, in one piece. An error where neither is settled.
+    fn touched(&self, radius: f64, most: f64, metal: bool) -> Result<Option<Vec<V3>>, ()> {
         let near = self.by(radius, I::new(-ON, ON));
-        let round = || self.mouth(radius, most);
+        let round = || self.mouth(radius, most).filter(|on| !metal || self.one_wall(on, radius, most));
         match near {
             Near::By(_, p) => Ok(Some(vec![p])),
             Near::Beyond => Ok(round()),
@@ -564,10 +604,20 @@ impl Doc {
         };
         // (Its copper may brush several, and then it is on no one of them.)
         let none = one.is_none() && judged.len() > 1 && bodies.len() == own;
+        let names = self.names_contact(loom, end);
+        // (A part's own lead and a tube are asked no metal; a crimp, and a contact named, is taken for it if it states no other.)
+        let any = copper.is_none() || names == Some(true);
+        let metal: Vec<bool> = (0..bodies.len())
+            .map(|k| crate::materials::is_metal(&bodies[k].attrs) == Some(true) || crate::materials::stated(&bodies[k].attrs).is_none() && (k >= own || names.is_some()))
+            .collect();
         let (mut sure, mut touched) = (true, None);
         for &k in &judged {
-            let on =
-                if none { Ok(see(k).mouth(bare, most)) } else { kinds.entry(see(k).ends_on(bodies[k].shape, bare, most)).or_insert_with(|| see(k).touched(bare, most)).clone() };
+            let of_metal = metal[k] && !any;
+            let on = if none {
+                Ok(see(k).mouth(bare, most).filter(|on| !of_metal || see(k).one_wall(on, bare, most)))
+            } else {
+                kinds.entry(see(k).ends_on(bodies[k].shape, bare, most, of_metal)).or_insert_with(|| see(k).touched(bare, most, of_metal)).clone()
+            };
             sure &= on.is_ok();
             if let Ok(Some(on)) = on {
                 touched = Some((k, on));
@@ -578,10 +628,8 @@ impl Doc {
             Some((k, places)) => {
                 let on = said(k);
                 let stated = crate::materials::is_metal(&bodies[k].attrs);
-                let named = self.names_contact(loom, end);
                 let made_of = crate::materials::stated(&bodies[k].attrs);
-                // (A part's own lead and a tube are asked no metal; a crimp, and a contact named, is taken for it if it states no other.)
-                let known = copper.is_none() || named == Some(true) || stated == Some(true) || made_of.is_none() && (k >= own || named.is_some());
+                let known = any || metal[k];
                 // (It is on metal as it is on the body, by touch or in a hole of it, and for as long.)
                 let (mut keeps, mut goes) = (None, false);
                 let metal = if known { None } else { self.metal_of(&bodies[k]) };
@@ -589,12 +637,12 @@ impl Doc {
                     || metal.is_some_and(|m| {
                         let (ctx, look) = (self.ctx_for(&[m]), self.route_fields(&[m]));
                         let seen_as = Seen { body: &look[0], ctx: &ctx, pin: seen[k].1 };
-                        let looks = kinds.entry(seen_as.ends_on(m, bare, most)).or_insert_with(|| {
+                        let looks = kinds.entry(seen_as.ends_on(m, bare, most, true)).or_insert_with(|| {
                             let close = seen_as.close(most);
                             let seen_as = Seen { body: &close, ..seen_as };
                             Ok(match places.len() {
                                 1 => seen_as.on(bare).map(|p| vec![p]),
-                                _ => seen_as.mouth(bare, most).filter(|_| seen_as.lines(&see(k), bare, most)),
+                                _ => seen_as.mouth(bare, most).filter(|on| seen_as.lines(&see(k), bare, most) && seen_as.one_wall(on, bare, most)),
                             })
                         });
                         let looks = looks.clone().ok().flatten();

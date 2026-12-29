@@ -85,7 +85,7 @@ struct Held {
     slab: u8,
 }
 
-const TAPE_BUDGET: usize = 128 << 20;
+pub(super) const TAPE_BUDGET: usize = 128 << 20;
 const SOFT_TAPE_RATIO: f64 = 0.78;
 const MARK: usize = 1 << 13;
 const PROOF: usize = BOXES >> 2;

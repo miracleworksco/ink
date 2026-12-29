@@ -67,6 +67,7 @@ impl Package for Shape {
             unbounded: None,
             extent: None,
             widely: None,
+            clear: [None, None, None],
             round: None,
             read_error: None,
             proven: false,

@@ -73,6 +73,12 @@ impl Operation {
             "require" => json!({"all_yes":"boolean","requirements":"array"}),
             "spec" | "std" | "help" => json!({"content":"text"}),
             "render" => json!({"content":"image","warnings":"array","left_out":"array"}),
+            "drawing" => json!({
+                "passed":"Check even when files exist. A sheet can omit hole callouts.",
+                "files":"For one sheet open files.pdf and, with dpi, files.png. Check projection and size_mm against the revision.",
+                "title_block_not_stated":"Missing sheet fields. Confirm tolerances and fits separately.",
+                "uncalled_holes":"Missing callouts. Also review uncalled_cutouts and interrupted_bores."
+            }),
             _ => json!({"content":"object"}),
         };
         let example = if matches!(self.tool().as_str(), RUN | WRITE) { json!({"operation":self.id,"input":self.example}) } else { self.example.clone() };
@@ -470,7 +476,7 @@ fn specialist_from(specs: &[ActionSpec], cmd: &'static str, action: Option<&'sta
             ("print", "submit") => ("printer", "supports"),
             ("print", "queue" | "status") => ("printer", ""),
             ("print", _) => ("", ""),
-            ("drawing", _) => ("target section out sheet scale thread datum gdt profile-z dxf", ""),
+            ("drawing", _) => ("target section out sheet scale projection png dpi thread datum gdt profile-z dxf", ""),
             ("step", "export") => ("args target param t threads schema backend tol vol-tol samples", "freeform no-verify allow-unverified"),
             ("step", "import") => ("args solid tol backend vol-tol samples attr", "assembly no-frames no-verify no-keep-step"),
             ("step", "verify") => ("args solid target param t tol vol-tol samples per-face-min res mass-res seed threads backend", "require-analytic freeform allow-untessellated"),
@@ -504,6 +510,10 @@ fn specialist_from(specs: &[ActionSpec], cmd: &'static str, action: Option<&'sta
                 "at-time" | "t" => json!({"type":["number","string"],"x-unit":"s"}),
                 "clock" | "drive-phase" | "min-draft" | "max-opening-deg" => json!({"type":["number","string"],"x-unit":"deg"}),
                 "per-face-min" | "qty" | "samples" | "steps" | "max-removals" => json!({"type":"integer","minimum":1}),
+                "dpi" if cmd == "drawing" => json!({"type":["number","string"],"description":"Add a PNG of the PDF sheet at 72 to 1200 dots per inch."}),
+                "projection" if cmd == "drawing" => json!({"type":"string","description":"Use first for the top view below the front or third (default) for above."}),
+                "decimal" if cmd == "drawing" => json!({"type":"string","description":"Use comma for ISO 129-1 or point (default)."}),
+                "dpi" => json!({"type":["number","string"]}),
                 "args" => json!({"type":"string","description":"Positional words after the file."}),
                 _ => json!({"type":"string"}),
             }
@@ -565,6 +575,10 @@ fn specialist_from(specs: &[ActionSpec], cmd: &'static str, action: Option<&'sta
     }
     if id == "print.slice" {
         example["gcode"] = json!("model.gcode");
+    }
+    if id == "drawing" && props.get("dpi").is_some() && props.get("projection").is_some() {
+        example["dpi"] = json!(300);
+        example["projection"] = json!("first");
     }
     if id == "step.export" && spec.is_none() {
         summary = "Export certified STEP. Pass freeform=true for twisted ribbons or non-elementary surfaces; threads=nominal|tap-drill for screws.";

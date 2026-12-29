@@ -445,6 +445,7 @@ pub(crate) mod words {
             .collect();
             found.extend(r["modes"].as_array().and_then(|m| m.first()).map(|m| format!("lowest mode {} Hz", any(&m["frequency_hz"]))));
             found.extend(r.get("unavailable").map(|w| format!("none: {}", any(w))));
+            found.extend(r.get("min_safety_factor").and_then(|f| f.get("unavailable")).map(|w| format!("no least safety factor: {}", any(w))));
             let _ = writeln!(s, "results: {}", found.join("; "));
             if let Some(imbalance) = out.get("equilibrium_imbalance") {
                 let _ = writeln!(s, "equilibrium imbalance {}", any(imbalance));

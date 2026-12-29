@@ -819,3 +819,66 @@ fn a_shared_coordinate_without_a_transmission_has_one_specific_coverage_gap() {
     assert_eq!(gaps.len(), 1, "{gaps:?}");
     assert!(gaps[0].starts_with("root/a/payload moves by root/a/drive's coordinate"), "{gaps:?}");
 }
+
+/// A shelf of 0.63565 N on a slide, beside a wire of 0.0039 N that nothing on it holds: a rating nearer than that wire's weight is too close to call, one
+/// under the load is still too small, and the answer names the wire.
+#[test]
+fn the_weight_of_a_wire_left_out_takes_a_thin_yes_and_no_more() {
+    let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join("shelf-beside-a-wire.ink");
+    let post = |name: &str, x: i32, turn: i32| {
+        let (from, to) = (x - 5, x + 5);
+        format!(
+            "(body {name} (shape (box-bounds {from} {to} -5 5 -5 25)) (attr density 2.7g/cm3) (port p (at (rot-y {turn}) (move {} 0 20)) (pins 1) (lead 4)))",
+            x + turn.signum() * 5
+        )
+    };
+    let src = format!(
+        r#"(import "std") (gravity 0 -9.81m/s2 0) {} {}
+        (body shelf (shape (box-bounds -30 30 -34 -24 0 40)) (attr density 2.7g/cm3) (frame offset (at (rot-x -90) (move 1 0 0))))
+        (assembly (rig (b 0)) (instance p post) (instance q far) (instance shelf shelf (at) (slide y b) (limits -20 20) (effort-limits -9N 9N))
+          (wiring loom (wire w p/p q/p (fep-wire 24) (length 100))))
+        (assembly root (instance r (rig 0)))"#,
+        post("post", -45, 90),
+        post("far", 45, -90)
+    );
+    std::fs::write(&file, &src).unwrap();
+    let effort = load(&file);
+    let moment = effort.at(0).unwrap();
+    for (what, tool) in [("peak-force", &effort as &dyn Tool), ("force", &moment)] {
+        let against = |limit: f64| {
+            let design = at_most(what, "root/r/shelf", limit, "N");
+            Claims::new(&design, &[tool]).answer(&about("ok", ""))
+        };
+        let held = [0.635, 0.637, 0.66].map(|limit| against(limit).held);
+        assert_eq!(
+            held,
+            [Some(Verdict::No), Some(Verdict::NotSettled(Unsettled::Straddles)), Some(Verdict::Yes)],
+            "{what}: {:?}",
+            Claims::new(&at_most(what, "root/r/shelf", 1.0, "N"), &[tool]).answer(&about(what, "root/r/shelf"))
+        );
+        assert!(against(0.66).left_out.iter().any(|w| w.contains("root/r/loom/w, 0.") && w.contains(" g in all")), "{what}: {:?}", against(0.66).left_out);
+    }
+    // The same force asked in a parallel, offset frame needs a
+    // separate reaction calculation. Leave it open if unavailable.
+    let framed = at_most("force", "root/r/shelf offset", 0.637, "N");
+    let frame = Claims::new(&framed, &[&moment]).answer(&about("ok", ""));
+    assert!(matches!(frame.held, Some(Verdict::NotSettled(_))), "{frame:?}");
+
+    let axial = at_most("axial-load", "root/r/shelf", 0.637, "N");
+    let at_joint = Claims::new(&axial, &[&moment]).answer(&about("ok", ""));
+    assert!(matches!(at_joint.held, Some(Verdict::NotSettled(_))), "{at_joint:?}");
+
+    // Either end of a balanced arm can carry the wire, so either sign
+    // of torque is possible even when the bare torque is zero.
+    let balanced = src.replace("-30 30 -34 -24", "-60 60 -5 5").replace("slide y", "turn z").replace("-9N 9N", "-9N*mm 9N*mm");
+    std::fs::write(&file, &balanced).unwrap();
+    let arm = load(&file);
+    let at = arm.at(0).unwrap();
+    let torque = Claims::new(&Design::default(), &[&at]).answer(&about("torque", "root/r/shelf"));
+    assert!(torque.band.is_some_and(|(lo, hi)| lo < -0.1 && hi > 0.1), "{torque:?}");
+    // A counterweight on the other side could help or hinder.
+    std::fs::write(&file, balanced + "\n(load side root/r/shelf (torque 0N*mm 0N*mm -1N*mm))").unwrap();
+    let arm = load(&file);
+    let peak = Claims::new(&Design::default(), &[&arm]).answer(&about("peak-torque", "root/r/shelf"));
+    assert!(peak.band.is_some_and(|(lo, hi)| lo < 0.9 && hi > 1.1), "{peak:?}");
+}

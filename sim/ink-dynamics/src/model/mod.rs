@@ -18,6 +18,7 @@ mod refusal;
 mod sampling;
 mod spin;
 mod step_key;
+mod wire_weight;
 
 pub mod modes;
 pub mod springs;
@@ -189,6 +190,8 @@ struct Body {
     unknown: [f64; 2],
     measure_pivot: Option<V3>,
     measure: Vec<(f64, V3, M3)>,
+    /// Enclosure in the body frame, for the moment of a possible contact load.
+    reach: [V3; 2],
     of: Vec<usize>,
     apart: bool,
     released: Vec<usize>,
@@ -230,6 +233,8 @@ struct Coupled {
     share: Option<Num>,
     side: Vec<i8>,
     carries: Vec<[bool; 2]>,
+    /// Per reaction and end, whether it carries each joint of the end's `chain`: that joint itself, or what holds it (a bracket).
+    holds: Vec<[Vec<bool>; 2]>,
     ends: [End; 2],
 }
 
@@ -318,6 +323,11 @@ impl End {
     fn chain(&self) -> impl Iterator<Item = &Input> {
         self.input.iter().chain(&self.carriers)
     }
+
+    /// Where `joint` is in its `chain`.
+    fn at(&self, joint: &str) -> Option<usize> {
+        self.chain().position(|i| i.joint == joint)
+    }
 }
 
 #[derive(Clone)]
@@ -330,6 +340,13 @@ struct Input {
     /// Explicit partial derivative d(drive)/dt holding coordinates fixed (rate - sum_k along[k] * dq[k]).
     partial_t: Num,
     along: Vec<(usize, Num)>,
+}
+
+impl Input {
+    /// Whether it moves at this moment, or would were some coordinate to: not a joint stopped for now (`max`).
+    fn moves(&self, ctx: &Ctx) -> bool {
+        self.rate.at(ctx) != 0.0 || self.along.iter().any(|(_, d)| d.at(ctx) != 0.0)
+    }
 }
 
 struct Balancing {
@@ -460,6 +477,7 @@ pub struct Actuator {
     unavailable: Option<String>,
     pub(crate) unverified_load: Option<String>,
     pub(crate) rms_refusal: Option<String>,
+    pub(crate) estimated_join: bool,
     pub(crate) estimated_inputs: Vec<String>,
     pub(crate) estimated_motion: Vec<String>,
     pub turn: bool,
@@ -527,6 +545,13 @@ pub(crate) struct WireLeft {
     pub(crate) weighed: bool,
 }
 
+/// Wires whose weight may load this actuator but is missing from its effort.
+struct OmittedWires {
+    note: String,
+    grams: Option<f64>,
+    stacked: bool,
+}
+
 /// A joint, or a cable chain, whose friction no answer counts, and the coordinates that move it.
 pub(crate) struct Rubs {
     pub(crate) what: String,
@@ -545,6 +570,8 @@ pub struct Model {
     couplings: Vec<Coupled>,
     balances: Vec<Balancing>,
     drives: Vec<own::Drives>,
+    /// Per actuator: its joint, where it may be read there.
+    joints: Vec<Option<own::Joint>>,
     pub unseparated: Vec<String>,
     trains: Vec<usize>,
     tracked: Vec<Tracked>,
@@ -567,6 +594,7 @@ pub struct Model {
     pub left_out: Vec<(String, String)>,
     /// Wires whose pull no answer has in it, or whose weight.
     pub(crate) wires: Vec<WireLeft>,
+    wires_off: Vec<Option<OmittedWires>>,
     pub(crate) rubs: Vec<Rubs>,
     pub carried: Vec<(String, f64)>,
     pub measured: usize,
@@ -607,7 +635,7 @@ pub struct Moment {
     noise_f: Vec<f64>,
     noise: Vec<f64>,
     pm: Vec<Vec<f64>>,
-    /// The joints an effort is read from, where motors share a coordinate (`own`); none where its coordinates' need gives it.
+    /// The joints an effort is read from, where motors share a coordinate or stand still (`own`); none where its coordinates' need gives it.
     joints: Vec<own::Joints>,
     pub bound_f: Vec<f64>,
     pub bound: Vec<f64>,
@@ -664,10 +692,101 @@ pub struct Moment {
     pub fr: Vec<f64>,
     pub noise_r: Vec<f64>,
     pub springs: Option<Arc<springs::At>>,
+    /// `Model::bearings`, once asked.
+    bearings: std::sync::OnceLock<Arc<InBearings>>,
     pub unsolved: Option<String>,
 }
 
+/// A moment with the losses that may be in their wheels' own bearings there, in lots none of which moves what another rests on.
+struct InBearings(Vec<Lot>);
+
+type PowerWays = (std::collections::BTreeSet<Vec<(usize, usize)>>, Vec<std::cmp::Ordering>);
+
+/// A wheel's end, and the share of its loss that is in its own bearing.
+type InBearing = ((usize, usize), f64);
+
+/// The most losses that move one another found every way they may fall together, two to that many solves a moment.
+const MOST_TOGETHER: usize = 6;
+
+/// Losses that move one another's lines.
+struct Lot {
+    /// The wheels that lose so, here or with another of them in its bearing.
+    hubs: std::collections::BTreeSet<(usize, usize)>,
+    /// The lines whose pull they move, and those they are a share of.
+    pulled: std::collections::BTreeSet<usize>,
+    own: std::collections::BTreeSet<usize>,
+    /// The moment as power turns round in a coupling, where it does as one of them moves from arm to bearing: what is read may be
+    /// least or most there, as teeth push apart whichever way they drive.
+    turns: Vec<Moment>,
+    /// The moment with some of them in their bearings, the bits of its place here plus 1 saying which. Not `found`: with one of them,
+    /// each in turn, for there are too many, and how far what one moves may go is not known.
+    ways: Vec<Moment>,
+    found: bool,
+}
+
+impl Lot {
+    fn meets(&self, other: &Lot) -> bool {
+        let pulls = |x: &Lot, y: &Lot| !x.pulled.is_disjoint(&y.pulled) || !x.pulled.is_disjoint(&y.own);
+        pulls(self, other) || pulls(other, self)
+    }
+
+    /// The most below and above what is read that `by` finds, each with how much further it may be.
+    fn ends(&self, noise: f64, by: impl Fn(&Moment) -> (f64, f64)) -> [f64; 2] {
+        self.ways.iter().chain(&self.turns).map(by).fold([0.0; 2], |[less, more], (by, wider)| {
+            if !by.is_finite() || !self.found && by.abs() > noise {
+                return [f64::INFINITY; 2];
+            }
+            [less.max(wider - by), more.max(wider + by)]
+        })
+    }
+
+    /// How far each way moves a force and moment past what the losses in it do in smaller lots, and how far they are moved where power
+    /// turns round.
+    fn apart(&self, by: impl Fn(&Moment) -> (V3, V3)) -> Vec<(V3, V3)> {
+        let mut out: Vec<(V3, V3)> = self.ways.iter().map(&by).collect();
+        if !self.found {
+            let unbounded = |x: V3| x.map(|d| if d == 0.0 { 0.0 } else { f64::INFINITY });
+            return out.into_iter().map(|(f, m)| (unbounded(f), unbounded(m))).collect();
+        }
+        for way in 1..=out.len() {
+            for part in (1..way).filter(|part| part & way == *part) {
+                let less = out[part - 1];
+                let x = &mut out[way - 1];
+                *x = (ink_core::v3::sub(x.0, less.0), ink_core::v3::sub(x.1, less.1));
+            }
+        }
+        out.extend(self.turns.iter().map(by));
+        out
+    }
+}
+
 impl Moment {
+    /// How many of its couplings' pulls and losses have a reason they are not known.
+    fn not_found(&self) -> usize {
+        let refused = self.coupling_refusals.iter().flatten().count();
+        refused + self.unplaced.len() + self.unsplit.len() + usize::from(self.coupling.is_some()) + usize::from(self.unsolved.is_some())
+    }
+
+    /// The parts losses are at, which power enters by, and each one's size: none that is nothing but rounding.
+    fn lost_at(&self) -> impl Iterator<Item = (&Vec<(usize, usize)>, f64)> {
+        let size = |fr: &couplings::Friction| norm(fr.force) + norm(fr.moment);
+        let least = 1e-9 * self.frictions.iter().map(size).chain(self.tensions.iter().map(|t| t.abs())).fold(0.0, f64::max);
+        self.frictions.iter().filter(|fr| !fr.on_arm()).map(move |fr| (&fr.on, size(fr))).filter(move |x| x.1 > least)
+    }
+
+    /// Those parts, and which way each line pulls.
+    fn power_ways(&self) -> PowerWays {
+        let pulls = |(l, t): (usize, &f64)| if t.abs() <= self.tension_rounding(l) { std::cmp::Ordering::Equal } else { t.total_cmp(&0.0) };
+        (self.lost_at().map(|x| x.0.clone()).collect(), self.tensions.iter().enumerate().map(pulls).collect())
+    }
+
+    /// The size of the losses and pulls here that `other` has none of so.
+    fn turning(&self, other: &PowerWays) -> f64 {
+        let lost = self.lost_at().filter(|x| !other.0.contains(x.0)).map(|x| x.1);
+        let pulls = self.power_ways().1.into_iter().zip(&other.1).zip(&self.tensions).filter(|((here, there), _)| here != *there).map(|(_, t)| t.abs());
+        lost.chain(pulls).sum()
+    }
+
     fn set_coordinate_band(&mut self, band: Vec<f64>) {
         self.bound = self.pm.iter().map(|p| p.iter().zip(&band).map(|(p, d)| times(p.abs(), *d)).sum()).collect();
         self.bound_u = self.uncovered.iter().map(|q| q.iter().zip(&band).map(|(q, d)| times(*q, *d)).sum()).collect();
@@ -676,6 +795,10 @@ impl Moment {
 
     pub fn rounding(&self, k: usize) -> f64 {
         self.noise_f[k]
+    }
+
+    pub(crate) fn noise(&self, a: usize) -> f64 {
+        self.noise[a]
     }
 
     pub(super) fn fixed_margin_unresolved(&self, a: usize) -> bool {
@@ -734,10 +857,6 @@ impl Moment {
     pub fn margin(&self, a: usize) -> f64 {
         let (above, below) = (self.effort[a] - self.lo[a], self.hi[a] - self.effort[a]);
         if above.is_nan() || below.is_nan() { f64::NAN } else { above.min(below) }
-    }
-
-    pub fn eased_margin(&self, a: usize, tol: f64) -> f64 {
-        refusal::eased_margin(self.effort[a], self.lo[a], self.hi[a], tol)
     }
 }
 

@@ -335,6 +335,36 @@ fn a_shallow_groove_on_a_bore_is_distinct_from_the_bore() {
     }
 }
 
+/// Cuts round a 20 mm shaft in torsion, narrower than the 0.039 mm between the search's first samples. A semicircle's
+/// root bears twice the shaft's 110 MPa however small it is (220.6 at this one, by finite volumes fitted to it), and
+/// both limits held at 113.8. A V's walls may be steep; a crown 0.04 mm high is no groove.
+#[test]
+fn a_groove_narrower_than_the_surface_samples_is_told() {
+    use ink::claims::Status::{Holds, Unknown};
+    for (name, cut, want) in [
+        ("plain", "-1", Holds),
+        ("crown", "(- m (- 10 (* 0.0002 z z)))", Holds),
+        ("semicircle", "(- 0.006 (len2 (- z 0.0095) (- m 10)))", Unknown),
+        ("a 60 degree V", "(- 0.004 (+ (- 10 m) (* 1.732 (abs (- z 1.3)))))", Unknown),
+        ("a 60 degree V wider than the samples stand apart", "(- 0.1 (+ (- 10 m) (* 1.732 (abs (- z 1.3)))))", Unknown),
+        // 64 to a cell, ending where cells do: every line across them turns in more places than are followed.
+        ("a band of semicircles", "(min (- 2.5 (abs z)) (- 0.0005 (len2 (* 0.00621699 (sin (* 160.849544 (- z 0.009765625)))) (- m 10))))", Unknown),
+    ] {
+        let src = format!(
+            "(study s (shape (max (- (abs z) 14) (- m 10) {cut})) (elastic (E 200000MPa) (nu 0.3) (yield 290MPa))
+  (fix root (+ z 11.5)) (load tip (torque 0 0 100000N*mm) (region (- 11.5 z))) (res 1.25))
+(require peak (max-stress s < 145MPa (excluding support-margin)))
+(require factor (min-safety-factor s > 2 (excluding support-margin)))"
+        )
+        .replace(" m ", " (len2 x y) ")
+        .replace(" m)", " (len2 x y))");
+        for (claim, c) in checks(&src) {
+            assert_eq!(c.status, want, "{name} {claim}: {c:?}");
+            assert_eq!(metric_evidence(&c).0.excluded.iter().any(|e| e.key == "unread-groove"), want == Unknown, "{name} {claim}: {c:?}");
+        }
+    }
+}
+
 /// Half a bar in bending, cut by a mirror plane down a sharp V: the V's root is an outside corner of the half, and it held
 /// under 150 MPa at 94.9 on 1 mm cells, 252 and rising on 0.125. So is a small round's foot. What meets the plane squarely,
 /// or folds outward, is no corner of the whole. A root just off the plane is one, half in each half: 0.05 mm off, a V held

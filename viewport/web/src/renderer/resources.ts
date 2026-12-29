@@ -157,6 +157,8 @@ export abstract class RendererResources {
   selectedInst = -1;
   playing = false;
   autoLoop = true;
+  /** Wake a sleeping viewport for any new picture, including late lighting or a tiled selection. */
+  requestFrame?: () => void;
   time = 0;
 
   protected dirty = true;
@@ -745,6 +747,7 @@ export abstract class RendererResources {
     this.hiResTiles = [];
     this.hiResTileIdx = 0;
     this.hiResValid = false;
+    this.requestFrame?.();
   }
 
   /** Release the pointer's grace period without cutting short a scrub, zoom or resize. */

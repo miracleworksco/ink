@@ -1,4 +1,5 @@
 use crate::providers::{Shared, unmeasured, unseparated};
+use ink_core::interval::{I, mag};
 use ink_lang::{Doc, Form, ParamProvider, Refused, Steps};
 use std::sync::Arc;
 
@@ -100,11 +101,26 @@ impl ParamProvider for Tensing {
         Some((widths.concat(), centres.concat()))
     }
 
-    fn error(&self, _params: &[f64], t: f64) -> Option<Vec<f64>> {
+    fn error(&self, params: &[f64], t: f64) -> Option<Vec<f64>> {
+        Some(self.error_intervals(params, t)?.into_iter().map(mag).collect())
+    }
+
+    fn error_intervals(&self, _params: &[f64], t: f64) -> Option<Vec<I>> {
         let (model, _) = self.shared.model().ok()?;
-        let m = model.at(t);
-        let widths = model.couplings_between(&self.a, &self.b).into_iter().flat_map(|k| model.line_bands(&m, k)).collect::<Vec<f64>>();
-        widths.iter().any(|x| *x != 0.0).then_some(widths)
+        let runs = model.couplings_between(&self.a, &self.b);
+        let couplings = model.couplings();
+        model.bearing_errors(t, |m| {
+            let mut values = Vec::new();
+            let mut widths = Vec::new();
+            for &k in &runs {
+                if model.tension_refusal_strict(m, k).is_some() {
+                    return None;
+                }
+                values.extend_from_slice(m.tensions.get(couplings[k].1.clone())?);
+                widths.extend(model.line_bands(m, k));
+            }
+            Some((values, widths))
+        })
     }
 
     fn note(&self) -> Option<String> {

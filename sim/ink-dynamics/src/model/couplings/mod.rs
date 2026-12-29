@@ -81,10 +81,11 @@ pub(super) struct Acts {
     pub(super) partner: Option<((usize, usize), Option<(bool, V3, V3)>)>,
     /// It turns only as its partner's turning carrier sees it (a post, a held hub), in no bearing of its own.
     pub(super) still: bool,
-    /// An end of its belt on the turning part it turns past, which feels its loss's opposite (`Framed`).
-    pub(super) arm: Option<(usize, usize)>,
-    /// Its belt is charged as a turning part that carries some of its wheels sees it.
-    pub(super) framed: bool,
+    /// An end of its belt on the turning part it turns past, which feels its loss's opposite, and that part's place in the
+    /// end's `chain`.
+    pub(super) arm: Option<((usize, usize), usize)>,
+    /// Its belt is charged as this turning part, which carries some of its wheels, sees it.
+    pub(super) framed: Option<String>,
 }
 
 pub(super) type PartActs = (Vec<(usize, usize)>, Vec<(usize, f64)>, Option<V3>);
@@ -97,6 +98,14 @@ pub struct Friction {
     pub moment: V3,
     pub paired: bool,
     pub(super) felt: Felt,
+    /// The wheel's end, where its loss may as well be in its own bearing as on the turning part it turns past: E does not say.
+    pub(super) open: Option<(usize, usize)>,
+}
+
+impl Friction {
+    pub(super) fn on_arm(&self) -> bool {
+        matches!(self.felt, Felt::Arm(_))
+    }
 }
 
 /// Which joints that carry a friction's part bear it.
@@ -105,12 +114,11 @@ pub(super) enum Felt {
     All,
     /// A wheel's in its own bearing: its joint alone, and none that carries that joint.
     Bearing,
-    /// All but the part's own slide: a cord clamped to it pulls, and what its drum loses is no moment on it.
-    PastSlide,
-    /// The turning part that carries it alone, not its own joint: what a wheel the part turns past gives it back.
-    Arm,
-    /// All but the turning parts that carry it: what is lost on one of them is between it and them.
-    PastArm,
+    /// The turning part that carries it, by its place in the end's `chain`, and what holds that, not what the part itself
+    /// holds: what a wheel the part turns past gives it back.
+    Arm(usize),
+    /// All but those: what is lost on such a part is between it and them.
+    PastArm(usize),
 }
 
 impl Moment {

@@ -120,6 +120,7 @@ pub const COMMANDS: &[(&str, &str, &[Opt])] = &[
             Opt::reads("only"),
             Opt::reads("verbose"),
             Opt::reads("clean"),
+            Opt::reads("load-pose"),
             Opt::reads("no-labels"),
             Opt::reads("no-note"),
             Opt::reads("show-unresolved"),
@@ -194,7 +195,7 @@ pub const OPTION_HELP: &[(&str, &str, &str)] = &[
     (
         "accuracy",
         "0.02",
-        "How far simplifying may move the outline or mesh from the samples, mm (default: slice res / 2, STL and 3MF res / 30, GLB res / 4; 0 keeps it uniform). interfere: how deep an overlap may pass unseen, mm (default: the model's accuracy, as a claim's). distance: how closely the two bounds meet, mm.",
+        "How far simplifying may move the outline or mesh from the samples, mm (default: slice res / 2, STL and 3MF res / 30, GLB res / 4; 0 keeps it uniform). distance: how closely the two bounds meet, mm.",
     ),
     ("out", r#""part.stl""#, "The file written (-o for short), its format its extension's: mesh .stl/.3mf/.glb, slice .dxf (cut at the model's accuracy), render .png."),
     ("max-res", "1", "mesh: caps the cell size ink picks for a target (not a given --res)."),
@@ -249,6 +250,7 @@ pub const OPTION_HELP: &[(&str, &str, &str)] = &[
         "true",
         "render: leave off the strip under the picture that names what is not shown in it or is only a guess, for a film. not_available and warnings still say so.",
     ),
+    ("load-pose", "true", "render: a still at t = 0. Settle wires there without following them through the motion or sampling playback."),
     ("no-labels", "true", "render: leave the views' names off the picture, for a preview or a cover image."),
     (
         "show-unresolved",
@@ -299,6 +301,12 @@ const OPTION_W: usize = {
 
 pub(crate) fn option(cmd: &str, k: &str) -> (&'static str, &'static str) {
     let (ex, help) = OPTION_HELP.iter().find(|o| o.0 == k).map_or(("", ""), |o| (o.1, o.2));
+    if (cmd, k) == ("interfere", "accuracy") {
+        return (
+            ex,
+            "How deep a point may lie inside both parts and still pass. Flat faces may overlap by twice this. Defaults to the finest part tolerance, counting an unstated tolerance as 0.001 mm (0.05 mm for a disjoint claim).",
+        );
+    }
     (EXAMPLES.iter().find(|e| (e.0, e.1) == (cmd, k)).map_or(ex, |e| e.2), help)
 }
 
@@ -424,7 +432,7 @@ const PLUGINS: &[(&str, &[&str])] = &[("bom", &["bom"]), ("buy", &["buy"]), ("dr
 
 /// Words for a job that name no command, and the commands that do it, each with what it gives.
 const MEANS: &[(&[&str], &[(&str, &str)])] = &[
-    (&["export", "save", "convert"], &[("mesh", "STL, 3MF or GLB"), ("slice", "a DXF cross-section"), ("step", "STEP"), ("drawing", "an SVG and DXF drawing")]),
+    (&["export", "save", "convert"], &[("mesh", "STL, 3MF or GLB"), ("slice", "a DXF cross-section"), ("step", "STEP"), ("drawing", "a PDF, PNG, SVG and DXF drawing")]),
     (
         &["stats", "info", "measure", "size"],
         &[
@@ -445,8 +453,8 @@ const MEANS: &[(&[&str], &[(&str, &str)])] = &[
             ("effort", "actuator effort along a motion"),
         ],
     ),
-    (&["cad"], &[("step", "STEP"), ("drawing", "an SVG and DXF drawing")]),
-    (&["drawings", "blueprint"], &[("drawing", "an SVG and DXF drawing")]),
+    (&["cad"], &[("step", "STEP"), ("drawing", "a PDF, PNG, SVG and DXF drawing")]),
+    (&["drawings", "blueprint"], &[("drawing", "a PDF, PNG, SVG and DXF drawing")]),
 ];
 
 /// Why `cmd` does not run here, and where it does. None where it runs.
@@ -684,7 +692,7 @@ mod tests {
         let names = kernel();
         assert_eq!(
             pointer("export", &names).unwrap(),
-            "'export' is no command; for that: ink help mesh (STL, 3MF or GLB), ink help slice (a DXF cross-section), ink step (STEP, at https://inkbuild.com), ink drawing (an SVG and DXF drawing, at https://inkbuild.com)"
+            "'export' is no command; for that: ink help mesh (STL, 3MF or GLB), ink help slice (a DXF cross-section), ink step (STEP, at https://inkbuild.com), ink drawing (a PDF, PNG, SVG and DXF drawing, at https://inkbuild.com)"
         );
         assert_eq!(
             pointer("stats", &names).unwrap(),
@@ -714,11 +722,14 @@ mod tests {
         assert_eq!(pointer_with("step", &names, said).unwrap(), "`ink step` is the step plugin, which this ink lacks.\nBuild it in: HOW");
         assert_eq!(
             pointer_with("cad", &names, said).unwrap(),
-            "'cad' is no command; for that: ink help step (STEP; not in this ink, that says how to add it), ink drawing (an SVG and DXF drawing, at https://inkbuild.com)"
+            "'cad' is no command; for that: ink help step (STEP; not in this ink, that says how to add it), ink drawing (a PDF, PNG, SVG and DXF drawing, at https://inkbuild.com)"
         );
         assert_eq!(pointer_with("cad", &with_step, said), pointer("cad", &with_step));
-        assert_eq!(pointer("cad", &with_step).unwrap(), "'cad' is no command; for that: ink help step (STEP), ink drawing (an SVG and DXF drawing, at https://inkbuild.com)");
-        assert_eq!(pointer("drawings", &names).unwrap(), "'drawings' is no command; for that: ink drawing (an SVG and DXF drawing, at https://inkbuild.com)");
+        assert_eq!(
+            pointer("cad", &with_step).unwrap(),
+            "'cad' is no command; for that: ink help step (STEP), ink drawing (a PDF, PNG, SVG and DXF drawing, at https://inkbuild.com)"
+        );
+        assert_eq!(pointer("drawings", &names).unwrap(), "'drawings' is no command; for that: ink drawing (a PDF, PNG, SVG and DXF drawing, at https://inkbuild.com)");
         assert_eq!(pointer("frobnicate", &names), None);
         assert_eq!(pointer("frobnicate.bar", &names), None);
         assert_eq!(pointer("check.xyz", &names), None);

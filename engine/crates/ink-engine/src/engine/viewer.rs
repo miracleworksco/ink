@@ -8,7 +8,7 @@ use tokio::sync::oneshot;
 use crate::answers::inspect_colors;
 use crate::dto::{EngineEvent, PlaybackIntent};
 use crate::engine::Engine;
-use crate::inner::{EngineInner, NO_VIEWER, PendingCommand};
+use crate::inner::{CheckRetry, EngineInner, NO_VIEWER, PendingCommand};
 use crate::viewer_mcp::{BuildStatus, CameraPose, CameraRequest, InspectRequest, OpenRequest, PlaybackAction, Snapshot, SnapshotRequest, ViewerController, ViewerState};
 
 /// Why a seek waits: a geometry slider holds the timeline.
@@ -308,9 +308,10 @@ impl Engine {
                 pick.point = None;
                 pick.normal = None;
             }
-            // Deferred weighing reads the latest playhead when released. Starting it here
-            // would launch a second job that the timer would cancel and restart.
+            // Deferred weighing reads the latest playhead. During timeout recovery
+            // the check needs the wire solve already in progress, even after a seek.
             if g.deferred_evidence.is_none()
+                && !matches!(g.check_retry, CheckRetry::AfterMass(_))
                 && matches!(g.build, BuildStatus::Ok { .. })
                 && g.assembly.playback_span().is_some()
                 && g.shown.as_ref().is_some_and(|s| s.shape_reads_time())

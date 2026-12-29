@@ -85,11 +85,25 @@ impl Doc {
         if let (Value::Field(f, _), Value::Field(w, _)) = (&v, &warped)
             && f != w
         {
+            // Substitution can erase the original loop from the graph. Only a translation
+            // or a standard rotation by one angle everywhere preserves its dimensions.
+            if !self.belt_origins.is_empty()
+                && let Some(&origin) = self.belt_origins.get(&self.belt_shape(*f))
+            {
+                let turn = self.scope == Scope::STD
+                    && self.calls.last().is_some_and(|(name, ..)| matches!(name.as_str(), "rotate-x" | "rotate-y" | "rotate-z"))
+                    && matches!(env.get(1), Some((_, Value::Field(deg, _))) if !self.g.depends_on_spatial(*deg));
+                self.belt_origins.entry(self.belt_shape(*w)).or_insert(if along.is_some() || turn { origin } else { None });
+            }
             self.warped.push((*f, *w));
             if let [(_, fx), (_, fy), (_, fz)] = map[..] {
                 self.warps.entry(*w).or_insert((*f, [fx, fy, fz]));
             }
             self.record_warp(*f, &map, *w);
+            // Read at a point, a choice over space is one choice.
+            if map.iter().all(|&(_, to)| !self.g.depends_on_spatial(to)) {
+                self.jumps_in(*w);
+            }
         }
         Ok(warped)
     }

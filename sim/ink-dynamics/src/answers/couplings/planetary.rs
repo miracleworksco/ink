@@ -36,8 +36,9 @@ fn planetary_balances(of: &impl Fn(&str) -> f64, src: &str, load: f64) {
 }
 
 /// Everyday at one efficiency, driving and driven back; the slow set at each of three.
-fn sun_driven(effs: &[f64]) {
-    for &e in effs {
+#[test]
+fn a_planetary_trains_meshes_lose_in_series_in_its_carriers_frame() {
+    for &e in if cfg!(feature = "slow") { &[0.98, 0.85, 0.7][..] } else { &[0.85] } {
         for (load, sun) in [(-1000.0, 1000.0 / (1.0 + 3.0 * e * e)), (1000.0, -1000.0 / (1.0 + 3.0 / (e * e)))] {
             let src = planetary(e, "(turn z a) (effort-limits -5000N*mm 5000N*mm)", "", "(/ a 4)", "(* 0.75 a)", load);
             let c = claims_at_moment(&src, 0.25);
@@ -58,18 +59,8 @@ fn sun_driven(effs: &[f64]) {
 }
 
 #[test]
-fn a_planetary_trains_meshes_lose_in_series_in_its_carriers_frame() {
-    sun_driven(&[0.85]);
-}
-
-#[test]
-#[cfg_attr(not(feature = "slow"), ignore = "slow: ./cpu-test.sh --slow")]
-fn a_planetary_trains_meshes_lose_in_series_in_its_carriers_frame_at_every_efficiency() {
-    sun_driven(&[0.98, 0.85, 0.7]);
-}
-
-fn ring_driven(effs: &[f64]) {
-    for &e in effs {
+fn a_planetary_trains_ring_drives_its_carrier_round_a_held_sun() {
+    for &e in if cfg!(feature = "slow") { &[0.98, 0.85][..] } else { &[0.85] } {
         for (load, ring) in [(-1000.0, 3000.0 / (3.0 + e * e)), (1000.0, -3000.0 * e * e / (1.0 + 3.0 * e * e))] {
             let src = planetary(e, "", "(turn z a) (effort-limits -5000N*mm 5000N*mm)", "(* 0.75 a)", "(* -0.75 a)", load);
             let c = claims_at_moment(&src, 0.25);
@@ -82,17 +73,6 @@ fn ring_driven(effs: &[f64]) {
             planetary_balances(&of, &src, load);
         }
     }
-}
-
-#[test]
-fn a_planetary_trains_ring_drives_its_carrier_round_a_held_sun() {
-    ring_driven(&[0.85]);
-}
-
-#[test]
-#[cfg_attr(not(feature = "slow"), ignore = "slow: ./cpu-test.sh --slow")]
-fn a_planetary_trains_ring_drives_its_carrier_round_a_held_sun_at_either_efficiency() {
-    ring_driven(&[0.98, 0.85]);
 }
 
 /// By hand: 1000 / 4 / (0.98 x 0.9) = 283.447 N mm driving, 1000 / 4 x 0.98 x 0.9 = 220.5 driven back.

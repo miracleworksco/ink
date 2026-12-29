@@ -55,6 +55,160 @@ const CASES: &[(&str, &str, &[(&str, Said)])] = &[
         &[("laid/test", No)],
     ),
     (
+        "through a chain, its place there not said: 90 to each side and the inside of the bend are more than 500",
+        r#"(import "std") (t-span 0 1s)
+        (def side (vec 11 12))
+        (body link (shape (min (box-bounds 0 20 11 12 -6 6) (box-bounds 0 20 -12 -11 -6 6) (box-bounds 7 13 -12 12 6 7) (box-bounds 7 13 -12 12 -7 -6)))
+        (attr bend-radius 28) (attr cable-chain (data width 22 inside 6 outside 6 cable 8)) (frame hinge-a (at (rot-x -90))) (frame hinge-b (at (rot-x -90) (move 20 0 0))))
+        (body post (shape (box-bounds -98 -90 -15 15 -12 12)) (frame chain (at (rot-x 90))) (port p (axes (origin -90 0 0) (x 0 1 0) (z 1 0 0)) (pins a b c) (pitch 6) (lead 3)))
+        (def travel (- (* 240 (/ t 1s)) 120))(assembly root (instance low post) (instance high post (at (rot-x 180) (move travel 0 60)))
+        (drive chain (cable-chain link 18) (clamp low chain) (clamp high (at (rot-x 90) (rot-x 180))))
+        (wiring loom (wire one low/p/b high/p/b (wire-make 1 8 10 100 200) chain (length 500))))"#,
+        &[("laid/one", No)],
+    ),
+    (
+        "535 is too short where Ink puts it, and would do nearer the inside of the bend",
+        r#"(import "std") (t-span 0 1s)
+        (def side (vec 11 12))
+        (body link (shape (min (box-bounds 0 20 11 12 -6 6) (box-bounds 0 20 -12 -11 -6 6) (box-bounds 7 13 -12 12 6 7) (box-bounds 7 13 -12 12 -7 -6)))
+        (attr bend-radius 28) (attr cable-chain (data width 22 inside 6 outside 6 cable 8)) (frame hinge-a (at (rot-x -90))) (frame hinge-b (at (rot-x -90) (move 20 0 0))))
+        (body post (shape (box-bounds -98 -90 -15 15 -12 12)) (frame chain (at (rot-x 90))) (port p (axes (origin -90 0 0) (x 0 1 0) (z 1 0 0)) (pins a b c) (pitch 6) (lead 3)))
+        (def travel (- (* 240 (/ t 1s)) 120))(assembly root (instance low post) (instance high post (at (rot-x 180) (move travel 0 60)))
+        (drive chain (cable-chain link 18) (clamp low chain) (clamp high (at (rot-x 90) (rot-x 180))))
+        (wiring loom (wire one low/p/b high/p/b (wire-make 1 8 10 100 200) chain (length 535))))"#,
+        &[("laid/one", Open)],
+    ),
+    (
+        "where it does",
+        r#"(import "std") (t-span 0 1s)
+        (def side (vec 11 12))
+        (body link (shape (min (box-bounds 0 20 11 12 -6 6) (box-bounds 0 20 -12 -11 -6 6) (box-bounds 7 13 -12 12 6 7) (box-bounds 7 13 -12 12 -7 -6)))
+        (attr bend-radius 28) (attr cable-chain (data width 22 inside 6 outside 6 cable 8)) (frame hinge-a (at (rot-x -90))) (frame hinge-b (at (rot-x -90) (move 20 0 0))))
+        (body post (shape (box-bounds -98 -90 -15 15 -12 12)) (frame chain (at (rot-x 90))) (port p (axes (origin -90 0 0) (x 0 1 0) (z 1 0 0)) (pins a b c) (pitch 6) (lead 3)))
+        (def travel (- (* 240 (/ t 1s)) 120))(assembly root (instance low post) (instance high post (at (rot-x 180) (move travel 0 60)))
+        (drive chain (cable-chain link 18) (clamp low chain) (clamp high (at (rot-x 90) (rot-x 180))))
+        (wiring loom (wire one low/p/b high/p/b (wire-make 1 8 10 100 200) chain (length 535)) (within chain (seat one 0 4))))"#,
+        &[("laid/one", Lies)],
+    ),
+    (
+        "100 mm to the farther clamp, 150 off, and as good to the nearer",
+        r#"(import "std")
+        (def side (vec 11 12))
+        (body link (shape (min (box-bounds 0 20 11 12 -6 6) (box-bounds 0 20 -12 -11 -6 6) (box-bounds 7 13 -12 12 6 7) (box-bounds 7 13 -12 12 -7 -6)))
+        (attr bend-radius 28) (attr cable-chain (data width 22 inside 6 outside 6 cable 8)) (frame hinge-a (at (rot-x -90))) (frame hinge-b (at (rot-x -90) (move 20 0 0))))
+        (body post (shape (box-bounds -95 -90 -8 8 28 32)) (frame low (at (rot-x 90))) (frame high (at (rot-x 90) (move 60 0 60)))
+        (port a (axes (origin -90 -6 30) (x 0 1 0) (z 1 0 0)) (pins p) (lead 3)) (port b (axes (origin -90 6 30) (x 0 1 0) (z 1 0 0)) (pins p) (lead 3)))
+        (assembly root (instance p post) (drive chain (cable-chain link 18) (clamp p high) (clamp p low))
+        (wiring loom (wire one p/a p/b (wire-make 1 8 10 100 200) (stretch 100) chain)))"#,
+        &[("laid/one", Open)],
+    ),
+    (
+        "the same cut, the wire named from its other end",
+        r#"(import "std")
+        (def side (vec 11 12))
+        (body link (shape (min (box-bounds 0 20 11 12 -6 6) (box-bounds 0 20 -12 -11 -6 6) (box-bounds 7 13 -12 12 6 7) (box-bounds 7 13 -12 12 -7 -6)))
+        (attr bend-radius 28) (attr cable-chain (data width 22 inside 6 outside 6 cable 8)) (frame hinge-a (at (rot-x -90))) (frame hinge-b (at (rot-x -90) (move 20 0 0))))
+        (body post (shape (box-bounds -95 -90 -8 8 28 32)) (frame low (at (rot-x 90))) (frame high (at (rot-x 90) (move 60 0 60)))
+        (port a (axes (origin -90 -6 30) (x 0 1 0) (z 1 0 0)) (pins p) (lead 3)) (port b (axes (origin -90 6 30) (x 0 1 0) (z 1 0 0)) (pins p) (lead 3)))
+        (assembly root (instance p post) (drive chain (cable-chain link 18) (clamp p high) (clamp p low))
+        (wiring loom (wire one p/b p/a (wire-make 1 8 10 100 200) chain (stretch 100))))"#,
+        &[("laid/one", Lies)],
+    ),
+    (
+        "too short for either clamp",
+        r#"(import "std")
+        (def side (vec 11 12))
+        (body link (shape (min (box-bounds 0 20 11 12 -6 6) (box-bounds 0 20 -12 -11 -6 6) (box-bounds 7 13 -12 12 6 7) (box-bounds 7 13 -12 12 -7 -6)))
+        (attr bend-radius 28) (attr cable-chain (data width 22 inside 6 outside 6 cable 8)) (frame hinge-a (at (rot-x -90))) (frame hinge-b (at (rot-x -90) (move 20 0 0))))
+        (body post (shape (box-bounds -95 -90 -8 8 28 32)) (frame low (at (rot-x 90))) (frame high (at (rot-x 90) (move 60 0 60)))
+        (port a (axes (origin -90 -6 30) (x 0 1 0) (z 1 0 0)) (pins p) (lead 3)) (port b (axes (origin -90 6 30) (x 0 1 0) (z 1 0 0)) (pins p) (lead 3)))
+        (assembly root (instance p post) (drive chain (cable-chain link 18) (clamp p high) (clamp p low))
+        (wiring loom (wire one p/a p/b (wire-make 1 8 10 100 200) (stretch 60) chain)))"#,
+        &[("laid/one", No)],
+    ),
+    (
+        "90 mm to a chain a hair off level, whose inside is taken for level: 2 mm lower they do",
+        r#"(import "std")
+        (def side (vec 11 12))
+        (body link (shape (min (box-bounds 0 20 11 12 -6 6) (box-bounds 0 20 -12 -11 -6 6) (box-bounds 7 13 -12 12 6 7) (box-bounds 7 13 -12 12 -7 -6)))
+        (attr bend-radius 28) (attr cable-chain (data width 22 inside 6 outside 6 cable 8)) (frame hinge-a (at (rot-x -90))) (frame hinge-b (at (rot-x -90) (move 20 0 0))))
+        (body post (shape (box-bounds -72 -63.64 -72 -63.64 -6 4)) (frame low (at (rot-x 90) (rot-y -0.00006) (rot-z 45)))
+        (port a (at (rot-y 90) (move -90 0 0) (rot-y -0.00006) (rot-z 45) (move 0 0 -2)) (pins p) (lead 3)))
+        (assembly root (instance p post) (instance q post (at (move 0 0 60)))
+        (drive chain (cable-chain link 18) (clamp p low) (clamp q low))
+        (wiring loom (wire one p/a q/a (wire-make 1 8 10 100 200) (stretch 90) chain)))"#,
+        &[("laid/one", Open)],
+    ),
+    (
+        "there they do",
+        r#"(import "std")
+        (def side (vec 11 12))
+        (body link (shape (min (box-bounds 0 20 11 12 -6 6) (box-bounds 0 20 -12 -11 -6 6) (box-bounds 7 13 -12 12 6 7) (box-bounds 7 13 -12 12 -7 -6)))
+        (attr bend-radius 28) (attr cable-chain (data width 22 inside 6 outside 6 cable 8)) (frame hinge-a (at (rot-x -90))) (frame hinge-b (at (rot-x -90) (move 20 0 0))))
+        (body post (shape (box-bounds -72 -63.64 -72 -63.64 -6 4)) (frame low (at (rot-x 90) (rot-y -0.00006) (rot-z 45)))
+        (port a (at (rot-y 90) (move -90 0 0) (rot-y -0.00006) (rot-z 45) (move 0 0 -2)) (pins p) (lead 3)))
+        (assembly root (instance p post) (instance q post (at (move 0 0 60)))
+        (drive chain (cable-chain link 18) (clamp p low) (clamp q low))
+        (wiring loom (wire one p/a q/a (wire-make 1 8 10 100 200) (stretch 90) chain) (within chain (seat one 0 -2))))"#,
+        &[("laid/one", Lies)],
+    ),
+    (
+        "70 mm between two grips 60 apart, too little for the way it goes through the second, and not for the other",
+        r#"(import "std")
+        (def side (vec 11 12))
+        (body link (shape (min (box-bounds 0 20 11 12 -6 6) (box-bounds 0 20 -12 -11 -6 6) (box-bounds 7 13 -12 12 6 7) (box-bounds 7 13 -12 12 -7 -6)))
+        (attr bend-radius 28) (attr cable-chain (data width 22 inside 6 outside 6 cable 8)) (frame hinge-a (at (rot-x -90))) (frame hinge-b (at (rot-x -90) (move 20 0 0))))
+        (body post (shape (box-bounds -155 -150 -2 12 48 52)) (frame low (at (rot-x 90))) (frame high (at (rot-x 90) (move 0 0 100)))
+        (port a (axes (origin -150 0 50) (x 0 1 0) (z 1 0 0)) (pins p) (lead 3)) (port b (axes (origin -150 10 50) (x 0 1 0) (z 1 0 0)) (pins p) (lead 3)))
+        (assembly root (instance p post)
+        (hold c (axes (origin -90 0 50) (x 0 1 0) (z 1 0 0)) (grip 20)) (hold d (axes (origin -30 0 50) (x 0 1 0) (z 1 0 2)) (grip 20))
+        (drive chain (cable-chain link 18) (clamp p low) (clamp p high))
+        (wiring loom (wire one p/a p/b (wire-make 1 5 10 100 200) c (stretch 70) d chain)))"#,
+        &[("laid/one", Open)],
+    ),
+    (
+        "which it does go, named from its other end",
+        r#"(import "std")
+        (def side (vec 11 12))
+        (body link (shape (min (box-bounds 0 20 11 12 -6 6) (box-bounds 0 20 -12 -11 -6 6) (box-bounds 7 13 -12 12 6 7) (box-bounds 7 13 -12 12 -7 -6)))
+        (attr bend-radius 28) (attr cable-chain (data width 22 inside 6 outside 6 cable 8)) (frame hinge-a (at (rot-x -90))) (frame hinge-b (at (rot-x -90) (move 20 0 0))))
+        (body post (shape (box-bounds -155 -150 -2 12 48 52)) (frame low (at (rot-x 90))) (frame high (at (rot-x 90) (move 0 0 100)))
+        (port a (axes (origin -150 0 50) (x 0 1 0) (z 1 0 0)) (pins p) (lead 3)) (port b (axes (origin -150 10 50) (x 0 1 0) (z 1 0 0)) (pins p) (lead 3)))
+        (assembly root (instance p post)
+        (hold c (axes (origin -90 0 50) (x 0 1 0) (z 1 0 0)) (grip 20)) (hold d (axes (origin -30 0 50) (x 0 1 0) (z 1 0 2)) (grip 20))
+        (drive chain (cable-chain link 18) (clamp p low) (clamp p high))
+        (wiring loom (wire one p/b p/a (wire-make 1 5 10 100 200) chain d (stretch 70) c)))"#,
+        &[("laid/one", Lies)],
+    ),
+    (
+        "50 for those 60, whichever way it goes",
+        r#"(import "std")
+        (def side (vec 11 12))
+        (body link (shape (min (box-bounds 0 20 11 12 -6 6) (box-bounds 0 20 -12 -11 -6 6) (box-bounds 7 13 -12 12 6 7) (box-bounds 7 13 -12 12 -7 -6)))
+        (attr bend-radius 28) (attr cable-chain (data width 22 inside 6 outside 6 cable 8)) (frame hinge-a (at (rot-x -90))) (frame hinge-b (at (rot-x -90) (move 20 0 0))))
+        (body post (shape (box-bounds -155 -150 -2 12 48 52)) (frame low (at (rot-x 90))) (frame high (at (rot-x 90) (move 0 0 100)))
+        (port a (axes (origin -150 0 50) (x 0 1 0) (z 1 0 0)) (pins p) (lead 3)) (port b (axes (origin -150 10 50) (x 0 1 0) (z 1 0 0)) (pins p) (lead 3)))
+        (assembly root (instance p post)
+        (hold c (axes (origin -90 0 50) (x 0 1 0) (z 1 0 0)) (grip 20)) (hold d (axes (origin -30 0 50) (x 0 1 0) (z 1 0 2)) (grip 20))
+        (drive chain (cable-chain link 18) (clamp p low) (clamp p high))
+        (wiring loom (wire one p/a p/b (wire-make 1 5 10 100 200) c (stretch 50) d chain)))"#,
+        &[("laid/one", No)],
+    ),
+    (
+        "40 from a port to a grip 60 away, before a chain",
+        r#"(import "std")
+        (def side (vec 11 12))
+        (body link (shape (min (box-bounds 0 20 11 12 -6 6) (box-bounds 0 20 -12 -11 -6 6) (box-bounds 7 13 -12 12 6 7) (box-bounds 7 13 -12 12 -7 -6)))
+        (attr bend-radius 28) (attr cable-chain (data width 22 inside 6 outside 6 cable 8)) (frame hinge-a (at (rot-x -90))) (frame hinge-b (at (rot-x -90) (move 20 0 0))))
+        (body post (shape (box-bounds -155 -150 -2 12 48 52)) (frame low (at (rot-x 90))) (frame high (at (rot-x 90) (move 0 0 100)))
+        (port a (axes (origin -150 0 50) (x 0 1 0) (z 1 0 0)) (pins p) (lead 3)) (port b (axes (origin -150 10 50) (x 0 1 0) (z 1 0 0)) (pins p) (lead 3)))
+        (assembly root (instance p post)
+        (hold c (axes (origin -90 0 50) (x 0 1 0) (z 1 0 0)) (grip 20)) (hold d (axes (origin -30 0 50) (x 0 1 0) (z 1 0 2)) (grip 20))
+        (drive chain (cable-chain link 18) (clamp p low) (clamp p high))
+        (wiring loom (wire one p/a p/b (wire-make 1 5 10 100 200) (stretch 40) c chain)))"#,
+        &[("laid/one", No)],
+    ),
+    (
         "a length nobody gave, only the rest at load",
         r#"(import "std")
         (body plug (shape (box-bounds -2 2 -2 2 -4 0)) (attr material "brass") (port p (at) (pins pin) (lead 4)))

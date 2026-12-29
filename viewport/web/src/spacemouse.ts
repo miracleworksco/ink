@@ -275,6 +275,7 @@ export class SpaceMouse {
           if (this.hidDevices.size === 0) {
             this.hidAxes = [0, 0, 0, 0, 0, 0];
             this.hidButtonsPrev = 0;
+            this.onWake?.();
           }
         }
       };
@@ -354,7 +355,7 @@ export class SpaceMouse {
   }
 
   /** Poll current 6-DOF axes and drain any button actions pressed since last frame. */
-  poll(): { axes: [number, number, number, number, number, number]; actions: SpaceMouseAction[] } {
+  poll(): { axes: [number, number, number, number, number, number]; actions: SpaceMouseAction[]; gamepad?: true } {
     const actions = this.queuedActions.length > 0 ? this.queuedActions.splice(0) : [];
 
     // Prefer the authoritative native desktop bridge whenever active (zero double-application).
@@ -388,7 +389,7 @@ export class SpaceMouse {
           if (act) actions.push(act);
         }
       }
-      return { axes, actions };
+      return { axes, actions, gamepad: true };
     }
     if (this.gpButtonsPrev.length > 0) {
       this.gpButtonsPrev.length = 0;

@@ -63,7 +63,8 @@ export abstract class RendererPasses extends RendererResources {
       dstW: tw,
       dstH: th,
       // FLAG_REDISPLAY reads latest clean history without mutating it; FLAG_WRITE_OUT: drawn to `display-out`, shown from it.
-      flags: (this.histValid ? 8 : 0) | 128,
+      // Retain FLAG_TAA for a moving picture's jittered outline on redisplay.
+      flags: (this.histValid ? 8 | (this.movingFrame ? 1 : 0) : 0) | 128,
       selectedInst: this.selectedInst,
       selectedCount: this.selectedCount,
       cam: { eye: camPose.eye, r, u, f0, scale: lensScale, aspect },

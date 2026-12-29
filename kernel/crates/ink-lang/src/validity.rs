@@ -40,6 +40,10 @@ pub(crate) fn outside(v: &mut ModelView, claim: &Claim, roots: &[u32], tol: f64,
                 let r_far = furthest(reach);
                 if upper_bound && scaled(r_far, finest).is_some() { furthest(v.reach(r)) } else { r_far }
             };
+            // Known, and near enough: nothing is asked of the view.
+            if let Some(near) = known.map(furthest).filter(|&f| !targets.is_empty() && scaled(f, finest).is_none()) {
+                return scaled(far.max(near), finest);
+            }
             for &r in &targets {
                 let confirmed = if scope != v.ctx { v.at_point(scope.clone(), |v| check_one(v, r)) } else { check_one(v, r) };
                 far = far.max(confirmed);

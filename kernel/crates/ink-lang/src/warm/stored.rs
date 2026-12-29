@@ -1,8 +1,8 @@
-//! A load after its imports, kept on disk: what a later process's load of the file starts from.
+//! A load after its imports or a wired model after its forms, kept for a later process.
 //!
 //! The same copy, under the same settings and held to the same reads as one in memory (`Kept`), written
-//! by `ink_core::save`. Kept where the imports took a while to load (`SLOW`) one
-//! for a file, the last over the one before, pruned with the rest of the cache.
+//! by `ink_core::save`. Kept for slow loads (`SLOW`), the last over the one before,
+//! pruned with the rest of the cache.
 
 use super::*;
 use ink_core::saved;
@@ -140,7 +140,8 @@ pub(crate) fn kept_file(m: &Path) -> Option<PathBuf> {
 /// Writes `k`, this load after its imports, on another thread, where it is worth a later process's while.
 pub(super) fn store(k: &std::sync::Arc<Kept>, registry: &'static Registry) {
     static WROTE: Mutex<Vec<(u128, Instant)>> = Mutex::new(Vec::new());
-    if k.past.hung == Some(super::hung::Downs::Finding) || k.nodes > NODES || !k.key.plain_so_far(&k.past) {
+    // (Not one that only finds how the machine stands: it guesses its wires, whoever's they are.)
+    if k.key.downs == super::hung::Downs::Finding || k.nodes > NODES || !k.key.plain_so_far(&k.past) {
         return;
     }
     STORING.with_borrow_mut(|s| {
@@ -258,7 +259,7 @@ impl Stood {
         if !ON.get() {
             return None;
         }
-        if !origin.from_file || origin.member.is_some() || origin.weighing || origin.sweep.is_some() || !cache::enabled() {
+        if !origin.from_file || origin.member.is_some() || origin.weighing.is_some() || origin.sweep.is_some() || !cache::enabled() {
             return None;
         }
         let _dirs = load::ImportDirs::set(&origin.import_dirs, origin.project.as_ref(), &origin.base);
@@ -332,10 +333,73 @@ impl Stood {
     }
 }
 
+// The automatic check builds the model twice (also with joint coordinates), then
+// mass builds it again. Share only the state before packages and checks run. Keep
+// one slot per mode, replacing the last edit, separate from the imports.
+fn wired_place(key: &Key, registry: &'static Registry) -> Option<u128> {
+    let slot = match key.coordinates_of.as_deref() {
+        None => "wired model",
+        Some("root") => "wired model with root coordinates",
+        _ => return None,
+    };
+    Some(cache::key(place(key, registry)?, graph::Fingerprint::default().str(slot).value()))
+}
+
+pub(crate) fn keep_finished(k: Arc<Kept>, registry: &'static Registry) {
+    if ONE_SHOT.get().is_none() {
+        admit(k);
+    } else if let Some(place) = wired_place(&k.key, registry) {
+        _ = write(&k, registry, place);
+    }
+}
+
 impl Doc {
+    fn wired(&self, key: &Key) -> bool {
+        !key.states
+            && !key.claim_materials
+            && self.overrides.is_empty()
+            && matches!(key.downs, hung::Downs::Known(_, hung::Lay::All | hung::Lay::But(_)))
+            && self.source.as_ref().is_some_and(|o| o.read_as == As::Model && o.tilts.is_empty())
+    }
+
+    pub(super) fn keep_wired(&self, key: &Key) -> bool {
+        ONE_SHOT.get() == Some(true)
+            && self.wired(key)
+            && wired_place(key, self.registry).is_some()
+            && (cfg!(test) || Storing::began().elapsed().is_ok_and(|t| t >= SLOW))
+            && self.assemblies.iter().any(|a| !a.free_wires.is_empty())
+            && !self.assemblies.iter().flat_map(|a| &a.wirings).flat_map(|w| &w.wires).any(|w| w.refused.is_some())
+    }
+
+    pub(super) fn stored_wired(&self, key: &Key, origin: &Origin) -> Option<Doc> {
+        if !self.wired(key) {
+            return None;
+        }
+        let mut paint = None;
+        let (mut d, past) = self.stored(wired_place(key, self.registry)?, |past| {
+            if past.hung.as_ref() != Some(&key.downs) {
+                return false;
+            }
+            if past.text == origin.src {
+                return true;
+            }
+            paint = paint_changes(&past.text, origin, false);
+            paint.is_some()
+        })?;
+        if let Some(changes) = paint {
+            d.repaint(changes, origin)?;
+        }
+        origin.polygons.partial.store(true, Relaxed);
+        d.source = Some(origin.clone());
+        d.resumed = past.run;
+        d.settle_wanted();
+        Some(d)
+    }
+
     /// Becomes this file's load after its imports as another process kept it, if one did that fits: the forms it ran.
     pub(super) fn resume_stored(&mut self, key: &Key, src: &str) -> usize {
-        let Some((d, past)) = self.stored(key, src) else { return 0 };
+        let Some(place) = place(key, self.registry) else { return 0 };
+        let Some((d, past)) = self.stored(place, |past| key.plain_so_far(past) && past.begins(&self.files[ROOT as usize], src)) else { return 0 };
         let run = past.run;
         // A coordinate reload can start here just as it can after a cold load's imports.
         if ONE_SHOT.get() == Some(true) && key.coordinates_of.is_none() && d.g.nodes.len() <= NODES {
@@ -351,12 +415,12 @@ impl Doc {
         run
     }
 
-    fn stored(&self, key: &Key, src: &str) -> Option<(Doc, Past)> {
+    fn stored(&self, place: u128, accepts: impl FnOnce(&Past) -> bool) -> Option<(Doc, Past)> {
         let registry = self.registry;
-        let parts = Parts::open(KIND, place(key, registry)?)?;
+        let parts = Parts::open(KIND, place)?;
         let head = parts.read(0)?;
         let (past, (files, records)) = Head::load(&mut Loader::new(&head, registry))?;
-        if !key.plain_so_far(&past) || !past.begins(&self.files[ROOT as usize], src) {
+        if !accepts(&past) {
             return None;
         }
         if let Some(dir) = load::asks_again_of()

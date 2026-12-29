@@ -195,7 +195,8 @@ pub fn run_asserts_starting(
             motion_stopped = true;
             Some(Evidence::Unsolved(e))
         } else {
-            None
+            // What a wire is cut, laid and fitted by was read as numbers: the claim reads none of what they may turn on.
+            v.doc.either.as_ref().filter(|_| name.starts_with("wiring:")).map(|why| Evidence::Unsolved(InkError::msg(why.clone())))
         };
         if let Some(reason) = skipped {
             let declared_at = v.doc.claim_declarations.get(&name).cloned();
@@ -311,6 +312,37 @@ pub fn run_asserts_starting(
         asserts.push(result);
     }
     Ok(AssertReport { asserts, imported_not_run })
+}
+
+/// The requirements that compare two constants, and fail: known with no search, so a caller short of time can say them first.
+/// Each is asked by itself and no event tells of it. One that cannot be is left to `run_asserts`, which says why.
+pub fn broken_constants(v: &mut ModelView) -> Vec<AssertResult> {
+    let broken = |x: &crate::AssertDef| {
+        let Claim::Value(f, cmp, plain) = x.claim else { return false };
+        let bound = x.bound.map_or(Some(plain), |b| v.doc.g.constant_value(b));
+        let open = v.doc.either.is_some() && x.name.starts_with("wiring:");
+        !open && v.doc.g.constant_value(f).zip(bound).is_some_and(|(value, bound)| !cmp.holds(value, bound))
+    };
+    let found: Vec<crate::AssertDef> = v.doc.asserts.iter().filter(|x| broken(x)).cloned().collect();
+    let answered = found.into_iter().filter_map(|x| {
+        let start = std::time::Instant::now();
+        let (check, terms) = asserted(v, x.claim, x.bound, x.res, (x.accuracy, x.quantity), &x.fixed, &x.terms, ClaimOptions::default()).ok()?;
+        (check.status == Status::Fails).then(|| AssertResult {
+            source: format!("{}:{}", x.file, x.line),
+            declared_at: v.doc.claim_declarations.get(&x.name).cloned(),
+            res: claim_res(x.res, None),
+            name: x.name,
+            claim: x.text,
+            setup: None,
+            check,
+            ms: start.elapsed().as_secs_f64() * 1e3,
+            cached: false,
+            terms,
+            accuracy_by: None,
+            at_witness: Vec::new(),
+        })
+    });
+    answered.collect()
 }
 
 // Public entry shared by assert runner and optimizer; keeps claim metadata explicit.

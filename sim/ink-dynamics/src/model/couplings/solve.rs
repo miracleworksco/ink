@@ -3,7 +3,7 @@ use super::validate::CouplingGeom;
 use super::{Friction, Reach, Site, along_joint, attach_component_error, push_joint_error, read_wrench};
 use crate::couple::{Balance, Blocks, Closure, Line as CoupleLine, MovePlan, Moved};
 use crate::model::inverse::size_of;
-use crate::model::{Model, ROUNDING, V3, Wrench, moves::Push};
+use crate::model::{InBearing, Model, ROUNDING, V3, Wrench, moves::Push};
 use ink_core::eval::Ctx;
 use ink_core::interval::add_up;
 use ink_core::v3::cross;
@@ -102,6 +102,7 @@ impl Model {
         unsplit: &mut Vec<(usize, String)>,
         nominal_only: bool,
         creep: &[f64],
+        in_bearing: &[InBearing],
     ) -> (Vec<f64>, Option<String>, Vec<usize>, Vec<Site>) {
         if self.couplings.is_empty() {
             return (Vec::new(), None, Vec::new(), Vec::new());
@@ -269,7 +270,7 @@ impl Model {
         // others with room, by what each passes with the losses in them.
         let (as_found, mut lossy, mut before, mut left, mut both_sides) = ((discovery.sites.clone(), f.to_vec(), scale.to_vec()), None, None, SHARINGS, false);
         let (units_info, settled) = loop {
-            let units_info = self.build_friction_units(ctx, &geom, &eqs, &tensions, &discovery, lossy.as_ref(), both_sides);
+            let units_info = self.build_friction_units(ctx, &geom, &eqs, &tensions, &discovery, lossy.as_ref(), both_sides, creep, in_bearing);
             let settled = match self.solve_losses_fixed_point(
                 &basis,
                 &read,
@@ -304,6 +305,13 @@ impl Model {
             f.copy_from_slice(&as_found.1);
             scale.copy_from_slice(&as_found.2);
         };
+        for ((s, x), more) in discovery.sites.iter_mut().zip(&settled.x).zip(&units_info.with_arm) {
+            for (k, w) in more.iter().enumerate().filter(|w| *w.1 != 0.0) {
+                f[k] -= x * w;
+                scale[k] += (x * w).abs();
+                s.weights[k] += w;
+            }
+        }
         unplaced.clone_from(&settled.unplaced);
         *unsplit = std::mem::take(&mut discovery.unsplit);
         let rounding: Vec<f64> = tension_noise.iter().zip(tension_scale.iter()).map(|(n, s)| n + ROUNDING * s).collect();

@@ -195,9 +195,57 @@ impl SolvedStudy {
         self.sol.ratio_between_reads(near, &|b| self.mixed(b)).map(|e| crate::Extreme { value: 1.0 / e.value, at: e.at })
     }
 
-    /// Away from the supports.
+    /// Away from the supports: the least read, which a cell not read can be under (`factor_unread`).
     pub fn min_safety_factor(&self) -> Result<crate::Extreme, String> {
-        self.sol.max_cell_ratio(&|p| self.yield_at(p), &|b| self.mixed(b)).map(|e| crate::Extreme { value: 1.0 / e.value, at: e.at })
+        let read = self.sol.max_cell_ratio(&|p| self.yield_at(p), &|b| self.mixed(b))?;
+        let e = self.beside_steps(read.value).unwrap_or(read);
+        Ok(crate::Extreme { value: 1.0 / e.value, at: e.at })
+    }
+
+    /// The most stress over yield past `above` in cells not of one material: a weak core, bent, is worst at the step, and
+    /// read only in the whole cells under it its factor came 22% high (a weak strip thinner than a cell, 29 times).
+    fn beside_steps(&self, above: f64) -> Option<crate::Extreme> {
+        self.with_own(|own| self.sol.max_stepped_ratio(above, own))
+    }
+
+    /// The least the factor can be in the cells it is not read in, where that is under `read`: a film thinner than a cell,
+    /// a stiffness that grades, a face oblique to the cells. Their strain is no one material's, so `read` may not be the least.
+    pub fn factor_unread(&self, read: f64) -> Option<crate::Extreme> {
+        let e = self.with_own(|own| self.sol.unread_ratio(&|b| self.mixed(b), own))?;
+        (1.0 / e.value < read).then(|| crate::Extreme { value: 1.0 / e.value, at: e.at })
+    }
+
+    fn with_own<T>(&self, read: impl FnOnce(crate::Own) -> Option<T>) -> Option<T> {
+        let (tape, ctx) = self.yield_field.as_ref()?;
+        if self.yield_strength.is_some() && self.stiffness.iter().all(|p| matches!(p, Stiffness::Value(_))) {
+            return None;
+        }
+        let (shape, shape_ctx) = &self.shape_field;
+        let range = |t: &crate::tape::Tape, ctx: &Ctx, lo: V3, hi: V3| {
+            let r = crate::eval::eval_interval(t, ctx, std::array::from_fn(|a| ink_core::interval::I::new(lo[a], hi[a])), None);
+            (r.lo, r.hi)
+        };
+        let values = |t: &crate::tape::Tape, ctx: &Ctx, pts: &[V3]| {
+            let mut v = Vec::new();
+            crate::eval::eval_points(t, ctx, pts, &mut v);
+            v
+        };
+        let over = |lo: V3, hi: V3| {
+            let [e, nu] = std::array::from_fn(|k| match &self.stiffness[k] {
+                Stiffness::Field(t, ctx) => range(t, ctx, lo, hi),
+                Stiffness::Value(v) => (*v, *v),
+            });
+            [e, nu, range(tape, ctx, lo, hi)]
+        };
+        let at = |pts: &[V3]| {
+            let [e, nu] = std::array::from_fn(|k| match &self.stiffness[k] {
+                Stiffness::Field(t, ctx) => values(t, ctx, pts),
+                Stiffness::Value(v) => vec![*v; pts.len()],
+            });
+            let (y, inside) = (self.yield_at(pts), values(shape, shape_ctx, pts));
+            (0..pts.len()).map(|i| [e[i], nu[i], if inside[i] <= 0.0 { y[i] } else { f64::INFINITY }]).collect()
+        };
+        read(crate::Own { over: &over, at: &at })
     }
 
     /// What a tenth of the part's volume reaches of a peak's metric (`Measured::widely`).
@@ -209,6 +257,22 @@ impl SolvedStudy {
             _ => return None,
         };
         read.ok().and_then(|v| v.first().copied()).filter(|v| *v > 0.0 && v.is_finite())
+    }
+
+    /// A peak metric's value outside its own support margin and those of grids two and four times as coarse (`Measured::clear`).
+    /// The supports' singular stress and the sharp corners' (`creases::Mask`) are left out there at one distance on
+    /// every grid of a claim: any other reason the peak may be unbounded stands. Whether it is on a curve finer than
+    /// its cells is not asked: such a read is under its peak, and these bound the part's from below alone.
+    pub(super) fn clear(&self, metric: &str, excluded: &[crate::lang::Excluded]) -> [Option<crate::lang::ClearPeak>; 3] {
+        let others: Vec<_> = excluded.iter().filter(|e| !matches!(e.key, "support-margin" | "sharp-corners")).cloned().collect();
+        [0, 1, 2].map(|doubled| {
+            let peak = match metric {
+                "max-stress" => self.sol.max_clear_scalar(doubled),
+                "min-safety-factor" => self.sol.max_clear_ratio(doubled, &|p| self.yield_at(p), &|b| self.mixed(b)).map(|e| crate::Extreme { value: 1.0 / e.value, at: e.at }),
+                _ => None,
+            }?;
+            (peak.value > 0.0 && peak.value.is_finite()).then(|| crate::lang::ClearPeak { value: peak.value, unbounded: self.unbounded(metric, &others, None) })
+        })
     }
 
     /// The field's rise between surface reads over the peak's read (`climbed_scalar`); at least 1.

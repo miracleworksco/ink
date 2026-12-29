@@ -1133,7 +1133,7 @@ impl Doc {
         for s in &mut stations {
             s.c = [self.along(s.o, plane.x), self.along(s.o, plane.y)];
         }
-        let fit = fit.unwrap_or_else(|| self.g.constant(0.01));
+        let fit = fit.unwrap_or_else(|| self.g.constant(DRIVE_FIT_MM));
         if let Some(t) = self.goes_wrong(&stations, &turns, sense, !open) {
             let text = format!(
                 "the {member} runs the way it does as the model loads all through the motion: at {t:.4} s it cannot, for it would cross itself, a wheel having lifted off \

@@ -276,6 +276,7 @@ impl Doc {
             self.provided.get_mut().remove(&ext);
         }
         self.configurations.clear();
+        self.weighing_sources.clear();
         *self.follow.get_mut() = None;
     }
 

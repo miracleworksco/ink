@@ -1,7 +1,7 @@
 //! What a drive loses lies between its lines and its wheels, never on a part its lines are clamped to or push: that part's
 //! own free body balances the lines whole, whichever way power passes.
 
-use super::super::{every_claim_at, model, near};
+use super::super::{every_claim_at, model, near, reacting};
 use ink_lang::claims::Status;
 
 /// A 2 kg carriage with no friction, 0.4 m/s2 speeding up and then slowing down: its own balance is 0.8 N along its
@@ -350,10 +350,9 @@ fn an_idler_that_gives_power_loses_its_own_and_no_more() {
 }
 
 /// A cord from a drum on the ground out along a turning arm, over an 8 mm wheel to a carriage pulled by 90 N, E 0.9: 100 N on
-/// its first run and 90 on its second, along x, are all that act on the wheel's bearing across its axis. Its friction is a
-/// moment about it. Read today a hundredth over along the cord, and with a force across it, as a gear's teeth would push.
+/// its first run and 90 on its second, along x, are all that act on the wheel's bearing across its axis, and the first alone
+/// on the drum's. What each loses is a moment about it, with no force across the cord, as a gear's teeth would push.
 #[test]
-#[ignore]
 fn a_cords_friction_puts_no_side_force_on_its_wheel() {
     let src = r#"(import "std") (gravity 0 0 0) (t-span 0 1s)
         (def on (lambda (a x y) (vec (- (* x (cos a)) (* y (sin a))) (+ (* x (sin a)) (* y (cos a))) 0)))
@@ -368,12 +367,334 @@ fn a_cords_friction_puts_no_side_force_on_its_wheel() {
           (relate w c (cable-span (vec (on a 150 -8) (on a (+ 300 s) -8)) 0N 0.9)))
         (assembly root (instance r (rig (* -0.36rad (- (/ t 1s) 0.5)) (* -100mm (- (/ t 1s) 0.5)))))
         (load pull root/r/c (force 90N 0N 0N))"#;
-    let m = model(src);
-    let (x, w) = (m.at_once(0.5), m.reactions.iter().position(|r| r.path == "root/r/w").unwrap());
+    let m = reacting(src, &["root/r/d"], false).unwrap_or_else(|e| panic!("{}", e.message));
+    let x = m.at_once(0.5);
     near(x.tensions[0], 100.0, 1e-3, "the first run, N");
-    let force = x.reactions[w].force;
-    near(force[0].abs(), 10.0, 1e-3, "along the cord, N");
-    near(force[1], 0.0, 1e-3, "across it, N");
+    for (path, along) in [("root/r/w", 10.0), ("root/r/d", 100.0)] {
+        let force = x.reactions[m.reactions.iter().position(|r| r.path == path).unwrap()].force;
+        near(force[0].abs(), along, 1e-3, &format!("{path}: along the cord, N"));
+        near(force[1], 0.0, 1e-3, &format!("{path}: across it, N"));
+    }
+}
+
+/// A hub on a floor plate, and an arm turning at its axis on a bracket bolted there; the arm's end plate carries a 10 mm wheel
+/// loaded by 200 N mm, on one run to the hub or a belt's two, E 0.8. Hauled in, the hub's motor gives 250 and loses 50, which
+/// the arm and its bracket give back; let out, the hub gives 160 and what the wheel loses is between it and its plate. The
+/// floor holds the load's 200 either way, whether the arm is one body or an assembly.
+#[test]
+fn what_holds_a_turning_arm_feels_what_its_hub_loses() {
+    let run = "(relate d w (cable-span (vec (on a 0 -10) (on a 100 -10)) 0N 0.8))";
+    let belt = "(relate d w (belt-span (vec (on a 0 -10) (on a 100 -10)) 50N 0.8)) (relate w d (belt-span (vec (on a 100 10) (on a 0 10)) 50N 0.8))";
+    for (lines, arm, (v, wants)) in [run, belt]
+        .into_iter()
+        .flat_map(|l| ["bar", "arm"].map(|a| (l, a)))
+        .flat_map(|(l, a)| [(-30, [-200.0, 50.0, 50.0, 0.0, -250.0]), (30, [-200.0, -40.0, -40.0, -40.0, -160.0])].map(|w| (l, a, w)))
+    {
+        let src = format!(
+            r#"(import "std") (gravity 0 0 0) (t-span 0 1s)
+            (def on (lambda (a x y) (vec (- (* x (cos a)) (* y (sin a))) (+ (* x (sin a)) (* y (cos a))) 0)))
+            (body wheel (shape (cylinder-z 10 4)) (attr mass 0.001g)) (body bar (shape (move (box 20 5 4) 0 0 -30)) (attr mass 0.001g))
+            (assembly arm (instance bar bar))
+            (assembly (rig (a 0rad) (s 0mm))
+              (instance floor bar (at)) (instance bracket bar (at (frame-of floor)))
+              (instance k {arm} (at (frame-of bracket)) (turn z a) (effort-limits -1e4N*mm 1e4N*mm)) (instance plate bar (at (frame-of k)))
+              (instance d wheel (at (frame-of floor)) (turn z (+ a (* 1rad (/ s 10mm)))) (effort-limits -1e4N*mm 1e4N*mm))
+              (instance w wheel (at (move 100 0 0) (frame-of plate)) (turn z (* 1rad (/ s 10mm))))
+              {lines})
+            (assembly root (instance r (rig (* 0.7rad (/ t 1s)) (* {v}mm (/ t 1s)))))
+            (load drag root/r/w (torque 0 0 200N*mm))"#
+        );
+        let paths = ["root/r/floor", "root/r/bracket", "root/r/k", "root/r/plate", "root/r/d"];
+        let m = reacting(&src, &paths, false).unwrap_or_else(|e| panic!("{}", e.message));
+        let x = m.at_once(0.5);
+        for (path, want) in paths.into_iter().zip(wants) {
+            let held = x.reactions[m.reactions.iter().position(|r| r.path == path).unwrap()].moment[2];
+            near(held, want, 1e-3, &format!("{path}, {arm}, {v} mm/s, {lines}: about the axis, N mm"));
+        }
+    }
+}
+
+/// An arm or an elbow whose drive stands for now (`max`) holds what it carries as a bracket does. The hub and the arm stand on
+/// brackets of one floor, and the elbow on the arm's end carries a 10 mm wheel loaded by 200 N mm, E 0.8. Arm stopped: a belt
+/// hauled in pulls 200 N mm on hub and wheel, and let out 160, the arm holding the rest, 40. Arm turning, elbow stopped: what
+/// the hub loses, 50, is the arm's to hold, and the elbow holds the wheel, 200 on it both ways.
+#[test]
+fn a_stopped_arm_holds_what_it_carries_as_a_bracket_does() {
+    let still = "(max 0.6rad a)";
+    let run = |a: &str| format!("(relate d w (cable-span (vec (on {a} 0 -10) (on {a} 100 -10)) 0N 0.8))");
+    let belt = |a: &str| format!("(relate d w (belt-span (vec (on {a} 0 -10) (on {a} 100 -10)) 50N 0.8)) (relate w d (belt-span (vec (on {a} 100 10) (on {a} 0 10)) 50N 0.8))");
+    for (a, v, lines, wants) in
+        [(still, 30, belt(still), [-160.0, -40.0, -40.0, -40.0]), (still, -30, belt(still), [-200.0, 0.0, 0.0, 0.0]), ("a", -30, run("a"), [-250.0, 50.0, 50.0, 0.0])]
+    {
+        let src = format!(
+            r#"(import "std") (gravity 0 0 0) (t-span 0 1s)
+            (def on (lambda (a x y) (vec (- (* x (cos a)) (* y (sin a))) (+ (* x (sin a)) (* y (cos a))) 0)))
+            (body wheel (shape (cylinder-z 10 4)) (attr mass 0.001g)) (body bar (shape (move (box 20 5 4) 0 0 -30)) (attr mass 0.001g))
+            (assembly (rig (a 0rad) (s 0mm))
+              (instance floor bar (at)) (instance under bar (at (frame-of floor))) (instance bracket bar (at (frame-of floor)))
+              (instance d wheel (at (frame-of under)) (turn z (+ {a} (* 1rad (/ s 10mm)))) (effort-limits -1e4N*mm 1e4N*mm))
+              (instance k bar (at (frame-of bracket)) (turn z {a}) (effort-limits -1e4N*mm 1e4N*mm))
+              (instance elbow bar (at (move 100 0 0) (frame-of k)) (turn z (- {still} 0.6rad)) (effort-limits -1e4N*mm 1e4N*mm))
+              (instance w wheel (at (frame-of elbow)) (turn z (* 1rad (/ s 10mm))))
+              {lines})
+            (assembly root (instance r (rig (* 1rad (/ t 1s)) (* {v}mm (/ t 1s)))))
+            (load drag root/r/w (torque 0 0 200N*mm))"#
+        );
+        let paths = ["root/r/under", "root/r/bracket", "root/r/k", "root/r/elbow"];
+        let m = reacting(&src, &paths, false).unwrap_or_else(|e| panic!("{}", e.message));
+        let x = m.at_once(0.5);
+        for (path, want) in paths.into_iter().zip(wants) {
+            let held = x.reactions[m.reactions.iter().position(|r| r.path == path).unwrap()].moment[2];
+            near(held, want, 1e-3, &format!("{path}, arm at {a}, {v} mm/s: about its axis, N mm"));
+        }
+    }
+}
+
+/// The arm above at `a` as `given`, hauled in with 60 N mm of its own on it, on a belt or one run of cord of efficiency `e`,
+/// its motor's limits `limits`.
+fn hauled(a: &str, given: &str, belt: bool, e: f64, limits: &str) -> String {
+    let run = |from: &str, to: &str, kind: &str, y: i32, (x, z): (i32, i32)| format!("(relate {from} {to} ({kind} (vec (on {a} {x} {y}) (on {a} {z} {y})) 50N {e}))");
+    let lines = match belt {
+        true => run("d", "w", "belt-span", -10, (0, 100)) + &run("w", "d", "belt-span", 10, (100, 0)),
+        false => run("d", "w", "cable-span", -10, (0, 100)).replace("50N", "0N"),
+    };
+    format!(
+        r#"(import "std") (gravity 0 0 0) (t-span 0 1s)
+        (def on (lambda (a x y) (vec (- (* x (cos a)) (* y (sin a))) (+ (* x (sin a)) (* y (cos a))) 0)))
+        (body wheel (shape (cylinder-z 10 4)) (attr mass 0.001g)) (body bar (shape (move (box 20 5 4) 0 0 -30)) (attr mass 0.001g))
+        (assembly (rig (a 0rad) (s 0mm))
+          (instance bracket bar (at)) (instance d wheel (at) (turn z (+ {a} (* 1rad (/ s 10mm)))) (effort-limits -1e4N*mm 1e4N*mm))
+          (instance k bar (at (frame-of bracket)) (turn z {a}) (effort-limits {limits}))
+          (instance w wheel (at (move 100 0 0) (frame-of k)) (turn z (* 1rad (/ s 10mm))))
+          {lines})
+        (assembly root (instance r (rig {given} (* -30mm (/ t 1s)))))
+        (load drag root/r/w (torque 0 0 200N*mm)) (load own root/r/k (torque 0 0 60N*mm))"#
+    )
+}
+
+/// The arm above, hauled in with 60 N mm of its own on it: bolted, it and its bracket hold 60 and no more, the hub's 50 lost in
+/// the hub's own bearing. So they do parked, by a `max` or by the motion given. While it turns, E does not say whether the arm
+/// holds that 50 or the bearing does: 10, or 60 as near a turn back as may be, and a limit between is not settled. An arm that
+/// outruns its hub turns it the other way in its bearing, which could then only drive it: 10.
+#[test]
+fn a_parked_arm_holds_what_it_carries_as_a_bracket_does() {
+    use Status::{Fails, Holds, Unknown};
+    let arms = [
+        ("(max 0.6rad a)", "(* 0.1rad (/ t 1s))", -60.0, [Fails, Holds]),
+        ("a", "0.6rad", -60.0, [Fails, Holds]),
+        ("a", "(+ 0.6rad (* 0.3rad (- (/ t 1s) 0.5137) (- (/ t 1s) 0.5137)))", -10.0, [Unknown, Holds]),
+        ("a", "(* 9rad (/ t 1s))", -10.0, [Holds, Holds]),
+    ];
+    for ((a, given, want, limits), belt) in arms.into_iter().flat_map(|x| [(x, false), (x, true)]) {
+        let asks = "(def held (abs (/ (nth (reaction root/r/bracket (at)) 5) 1N*mm))) (require tight (value held < 35)) (require loose (value held < 65))";
+        let src = hauled(a, given, belt, 0.8, "-1e4N*mm 1e4N*mm") + asks;
+        let m = reacting(&src, &["root/r/bracket", "root/r/k"], false).unwrap_or_else(|e| panic!("{}", e.message));
+        let x = m.at_once(0.5);
+        for r in &x.reactions[..2] {
+            near(r.moment[2], want, 1e-3, &format!("arm at {a}, {given}: about its axis, N mm"));
+        }
+        near(x.effort[m.actuators.iter().position(|a| a.path == "root/r/d").unwrap()], -250.0, 1e-3, "the hub's motor, N mm");
+        let claims = every_claim_at(&src, &[]);
+        let status = ["tight", "loose"].map(|n| claims.iter().find(|c| c.0 == n).unwrap().1);
+        assert_eq!(status, limits, "arm at {a}, {given}: {claims:?}");
+    }
+}
+
+/// An arm no motor holds, `own` N mm on it, hauled in by two hubs, E 0.7: by its first line, a cord or a belt, to a wheel of a
+/// motor, and by a cord that loses 60 N mm hauling 140. The limits are of the first wheel's motor and of the second hub's.
+fn two_hubs(own: i32, belt: bool, limits: [&str; 2]) -> String {
+    let line = |n: i32, z: i32, belt: bool| {
+        let (hub, wheel) = (format!("(at (move 0 0 {z}))"), format!("(at (move 80 0 {z}) (frame-of k))"));
+        let (given, motor) = if n == 1 { ("-1e4N*mm 1e4N*mm", format!("(effort-limits {})", limits[0])) } else { (limits[1], String::new()) };
+        let run = |from: &str, to: &str, kind: &str, y: i32, (x, u): (i32, i32)| {
+            format!("(relate {from}{n} {to}{n} ({kind} (vec (on a {x} {y} {z}) (on a {u} {y} {z})) {} 0.7))", if belt { "50N" } else { "0N" })
+        };
+        let lines = if belt { run("d", "w", "belt-span", -10, (0, 80)) + &run("w", "d", "belt-span", 10, (80, 0)) } else { run("d", "w", "cable-span", -10, (0, 80)) };
+        format!(
+            "(instance d{n} wheel {hub} (turn z (+ a (* 1rad (/ s 10mm)))) (effort-limits {given})) (instance w{n} wheel {wheel} (turn z (* 1rad (/ s 10mm))) {motor})
+             {lines}"
+        )
+    };
+    format!(
+        r#"(import "std") (gravity 0 0 0) (t-span 0 1s)
+        (def on (lambda (a x y z) (vec (- (* x (cos a)) (* y (sin a))) (+ (* x (sin a)) (* y (cos a))) z)))
+        (body wheel (shape (cylinder-z 10 4)) (attr mass 0.001g)) (body bar (shape (move (box 20 5 4) 0 0 -30)) (attr mass 0.001g))
+        (assembly (rig (a 0rad) (s 0mm)) (instance k bar (at) (turn z a)) {} {})
+        (assembly root (instance r (rig (+ 0.6rad (* 0.3rad (/ t 1s))) (* -30mm (/ t 1s)))))
+        (load own root/r/k (torque 0 0 {own}N*mm)) (load drag root/r/w2 (torque 0 0 140N*mm))"#,
+        line(1, 0, belt),
+        line(2, 100, false)
+    )
+}
+
+/// An arm no motor holds, 200 N mm on it, hauled in by two hubs, E 0.7: its first cord holds it. With 60 N mm of the second
+/// cord's loss on the arm and its own there too, 9.8 N; with either in its hub's bearing 14, and with both 20, which is more
+/// than the two move it by one at a time.
+#[test]
+fn two_losses_that_move_one_cord_are_not_taken_one_at_a_time() {
+    let src = two_hubs(200, false, ["-1e4N*mm 1e4N*mm"; 2]) + "(require under (value (nth (tension root/r/d1 root/r/w1) 0) < 19N))";
+    let m = reacting(&src, &["root/r/k"], false).unwrap_or_else(|e| panic!("{}", e.message));
+    near(m.at_once(0.5).tensions[0], 9.8, 1e-3, "both losses on the arm, N");
+    let claims = every_claim_at(&src, &[]);
+    assert_eq!(claims.iter().find(|c| c.0 == "under").unwrap().1, Status::Unknown, "20 N with both in their bearings: {claims:?}");
+}
+
+/// The hub loses 50 N mm. With 20 on the arm its joint reads +30 but can carry anything down to -20,
+/// including zero. The slight eccentricity gives the spin a band too. The cord above reads 9.8 N but
+/// can pull with 20. Even at one moment neither reading settles a limit inside.
+#[test]
+fn a_joint_or_line_fails_only_when_every_placement_of_the_loss_fails() {
+    use Status::{Fails, Holds, Unknown};
+    let turning = hauled("a", "(* 0.3rad (/ t 1s))", true, 0.8, "-1e4N*mm 1e4N*mm").replace("60N*mm", "20N*mm");
+    let arm = turning.replace("(cylinder-z 10 4)", "(move (cylinder-z 10 4) 0.01 0 0)")
+        + "(def m (nth (reaction root/r/k (at)) 5))
+           (require inside (value (abs m) < 5N*mm)) (require opposite (value (abs m) > 5N*mm))
+           (require outside (value m > 31N*mm)) (require clear (value m > -21N*mm))
+           ; a limit it is past at 0.5 s alone, which is between the moments read, with the loss in the bearing: -20 there
+           (require between (value (- m (- -19.9N*mm (* 20N*mm (abs (- (/ t 1s) 0.5))))) > 0N*mm))";
+    let cord = two_hubs(200, false, ["-1e4N*mm 1e4N*mm"; 2])
+        + "(def pull (nth (tension root/r/d1 root/r/w1) 0))
+           (require inside (value pull > 14N)) (require opposite (value pull < 14N))
+           (require outside (value pull > 21N)) (require clear (value pull > 9N))";
+    for src in [arm, cord] {
+        let motion = every_claim_at(&src, &[]);
+        let point = super::claims_at_moment(&src, 0.5);
+        for (name, want) in [("inside", Unknown), ("opposite", Unknown), ("outside", Fails), ("clear", Holds)] {
+            assert_eq!(motion.iter().find(|c| c.0 == name).unwrap().1, want, "{name} over the motion: {src}");
+            assert_eq!(point.iter().find(|c| c.0 == name).unwrap().1, want, "{name} at 0.5 s: {src}");
+        }
+        for c in motion.iter().filter(|c| c.0 == "between") {
+            assert_eq!(c.1, Unknown, "over the motion: {src}");
+        }
+    }
+}
+
+/// A gear beside it holds the arm, 30 N mm on it one way, and the 60 a hub loses may be on the arm the other way: 30 either way
+/// with the loss at either place, and nothing with half of it at each. Teeth push apart whichever way they drive, so the gear's
+/// push away from the arm is 0.2 N or so at both ends of that and none between: no limit under those is settled.
+#[test]
+fn a_loss_that_turns_the_power_round_is_read_where_it_turns() {
+    use Status::{Fails, Holds, Unknown};
+    let src = r#"(import "std") (gravity 0 0 0) (t-span 0 1s)
+        (def on (lambda (a x y z) (vec (- (* x (cos a)) (* y (sin a))) (+ (* x (sin a)) (* y (cos a))) z)))
+        (body wheel (shape (cylinder-z 10 4)) (attr mass 0.001g)) (body bar (shape (move (box 20 5 4) 0 0 -30)) (attr mass 0.001g))
+        (body gear (shape (extrude-z (involute-gear-2d 20 5 20 0) -4 4)) (attr mass 0.01g))
+        (assembly (rig (a 0rad) (s 0mm)) (instance k bar (at) (turn z a)) (instance kg gear (at (frame-of k)))
+          (instance g gear (at (move 100 0 0)) (turn z (- 0rad a)) (effort-limits -1e4N*mm 1e4N*mm)) (relate g kg (gear-mesh 20 20 5 20 0 0.8))
+          (instance d wheel (at (move 0 0 100)) (turn z (+ a (* 1rad (/ s 10mm)))) (effort-limits -1e4N*mm 1e4N*mm))
+          (instance w wheel (at (move 80 0 100) (frame-of k)) (turn z (* 1rad (/ s 10mm))))
+          (relate d w (cable-span (vec (on a 0 -10 100) (on a 80 -10 100)) 0N 0.7)))
+        (assembly root (instance r (rig (* 0.3rad (/ t 1s)) (* -30mm (/ t 1s)))))
+        (load own root/r/k (torque 0 0 30N*mm)) (load drag root/r/w (torque 0 0 140N*mm))
+        (def push (abs (nth (reaction root/r/g (at (rot-z (* 0.3rad (/ t 1s))))) 0)))
+        (require inside (value push < 0.1N)) (require opposite (value push > 0.1N)) (require some (value push > 0.001N))
+        (require outside (value push > 1N)) (require clear (value push < 1N))"#;
+    let (motion, point) = (every_claim_at(src, &[]), super::claims_at_moment(src, 0.5));
+    for (name, want) in [("inside", Unknown), ("opposite", Unknown), ("some", Unknown), ("outside", Fails), ("clear", Holds)] {
+        assert_eq!(motion.iter().find(|c| c.0 == name).unwrap().1, want, "{name} over the motion: {motion:?}");
+        assert_eq!(point.iter().find(|c| c.0 == name).unwrap().1, want, "{name} at 0.5 s: {point:?}");
+    }
+    // A bearing it is on may carry as much more as the push takes off it: x is the line between the gears.
+    let m = super::super::reacting(src, &["root/r/g"], false).unwrap_or_else(|e| panic!("{}", e.message));
+    let g = m.reactions.iter().position(|r| r.path == "root/r/g").unwrap();
+    let (push, moved) = (m.at(0.5).reactions[g].force[0].abs(), m.bearing_moves(g, 0.5).iter().map(|d| d.0[0].abs()).sum::<f64>());
+    assert!(push > 0.1 && moved >= push - 1e-4, "{moved} of {push}");
+}
+
+/// Two gears of different ratio alone hold an elbow, a cord-turned wheel on each link. With both losses on the links the gears' motors
+/// give 150 and -120 N mm, with either in its bearing -30 or 30 and 0, with both -150 and 120, and with half of each nothing at
+/// all. So the teeth push the forearm out by 2.18 N at the most and by nothing at the least, which no loss moving alone finds: 0.182.
+#[test]
+fn losses_that_turn_the_power_round_in_two_couplings_at_once_are_not_settled_one_at_a_time() {
+    use Status::{Holds, Unknown};
+    let gear = |n: i32| format!("(body g{n} (shape (extrude-z (involute-gear-2d {n} 5 20 0) -4 4)) (attr mass 0.01g))");
+    let src = format!(
+        r#"(import "std") (gravity 0 0 0) (t-span 0 1s)
+        (def at-k (lambda (a x) (vec (+ (* x (cos a)) (* 10 (sin a))) (- (* x (sin a)) (* 10 (cos a))) 50)))
+        (def at-f (lambda (a b x) (vec (+ (* 100 (cos a)) (+ (* x (cos (+ a b))) (* 10 (sin (+ a b))))) (+ (* 100 (sin a)) (- (* x (sin (+ a b))) (* 10 (cos (+ a b))))) 100)))
+        {} {} {} (body wheel (shape (cylinder-z 10 4)) (attr mass 0.001g)) (body bar (shape (move (box 20 5 4) 0 0 -300)) (attr mass 0.001g))
+        (assembly (rig (a 0rad) (b 0rad) (c 0rad)) (instance k bar (at) (turn z a)) (instance f bar (at (move 100 0 0) (frame-of k)) (turn z b))
+          (instance m1 g20 (at) (turn z (- a b)) (effort-limits -1e7N*mm 1e7N*mm)) (instance m2 g16 (at (move 0 0 20)) (turn z (- a (* 1.5 b))) (effort-limits -1e7N*mm 1e7N*mm))
+          (instance f1 g20 (at (rot-z 9deg) (frame-of f))) (instance f2 g24 (at (rot-z 7.5deg) (move 0 0 20) (frame-of f)))
+          (relate m1 f1 (gear-mesh 20 20 5 20 0 1)) (relate m2 f2 (gear-mesh 16 24 5 20 0 1))
+          (instance d wheel (at (move 0 0 50)) (turn z (+ a c)) (effort-limits -1e7N*mm 1e7N*mm)) (instance w1 wheel (at (move 80 0 50) (frame-of k)) (turn z c))
+          (relate d w1 (cable-span (vec (at-k a 0) (at-k a 80)) 0N 0.7))
+          (instance p wheel (at (move 100 0 100) (frame-of k)) (turn z (+ b c)) (effort-limits -1e7N*mm 1e7N*mm)) (instance w2 wheel (at (move 80 0 100) (frame-of f)) (turn z c))
+          (relate p w2 (cable-span (vec (at-f a b 0) (at-f a b 80)) 0N 0.7)))
+        (assembly root (instance r (rig (+ 0.3rad (* 0.3rad (/ t 1s))) (+ 0.5rad (* 0.3rad (/ t 1s))) (* -3rad (/ t 1s)))))
+        (load n1 root/r/k (torque 0 0 -140N*mm)) (load n2 root/r/f (torque 0 0 30N*mm)) (load n3 root/r/w1 (torque 0 0 140N*mm)) (load n4 root/r/w2 (torque 0 0 140N*mm))
+        ; the cord on the forearm pulls it in with 14 N
+        (def push (- (* 14N (cos (+ 0.5rad (* 0.3rad (/ t 1s))))) (nth (reaction root/r/f (at (rot-z (+ 0.3rad (* 0.3rad (/ t 1s)))))) 0)))
+        (require under (value push < 0.17N)) (require over (value push > 0.17N))"#,
+        gear(20),
+        gear(16),
+        gear(24)
+    );
+    let (motion, point) = (every_claim_at(&src, &[]), super::claims_at_moment(&src, 0.5));
+    for (name, want) in [("under", Unknown), ("over", Unknown), ("effort-limits:root/r/d", Holds)] {
+        assert_eq!(motion.iter().find(|c| c.0 == name).unwrap().1, want, "{name} over the motion: {motion:?}");
+        assert_eq!(point.iter().find(|c| c.0 == name).unwrap().1, want, "{name} at 0.5 s: {point:?}");
+    }
+}
+
+/// The motor that cord turns gives 10 mm of its pull, 98 to 200 N mm, and one at a time the losses leave it under 182. With 30 on
+/// the arm and a belt, the second hub's loss on the arm has the belt drive its hub: in that hub's bearing the first drives, and
+/// has a loss of its own to place, 30 N mm on the motor and 51.5 N in the belt, where one at a time it is 21 and 51.05. Past what
+/// they do together it holds, as the second hub's motor, hauling its 140 at 200 whatever the others do, and beside another such
+/// arm, whose losses move nothing here.
+#[test]
+fn losses_that_move_one_line_are_found_every_way_they_fall_together() {
+    use Status::{Holds, Unknown};
+    for (own, belt, limits, most, pull, want) in [
+        (200, false, "-190N*mm 190N*mm", 190, 19.0, Unknown),
+        (200, false, "-210N*mm 210N*mm", 206, 20.5, Holds),
+        (30, true, "-1e4N*mm 25N*mm", 40, 51.3, Unknown),
+        (30, true, "-1e4N*mm 33N*mm", 45, 51.6, Holds),
+    ] {
+        let asks = format!(
+            "(load own2 root/q/k (torque 0 0 {own}N*mm)) (load drag2 root/q/w2 (torque 0 0 140N*mm))
+             (require rms (value (/ (effort-rms root/r/w1) 1N*mm) < {most})) (require apart (value (/ (effort-rms root/r/d2) 1N*mm) < 210))
+             (require pull (value (nth (tension root/r/d1 root/r/w1) 0) < {pull}N))"
+        );
+        let both = |src: String| src.replace("(assembly root ", "(assembly root (instance q (rig (+ 0.4rad (* 0.2rad (/ t 1s))) (* -20mm (/ t 1s)))) ");
+        let claims = every_claim_at(&(both(two_hubs(own, belt, [limits, "-210N*mm 210N*mm"])) + &asks), &[]);
+        let said = ["effort-limits:root/r/w1", "rms", "pull", "effort-limits:root/r/d2", "apart"].map(|n| claims.iter().find(|c| c.0 == n).unwrap().1);
+        assert_eq!(said, [want, want, want, Holds, Holds], "{own} N mm on the arm, {limits}: {claims:?}");
+    }
+}
+
+/// So does its motor, its limits asked there: while the arm turns, however near a turn back and for however short a time the hub
+/// turns so in its bearing, they hold only where they would at 10 and at 60, and fail only where all between is past them. Nothing
+/// is left open where the hub loses nothing or the arm outruns it. Parked, friction may hold some of the 60.
+#[test]
+fn a_turning_arms_motor_is_held_to_its_limits_wherever_its_hub_loses() {
+    use Status::{Fails, Holds, Unknown};
+    let back = "(+ 0.6rad (* 0.3rad (- (/ t 1s) 0.5137) (- (/ t 1s) 0.5137)))";
+    let slows = "(+ (* 2.9rad (/ t 1s)) (* 333rad (- (/ t 1s) 0.5137) (- (/ t 1s) 0.5137) (- (/ t 1s) 0.5137)))";
+    let asked = [
+        (back, 0.8, "-35N*mm 35N*mm", Unknown),
+        (back, 0.8, "-35N*mm 1e4N*mm", Unknown),
+        (back, 0.8, "-1e4N*mm 5N*mm", Holds),
+        (back, 0.8, "-65N*mm 65N*mm", Holds),
+        (back, 0.8, "-5N*mm 5N*mm", Fails),
+        (back, 1.0, "-35N*mm 35N*mm", Fails),
+        (slows, 0.8, "-35N*mm 35N*mm", Unknown),
+        ("(* 9rad (/ t 1s))", 0.8, "-35N*mm 35N*mm", Holds),
+        ("0.6rad", 0.8, "-35N*mm 35N*mm", Unknown),
+        ("0.6rad", 0.8, "-65N*mm 65N*mm", Holds),
+    ];
+    let rms = [5, 35, 65].map(|n| format!("(require rms-{n} (value (/ (effort-rms root/r/k) 1N*mm) < {n}))")).concat();
+    for ((given, e, limits, want), belt) in asked.into_iter().flat_map(|x| [(x, false), (x, true)]) {
+        let claims = every_claim_at(&(hauled("a", given, belt, e, limits) + &rms), &[]);
+        let said = |name: &str| claims.iter().find(|c| c.0 == name).unwrap();
+        assert_eq!(said("effort-limits:root/r/k").1, want, "arm at {given}, E {e}, {limits}: {claims:?}");
+        if (given, e) == (back, 0.8) {
+            assert_eq!(["rms-5", "rms-35", "rms-65"].map(|n| said(n).1), [Fails, Unknown, Holds], "{claims:?}");
+        }
+        if given == slows {
+            assert_eq!(said("rms-35").1, Holds, "open for 20 ms of the second alone: {claims:?}");
+        }
+    }
 }
 
 /// A wheel's share of a loss is as its lines' pull times its speed. A 2 kg carriage let down on a slack chain: its motor's

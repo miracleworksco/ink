@@ -379,6 +379,31 @@ fn requirement_answers_preserve_uncertainty_and_only_seek_the_shown_inputs() {
 }
 
 #[test]
+fn a_wiring_fault_no_one_named_is_a_failure_and_the_rest_of_its_search_no_row() {
+    let report = r#"{"ok":true,"requirements":[
+        {"name":"wiring:signal/root/a/CANH","verdict":"no","strength":"proven","searched_for_faults":true,"left_out":["a case was not allowed"],
+         "notes":["root/b/CANL is can-l, and root/a/CANH is can-h","change: bring root/b/CANL to root/a/CANL"]},
+        {"name":"off","verdict":"no","strength":"proven","searched_for_faults":true,"notes":["it stays lit"]},
+        {"name":"small","verdict":"no","strength":"proven","searched_for_faults":true,"notes":["bare metal"]},
+        {"name":"wiring:power/root/a/in","verdict":"not settled","searched_for_faults":true,"why":"no fault found"},
+        {"name":"small","verdict":"yes","strength":"proven"},
+        {"name":"other","verdict":"no"}
+    ]}"#;
+    let run = parse_require(report, &["small".into()]).unwrap();
+    let said: Vec<_> = run.results.iter().map(|r| (r.id.as_str(), r.status, r.detail.as_str())).collect();
+    assert_eq!(
+        said,
+        [
+            ("require:small", CheckOutcome::Pass, "proven"),
+            ("require:wiring:signal/root/a/CANH", CheckOutcome::Fail, "root/b/CANL is can-l, and root/a/CANH is can-h\nchange: bring root/b/CANL to root/a/CANL"),
+            ("require:off", CheckOutcome::Fail, "it stays lit"),
+            ("require:small#found", CheckOutcome::Fail, "bare metal"),
+        ]
+    );
+    assert_eq!((run.passed, run.failed, run.unfinished_requirements), (1, 3, None));
+}
+
+#[test]
 fn a_failed_bend_says_which_part_and_why() {
     let report = r#"{"ok":true,"warnings":[],"coverage_line":"failed: manufacturing","press_brake":{"parts":{
         "cover":{"rules":"generic air bending","issues":["Bend 1 has inside radius 0.991 mm, under the 1.600 mm least for 1.6002 mm stock (1 T)"]},
@@ -404,4 +429,25 @@ fn the_catalog_root_comes_before_ink_paths_own() {
 fn an_empty_stop_without_sources_is_a_timeout() {
     let raw = r#"{"ok":true,"stopped":true,"requirements":[]}"#;
     assert!(parse_require(raw, &["gap".into()]).unwrap_err().to_string().contains("timed out"));
+}
+
+#[test]
+fn a_killed_search_keeps_only_whole_answers_from_one_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("answers");
+    let names = ["bad".into(), "limited".into(), "unfinished".into()];
+    let first = r#"{"scope":{"sources":"00000000000000000000000000000001"}}
+{"row":{"name":"bad","verdict":"no"}}
+{"case_sources":{"extra.ink":"00000000000000000000000000000002"}}
+{"row":{"name":"limited","strength":"proven","verdict":"yes"},"one_value":true}
+"#;
+    let last = r#"{"scope":{"sources":"00000000000000000000000000000003"},"row":{"name":"unfinished","verdict":"yes"}}"#;
+    std::fs::write(&file, format!("{first}{last}")).unwrap();
+    let run = interrupted(dir.path(), &names).unwrap();
+    assert_eq!(run.sources, Some(1));
+    assert_eq!(run.case_sources, vec![(PathBuf::from("extra.ink"), Some(2))]);
+    assert_eq!(run.results.iter().map(|r| &r.status).collect::<Vec<_>>(), [&CheckOutcome::Fail, &CheckOutcome::Warn]);
+    assert!(run.stopped && run.unfinished_requirements == Some(1));
+    std::fs::write(&file, format!("{first}{last}\n")).unwrap();
+    assert!(interrupted(dir.path(), &names).is_err());
 }

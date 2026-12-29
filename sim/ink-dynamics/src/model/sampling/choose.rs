@@ -392,7 +392,7 @@ impl Model {
             }
             for (&(t, j), m) in moments.iter().zip(&at) {
                 let s = steps[j];
-                if t == span_mid(s) && found.iter().any(|&k| m.eased_margin(k, tol(k)) >= 0.0 && self.rating_dip(k, s, m.effort[k], tol(k))) {
+                if t == span_mid(s) && found.iter().any(|&k| self.eased_margin(k, m, tol(k)) >= 0.0 && self.effort_ends(k, m).iter().any(|&e| self.rating_dip(k, s, e, tol(k)))) {
                     bent.insert(j);
                 }
             }
@@ -428,7 +428,7 @@ impl Model {
                 continue;
             }
             let m = self.moment(span_mid(s), &rest);
-            if m.unsolved.is_none() && available.iter().any(|&k| self.limit_undecided(k, s, m.effort[k], tol(k))) {
+            if m.unsolved.is_none() && available.iter().any(|&k| self.effort_ends(k, &m).iter().any(|&e| self.limit_undecided(k, s, e, tol(k)))) {
                 loose.push(s);
             }
         }

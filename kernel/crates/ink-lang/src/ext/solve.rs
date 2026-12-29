@@ -112,6 +112,12 @@ pub trait ParamProvider: Send + Sync {
     fn error(&self, _params: &[f64], _t: f64) -> Option<Vec<f64>> {
         None
     }
+    /// Signed offsets for a numeric comparison. The default error covers
+    /// both directions. Providers with unequal sides still give the larger
+    /// width in `error` for consumers that need a symmetric band.
+    fn error_intervals(&self, params: &[f64], t: f64) -> Option<Vec<I>> {
+        Some(self.error(params, t)?.into_iter().map(|w| I::new(-w, w)).collect())
+    }
     fn note(&self) -> Option<String> {
         None
     }
