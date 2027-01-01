@@ -872,7 +872,7 @@ fn waiting_clearances_replay_the_parent_cut_over_its_own_span() {
     let along = g.0.sub(x, t);
     let mut row = (0..32).map(|i| g.slab(along, i as f64, 0.25)).collect::<Vec<_>>();
     while row.len() > 1 {
-        row = row.chunks_exact(2).map(|p| g.0.min(p[0], p[1])).collect();
+        row = row.as_chunks::<2>().0.iter().map(|&[a, b]| g.0.min(a, b)).collect();
     }
     let field = row[0];
     let bar = g.cuboid([16., 0., 0.], [16., 1., 1.]);

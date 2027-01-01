@@ -6,7 +6,7 @@ import { FAR_RADII, NO_TREE, SceneState, getLensScale, poseAxes, towardPose, zoo
 import { STUDIO_PRESETS } from '../studio';
 import { type ArrowView } from '../arrows';
 import { MOVING_OVERFLOW_HOLD, type FrameEncoder, moreRounds } from '../frame';
-import { FORMULA_ROUNDS, FORMULA_USED, LEFT_UNFINISHED, MOST_FORMULA_ROUNDS, packRound } from '../layout';
+import { FORMULA_ROUNDS, FORMULA_USED, GBUF_BYTES, LEFT_UNFINISHED, MOST_FORMULA_ROUNDS, blocksOf, packRound } from '../layout';
 import { QUALITY, fitMovingScale, type ResolvedQualityTier } from '../quality';
 import type { VeilFill } from '../shader_plan';
 import { RendererResources } from './resources';
@@ -44,6 +44,8 @@ export abstract class RendererPasses extends RendererResources {
       this.restartSamples();
       return;
     }
+    // An interrupted band left a partial picture, possibly over the previous stride.
+    if (!this.gbufState) return;
     const d = this.display;
     const [texW, texH] = d.dispTexSize;
     if (this.inFlight || this.pendingWork.length > 0 || !texW || !texH || !this.renderW || !this.renderH || !this.dispW || !this.dispH || !d.dispGroups || !d.blitGroup) {
@@ -325,6 +327,28 @@ export abstract class RendererPasses extends RendererResources {
     }
   }
 
+  /** Release pixel storage at a quarter of its area. Size for the canvas, independent of
+   * moving scale, and any extra entries for ghost blocks in a narrow view. */
+  protected fitPixelBuffers(f: Frame): void {
+    if (f.tile || f.sample > 1) return; // Keep the whole frame's storage through refinement.
+    const held = this.gbuf!.size / GBUF_BYTES;
+    const traced = f.w * f.h + (f.ghostLog ? blocksOf(f.ghostLog, f.w, f.h) : 0);
+    const need = Math.min(this.roomPixels, Math.max(64, f.cw * f.ch, traced));
+    if (need <= held && 4 * need > held) return;
+    // Submit the previous hits' last read before releasing them, even when growing back.
+    if (f.seed) {
+      const enc = this.device.createCommandEncoder();
+      this.encodeSeed(f, enc);
+      this.device.queue.submit([f.fe.finish(enc)]);
+    }
+    // Growing back, double within the existing budget so a drag rarely needs to do this.
+    const alloc = need <= held ? need : Math.min(this.roomPixels, Math.max(need, 2 * held));
+    this.allocatePixels(alloc, this.roomPixels);
+    this.rebindAll(true);
+    this.display.ensure(f.tw, f.th, QUALITY[f.tier].displayPixels, this.displaySources());
+    f.dispGroup = this.display.dispGroups![this.histIdx];
+  }
+
   /** Temporal guesses (reproj_seed.wgsl), encoded once before the first band's eye overwrites `gbuf`. */
   private encodeSeed(f: Frame, enc: GPUCommandEncoder): void {
     f.seed = false;
@@ -457,6 +481,8 @@ export abstract class RendererPasses extends RendererResources {
     const other = 1 - this.histIdx;
     d.present(enc, f.tile ? d.hiResBlitGroup! : f.writeOut ? d.blitGroup! : d.histBlitGroups![other], 'blit', endTs);
     d.shownTex = f.tile ? d.hiResTex : f.writeOut ? d.dispTex : d.histTex![other];
+    // A snapshot can still read the old tiled picture until its replacement is shown.
+    if (d.hiResTex && !f.tile && 4 * f.cw * f.ch <= d.hiResTexSize[0] * d.hiResTexSize[1]) d.dropHiRes();
     return true;
   }
 

@@ -1,0 +1,7 @@
+node_modules/
+# What `tsci build` leaves beside a board it builds.
+dist/
+.tscircuit/
+# Builds and outputs of tests.
+.ink-target/
+.test-views-*/

@@ -14,22 +14,25 @@ impl TreeBuilder<'_> {
         self.l.facs.push(Fac { idx, is_x, inv });
         self.l.facs.len() as i32 - 1
     }
-    pub(super) fn factors_buf(&mut self, q: &Piece, r: R) -> Option<(f64, [i32; 64], usize)> {
-        let mut buf = [0i32; 64];
+    /// Fill only the used prefix. Most pieces supply a single factor.
+    #[inline]
+    pub(super) fn factors_into(&mut self, q: &Piece, r: R, buf: &mut [i32]) -> Option<(f64, usize)> {
         if !q.own {
             let s = self.l.facs_of(q);
             let n = s.len();
-            if n > 64 {
+            if n > buf.len() {
                 return None;
             }
             buf[..n].copy_from_slice(s);
-            return Some((q.coef, buf, n));
+            return Some((q.coef, n));
         }
         if r == NO_PIECE {
             return None;
         }
-        buf[0] = self.fac_id(r, false, false);
-        Some((1.0, buf, 1))
+        // Assign the ID even on overflow. Later products expand in ID order.
+        let id = self.fac_id(r, false, false);
+        *buf.first_mut()? = id;
+        Some((1.0, 1))
     }
     fn expand(&self, pp: &Pp, coef: f64, ids: &[i32]) -> Option<Form> {
         let mut out = Form::number(coef);
@@ -60,14 +63,15 @@ impl TreeBuilder<'_> {
         if !p.f.jet {
             return;
         }
+        let mut fa = [0; MAX_FACTORS];
         match x.op {
             5 | 6 => {
-                let Some((ca, fa, na)) = self.factors_buf(a, ar) else { return };
+                let Some((ca, na)) = self.factors_into(a, ar, &mut fa) else { return };
                 p.coef = if x.op == 5 || k == 0 { -ca } else { ca };
                 (p.fac_off, p.fac_len) = self.l.push_facs(&fa[..na]);
             }
             8 => {
-                let Some((ca, mut fa, na)) = self.factors_buf(a, ar) else { return };
+                let Some((ca, na)) = self.factors_into(a, ar, &mut fa) else { return };
                 if na * 2 > MAX_FACTORS {
                     return;
                 }
@@ -76,34 +80,31 @@ impl TreeBuilder<'_> {
                 (p.fac_off, p.fac_len) = self.l.push_facs(&fa[..na * 2]);
             }
             17 | 18 => {
-                let Some((ca, mut fa, na)) = self.factors_buf(a, ar) else { return };
-                let Some((mut cb, mut fb, nb)) = self.factors_buf(b, br) else { return };
-                if na + nb > MAX_FACTORS {
-                    return;
-                }
+                let Some((ca, na)) = self.factors_into(a, ar, &mut fa) else { return };
+                let Some((mut cb, nb)) = self.factors_into(b, br, &mut fa[na..]) else { return };
                 if x.op == 18 {
                     if cb == 0.0 {
                         return;
                     }
                     cb = 1.0 / cb;
-                    for id in &mut fb[..nb] {
+                    for id in &mut fa[na..na + nb] {
                         let f = self.l.facs[*id as usize];
                         *id = self.fac_id(f.idx, f.is_x, !f.inv);
                     }
                 }
                 p.coef = ca * cb;
-                fa[na..na + nb].copy_from_slice(&fb[..nb]);
                 (p.fac_off, p.fac_len) = self.l.push_facs(&fa[..na + nb]);
             }
             15 | 16 => {
                 if a.own && b.own && ar != br {
                     return;
                 }
-                let Some((ca, mut fa, na)) = self.factors_buf(a, ar) else { return };
-                let Some((cb, mut fb, nb)) = self.factors_buf(b, br) else { return };
+                let Some((ca, na)) = self.factors_into(a, ar, &mut fa) else { return };
+                let mut fb = [0; MAX_FACTORS];
+                let Some((cb, nb)) = self.factors_into(b, br, &mut fb) else { return };
                 fa[..na].sort_unstable();
                 fb[..nb].sort_unstable();
-                let mut both = [0i32; 64];
+                let mut both = [0i32; MAX_FACTORS];
                 let mut nb_both = 0usize;
                 let (mut i, mut j) = (0, 0);
                 while i < na && j < nb {
@@ -121,8 +122,8 @@ impl TreeBuilder<'_> {
                 if nb_both == 0 {
                     return;
                 }
-                let diff = |src: &[i32], rem: &[i32]| -> ([i32; 64], usize) {
-                    let (mut out, mut no, mut k) = ([0i32; 64], 0usize, 0usize);
+                let diff = |src: &[i32], rem: &[i32]| -> ([i32; MAX_FACTORS], usize) {
+                    let (mut out, mut no, mut k) = ([0i32; MAX_FACTORS], 0usize, 0usize);
                     for &v in src {
                         if k < rem.len() && rem[k] == v {
                             k += 1;

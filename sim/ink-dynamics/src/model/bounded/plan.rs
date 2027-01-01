@@ -25,6 +25,7 @@ pub(super) struct Loss {
 
 pub(super) struct LossSite {
     pub(super) lin: Arc<crate::model::couplings::Linear>,
+    pub(super) holding: bool,
     pub(super) share: I,
     pub(super) gain: Vec<(usize, I)>,
     pub(super) unit: I,
@@ -252,7 +253,9 @@ impl Model {
                 let (e, g) = (I::point(s.eff), s.gain.iter().find(|g| g.0 == j).map_or(ZERO, |g| widen(g.1)));
                 let lost = sub_o(I::point(1.0), e);
                 let d = sub_o(e, mul_o(lost, g));
-                let share = if d.lo > 0.0 {
+                let share = if s.holding {
+                    I::point(1.0)
+                } else if d.lo > 0.0 {
                     div_o(lost, d)
                 } else if d.hi <= 0.0 {
                     lost
@@ -260,7 +263,7 @@ impl Model {
                     return Err("a coupling's friction is at the edge of locking itself (its efficiency against what it gains of itself): not bounded over a step here".into());
                 };
                 let gain = s.gain.iter().filter(|g| g.0 != j).map(|&(k, g)| (k, widen(g))).collect();
-                Ok(LossSite { unit: if lin.input.turn { RAD } else { I::point(1.0) }, lin, share, gain })
+                Ok(LossSite { unit: if lin.input.turn { RAD } else { I::point(1.0) }, lin, holding: s.holding, share, gain })
             })
             .collect::<Result<Vec<LossSite>, String>>()?;
         let n = sites.len();

@@ -1,0 +1,27 @@
+{
+  "name": "ink-electronics",
+  "private": true,
+  "type": "module",
+  "description": "tscircuit boards for ink: build, check, inspect, search parts, export fab files, and bridge board geometry to .ink",
+  "license": "MIT",
+  "bin": {
+    "ink-electronics": "bin/ink-electronics"
+  },
+  "dependencies": {
+    "@flatten-js/core": "1.6.16",
+    "@modelcontextprotocol/server": "2.3.1",
+    "@tscircuit/alphabet": "0.0.25",
+    "@tscircuit/footprinter": "0.0.451",
+    "circuit-json-to-bom-csv": "0.0.26",
+    "circuit-json-to-gerber": "0.0.124",
+    "circuit-json-to-pnp-csv": "0.0.20",
+    "papaparse": "5.7.1",
+    "tscircuit": "0.0.3296",
+    "zod": "3.25.76"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "2.3.1",
+    "bun-types": "1.4.5",
+    "typescript": "5.9.3"
+  }
+}

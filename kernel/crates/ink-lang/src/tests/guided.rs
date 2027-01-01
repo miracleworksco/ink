@@ -41,6 +41,19 @@ fn at(d: &Doc, node: NodeId, p: [f64; 3], t: f64) -> f64 {
     eval_point(&Tape::new(&d.g, node), &Ctx { t, ..d.load_ctx() }, p)
 }
 
+#[test]
+fn a_flat_cable_bend_stays_far_from_the_opposite_side_of_its_circle() {
+    let src = r#"(import "std") (t-span 0 1s)
+        (def angle (+ 1e-9 (* 1.5 pi (/ t 1s))))
+        (def bend (cable-piece (path-arc (vec 0 0 0) (vec 0 0 1) 16 (vec 1 0 0) angle) 0.7))"#;
+    let d = wiring::lies(src).unwrap();
+    let Some(Value::Field(bend, _)) = d.def("bend") else { panic!() };
+    assert!(at(&d, *bend, [-16., 0., 0.], 0.) > 1.);
+    // Material inside the short bend, and past the mid-plane of a three-quarter turn.
+    assert!(at(&d, *bend, [11., 11., 0.], 1. / 3.) < 0.);
+    assert!(at(&d, *bend, [-8., -14., 0.], 1.) < 0.);
+}
+
 fn placed(d: &mut Doc, path: &str) -> NodeId {
     let item = d.items(path).unwrap()[0].clone();
     d.placed_field(&item)
@@ -217,6 +230,29 @@ fn an_end_link_is_in_the_way_of_all_but_the_wires_out_of_it() {
     let deep = steps(0.0, 20.0).flat_map(|x| steps(-12.0, 12.0).flat_map(move |y| steps(-6.0, 6.0).map(move |z| [x, y, z])));
     let near = deep.map(|p| at(&d, by, p, 0.5)).fold(f64::INFINITY, f64::min);
     assert!(near > 0.0, "{near} mm from the link");
+}
+
+const PLUG: &str = "(body plug (shape (box-bounds -2 2 -2 2 -4 0)) (port p (at) (pins pin) (lead 4)))";
+
+/// At mid-stroke the bed plug is closer to the carriage clamp and vice versa. Each lead stays on its own side.
+#[test]
+fn a_wire_enters_the_clamp_that_travels_with_it() {
+    // First the carriage slides. Then it moves in time while a slider adjusts the mounting of both plugs.
+    for motion in ["(param shift 0 (limits -120 120)) (def offset 0)", "(def shift (* 120 (/ t 1s))) (param offset 0 (limits -3 3))"] {
+        let mut d = wiring::lies(&format!(
+            "{PARTS} {PLUG} {motion}
+             (assembly root (instance low post) (instance high post (at (rot-x 180) (move shift 0 60)))
+               (instance bed plug (at (rot-y 90) (move -110 (+ -24 offset) 42)))
+               (instance carriage plug (at (rot-y 90) (move (- shift 110) (+ 24 offset) 18)))
+               (drive chain (cable-chain link 18) (clamp low chain) (clamp high (at (rot-x 90) (rot-x 180))))
+               (wiring loom (wire run bed/p/pin carriage/p/pin (fep-wire 24) chain) (within chain (seat run 0 0))))"
+        ))
+        .unwrap();
+        let bed = placed(&mut d, "root/loom/run-1");
+        let carriage = placed(&mut d, "root/loom/run-3");
+        assert!(at(&d, bed, [-6., 0., 0.], 0.) < 0.);
+        assert!(at(&d, carriage, [-6., 0., 60.], 0.) < 0.);
+    }
 }
 
 /// A chain is gone through from the clamp that leaves the whole way in one piece, whichever that is and however it was drawn.
@@ -465,7 +501,6 @@ fn a_wire_lies_still_past_its_chain_on_parts_that_ride_along_with_it() {
 /// that lay all along the other would be a clash. (No wire is laid so: the other half is put on the first.)
 #[test]
 fn a_wire_that_lies_all_along_its_own_other_half_clashes_with_it() {
-    const PLUG: &str = "(body plug (shape (box-bounds -2 2 -2 2 -4 0)) (port p (at) (pins pin) (lead 4)))";
     let chain = |way: &str| {
         format!(
             "{PARTS} {PLUG} (assembly root (instance low post) (instance high post (at (rot-x 180) (move travel 0 60))) (instance head plug (at (rot-y 90) (move (- travel 110) 0 (+ 35 (* 8 (/ t 1s))))))

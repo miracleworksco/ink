@@ -209,7 +209,8 @@ export function formulaScratch(
   // drawn from its formula, every pixel at its boxes, walks the whole picture in the first round.
   // Past the binding, as few as `fewer` but not under three quarters of 900,000, else fewer pixels.)
   const BASE_BOXES = 900_000;
-  let boxCap = Math.max(BASE_BOXES, Math.min(alloc, 2_304_000));
+  const wanted = Math.max(BASE_BOXES, Math.min(alloc, 2_304_000));
+  let boxCap = wanted;
   const binRuns = lut ? lut.groups : 1;
   // (Its two last words with the live cells too: 0, no table. `f_direct_bin`)
   const lutWords = lut ? lut.words.length + 2 : liveRoom > 0 ? 2 : 0;
@@ -249,6 +250,7 @@ export function formulaScratch(
   layout = calcFmem(cap, boxes, bins);
   return {
     cap,
+    limited: cap < alloc || boxCap < wanted,
     boxes,
     layout,
     fatomBytes: (FORMULA_CTL_WORDS + boxes * FORMULA_RES_WORDS) * 4,

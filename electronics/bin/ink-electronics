@@ -1,0 +1,32 @@
+#!/usr/bin/env -S PATH=${HOME}/.bun/bin:${PATH} bun --no-install --no-env-file --config=/dev/null
+// Start Bun with an empty config even for this launcher. The caller's bunfig.toml
+// can preload code, and its .env can pass options to the next Bun. Ink supplies
+// the equivalent options on Windows, where the shebang isn't interpreted.
+import { statSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { parseArgs } from "../src/cli.ts";
+import { isOffline } from "../src/supplier-lookup.ts";
+
+const root = resolve(import.meta.dir, "..");
+const args = process.argv.slice(2);
+const { cmd, flags } = parseArgs(args);
+if (cmd && !["topper", "guide", "help", "-h"].includes(cmd) && (!flags.help || cmd === "tsci")) {
+  const stamp = join(root, "node_modules", ".bun-installed");
+  const installed = statSync(stamp, { throwIfNoEntry: false });
+  const cli = statSync(join(root, "node_modules", "tscircuit", "cli.mjs"), { throwIfNoEntry: false });
+  if (!cli?.isFile() || !installed || statSync(join(root, "bun.lock")).mtimeMs > installed.mtimeMs) {
+    const install = [process.execPath, "install", "--frozen-lockfile"];
+    if (isOffline()) install.push("--offline");
+    const result = Bun.spawnSync(install, {
+      cwd: root, stdin: "ignore", stdout: 2, stderr: "inherit",
+    });
+    if (!result.success) process.exit(result.exitCode || 1);
+    writeFileSync(stamp, "");
+  }
+}
+
+// Keep the caller's working directory, arguments and pipes. On Unix replace
+// the launcher so signals still reach the CLI and its cleanup handlers.
+const argv = [process.execPath, "--no-install", "--no-env-file", `--config=${join(root, "src", "bunfig.toml")}`, join(root, "src", "cli.ts"), ...args];
+if (process.platform !== "win32") process.execve(process.execPath, argv, process.env);
+process.exitCode = Bun.spawnSync(argv, { stdin: "inherit", stdout: "inherit", stderr: "inherit" }).exitCode ?? 1;

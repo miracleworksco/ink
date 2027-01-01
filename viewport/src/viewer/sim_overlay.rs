@@ -274,6 +274,7 @@ impl SimOverlayPass {
             rebuilt = true;
         }
         if !self.is_active() {
+            self.unbind();
             return;
         }
         if buffers_changed || rebuilt || self.surf_group.is_none() || self.wit_group.is_none() {

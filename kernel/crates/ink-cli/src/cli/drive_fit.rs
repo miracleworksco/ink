@@ -7,7 +7,22 @@ fn parameter(s: &Session, def: &str, key: &str) -> Option<f64> {
     Some(s.ctx.params[index])
 }
 
+// Plain NEMA shafts carry the same default thread dimensions. Only style 1
+// actually draws the trapezoidal thread in catalog-stepper.
+fn integral(it: &Item) -> Option<(&J, f64)> {
+    let (_, Value::Data(spec)) = it.attrs.iter().find(|(key, _)| key == "spec")? else { return None };
+    if spec.value()["family"] != "nema-stepper" {
+        return None;
+    }
+    let g = &spec.value()["geometry"];
+    let lead = g["screw-lead"].as_f64()?;
+    (lead > 0. && g["shaft-style"].as_f64() == Some(1.)).then_some((spec.value(), lead))
+}
+
 fn screw(s: &Session, it: &Item) -> Option<f64> {
+    if let Some((_, lead)) = integral(it) {
+        return Some(lead);
+    }
     let body = s.doc.body(&it.instance.as_ref()?.0)?;
     // The nut and shaft of an SFU assembly share a file record. Only the
     // catalog's screw body represents a screw, regardless of its instance name.
@@ -47,12 +62,58 @@ fn coupling(s: &mut Session, it: &Item) -> Option<String> {
     Some(format!("{path} ({a} mm and {b} mm{width})"))
 }
 
-pub(super) fn check(s: &mut Session, top: &str, open: &mut Vec<J>, failed: &mut Vec<String>) -> Result<(), String> {
+pub(super) fn check(s: &mut Session, top: &str, whole: bool, open: &mut Vec<J>, failed: &mut Vec<String>) -> Result<(), String> {
     let relations = s.doc.relations_under(top);
-    if !relations.iter().any(|r| r.kind.as_ref().is_some_and(|k| matches!(k.name.as_str(), "lead-screw" | "shaft-coupling"))) {
+    if !whole && !relations.iter().any(|r| r.kind.as_ref().is_some_and(|k| matches!(k.name.as_str(), "lead-screw" | "shaft-coupling"))) {
         return Ok(());
     }
     let items = s.doc.items(top)?;
+    let under = |it: &Item, path: &str| it.label == path || it.label.strip_prefix(path).is_some_and(|tail| tail.starts_with('/'));
+    let declared = |it: &Item| relations.iter().any(|r| r.kind.as_ref().is_some_and(|k| k.name == "lead-screw") && under(it, &r.a));
+    let frame = |def: &str, name: &str| s.doc.body(def).is_some_and(|b| b.frames.iter().any(|(n, _)| n == name));
+    let mut candidates: Vec<&Item> = Vec::new();
+    for it in &items {
+        let Some((def, at)) = &it.instance else { continue };
+        if let Some((spec, _)) = integral(it) {
+            // A split motor can bill both halves against one record. Even
+            // if installed in separate groups, the product assembly can
+            // identify its fixed case by the mount opposite the rotor.
+            let case = |d: &str| frame(d, "mount") && !frame(d, "shaft");
+            if case(def)
+                && !declared(it)
+                && s.doc.assemblies.iter().any(|asm| {
+                    let [a, b] = asm.instances.as_slice() else { return false };
+                    let (base, rotor) = if a.child == *def { (a, b) } else { (b, a) };
+                    base.child == *def
+                        && base.at == rotor.at
+                        && !frame(&rotor.child, "mount")
+                        && items.iter().any(|i| i.instance.as_ref().is_some_and(|(d, _)| d == &rotor.child) && integral(i).is_some_and(|(r, _)| r == spec))
+                })
+            {
+                continue;
+            }
+            // Without that assembly, count only exact matches of origin
+            // and shaft axis once, preferring the end of a declared drive.
+            if let Some(prev) = candidates.iter_mut().find(|prev| {
+                let Some((d, x)) = &prev.instance else { return false };
+                d != def && x.t == at.t && x.r.map(|row| row[2]) == at.r.map(|row| row[2]) && integral(prev).is_some_and(|(r, _)| r == spec) && !(declared(prev) && declared(it))
+            }) {
+                if declared(it) || prev.instance.as_ref().is_some_and(|(d, _)| case(d)) && !declared(prev) {
+                    *prev = it;
+                }
+                continue;
+            }
+        } else if screw(s, it).is_none() && !frame(def, "screw-start") {
+            continue;
+        }
+        candidates.push(it);
+    }
+    if whole && items.len() > 1 {
+        for it in candidates.iter().filter(|it| !declared(it)) {
+            open.push(json!({"screw_motion":1,"ask":"Does the nut travel with the screw's rotation?",
+                "why_not":format!("{} has a screw but no declared lead-screw drive. Use (relate shaft nut (lead-screw signed-lead)). For an integral screw, use the rotor of the catalog (drive angle) or put (attr spec record) on the separate rotor.",it.label)}));
+        }
+    }
     let mut joined = vec![];
     for r in relations {
         let Some(k) = r.kind else { continue };
@@ -67,11 +128,7 @@ pub(super) fn check(s: &mut Session, top: &str, open: &mut Vec<J>, failed: &mut 
                 "why_not":format!("The drive from {} to {} states no lead. State it, and compare it with the screw's data sheet.", r.a, r.b)}));
             continue;
         };
-        let screws: Vec<_> = items
-            .iter()
-            .filter(|it| it.label == r.a || it.label.strip_prefix(&r.a).is_some_and(|tail| tail.starts_with('/')))
-            .filter_map(|it| Some((&it.label, screw(s, it)?)))
-            .collect();
+        let screws: Vec<_> = candidates.iter().filter(|it| under(it, &r.a)).filter_map(|it| Some((&it.label, screw(s, it)?))).collect();
         let moving = ink::claims::reads_t(s, &[*node]);
         if screws.is_empty() {
             let stated = if moving { "the changing lead".to_owned() } else { format!("the {} mm per turn", s.doc.scalar(*node, &s.ctx).abs()) };

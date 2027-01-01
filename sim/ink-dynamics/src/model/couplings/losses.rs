@@ -3,7 +3,7 @@ use super::validate::CouplingGeom;
 use super::{Acts, Felt, Friction, Linear, PartActs, Site, along_joint, attach_component_error, joint_of, rate_of, unit_of};
 use crate::couple::{Balance, Blocks, Lift, Line as CoupleLine, Moved, Slopes};
 use crate::model::refusal::LOSS_AS_LOAD;
-use crate::model::{InBearing, Input, Model, Num, ROUNDING, V3, mul, rot, tr, vee};
+use crate::model::{InBearing, Input, Model, Num, ROUNDING, StaticScrew, Thread, V3, mul, rot, tr, vee};
 use ink_core::eval::Ctx;
 use ink_core::interval::add_up;
 use ink_core::v3::{add, cross, dot, norm, scale, sub};
@@ -159,6 +159,133 @@ pub(super) fn ahead(l: &Lift, c: usize, m: usize, way: &[f64], by: &[f64]) -> bo
 }
 
 impl Model {
+    /// Static friction is ambiguous even when the load changes, or two screws have a
+    /// declared thrust split. Only an isolated thread with constant inputs earns credit.
+    pub(in crate::model) fn static_screw(&self, a: usize, ctx: &Ctx, fixed: bool, explicit_reverse: impl FnOnce(usize) -> bool) -> Option<StaticScrew> {
+        let motor = &self.actuators[a];
+        if !motor.turn || motor.command.is_some() || self.own_coords(a).any(|k| self.coords[k].moves()) {
+            return None;
+        }
+        let mut screws = Vec::new();
+        for (k, c) in self.couplings.iter().enumerate() {
+            // An intermediate shaft or belt carries the uncertainty back to the
+            // motor too. A moving carrier alone doesn't turn a parked screw.
+            if c.joint()
+                || c.lines.iter().all(|l| matches!(l.2, Num::C(0.0)))
+                || !c.moves(&motor.coupled)
+                || c.ends.iter().filter_map(|end| end.input.as_ref()).any(|i| i.along.iter().any(|&(k, _)| self.coords[k].moves()))
+                || matches!(c.efficiency, Some((Num::C(1.0), Num::C(1.0))))
+            {
+                continue;
+            }
+            if fixed
+                && c.ends[0].input.as_ref().is_some_and(|i| i.joint == motor.path)
+                && let Some((e, eb)) = &c.efficiency
+                && c.unsound(ctx).is_none()
+                && let Some(pitch) = self.direct_pitch(a, k, ctx)
+            {
+                let (e, eb) = (e.at(ctx), eb.at(ctx));
+                return (e != 1.0 || eb != 1.0).then_some(StaticScrew::Direct(Thread { coupling: k, pitch, e, eb, explicit_reverse: explicit_reverse(k) }));
+            }
+            screws.push(k);
+        }
+        (!screws.is_empty()).then_some(StaticScrew::Unresolved(screws))
+    }
+
+    /// Signed advance per motor radian. No shared balance or other stage may
+    /// depend on how much the thread holds.
+    fn direct_pitch(&self, a: usize, ci: usize, ctx: &Ctx) -> Option<f64> {
+        let motor = &self.actuators[a];
+        let [k] = motor.coupled.as_slice() else { return None };
+        if self.actuators.iter().filter(|m| m.coupled.contains(k)).count() != 1 {
+            return None;
+        }
+        let mut trains = self.moving_trains(&motor.coupled);
+        if trains.next()? != ci || trains.next().is_some() || self.trains.iter().filter(|&&t| t == ci).count() != 1 {
+            return None;
+        }
+        let c = &self.couplings[ci];
+        let nut = c.ends[1].input.as_ref()?;
+        let mut balances = self.balances.iter().map(|b| b.reaction).filter(|&r| c.side[r] != 0);
+        let r = balances.next()?;
+        if !self.unseparated.is_empty()
+            || balances.next().is_some()
+            || self.reactions[r].path != nut.joint
+            || c.side[r] != 1
+            || c.ends.iter().any(|e| !e.carriers.is_empty() || matches!(e.outside, Some((_, _, true))))
+        {
+            return None;
+        }
+        self.thread_pitch(ci, *k, ctx)
+    }
+
+    /// Cut the mechanism at a stationary slide. Only the screw crosses the cut.
+    /// The shaft coupling passes pure torque on the other side, so it cannot
+    /// change the thrust needed at the nut. Count the thread once even when
+    /// several motors' coordinates include the same translating carrier.
+    pub(in crate::model) fn guide_thread(&self, r: usize, ctx: &Ctx, explicit_reverse: impl FnOnce(usize) -> bool) -> Option<Thread> {
+        let mut across = self.couplings.iter().enumerate().filter(|(_, c)| c.side[r] != 0);
+        let (ci, c) = across.next()?;
+        if across.next().is_some() || c.side[r] != 1 || c.joint() || c.share.is_some() || c.unsound(ctx).is_some() || !self.unseparated.is_empty() {
+            return None;
+        }
+        let (e, eb) = c.efficiency.as_ref()?;
+        let [Some(screw), Some(nut)] = c.ends.each_ref().map(|end| end.input.as_ref()) else { return None };
+        let [(k, _)] = screw.along.as_slice() else { return None };
+        let mut stages = self.couplings.iter().enumerate().filter_map(|(d, stage)| (d != ci && self.trains[d] == self.trains[ci]).then_some(stage));
+        let shaft = stages.next()?;
+        if stages.next().is_some() || !shaft.torque || self.reactions[r].path != nut.joint {
+            return None;
+        }
+        let index = shaft.ends.iter().position(|end| end.path == c.ends[0].path)?;
+        let rotor = shaft.ends[1 - index].input.as_ref()?;
+        let motor = self.actuators.iter().find(|a| a.path == rotor.joint)?;
+        if !matches!(&motor.holding_screw, Some(StaticScrew::Unresolved(cs)) if cs.contains(&ci))
+            || !self.balances.iter().any(|b| b.turn && self.reactions[b.reaction].path == screw.joint)
+        {
+            return None;
+        }
+        // Allow only translations shared by both shafts and the nut.
+        let base = &c.ends[0].carriers;
+        if base.iter().any(|i| i.turn) || c.ends.iter().chain(&shaft.ends).any(|end| !end.carriers.iter().map(|i| &i.joint).eq(base.iter().map(|i| &i.joint))) {
+            return None;
+        }
+        let pitch = self.thread_pitch(ci, *k, ctx)?;
+        let line = c.line_at(0, ctx);
+        if line.p != c.line_at(1, ctx).p || shaft.off_axis(line.p, line.u, ctx).is_some() {
+            return None;
+        }
+        Some(Thread { coupling: ci, pitch, e: e.at(ctx), eb: eb.at(ctx), explicit_reverse: explicit_reverse(ci) })
+    }
+
+    fn thread_pitch(&self, ci: usize, k: usize, ctx: &Ctx) -> Option<f64> {
+        let c = &self.couplings[ci];
+        let [Some(screw), Some(nut)] = c.ends.each_ref().map(|end| end.input.as_ref()) else { return None };
+        if !screw.turn || nut.turn {
+            return None;
+        }
+        // The two directions of a single thread. The slide must advance by the
+        // signed pitch per radian, even when the coordinate itself is rescaled.
+        let [forward, back] = c.lines.as_slice() else { return None };
+        let h = forward.2.at(ctx);
+        // The torque range uses net thrust. Opposing preloads can cancel
+        // in thrust while both contacts still contribute friction.
+        if c.pretension.as_ref()?.at(ctx) != 0.0 {
+            return None;
+        }
+        let u = c.line_at(0, ctx).u;
+        if h == 0.0 || h != back.2.at(ctx) || c.line_at(1, ctx).u != u.map(|x| -x) {
+            return None;
+        }
+        let along = |i: &Input| {
+            let [(j, d)] = i.along.as_slice() else { return None };
+            let axis = joint_of(i, ctx).1;
+            (*j == k && i.rate.at(ctx) == 0.0 && norm(cross(u, axis)) <= super::CLOSES).then(|| d.at(ctx) * unit_of(i.turn) * dot(u, axis))
+        };
+        let (advance, travel) = (h * along(screw)?, along(nut)?);
+        (advance.is_finite() && advance != 0.0 && (advance - travel).abs() <= super::CLOSES * advance.abs()).then(|| h * dot(u, joint_of(screw, ctx).1).signum())
+    }
+
     /// Discover per-stage loss sites, idle couplings, and lossless couplings from the lossless tension solve.
     pub(super) fn discover_loss_sites(
         &self,
@@ -175,6 +302,8 @@ impl Model {
         let mut acts: Vec<Acts> = Vec::new();
         let mut written: Vec<Option<Input>> = Vec::new();
         let mut site = |inp: &Input, coef: Vec<(usize, f64)>, eff: f64, worst: f64, stage: usize, solo: bool, act: Acts, own: bool| {
+            // On B only. The two creeping solutions still use the moving law.
+            let holding = eff <= 0.0 && creep.is_empty() && matches!(act.partner, Some(((c, 0), _)) if self.actuators.iter().any(|a| a.locked_screw() == Some(c)));
             acts.push(act);
             written.push(own.then(|| inp.clone()));
             let u = unit_of(inp.turn);
@@ -186,7 +315,7 @@ impl Model {
             let held_roundoff = f64::EPSILON * coef.len() as f64 * coef.iter().map(|&(l, c)| (c * tensions[l]).abs()).sum::<f64>();
             let balance = self.balances.iter().position(|b| self.reactions[b.reaction].path == inp.joint);
             reads.push((coef, balance, stage, solo));
-            sites.push(Site { held, held_roundoff, rate: rate_of(inp, ctx, creep), eff, worst, weights, gain: Vec::new(), total: held, stage, lin: None });
+            sites.push(Site { held, held_roundoff, rate: rate_of(inp, ctx, creep), holding, eff, worst, weights, gain: Vec::new(), total: held, stage, lin: None });
         };
         let moving = |cs: &[usize]| -> Vec<(&Input, Vec<(usize, usize)>)> {
             let mut out: Vec<(&Input, Vec<(usize, usize)>)> = Vec::new();
@@ -561,8 +690,11 @@ impl Model {
                         dot(std::array::from_fn(|i| w(&wb)[i] - w(&wa)[i]), u)
                     };
                     let k = (0..sites[j].weights.len()).max_by(|&p, &q| rel(p).abs().total_cmp(&rel(q).abs()));
-                    if let Some(k) = k.filter(|&k| rel(k).abs() > 1e-12) {
-                        let m = sites[j].weights[k] / rel(k);
+                    // At a hold cancel the thread moment per unit of slide force.
+                    // This is independent of how small a turn one coordinate unit gives.
+                    let m =
+                        if sites[j].holding { Some(-geom.lines[cp.first + l].2 / dot(u, axis)) } else { k.filter(|&k| rel(k).abs() > 1e-12).map(|k| sites[j].weights[k] / rel(k)) };
+                    if let Some(m) = m {
                         let moment = u.map(|v| m * v);
                         return vec![
                             Friction { on: vec![(c, 1)], all: a.all.clone(), force: [0.0; 3], moment, paired: true, felt: Felt::All, open: None },

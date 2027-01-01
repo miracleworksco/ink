@@ -415,7 +415,7 @@ fn cancelled_until(g: &mut Graph, roots: &[NodeId], ctx: &Ctx, reads: &dyn Fn(Va
     let mut moving: HashSet<NodeId> = HashSet::new();
     let mut map: HashMap<NodeId, NodeId> = HashMap::new();
     let mut reader = Reading::new(g, ctx);
-    let mut values = HashMap::new();
+    let mut values = HashMap::with_capacity(nodes.len());
     // Nodes are only added, so what one was read as stays so: a sum built on another reads it once.
     let mut read_as = HashMap::new();
     for &n in &nodes {
@@ -425,13 +425,13 @@ fn cancelled_until(g: &mut Graph, roots: &[NodeId], ctx: &Ctx, reads: &dyn Fn(Va
         let node = g.nodes[n as usize];
         let (ch, k) = node.children();
         let moves = matches!(node, Node::Var(v) if reads(v)) || ch[..k].iter().any(|c| moving.contains(c));
-        let [a, b] = reader.probe(n, moves, &values);
-        values.insert(n, [a, b]);
+        let probe = reader.probe(n, moves, &values);
+        values.insert(n, probe);
         if !moves {
             continue;
         }
         moving.insert(n);
-        if a.hi < b.lo || b.hi < a.lo || !matches!(g.construction(n), Node::Bin(BinOp::Add | BinOp::Sub, ..)) {
+        if probe.varies() || !matches!(g.construction(n), Node::Bin(BinOp::Add | BinOp::Sub, ..)) {
             continue;
         }
         let p = {

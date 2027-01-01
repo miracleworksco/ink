@@ -288,8 +288,18 @@ impl Model {
         self.effort_moves(a, &at, &there)
     }
 
-    /// The least and the most of those efforts, less its band.
+    /// Peak and RMS ratings must cover every possible static balance.
     pub fn effort_ends(&self, a: usize, m: &Moment) -> [f64; 2] {
+        let [lo, hi] = self.chosen_ends(a, m);
+        if self.actuators[a].holding_screw.is_none() {
+            return [lo, hi];
+        }
+        let range = ink_core::interval::add_o(ink_core::interval::I::new(lo, hi), self.thread_shift(a, m));
+        [range.lo, range.hi]
+    }
+
+    /// Effort limits ask whether the chosen holding balance is feasible.
+    pub(crate) fn chosen_ends(&self, a: usize, m: &Moment) -> [f64; 2] {
         let [less, more] = self.effort_open(a, m);
         [m.effort[a] - less, m.effort[a] + more]
     }
@@ -305,7 +315,7 @@ impl Model {
     }
 
     pub(crate) fn eased_margin(&self, a: usize, m: &Moment, tol: f64) -> f64 {
-        let [least, most] = self.effort_ends(a, m);
+        let [least, most] = self.chosen_ends(a, m);
         eased_margin(least, m.lo[a], m.hi[a], tol).min(eased_margin(most, m.lo[a], m.hi[a], tol))
     }
 
@@ -315,19 +325,25 @@ impl Model {
         if let Some(why) = self.refused(a, &m) {
             return if self.past_them_all(a, &m, tol) { Ok(reading(&m, false)) } else { Err(why) };
         }
-        if let Some(holds) = self.effort_within(a, &m, tol) {
-            if holds && let Some(why) = self.wires_may_take(a, &m, tol) {
+        let outside = |m: &Moment| {
+            if let Some(why) = self.held_by_friction(a, m, tol) {
                 return Err(why.into());
             }
-            return match self.held_by_friction(a, &m, tol).filter(|_| !holds) {
-                Some(why) => Err(Refused::from(why)),
-                None => Ok(reading(&m, holds)),
-            };
+            Ok(reading(m, false))
+        };
+        if let Some(holds) = self.effort_within(a, &m, tol) {
+            if !holds {
+                return outside(&m);
+            }
+            if let Some(why) = self.wires_may_take(a, &m, tol) {
+                return Err(why.into());
+            }
+            return Ok(reading(&m, true));
         }
         if m.bound[a] > 0.0 {
             let real = self.at(t);
             if self.refused(a, &real).is_none() && self.effort_within(a, &real, tol) == Some(false) {
-                return Ok(reading(&real, false));
+                return outside(&real);
             }
         }
         Err(Refused::from(self.undecided(a, &m, tol)))
@@ -339,13 +355,23 @@ impl Model {
         self.couplings.iter().filter(move |c| c.moves(coords) && !c.joint() && !c.efficiency.as_ref().is_some_and(|(e, b)| e.at(&ctx) == 1.0 && b.at(&ctx) == 1.0))
     }
 
-    /// Why motor `a`, standing still, is not known to be asked too much where its load less no friction is past its limits: at rest
+    /// Why motor `a`, standing still, is not known to be asked too much where the chosen effort is past its limits: at rest
     /// its couplings' friction holds what it can of it, anything between what creeping either way would ask of the motor.
     fn held_by_friction(&self, a: usize, m: &Moment, tol: f64) -> Option<String> {
         if m.rate[a] != 0.0 || self.springs.is_some() || self.commanded(a) {
             return None;
         }
         let lossy = self.losing(&self.actuators[a].coupled, m.t).next()?;
+        if matches!(self.actuators[a].holding_screw, Some(super::StaticScrew::Direct(_))) {
+            let [least, most] = self.effort_ends(a, m);
+            let band = add_up(self.effort_band(a, m), tol);
+            return (!(least > add_up(m.hi[a], band)) && !(most < -add_up(-m.lo[a], band))).then(|| {
+                format!(
+                    "static friction in {} allows motor torque from {least:.6} to {most:.6} N mm. Another balance may meet its limits [{:.6}, {:.6}]",
+                    lossy.name, m.lo[a], m.hi[a]
+                )
+            });
+        }
         let creeping = |way: f64| {
             let creep: Vec<f64> = m.bm[a].iter().map(|b| if *b == 0.0 { 0.0 } else { way * 1e-9 * b.signum() }).collect();
             let x = self.compute_creeping(m.t, &creep, &[]);
@@ -375,7 +401,7 @@ impl Model {
             return format!("its limits here are not numbers ([{lo}, {hi}]): its effort, {e:.6}, has no margin to them");
         }
         if within(e, self.effort_band(a, m), lo, hi, tol).is_some() {
-            let [least, most] = self.effort_ends(a, m);
+            let [least, most] = self.chosen_ends(a, m);
             let range = match least.is_finite() && most.is_finite() {
                 true => format!("its effort may be {least:.6} to {most:.6}, reading {e:.6}, and its limits [{lo:.6}, {hi:.6}] hold only some of that"),
                 false => format!(
@@ -716,7 +742,7 @@ impl Model {
         }
         let note = |what: &str, names: Vec<&str>| format!("{what}, except where a load of the design stands for it: {}", names.join(", "));
         let turns = "it leaves out the friction of these as they turn, slide or bend";
-        let rests = "counts no holding friction at rest";
+        let rests = "counts no holding friction at rest in these joints or cable chains";
         match (moving.is_empty(), held.is_empty()) {
             (true, true) => None,
             (false, true) => Some(note(turns, moving)),
@@ -758,7 +784,7 @@ impl Model {
     }
 
     pub fn tension_refusal(&self, m: &Moment, c: usize) -> Option<String> {
-        self.tension_refusal_in(m, &[self.trains[c]])
+        self.tension_refusal_in(m, &[self.trains[c]]).or_else(|| self.thread_changes_line(c).then(|| super::UNRESOLVED_SCREW.into()))
     }
 
     pub(super) fn reaction_tensions_refused(&self, r: usize, m: &Moment) -> bool {
@@ -815,7 +841,7 @@ impl Model {
         ))
     }
 
-    fn tension_refusal_in(&self, m: &Moment, trains: &[usize]) -> Option<String> {
+    pub(super) fn tension_refusal_in(&self, m: &Moment, trains: &[usize]) -> Option<String> {
         if let Some(why) = m.unsolved.as_ref().or(m.invalid_motion.as_ref()) {
             return Some(why.clone());
         }
@@ -899,12 +925,20 @@ impl Model {
         let own_m = add_up(nm, times_up(nf, arm([0.0; 3])));
         let share = self.shortfall(r, m).max(0.0);
         let force = sum_up([nf, cf, times_up(share, nf)].into_iter());
+        let force = if self.thread_changes_force(r) { f64::INFINITY } else { force };
         let moment = sum_up([own_m, cm, times_up(cf, arm([w.frame[9], w.frame[10], w.frame[11]])), times_up(share, own_m)].into_iter());
+        let moment = match self.reactions[r].guide_thread {
+            Some(thread) => add_up(moment, ink_core::interval::mag(self.static_shift(thread, m, false))),
+            None => self.screws_on(r).fold(moment, |w, a| add_up(w, ink_core::interval::mag(self.thread_shift(a, m)))),
+        };
         (force, moment)
     }
 
     pub fn line_bands(&self, m: &Moment, k: usize) -> Vec<f64> {
         let lines = self.couplings[k].line_range();
+        if self.thread_changes_line(k) {
+            return vec![f64::INFINITY; lines.len()];
+        }
         let shortfall = self.tension_shortfall(m, k).unwrap_or_else(|| vec![0.0; lines.len()]);
         lines.zip(shortfall).map(|(l, s)| add_up(m.tension_rounding(l), s)).collect()
     }

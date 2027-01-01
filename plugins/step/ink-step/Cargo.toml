@@ -1,0 +1,30 @@
+[package]
+name = "ink-step"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+description = "Standalone pure-Rust STEP (ISO 10303) capability plugin for Ink powered by SolidCore"
+workspace = "../../../runtime"
+publish = false
+
+[lib]
+name = "ink_step"
+path = "src/lib.rs"
+
+[dependencies]
+solidcore = { git = "https://github.com/tangency-labs/solidcore.git", rev = "050e655" }
+solidcore-convert = { git = "https://github.com/tangency-labs/solidcore.git", rev = "050e655" }
+solidcore-ops = { git = "https://github.com/tangency-labs/solidcore.git", rev = "050e655" }
+solidcore-record = { git = "https://github.com/tangency-labs/solidcore.git", rev = "050e655" }
+solidcore-step = { git = "https://github.com/tangency-labs/solidcore.git", rev = "050e655" }
+solidcore-tess = { git = "https://github.com/tangency-labs/solidcore.git", rev = "050e655" }
+ink-core = { path = "../../../kernel/crates/ink-core" }
+ink-kernel = { path = "../../../kernel/crates/ink-kernel" }
+cad-values = { git = "https://github.com/tangency-labs/solidcore.git", rev = "050e655" }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.10"
+
+[lints]
+clippy = { neg_cmp_op_on_partial_ord = "allow", needless_range_loop = "allow", too_many_arguments = "allow", type_complexity = "allow", large_enum_variant = "allow", result_large_err = "allow" }

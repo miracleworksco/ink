@@ -567,8 +567,39 @@ fn a_sharp_step_far_under_a_cell_at_a_flush_seam_is_told() {
     assert_eq!(c.status, ink::claims::Status::Holds, "flush: {c:?}");
 }
 
-/// Sharp low steps still told as no corner: along a bore, a keyway's edge along a shaft, between faces a few degrees apart,
-/// and a V-notch's root under two level lips.
+/// A sharp step on a face that turns as much as it rises, which no two facets show: along a bore, a shaft and a keyway's
+/// edge, and between a loft's faces 6 degrees apart. The same rise blended over 0.8 mm, its rounds over a cell in radius, is no corner.
+#[test]
+fn a_low_sharp_step_on_a_curved_face_is_told_and_a_blended_one_is_not() {
+    use ink::claims::Status::{Holds, Unknown};
+    let t = "(max 0 (min 1 (+ 0.5 (/ y 0.8))))";
+    let blended = format!("(max (- (abs x) 8) (* 0.95 (- (len2 y z) (+ 3 (* 0.0535 {t} {t} (- 3 (* 2 {t})))))))");
+    for (name, shape, want) in [
+        ("bore", "(move (max (- (abs x) 8) (- (len2 y z) 5.5) (- 3 (len2 y z)) (- 0 (max (- (len2 y z) 3.0535) (- 0 z)))) 0.32 0 0)", Unknown),
+        ("shaft", "(max (- (abs x) 8) (min (- (len2 y z) 3) (max (- (len2 y z) 3.017) (- 0 (+ y (* 0.3 z))))))", Unknown),
+        ("keyway", "(max (- (abs x) 8) (- (len2 y z) 3) (- 0 (max (- (abs y) 1.2833) (- 2.6242 z))))", Unknown),
+        // (its feet in cells' corners, on a face askew to them)
+        ("askew", "(max (- (abs x) 8) (min (- (len2 y z) 2.2039) (max (- (len2 y z) 2.2239) (- (* 0.8921 y) (* 0.4519 z)))))", Unknown),
+        (
+            "loft",
+            "(min (max (- (abs x) 8) (- (abs y) 1.8) (- 0 z) (- z (- 3.65 (* 0.03 (- x 0.25))))) (max (- (abs x) 8) (- (abs y) 1.8) (- 0 z) (- z (+ 3.6525 (* 0.08 (- x 0.25)))) (- x 0.25)))",
+            Unknown,
+        ),
+        ("blended", &blended, Holds),
+        ("plain", "(max (- (abs x) 8) (- (len2 y z) 3))", Holds),
+    ] {
+        let src = format!(
+            "(study s (shape {shape}) (elastic (E 70000MPa) (nu 0.3)) (fix root (+ x 7.5)) (load tip (torque 60N*mm 0 0) (region (- 7 x))) (res 1))
+(require c (max-stress s < 100000MPa))"
+        );
+        let (_, c) = &checks(&src)[0];
+        assert_eq!(c.status, want, "{name}: {c:?}");
+        assert_eq!(metric_evidence(c).0.excluded.iter().any(|e| e.key == "sharp-corners"), want == Unknown, "{name}: {c:?}");
+    }
+}
+
+/// Sharp low steps along a bore and a keyway's edge, a V-notch's root under two level lips, and a crease between faces a
+/// degree apart, which is still told as no corner.
 #[test]
 #[ignore]
 fn low_steps_along_curved_faces_and_shallow_notches_are_told() {

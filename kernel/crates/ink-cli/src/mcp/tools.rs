@@ -1,4 +1,4 @@
-//! The two generic tools, `ink` (calls that only read) and `ink_write` (calls that write a file):
+//! The two generic tools, `ink` (reads) and `ink_write` (file writes and approved vendor calls):
 //! a command and a free options object each, and the server's instructions.
 
 use serde_json::{Value as J, json};
@@ -27,6 +27,7 @@ pub fn instructions(mode: ToolMode) -> String {
             let order = if plugin::runs("verify") { " Use verify draft-sequence for build order." } else { "" };
             format!(
                 "Use typed tools or ink and ink_write with command, file and options. Ask spec for section Tour when you need language syntax. \
+                t is time in seconds (default 0). Set require_proven to demand proof of the requested checks. \
                 To check a design use ink_check with stage proof, then answer its not_checked. Report blockers and what is left.{order}"
             )
         }
@@ -37,6 +38,7 @@ pub fn instructions(mode: ToolMode) -> String {
 pub(super) fn brief(cmd: &str) -> &'static str {
     match cmd {
         "check" => "Load the model. With stage proof: is it sound, and what is left to ask?",
+        "describe" => "Measure placed bodies and check file claims. Feature hints and mesh topology can miss detail.",
         "eval" => "Field value, gradient, and param/t rates at points.",
         "bounds" => "Proven outer box. May exceed part size.",
         "mass" => "Mass, volume, centre of mass, and inertia.",
@@ -126,7 +128,7 @@ fn description(write: bool, declared: bool) -> String {
     let own = if declared { super::ops::commands() } else { Vec::new() };
     let mut d = match write {
         false => format!("Read with ink (options in \"options\", units mm/g/N/MPa/s/deg). A call that writes a file ({}) is `{WRITE}`'s.", to_write(&own)),
-        true => format!("Write or overwrite a file. Commands and arguments are `{READ}`'s."),
+        true => format!("Write or overwrite a file, or contact suppliers after explicit approval. Commands and arguments are `{READ}`'s."),
     };
     if declared && !write {
         d += "\nA command with an ink_ tool of its own does what that says.";
@@ -153,7 +155,7 @@ pub fn tool(write: bool, declared: bool) -> J {
         "name": if write { WRITE } else { READ },
         "title": title,
         "description": description(write, declared),
-        "annotations": {"readOnlyHint": !write, "destructiveHint": write, "idempotentHint": true, "openWorldHint": false},
+        "annotations": {"readOnlyHint": !write, "destructiveHint": write, "idempotentHint": true, "openWorldHint": plugin::runs("pcb")},
         "inputSchema": {
             "type": "object",
             "properties": {

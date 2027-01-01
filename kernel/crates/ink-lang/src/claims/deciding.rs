@@ -480,16 +480,19 @@ fn estimated(v: &mut ModelView, claim: &Claim, roots: &[u32], tol: f64, opts: Cl
         let at_ends = |v: &mut ModelView, n, ends: &[f64]| substitute_ends(v, n, &band, ends);
         let extremes = inside.and_then(|f| extremes(v, claim, f, &band));
         let monotone = extremes.is_some();
-        let (corners, asked) = match extremes {
+        let (corners, mut asked) = match extremes {
             Some((full, _, thin)) => (vec![thin], decide(v, full, opts)),
             None => {
                 let ends = |up: bool| band.iter().map(|&(k, w)| v.ctx.params[k] + if up { w } else { -w }).collect();
                 (vec![ends(false), ends(true)], v.at_point(over.clone(), |v| decide(v, claim.clone(), opts)))
             }
         };
-        if let Ok(c) = &asked
+        if let Ok(c) = &mut asked
             && c.status == Status::Holds
         {
+            if let (Some(f), Some(held)) = (inside, &mut c.held) {
+                held.confirm_near(&v.doc.g, f, &over);
+            }
             return Some(Check { accuracy: accuracy(c.accuracy), ranged: Vec::new(), ..c.clone() });
         }
         if let Claim::Overlaps(..) = *claim
@@ -516,29 +519,27 @@ fn estimated(v: &mut ModelView, claim: &Claim, roots: &[u32], tol: f64, opts: Cl
             }
             at
         };
-        // The centre can remain inside while the thinnest allowed
-        // shape no longer contains the requested depth.
-        let penetrates = |v: &ModelView, f, found: &Verdict| match found {
-            Verdict::Disproven { witness, t, params, .. } => ball::contains_ball(&Arc::new(Tape::new(&v.doc.g, f)), &at(*t, params), *witness, tol),
-            _ => false,
-        };
         if let Claim::Touches(a, b) = *claim
-            && let Ok(c) = &asked
+            && let Ok(c) = &mut asked
             && c.status == Status::Fails
-            && let Evidence::Touches { overlap, gap } = &c.evidence
+            && let Evidence::Touches { overlap, gap } = &mut c.evidence
         {
             // A gap proven over the band rules out contact. A single
             // penetration must still be confirmed for every allowance.
             let apart = matches!(&**gap, Evidence::ClearanceSearch { verdict: Verdict::Proven, .. } | Evidence::Vacuous(_));
             let both = v.doc.g.max(a, b);
-            if apart || matches!(&**overlap, Evidence::Empty(p) if penetrates(v, both, &p.verdict)) {
+            let penetrates = match &mut **overlap {
+                Evidence::Empty(p) => ball::confirm_penetration(&v.doc.g, both, at, tol, p),
+                _ => false,
+            };
+            if apart || penetrates {
                 return Some(Check { accuracy: accuracy(c.accuracy), ..c.clone() });
             }
         }
         if let Some(f) = inside {
-            if let Ok(c) = &asked
-                && let Evidence::Empty(found) = &c.evidence
-                && penetrates(v, f, &found.verdict)
+            if let Ok(c) = &mut asked
+                && let Evidence::Empty(found) = &mut c.evidence
+                && ball::confirm_penetration(&v.doc.g, f, at, tol, found)
             {
                 return Some(Check { accuracy: accuracy(Some(tol)), ..checked(Status::Fails, Evidence::Empty(found.clone())) });
             }
@@ -546,7 +547,7 @@ fn estimated(v: &mut ModelView, claim: &Claim, roots: &[u32], tol: f64, opts: Cl
                 && matches!(&asked, Ok(c) if c.status == Status::Unknown
                     && matches!(&c.evidence, Evidence::Empty(p) if matches!(p.verdict, Verdict::Unknown { ended: query::Ended::Limit | query::Ended::Stopped, .. })));
             if !spent {
-                let found = match *claim {
+                let mut found = match *claim {
                     Claim::Subset(a, b) => {
                         let ends: Vec<(u32, u32)> = corners.iter().map(|e| (at_ends(v, a, e), at_ends(v, b, e))).collect();
                         let a = v.doc.reduce(ink_core::graph::BinOp::Max, &ends.iter().map(|e| e.0).collect::<Vec<_>>());
@@ -560,7 +561,7 @@ fn estimated(v: &mut ModelView, claim: &Claim, roots: &[u32], tol: f64, opts: Cl
                         v.prove(both, opts.res, tol).0
                     }
                 };
-                if penetrates(v, f, &found.verdict) {
+                if ball::confirm_penetration(&v.doc.g, f, at, tol, &mut found) {
                     return Some(Check { accuracy: accuracy(Some(tol)), ..checked(Status::Fails, Evidence::Empty(found)) });
                 }
             }
@@ -606,14 +607,13 @@ fn estimated(v: &mut ModelView, claim: &Claim, roots: &[u32], tol: f64, opts: Cl
                 }
             }
         }
-        // Asked over the whole band, it is the search that could not tell: why is its own to say. A band far within the accuracy
-        // turns no answer either.
-        let slight = band.iter().map(|b| b.1).fold(0.0, f64::max) <= 0.01 * tol;
+        // Keep a search's own reason for stopping. A failure at one end of
+        // the band supplies no witness here unless it was confirmed above.
         if let Ok(c) = asked
-            && (c.status == Status::Unknown && (monotone || c.stuck().is_some() || bounded && inside.is_some())
-                || c.status == Status::Fails && inside.is_some() && bounded && slight)
+            && c.status == Status::Unknown
+            && (monotone || c.stuck().is_some() || bounded && inside.is_some())
         {
-            return Some(Check { status: Status::Unknown, ..c });
+            return Some(c);
         }
     }
     let mut at = None;

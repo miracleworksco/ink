@@ -33,6 +33,12 @@ pub struct How {
     pub export: bool,
 }
 
+impl How {
+    fn unsought(self) -> Self {
+        How { limit: Limit { search: Limit::UNSOUGHT, ..self.limit }, ..self }
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Viewed {
     pub verts: Vec<V3>,
@@ -109,18 +115,8 @@ pub fn mesh_with(
     want_paint_at: bool,
     measure: bool,
 ) -> (Viewed, Option<crate::simplify::Deviation>) {
-    let tapes: Vec<&Tape> = std::iter::once(&**tape).chain(paint.iter().map(|t| &**t)).collect();
-    let (key, ctx) = ink_kernel::cache::ask_region(crate::code(), "seen mesh", &tapes, ctx, (lo, hi), |fp| {
-        fp.f64(how.res).f64(how.limit.bricks as f64).f64(how.limit.search).f64(how.tol.unwrap_or(-1.0)).f64(how.tol_per_res);
-        fp.f64(how.bend.unwrap_or(-1.0)).f64(how.export as u8 as f64);
-        if !want_normals || !want_paint_at {
-            fp.word(u64::from(want_normals) | (u64::from(want_paint_at) << 1));
-        }
-    });
-    if let Some(v) = key.and_then(|k| ink_kernel::cache::load::<Viewed>(KIND, k)) {
-        HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        ink_kernel::cache::served();
-        let mut v = Viewed { cached: true, ..v };
+    let (key, ctx) = asked(tape, paint, ctx, lo, hi, how, want_normals, want_paint_at);
+    if let Some(mut v) = key.and_then(kept) {
         // Made for what measures nothing (`ink print-check`), it is measured once and kept from then on.
         let mut dev = v.deviation.filter(|_| measure);
         if measure && dev.is_none() {
@@ -135,6 +131,17 @@ pub fn mesh_with(
         return (v, dev);
     }
     MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Drawn before for a picture alone: only what it may have missed is still to be sought.
+    let whole = want_normals && want_paint_at && !measure && how.limit.search != Limit::UNSOUGHT;
+    let drawn = whole.then(|| asked(tape, paint, &ctx, lo, hi, how.unsought(), true, true).0).flatten();
+    if let Some(mut v) = drawn.and_then(|k| ink_kernel::cache::load::<Viewed>(KIND, k)) {
+        v.unresolved = missed(tape, paint, &ctx, lo, hi, how);
+        ink_kernel::cache::computed();
+        if let Some(k) = key {
+            ink_kernel::cache::store(KIND, k, &v);
+        }
+        return (v, None);
+    }
     let (mut v, _, dev) = made_with(tape, paint, &ctx, lo, hi, how, want_normals, want_paint_at, measure, None);
     v.deviation = dev.filter(|d| d.is_finite());
     ink_kernel::cache::computed();
@@ -142,6 +149,36 @@ pub fn mesh_with(
         ink_kernel::cache::store(KIND, k, &v);
     }
     (v, dev)
+}
+
+/// `mesh`'s triangles, normals and paint points for a picture alone. What they may have missed is not sought
+/// (`Unresolved::unsought`), which can take more than drawing them, unless `mesh` has already kept it.
+pub fn mesh_unsought(tape: &Arc<Tape>, paint: &[Arc<Tape>], ctx: &Ctx, lo: V3, hi: V3, how: How) -> Viewed {
+    let (full, _) = asked(tape, paint, ctx, lo, hi, how, true, true);
+    match full.and_then(kept) {
+        Some(v) => v,
+        None => mesh(tape, paint, ctx, lo, hi, how.unsought()),
+    }
+}
+
+fn kept(key: u128) -> Option<Viewed> {
+    let v = ink_kernel::cache::load::<Viewed>(KIND, key)?;
+    HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    ink_kernel::cache::served();
+    Some(Viewed { cached: true, ..v })
+}
+
+/// The key a mesh is kept under and the context it is made in.
+#[allow(clippy::too_many_arguments)]
+fn asked(tape: &Arc<Tape>, paint: &[Arc<Tape>], ctx: &Ctx, lo: V3, hi: V3, how: How, want_normals: bool, want_paint_at: bool) -> (Option<u128>, Ctx) {
+    let tapes: Vec<&Tape> = std::iter::once(&**tape).chain(paint.iter().map(|t| &**t)).collect();
+    ink_kernel::cache::ask_region(crate::code(), "seen mesh", &tapes, ctx, (lo, hi), |fp| {
+        fp.f64(how.res).f64(how.limit.bricks as f64).f64(how.limit.search).f64(how.tol.unwrap_or(-1.0)).f64(how.tol_per_res);
+        fp.f64(how.bend.unwrap_or(-1.0)).f64(how.export as u8 as f64);
+        if !want_normals || !want_paint_at {
+            fp.word(u64::from(want_normals) | (u64::from(want_paint_at) << 1));
+        }
+    })
 }
 
 /// As `mesh_with`, re-running simplification with an extra output-triangle
@@ -217,24 +254,11 @@ fn made_with(
     measure: bool,
     extra_bad: Option<&(dyn Fn(&Mesh) -> Vec<u32> + Sync)>,
 ) -> (Viewed, [usize; 3], Option<crate::simplify::Deviation>) {
-    let (mut h, mut limit) = (how.res, how.limit);
     assert!(paint.iter().all(|t| t.outputs().len() == 1), "each paint channel must be a single-output tape");
-    // With no paint, the field: never read.
-    let many = if paint.is_empty() { tape.clone() } else { Arc::new(Tape::many(&paint.iter().map(|t| &**t).collect::<Vec<_>>())) };
-    let paint_local = (!paint.is_empty()).then(|| Local::new(&many, ctx, lo, (8.0 * h).max(1e-3)).with_bounds(hi));
-    // Paint-uniform blocks may be drawn whole, except for a strip bent round arcs.
+    let many = together(tape, paint);
+    let paint_local = (!paint.is_empty()).then(|| Local::new(&many, ctx, lo, (8.0 * how.res).max(1e-3)).with_bounds(hi));
     let fits = std::sync::atomic::AtomicUsize::new(0);
-    let even = |b| paint_fits(paint_local.as_ref(), ctx, b, &fits);
-    let even = how.bend.is_none().then_some(&even as &ink_kernel::mesh::Even<'_>);
-    let (fine, mut unresolved, local) = loop {
-        match mesh_whole_with_local(tape, ctx, lo, hi, h, limit, how.tol.unwrap_or(how.tol_per_res * h), even) {
-            Some(m) => break m,
-            None => (h, limit.search) = (2.0 * h, 0.25 * limit.search),
-        }
-    };
-    if h > how.res {
-        unresolved.refused = how.res;
-    }
+    let (h, fine, unresolved, local) = sampled(tape, paint_local.as_ref(), ctx, lo, hi, how, &fits);
     let tol = how.tol.unwrap_or(how.tol_per_res * h);
     let uniform_triangles = fine.tris.len();
     let (work0, blocks0) = (local.work(), local.blocks_work());
@@ -293,6 +317,44 @@ fn made_with(
         cached: false,
     };
     (v, reads, deviation)
+}
+
+/// The mesh at `how.res`, or the first of its doublings within `how.limit`, before simplification.
+fn sampled<'a>(
+    tape: &'a Arc<Tape>,
+    paint: Option<&Local<'_>>,
+    ctx: &'a Ctx,
+    lo: V3,
+    hi: V3,
+    how: How,
+    fits: &std::sync::atomic::AtomicUsize,
+) -> (f64, Mesh, Unresolved, Local<'a>) {
+    let (mut h, mut limit) = (how.res, how.limit);
+    // Paint-uniform blocks may be drawn whole, except for a strip bent round arcs.
+    let even = |b| paint_fits(paint, ctx, b, fits);
+    let even = how.bend.is_none().then_some(&even as &ink_kernel::mesh::Even<'_>);
+    let (fine, mut unresolved, local) = loop {
+        match mesh_whole_with_local(tape, ctx, lo, hi, h, limit, how.tol.unwrap_or(how.tol_per_res * h), even) {
+            Some(m) => break m,
+            None => (h, limit.search) = (2.0 * h, 0.25 * limit.search),
+        }
+    };
+    if h > how.res {
+        unresolved.refused = how.res;
+    }
+    (h, fine, unresolved, local)
+}
+
+/// The paints as one tape. With none, the field: never read.
+fn together(tape: &Arc<Tape>, paint: &[Arc<Tape>]) -> Arc<Tape> {
+    if paint.is_empty() { tape.clone() } else { Arc::new(Tape::many(&paint.iter().map(|t| &**t).collect::<Vec<_>>())) }
+}
+
+/// What `mesh` may have missed, without simplifying its triangles again.
+fn missed(tape: &Arc<Tape>, paint: &[Arc<Tape>], ctx: &Ctx, lo: V3, hi: V3, how: How) -> Unresolved {
+    let many = together(tape, paint);
+    let local = (!paint.is_empty()).then(|| Local::new(&many, ctx, lo, (8.0 * how.res).max(1e-3)).with_bounds(hi));
+    sampled(tape, local.as_ref(), ctx, lo, hi, how, &Default::default()).2
 }
 
 /// Whether no paint changes by a step over b, the instructions spent added to `work`.

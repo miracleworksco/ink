@@ -30,6 +30,8 @@ pub(crate) fn run(s: &mut Session, a: &Args) -> Result<J, InkError> {
         return Err(InkError::msg("--targets needs one or more names"));
     }
     let mut rows = Vec::new();
+    // A refusal opens the bounds of its own target. Report them all once the batch is done.
+    let mut refused = std::mem::take(&mut s.refused);
     let (mut failed, mut answered) = (None, false);
     for target in targets {
         // A `*` is each placement it matches.
@@ -51,13 +53,16 @@ pub(crate) fn run(s: &mut Session, a: &Args) -> Result<J, InkError> {
                     row
                 }
             });
+            refused.append(&mut s.refused);
         }
     }
+    s.refused = refused;
     // Where none of them is there, that is no answer.
     if let Some(e) = failed.filter(|_| !answered) {
         return Err(e);
     }
-    let mut out = json!({"revision": format!("{:032x}", s.doc.sources()), "pose": s.ctx.t, "targets": rows});
+    let mut out = json!({"revision": format!("{:032x}", s.doc.sources()), "pose": s.ctx.t});
+    out["targets"] = J::Array(rows);
     if (more.construction || more.fingerprint)
         && let Some(program) = ink::cache::program()
     {
@@ -125,14 +130,25 @@ fn inspect(s: &mut Session, path: &str, show: &Show, more: &More) -> Result<J, I
         }
     }
     if more.bounds {
-        items.retain(|it| !s.refused.iter().any(|(who, _)| *who == it.label));
+        fn refusals(s: &Session) -> HashMap<&str, &InkError> {
+            // Keep the first reason when more than one check refused the same path.
+            let mut reasons = HashMap::new();
+            for (name, e) in &s.refused {
+                reasons.entry(name.as_str()).or_insert(e);
+            }
+            reasons
+        }
+        let skipped = refusals(s);
+        items.retain(|it| !skipped.contains_key(it.label.as_str()));
         items = s.available(items, |_| vec![]);
         let mut report = bounds_for_items(s, &items, f64::INFINITY)?;
+        let unavailable = refusals(s);
+        // Both filters preserve placement order. A refused instance has no row to consume.
+        let mut bounds = report["targets"].as_array_mut().unwrap().iter_mut().peekable();
         for part in &mut parts {
-            let named = |x: &&mut J| x["target"] == part["path"];
-            match report["targets"].as_array_mut().unwrap().iter_mut().find(named) {
+            match bounds.next_if(|x| x["target"] == part["path"]) {
                 Some(b) => part["bounds"] = b.take(),
-                None => part["not_available"] = s.refused.iter().find(|(who, _)| part["path"] == **who).map_or(J::Null, |(_, e)| json!(e.message)),
+                None => part["not_available"] = unavailable.get(part["path"].as_str().unwrap()).map_or(J::Null, |e| json!(e.message)),
             }
         }
         row["union"] = report["union"].take();

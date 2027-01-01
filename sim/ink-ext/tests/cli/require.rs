@@ -311,29 +311,77 @@ fn nothing_worked_out_is_proven_of_a_number_with_no_result() {
     assert_eq!((two(["o", "r"]).as_slice(), two(["r", "o"]).as_slice()), (&want[..], &want[..]));
 }
 
-#[test]
-#[ignore]
-fn a_number_a_solve_cannot_read_is_not_its_0() {
-    let dir = format!("{}/reads-none", env!("CARGO_TARGET_TMPDIR"));
-    std::fs::create_dir_all(&dir).unwrap();
-    for (name, load) in [("too-small", "(* 50 (* (exp (- none 800)) (exp (- 800 none))))"), ("a-short-while", "(+ 1 (* 1e-3 (sqrt (- (abs (- (/ t 1s) 0.50001)) 0.0001))))")] {
-        let path = format!("{dir}/{name}.ink");
-        std::fs::write(
-            &path,
-            format!(
-                "(import \"std\")\n(param none 0)\n(gravity 0m/s2 0m/s2 -9.81m/s2)\n(t-span 0 1s)
+fn effort_under_load(load: &str) -> serde_json::Value {
+    let s = crate::common::Scratch::new("reads-none");
+    let path = s.model(
+        "load.ink",
+        &format!(
+            r#"(import "std") (param none 0) (gravity 0m/s2 0m/s2 -9.81m/s2) (t-span 0 1s)
             (body base (shape (box 10 10 10)) (attr mass 10g))
             (body car (shape (move (box 10 10 10) 0 0 20)) (attr mass 5g))
             (assembly (rig (q 0)) (instance base base) (instance s car (at) (slide z q) (actuator)) (load push s (force 0 0 (* -1N {load}))))
             (assembly root (instance r (rig (* 2 (/ t 1s)))))
-            (require c (value (effort-rms root/r/s) < 9N))\n"
-            ),
-        )
-        .unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_ink")).args(["require", &path]).output().unwrap();
-        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_ne!(v["requirements"][0]["verdict"], "yes", "{name}");
+            (require c (value (effort-rms root/r/s) < 9N))"#
+        ),
+    );
+    s.ink(["require", &path]).ok()["requirements"][0].take()
+}
+
+#[test]
+fn a_number_a_solve_cannot_read_is_not_its_0() {
+    // The same 50 N, with and without an overflowing factor. Both used to leave only gravity.
+    let lost = "(* 50 (* (exp (- none 800)) (exp (- 800 none))))";
+    let e = "(exp (- none 800))";
+    let grow = |x: &str| format!("(* 50 (* (* {x} (exp (- 400 none))) (exp (- 400 none))))");
+    let split = grow(e);
+    // exp(-745) rounds up to a nonzero subnormal. The true 7 N clears the limit, the rounded load does not.
+    let subnormal = "(* 7 (* (* (exp (- none 745)) (exp (- 445 none))) (exp (- 300 none))))";
+    let gap = "(+ 1 (* 1e-3 (sqrt (- (abs (- (/ t 1s) 0.50001)) 0.0001))))";
+    for (load, why) in [
+        (lost, "zero times infinity"),
+        (&split, "underflow"),
+        (&grow(&format!("(+ {e} {e})")), "underflow"),
+        (&grow(&format!("(max {e} 0)")), "underflow"),
+        (&grow("(/ 1 (exp (- 800 none)))"), "overflow"),
+        (&format!("(select (neg {e}) 50 1)"), "underflow"),
+        (&format!("(select (neg {e}) {split} 0)"), "underflow"),
+        (&grow(&format!("(select (- (/ t 1s) 0.5) {e} 0)")), "underflow"),
+        (&format!("(select (neg {e}) (* 50 (/ t 1s)) 0)"), "underflow"),
+        (&format!("(* 50 (/ (atan2 {e} {e}) 1rad))"), "underflow"),
+        (&format!("(* 50 (/ (atan2 0 (neg {e})) 1rad))"), "underflow"),
+        (&format!("(* 3 (/ (- 3rad (atan2 (neg {e}) -1)) 1rad))"), "underflow"),
+        (&format!("(* 50 (pow (neg {e}) 0.5))"), "underflow"),
+        (&format!("(pow (- none 1) {e})"), "underflow"),
+        (subnormal, "underflow"),
+        (gap, "sqrt of a negative"),
+        (&format!("(select (- (/ t 1s) 0.2) {split} 1)"), "underflow"),
+        (&format!("(+ (exp (- (/ t 1s) 800)) {})", gap.replace("0.50001", "0.61123").replace("0.0001", "1e-10")), "sqrt of a negative"),
+    ] {
+        let row = effort_under_load(load);
+        assert_eq!(row["verdict"], "not available", "{load}: {row}");
+        assert!(row["unavailable"].as_str().unwrap().contains(why), "{load}: {row}");
     }
+    for load in [
+        "(* 50 (exp (- none 800)))",
+        &format!("(* {e} (exp (- 200 none)))"),
+        &grow(&format!("(- (+ (* 2 {e}) {e}) (* 3 {e}))")),
+        &grow(&format!("(* {e} (- (+ (+ none 0.1) 0.2) 0.3))")),
+        &format!("(pow (neg {e}) 2)"),
+        &format!("(/ (atan2 0 {e}) 1rad)"),
+        &format!("(select (neg {e}) (+ none 1) 1)"),
+        &format!("(select none {lost} 1)"),
+        "(sqrt (square (- (/ t 1s) 0.5)))",
+    ] {
+        assert_eq!(effort_under_load(load)["verdict"], "yes", "{load}");
+    }
+    assert_eq!(effort_under_load("(* 50 (* (exp (- none 200)) (exp (- 200 none))))")["verdict"], "no");
+}
+
+#[test]
+#[ignore]
+fn an_undefined_load_can_fall_before_the_first_probe() {
+    let row = effort_under_load("(+ 1 (* 1e-3 (sqrt (- (abs (- (/ t 1s) 1e-50)) 1e-52))))");
+    assert_ne!(row["verdict"], "yes", "{row}");
 }
 
 /// A moving tool meets a guard that stands still: told in half a second, and once in 70. The limit is far above the one
@@ -361,10 +409,10 @@ fn a_tool_that_meets_a_guard_is_told_so_in_seconds() {
     );
     check(&model);
 
-    // The public checkout has no catalog. In the full checkout the robot model must exist.
-    let catalog = format!("{ROOT}/../catalog");
-    if std::fs::exists(&catalog).unwrap() {
-        check(&format!("{catalog}/assemblies/robot-arm/pick-and-place-guard.ink"));
+    // The public checkout includes the catalog crates. Only the full checkout ships the assemblies.
+    let assemblies = format!("{ROOT}/../catalog/assemblies");
+    if std::fs::exists(&assemblies).unwrap() {
+        check(&format!("{assemblies}/robot-arm/pick-and-place-guard.ink"));
     }
 }
 

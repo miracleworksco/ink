@@ -86,100 +86,24 @@ impl Doc {
         }
     }
 
-    pub(super) fn eval_builtin_fast(&mut self, name: &str, b: Builtin, args: &[Sexp], at: &Sexp, env: &mut Env) -> R<Value> {
-        match (b, args) {
-            (Builtin::Un(op), [a]) => {
-                let v0 = self.eval(a, env)?;
-                if let Value::Field(f0, None) = v0 {
-                    let out = self.unary_field(op, f0);
-                    if op == UnOp::Neg && self.construction.is_some() {
-                        self.record_builtin_neg(f0, out);
-                    }
-                    return Ok(Value::Field(out, None));
-                }
-                self.apply_builtin(name, vec![v0], at)
-            }
-            (Builtin::Minus, [a]) => {
-                let v0 = self.eval(a, env)?;
-                if let Value::Field(f0, None) = v0 {
-                    let out = self.g.neg(f0);
-                    if self.construction.is_some() {
-                        self.record_builtin_neg(f0, out);
-                    }
-                    return Ok(Value::Field(out, None));
-                }
-                self.apply_builtin(name, vec![v0], at)
-            }
-            (Builtin::Minus, [a, b_arg]) => {
-                let (v0, v1) = (self.eval(a, env)?, self.eval(b_arg, env)?);
-                if let (Value::Field(f0, None), Value::Field(f1, None)) = (&v0, &v1) {
-                    let out = self.binary_field(BinOp::Sub, *f0, *f1);
-                    if self.construction.is_some() {
-                        self.record_builtin_sub(*f0, *f1, out);
-                    }
-                    return Ok(Value::Field(out, None));
-                }
-                self.apply_builtin(name, vec![v0, v1], at)
-            }
-            (Builtin::Bin(op) | Builtin::Variadic(op), [a, b_arg]) => {
-                let (v0, v1) = (self.eval(a, env)?, self.eval(b_arg, env)?);
-                if let (Value::Field(f0, None), Value::Field(f1, None)) = (&v0, &v1) {
-                    let out = self.binary_field(op, *f0, *f1);
-                    if self.construction.is_some() {
-                        match op {
-                            BinOp::Min | BinOp::Max | BinOp::Emax => self.record_builtin_min_max(op, &[*f0, *f1], out),
-                            BinOp::Add => self.record_builtin_add(*f0, *f1, out),
-                            _ => {}
-                        }
-                    }
-                    return Ok(Value::Field(out, None));
-                }
-                self.apply_builtin(name, vec![v0, v1], at)
-            }
-            (Builtin::Variadic(op), [a, b_arg, c]) => {
-                let (v0, v1, v2) = (self.eval(a, env)?, self.eval(b_arg, env)?, self.eval(c, env)?);
-                if let (Value::Field(f0, None), Value::Field(f1, None), Value::Field(f2, None)) = (&v0, &v1, &v2) {
-                    // Matches `reduce(op, &[f0, f1, f2])`: m = 3 / 2 = 1 => bin(op, f0, bin(op, f1, f2)).
-                    let r12 = self.binary_field(op, *f1, *f2);
-                    let out = self.binary_field(op, *f0, r12);
-                    if self.construction.is_some() && matches!(op, BinOp::Min | BinOp::Max | BinOp::Emax) {
-                        self.record_builtin_min_max(op, &[*f0, *f1, *f2], out);
-                    }
-                    return Ok(Value::Field(out, None));
-                }
-                self.apply_builtin(name, vec![v0, v1, v2], at)
-            }
-            (Builtin::Select, [c, a, b_arg]) => {
-                if let Some((op, _)) = c.head_args().filter(|(h, _)| is_comparison(h) && self.scoped(h).is_none()) {
-                    let hint = format!(
-                        "(if {c} {a} {b_arg}) chooses as the model loads; to follow a field, a param or t, give select a number that goes below 0: (select (- p 5) A B) is A where p < 5"
-                    );
-                    return Err(self.err_hint(c, format!("select takes its first value where its condition is below 0, and ({op} ...) is 1 or 0, never below"), Some(hint)));
-                }
-                let (v0, v1, v2) = (self.eval(c, env)?, self.eval(a, env)?, self.eval(b_arg, env)?);
-                if let (Value::Field(f0, None), Value::Field(f1, None), Value::Field(f2, None)) = (&v0, &v1, &v2) {
-                    self.jumps(*f0, false);
-                    return Ok(Value::Field(self.g.select(*f0, *f1, *f2), None));
-                }
-                self.apply_builtin(name, vec![v0, v1, v2], at)
-            }
-            _ => {
-                let vals = self.eval_all(args, env, at)?;
-                self.apply_builtin(name, vals, at)
-            }
+    pub(super) fn eval_builtin(&mut self, name: &str, kind: Builtin, args: &[Sexp], at: &Sexp, env: &mut Env) -> R<Value> {
+        if let (Builtin::Select, [c, a, b_arg]) = (kind, args)
+            && let Some((op, _)) = c.head_args().filter(|(h, _)| is_comparison(h) && self.scoped(h).is_none())
+        {
+            let hint = format!(
+                "(if {c} {a} {b_arg}) chooses as the model loads; to follow a field, a param or t, give select a number that goes below 0: (select (- p 5) A B) is A where p < 5"
+            );
+            return Err(self.err_hint(c, format!("select takes its first value where its condition is below 0, and ({op} ...) is 1 or 0, never below"), Some(hint)));
         }
-    }
-
-    pub(super) fn eval_cmp_fast(&mut self, name: &str, args: &[Sexp], at: &Sexp, env: &mut Env) -> R<Value> {
-        if let [a, b_arg] = args {
-            let (v0, v1) = (self.eval(a, env)?, self.eval(b_arg, env)?);
-            if let (Value::Field(f0, None), Value::Field(f1, None)) = (&v0, &v1) {
-                return Ok(Value::Field(self.cmp_node(name, *f0, *f1), None));
-            }
-            return self.apply_builtin(name, vec![v0, v1], at);
-        }
-        let vals = self.eval_all(args, env, at)?;
-        self.apply_builtin(name, vals, at)
+        // These calls hold their arguments on the stack. All other arities go through
+        // eval_all, which also counts the values held and checks for cancellation.
+        let values: &[Value] = match (kind, args) {
+            (Builtin::Un(_) | Builtin::Minus, [a]) => &[self.eval(a, env)?],
+            (Builtin::Bin(_) | Builtin::Variadic(_) | Builtin::Minus | Builtin::Compare, [a, b]) => &[self.eval(a, env)?, self.eval(b, env)?],
+            (Builtin::Variadic(_) | Builtin::Select, [a, b, c]) => &[self.eval(a, env)?, self.eval(b, env)?, self.eval(c, env)?],
+            _ => &self.eval_all(args, env, at)?,
+        };
+        self.apply_builtin(name, values, at)
     }
 
     pub(super) fn call_form(&mut self, name: &str, args: Vec<Value>, at: &Sexp) -> R<Value> {
@@ -200,94 +124,35 @@ impl Doc {
         r
     }
 
-    pub(crate) fn apply_builtin(&mut self, name: &str, args: Vec<Value>, at: &Sexp) -> R<Value> {
-        if let Some(n) = args.iter().find_map(|v| if let Value::Vec(v) = v { Some(v.len()) } else { None }) {
-            let takes = match builtin(name) {
-                Some(Builtin::Un(_)) => Some(1),
-                Some(Builtin::Bin(_)) => Some(2),
-                Some(Builtin::Select) => Some(3),
-                Some(Builtin::Minus) if !(1..=2).contains(&args.len()) => Some(2),
-                _ if COMPARISONS.contains(&name) => Some(2),
-                _ => None,
-            };
-            if let Some(k) = takes.filter(|&k| k != args.len()) {
-                return Err(self.err(at, format!("'{name}' takes {k} argument(s), got {}", args.len())));
-            }
-            if let Some(m) = args.iter().find_map(|v| if let Value::Vec(v) = v { Some(v.len()).filter(|&m| m != n) } else { None }) {
-                return Err(self.err(at, format!("'{name}' on vecs of lengths {n} and {m}")));
-            }
-            return self.list_from(n, name, at, |d, i| {
-                let row = args
-                    .iter()
-                    .map(|v| match v {
-                        Value::Vec(v) => v[i].clone(),
-                        other => other.clone(),
-                    })
-                    .collect();
-                d.apply_builtin(name, row, at)
-            });
+    pub(crate) fn apply_builtin(&mut self, name: &str, args: &[Value], at: &Sexp) -> R<Value> {
+        let mut short = [0; 3];
+        let mut long;
+        let fs = if args.len() <= short.len() {
+            &mut short[..args.len()]
+        } else {
+            long = vec![0; args.len()];
+            &mut long[..]
+        };
+        let mut has_units = false;
+        for (slot, v) in fs.iter_mut().zip(args) {
+            let Value::Field(f, unit) = v else { return self.apply_other(name, args, v, at) };
+            *slot = *f;
+            has_units |= unit.is_some();
         }
-        if let ("==", [Value::Str(a), Value::Str(b)]) = (name, args.as_slice()) {
-            return Ok(Value::Field(self.g.constant(if a == b { 1.0 } else { 0.0 }), None));
-        }
-        if let (Some(Builtin::Select), [Value::Field(c, _), Value::Frame(a, on_a), Value::Frame(b, on_b)]) = (builtin(name), args.as_slice()) {
-            let on = match self.g.constant_value(*c) {
-                Some(v) if v < 0.0 => on_a.clone(),
-                Some(_) => on_b.clone(),
-                None if on_a.is_empty() != on_b.is_empty() => crate::value::with_outer(&rests_both(on_a, on_b), self.asm_depth),
-                None => rests_both(on_a, on_b),
-            };
-            self.jumps(*c, false);
-            let mut pick = |p: NodeId, q: NodeId| self.g.select(*c, p, q);
-            let r = std::array::from_fn(|i| std::array::from_fn(|k| pick(a.r[i][k], b.r[i][k])));
-            return Ok(Value::Frame(Xf { r, t: std::array::from_fn(|i| pick(a.t[i], b.t[i])) }, on));
-        }
-        if matches!(builtin(name), Some(Builtin::Variadic(BinOp::Max))) && args.iter().any(|v| matches!(v, Value::Print(p) if p.bridge.is_none())) {
-            let mut print: Option<PrintRegion> = None;
-            let mut clips = Vec::new();
-            for v in &args {
-                match v {
-                    Value::Print(p) if p.bridge.is_none() && print.is_none() => print = Some(p.clone()),
-                    Value::Field(f, _) => clips.push(*f),
-                    other => {
-                        return Err(self.err(at, format!("'{name}' expects numbers or vecs, got a {}", other.kind())));
-                    }
-                }
-            }
-            if let Some(mut p) = print {
-                for r in clips {
-                    p = p.clipped(&mut self.g, r);
-                }
-                return Ok(Value::Print(p));
-            }
-        }
-        let mut fs = Vec::with_capacity(args.len());
-        for v in &args {
-            match v {
-                Value::Field(f, _) => fs.push(*f),
-                other => {
-                    let frames = if name == "select" { ", or a number and two frames" } else { "" };
-                    let got = match other {
-                        Value::Str(s) => format!("the string \"{s}\""),
-                        o => format!("a {}", o.kind()),
-                    };
-                    return Err(self.err(at, format!("'{name}' expects numbers or vecs{frames}, got {got}")));
-                }
-            }
-        }
+        let fs = &*fs;
         let arity = |n: usize, d: &Doc| {
             if fs.len() != n { Err(d.err(at, format!("'{name}' takes {n} argument(s), got {}", fs.len()))) } else { Ok(()) }
         };
-        if COMPARISONS.contains(&name) {
-            arity(2, self)?;
-            // A bare number beside a quantity is in the language's unit of it, as `(> m 1)` over a param given in any.
-            if let [a @ Value::Field(_, Some(_)), b @ Value::Field(_, Some(_))] = args.as_slice() {
-                self.compared(name, [a, b], at)?;
-            }
-            return Ok(Value::Field(self.cmp_node(name, fs[0], fs[1]), None));
-        }
         let bkind = builtin(name).expect("builtin");
         let id = match bkind {
+            Builtin::Compare => {
+                arity(2, self)?;
+                // A bare number beside a quantity is in the language's unit of it, as `(> m 1)` over a param given in any.
+                if let [a @ Value::Field(_, Some(_)), b @ Value::Field(_, Some(_))] = args {
+                    self.compared(name, [a, b], at)?;
+                }
+                return Ok(Value::Field(self.cmp_node(name, fs[0], fs[1]), None));
+            }
             Builtin::Un(op) => {
                 arity(1, self)?;
                 // An angle said with its unit is in degrees; sin, cos and tan take radians.
@@ -309,9 +174,9 @@ impl Doc {
                 if fs.is_empty() {
                     return Err(self.err(at, format!("'{name}' needs at least one argument")));
                 }
-                self.reduce(op, &fs)
+                self.reduce(op, fs)
             }
-            Builtin::Minus => match fs.as_slice() {
+            Builtin::Minus => match fs {
                 [] => return Err(self.err(at, "'-' needs at least one argument")),
                 [a] => self.g.neg(*a),
                 [a, rest @ ..] => rest.iter().fold(*a, |acc, b| self.binary_field(BinOp::Sub, acc, *b)),
@@ -322,22 +187,87 @@ impl Doc {
                 self.g.select(fs[0], fs[1], fs[2])
             }
         };
-        let (said, ten) = self.said_of(name, &args, at)?;
-        let id = self.scaled(id, ten);
+        let (said, ten) = if has_units { self.said_of(name, args, at)? } else { (None, 0) };
+        let id = if ten == 0 { id } else { self.scaled(id, ten) };
         if self.construction.is_some() && ten == 0 {
-            match bkind {
-                Builtin::Un(UnOp::Neg) => self.record_builtin_neg(fs[0], id),
-                Builtin::Minus => match fs.as_slice() {
-                    [a] => self.record_builtin_neg(*a, id),
-                    [a, b] => self.record_builtin_sub(*a, *b, id),
-                    _ => {}
-                },
-                Builtin::Variadic(op @ (BinOp::Min | BinOp::Max | BinOp::Emax)) => self.record_builtin_min_max(op, &fs, id),
-                Builtin::Variadic(BinOp::Add) if fs.len() == 2 => self.record_builtin_add(fs[0], fs[1], id),
+            match (bkind, fs) {
+                (Builtin::Un(UnOp::Neg) | Builtin::Minus, [a]) => self.record_builtin_neg(*a, id),
+                (Builtin::Minus, [a, b]) => self.record_builtin_sub(*a, *b, id),
+                (Builtin::Variadic(op @ (BinOp::Min | BinOp::Max | BinOp::Emax)), _) => self.record_builtin_min_max(op, fs, id),
+                (Builtin::Variadic(BinOp::Add), [a, b]) => self.record_builtin_add(*a, *b, id),
                 _ => {}
             }
         }
         Ok(Value::Field(id, said))
+    }
+
+    fn apply_other(&mut self, name: &str, args: &[Value], other: &Value, at: &Sexp) -> R<Value> {
+        let kind = builtin(name);
+        if let Some(n) = args.iter().find_map(|v| if let Value::Vec(v) = v { Some(v.len()) } else { None }) {
+            let takes = match kind {
+                Some(Builtin::Un(_)) => Some(1),
+                Some(Builtin::Bin(_) | Builtin::Compare) => Some(2),
+                Some(Builtin::Select) => Some(3),
+                Some(Builtin::Minus) if !(1..=2).contains(&args.len()) => Some(2),
+                _ => None,
+            };
+            if let Some(k) = takes.filter(|&k| k != args.len()) {
+                return Err(self.err(at, format!("'{name}' takes {k} argument(s), got {}", args.len())));
+            }
+            if let Some(m) = args.iter().find_map(|v| if let Value::Vec(v) = v { Some(v.len()).filter(|&m| m != n) } else { None }) {
+                return Err(self.err(at, format!("'{name}' on vecs of lengths {n} and {m}")));
+            }
+            return self.list_from(n, name, at, |d, i| {
+                let row: Vec<_> = args
+                    .iter()
+                    .map(|v| match v {
+                        Value::Vec(v) => v[i].clone(),
+                        other => other.clone(),
+                    })
+                    .collect();
+                d.apply_builtin(name, &row, at)
+            });
+        }
+        if let ("==", [Value::Str(a), Value::Str(b)]) = (name, args) {
+            return Ok(Value::Field(self.g.constant(if a == b { 1.0 } else { 0.0 }), None));
+        }
+        if let (Some(Builtin::Select), [Value::Field(c, _), Value::Frame(a, on_a), Value::Frame(b, on_b)]) = (kind, args) {
+            let on = match self.g.constant_value(*c) {
+                Some(v) if v < 0.0 => on_a.clone(),
+                Some(_) => on_b.clone(),
+                None if on_a.is_empty() != on_b.is_empty() => crate::value::with_outer(&rests_both(on_a, on_b), self.asm_depth),
+                None => rests_both(on_a, on_b),
+            };
+            self.jumps(*c, false);
+            let mut pick = |p: NodeId, q: NodeId| self.g.select(*c, p, q);
+            let r = std::array::from_fn(|i| std::array::from_fn(|k| pick(a.r[i][k], b.r[i][k])));
+            return Ok(Value::Frame(Xf { r, t: std::array::from_fn(|i| pick(a.t[i], b.t[i])) }, on));
+        }
+        if matches!(kind, Some(Builtin::Variadic(BinOp::Max))) && args.iter().any(|v| matches!(v, Value::Print(p) if p.bridge.is_none())) {
+            let mut print: Option<PrintRegion> = None;
+            let mut clips = Vec::new();
+            for v in args {
+                match v {
+                    Value::Print(p) if p.bridge.is_none() && print.is_none() => print = Some(p.clone()),
+                    Value::Field(f, _) => clips.push(*f),
+                    other => {
+                        return Err(self.err(at, format!("'{name}' expects numbers or vecs, got a {}", other.kind())));
+                    }
+                }
+            }
+            if let Some(mut p) = print {
+                for r in clips {
+                    p = p.clipped(&mut self.g, r);
+                }
+                return Ok(Value::Print(p));
+            }
+        }
+        let frames = if name == "select" { ", or a number and two frames" } else { "" };
+        let got = match other {
+            Value::Str(s) => format!("the string \"{s}\""),
+            o => format!("a {}", o.kind()),
+        };
+        Err(self.err(at, format!("'{name}' expects numbers or vecs{frames}, got {got}")))
     }
 
     fn radians(&mut self, mut f: NodeId) -> Option<NodeId> {

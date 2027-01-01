@@ -4,12 +4,13 @@ pub(super) use eval::{Integrals, Tested};
 
 use super::bounds::has_sign_join;
 use super::extrude::ExtrudePlan;
-use super::{ACCURACY, BOXES, Measured, Until, about, cells};
+use super::{ACCURACY, BOXES, Measured, N_MOMENTS, Until, about, cells};
 use crate::search::{self, Node, Precision, Smear, Test};
 use ink_core::V3;
-use ink_core::eval::Ctx;
+use ink_core::eval::{Ctx, eval_interval_every};
+use ink_core::graph::{BinOp, UnOp};
 use ink_core::interval::{I, add_o};
-use ink_core::tape::{OWN_TAPE_AT_MOST, Tape};
+use ink_core::tape::{OWN_TAPE_AT_MOST, Op, Tape};
 use rayon::prelude::*;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -163,6 +164,28 @@ fn place_tested(
     Test::Open { bound, smear: Smear { space: t.smear, ..Default::default() }, state: Held { tape: t.tape, share: t.share.into(), has_est: t.has_est, slab } }
 }
 
+/// Evaluate time-only expressions once per measurement. A moving wire can have thousands of
+/// these expressions, otherwise evaluated again for every box. Keep the original tape if
+/// rounding straddles a jump. At a whole tooth pitch, for instance, a belt can be on either
+/// side of its wrap. An interval would also include all the positions in between.
+pub(super) fn at_moment(shape: &Arc<Tape>, ctx: &Ctx) -> Arc<Tape> {
+    if ctx.t_span.is_some() || !ctx.p_spans.is_empty() {
+        return shape.clone();
+    }
+    let mut values = None;
+    let straddles_jump = shape.jumps.iter().map(|&j| j as usize).filter(|&j| shape.axes_read(j) == 0).any(|j| {
+        let at = values.get_or_insert_with(|| eval_interval_every(shape, ctx, [I::point(0.0); 3]));
+        let ins = shape.ssa[j];
+        let (a, b) = (at[ins.a as usize], at[ins.b as usize]);
+        match ins.op {
+            Op::Un(UnOp::Floor) => at[j].lo < at[j].hi,
+            Op::Bin(BinOp::Atan2) => a.lo < 0.0 && a.hi >= 0.0 && b.lo < 0.0,
+            _ => a.lo < 0.0 && a.hi >= 0.0,
+        }
+    });
+    if straddles_jump { shape.clone() } else { Arc::new(shape.held_in(ctx)) }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn integrate_within(
     shape: &Arc<Tape>,
@@ -195,6 +218,8 @@ pub(super) fn integrate_within(
         None if !moments || shape.len() >= 256 => ExtrudePlan::detect(shape, gs, ctx, lo, hi, until).map(Arc::new),
         None => None,
     };
+    // Detect extruded layers before replacing time expressions with rounded intervals.
+    let shape = &at_moment(shape, ctx);
     let orig_about = extrude.as_ref().map_or_else(|| about(lo, hi), |p| p.orig_about);
     let q = Integrals { shape, gs, moments, tight_moments, skip_est, about: orig_about, ctx, n };
     let b: [I; 3] = std::array::from_fn(|k| I::new(lo[k], hi[k]));
@@ -285,14 +310,9 @@ pub(super) fn integrate_within(
             let (est, l, h) = at(k);
             (est - l).max(h - est) / (a * scale)
         };
-        let size = |k: usize| at(k).0.abs();
         let moment = match moments && !gs.is_empty() {
+            true => moment_share(a, at),
             false => firsts[1.min(firsts.len())..].iter().filter(|&&k| scale[k] > 0.0).map(|&k| share(k, scale[k])).fold(0.0, f64::max),
-            true => (4..7)
-                .map(|k| share(k, size(k)))
-                .chain((1..4).map(|k| share(k, (size(0) * size(k + 3)).sqrt())))
-                .chain([(7, 4, 5), (8, 5, 6), (9, 6, 4)].map(|(k, i, j)| share(k, (size(i) * size(j)).sqrt())))
-                .fold(0.0, f64::max),
         };
         let first = if skip_est {
             let (est, l, h) = at(0);
@@ -305,7 +325,7 @@ pub(super) fn integrate_within(
                 f64::INFINITY
             }
         } else {
-            share(0, size(0))
+            share(0, at(0).0.abs())
         };
         (first, moment)
     };
@@ -516,23 +536,45 @@ pub(super) fn integrate_within(
     // The search ended at its accuracy by its own estimate; the last, finer one is held to it too: within the
     // accuracy of every value the bounds leave, where there is such a value.
     if let (true, Until::Accuracy(a) | Until::Moments(a)) = (reached_it, until) {
-        let clamp_with = |sums: &mut [f64], k: usize, sc: f64| {
-            let room = a * sc;
+        let clamp_with = |sums: &mut [f64], k: usize| {
+            let room = a * lo[k].abs().min(hi[k].abs());
             if hi[k] - room <= lo[k] + room {
                 sums[k] = sums[k].clamp(hi[k] - room, lo[k] + room);
             }
         };
         for &k in &firsts {
-            clamp_with(&mut sums, k, lo[k].abs().min(hi[k].abs()));
+            clamp_with(&mut sums, k);
+        }
+        // Finer sampling can move a moment too close to one end of its bounds. If that
+        // loses the accuracy the search reached, keep its estimate as a whole. Moving
+        // one square without its mixed products can give a thin part negative inertia.
+        if moments && !needs_moments {
+            let fits = |m: &[f64]| (m[0] - lo[0]).max(hi[0] - m[0]) <= a * m[0].abs() && moment_share(a, |k| (m[k], lo[k], hi[k])) <= 1.0;
+            if !fits(&sums) {
+                let mut found: [f64; N_MOMENTS] = std::array::from_fn(|k| (open[k] + settled[k]).clamp(lo[k], hi[k]));
+                clamp_with(&mut found, 0);
+                if fits(&found) {
+                    sums[..N_MOMENTS].copy_from_slice(&found);
+                }
+            }
         }
     }
     let res = s.res().min(side);
     let boxes = s.tested() + 1;
     let error = (sums[0] - lo[0]).max(hi[0] - sums[0]);
+    // A mass search can be kept for a later request for moments. Check the
+    // final bounds here too, including when the search ran out of boxes.
+    if let Until::Moments(a) | Until::Accuracy(a) = until
+        && moments
+        && !needs_moments
+    {
+        needs_moments = moment_share(a, |k| (sums[k], lo[k], hi[k])) > 1.0;
+    }
     let why = match until {
         Until::Accuracy(a) | Until::Moments(a) if error > a * sums[0].abs() => {
             Some(format!("it may be {:.2}% from its estimate, {}", 100.0 * error / sums[0].abs(), why.as_deref().unwrap_or("its bounds no tighter")))
         }
+        Until::Moments(a) if needs_moments && why.is_none() => Some(format!("the bounds on the moments did not reach the requested {}% accuracy", 100.0 * a)),
         _ => why,
     };
     let m = done(sums, lo, hi, res, boxes, why, moved);
@@ -540,6 +582,21 @@ pub(super) fn integrate_within(
         if needs_moments { Kept::Paused(Paused { s, open, settled, open_bytes, marks, moment_marks, mark, last, kept_share, extrude, scale }) } else { Kept::Done(m.clone()) }
     });
     (m, k)
+}
+
+/// The largest share of the allowed error. First and mixed moments can vanish
+/// by symmetry, so use the geometric mean of the corresponding even moments.
+fn moment_share(a: f64, at: impl Fn(usize) -> (f64, f64, f64)) -> f64 {
+    let share = |k, scale| {
+        let (est, l, h) = at(k);
+        (est - l).max(h - est) / (a * scale)
+    };
+    let size = |k| at(k).0.abs();
+    (4..7)
+        .map(|k| share(k, size(k)))
+        .chain((1..4).map(|k| share(k, size(0).sqrt() * size(k + 3).sqrt())))
+        .chain([(7, 4, 5), (8, 5, 6), (9, 6, 4)].map(|(k, i, j)| share(k, size(i).sqrt() * size(j).sqrt())))
+        .fold(0.0, f64::max)
 }
 
 /// How much wider the bounds `[l, h]` are than leaves room for an estimate within `a` of every value they hold: at

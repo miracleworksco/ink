@@ -278,7 +278,8 @@ pub(super) fn as_standing(v: &mut ModelView, claim: &Claim, span: (f64, f64), op
     let stands = over_bands(v, &[a, b], |v, _| {
         let m = exact_moving_frame(v, claim, span, Some(tol)).filter(|m| m.2 == 0.0)?;
         let read = [a, b].map(|f| v.doc.g.replace(f, &m.0));
-        let same = cancel_in_frame(v, &read, span, k, None);
+        let wires = v.doc.wires_in(&read);
+        let same = cancel_in_frame(v, &read, &wires, span, k, None);
         let [a, b] = read.map(|f| v.doc.g.replace_equal(f, &same));
         Some((standing::standing(&mut v.doc.g, a)?, standing::standing(&mut v.doc.g, b)?))
     });
@@ -414,13 +415,17 @@ pub(crate) fn scope_over(v: &mut ModelView, roots: &[u32], span: (f64, f64)) -> 
 }
 
 /// Bound the field's cancellations before narrowing the substituted drive to one period.
-pub(super) fn cancel_in_frame(v: &mut ModelView, read: &[u32], span: (f64, f64), k: u32, drive: Option<&Drive>) -> std::collections::HashMap<u32, u32> {
+pub(super) fn cancel_in_frame(v: &mut ModelView, read: &[u32], wires: &[u32], span: (f64, f64), k: u32, drive: Option<&Drive>) -> std::collections::HashMap<u32, u32> {
     let mut over = Ctx { t: ink_core::eval::span_mid(span), t_span: Some(span), ..v.ctx.clone() };
     if let Some(d) = drive {
         over.p_spans.narrow(k, d.range);
         over.params[k as usize] = ink_core::eval::span_mid(d.range);
     }
-    ink_kernel::rigid::cancelled(&mut v.doc.g, read, &over, &|x| x == Var::T || x == Var::Param(k))
+    // (A wire drawn in this frame has nothing left to cancel, and takes longest to find that of.)
+    let one = v.doc.g.constant(1.0);
+    let wires: std::collections::HashMap<u32, u32> = wires.iter().map(|&w| (w, one)).collect();
+    let read: Vec<u32> = read.iter().map(|&n| if wires.is_empty() { n } else { v.doc.g.replace(n, &wires) }).collect();
+    ink_kernel::rigid::cancelled(&mut v.doc.g, &read, &over, &|x| x == Var::T || x == Var::Param(k))
 }
 
 // Internal scoped search driver taking the active scope, frame mode, and claim state.
@@ -493,11 +498,15 @@ fn scoped(
         })),
         None => WitnessScope::Moment { world: frame.as_ref().and_then(|f| Frame::new(v, claim, f.1, k, span, tol, charge)), periodic: drive.is_some() },
     };
+    let mut wires = Vec::new();
     let mut on = |n: u32| {
         let n = match &frame {
             Some(m) => v.doc.g.replace(n, &m.0),
             None => n,
         };
+        if frame.is_some() {
+            wires.extend(v.doc.wires_in(&[n]));
+        }
         v.doc.g.replace(n, &by)
     };
     let Some(asked) = with_nodes(claim, &mut on) else {
@@ -512,7 +521,8 @@ fn scoped(
         false => asked,
         true => {
             let read = v.doc.claim_roots(&asked);
-            let same = over_bands(v, roots, |v, _| Some(cancel_in_frame(v, &read, span, k, drive.as_ref()))).unwrap_or_default();
+            let wires: Vec<u32> = wires.iter().map(|&w| v.doc.g.replace(w, &by)).collect();
+            let same = over_bands(v, roots, |v, _| Some(cancel_in_frame(v, &read, &wires, span, k, drive.as_ref()))).unwrap_or_default();
             if ink_kernel::stop::reached() {
                 let c = claims::checked(Status::Unknown, claims::Evidence::Stopped);
                 return Ok(Try::Done(Ranged::Left("the time limit stopped the moving frame search".into(), Some(c))));
@@ -601,7 +611,8 @@ fn scoped(
     let banded_ctx = if !bands.is_empty()
         && opts.beside
         && !v.plane
-        && v.doc.solves_read(roots).is_empty()
+        // (A conditional estimate has no error of its own to range: it applies, and is the number written, or has no value.)
+        && v.doc.solves_read(roots).iter().all(|&i| v.doc.is_conditional(i))
         && bands.iter().all(|&(bk, w)| w.is_finite() && v.ctx.p_spans.get(bk as u32).is_none())
     {
         Some(claims::over_band(v, &bands))
@@ -639,7 +650,7 @@ fn scoped(
                 }
             };
             Ok(Try::Done(Ranged::Wait(
-                Search { tape, except: None, ctx: search_ctx, region, reach_pending, opts: v.proof_options(opts.res, tol) },
+                Search { tape, except: None, ctx: search_ctx, region, reach_pending, opts: v.proof_options(opts.res, tol), meets: false },
                 whole,
                 at_span(v.ranged_reads(&read)),
                 witness_scope,
@@ -682,7 +693,7 @@ fn scoped(
                 }
             };
             Ok(Try::Done(Ranged::Wait(
-                Search { tape, except, ctx: search_ctx, region, reach_pending, opts: v.proof_options(opts.res, tol) },
+                Search { tape, except, ctx: search_ctx, region, reach_pending, opts: v.proof_options(opts.res, tol), meets: false },
                 whole,
                 at_span(v.ranged_reads(&read)),
                 witness_scope,
@@ -706,7 +717,11 @@ fn scoped(
             if charged > 0.0 && matches!(claim, Claim::Overlaps(..)) && c.status == Status::Fails {
                 return Ok(retry_charge());
             }
-            let c = Check { accuracy: c.accuracy.map(|_| tol), held: c.held.map(|h| h.charged(charged)), ..c };
+            let mut c = Check { accuracy: c.accuracy.map(|_| tol), held: c.held.map(|h| h.charged(charged)), ..c };
+            // A drive search records its near point at an angle. Reporting it as a time would put the point at a different pose.
+            if let (WitnessScope::Drive(_), Some(claims::Held::ToAccuracy { near })) = (&witness_scope, &mut c.held) {
+                *near = None;
+            }
             let c = match (&witness_scope, c.status) {
                 (WitnessScope::Drive(d), status) if status == Status::Fails || status == Status::Holds && matches!(claim, Claim::Overlaps(..) | Claim::Touches(..)) => {
                     let Some(evidence) = c.accuracy.and_then(|_| d.confirmed(v, claim, bound, c.evidence)) else {
@@ -714,15 +729,7 @@ fn scoped(
                     };
                     Check { evidence, ..c }
                 }
-                (WitnessScope::Drive(_), Status::Holds) => Check {
-                    held: c.held.map(|h| match h {
-                        claims::Held::Outright => claims::Held::Outright,
-                        claims::Held::ToAccuracy { .. } => claims::Held::ToAccuracy { near: None },
-                        h @ claims::Held::SetAside { .. } => h,
-                    }),
-                    note: c.note.or(Some(DRIVE)),
-                    ..c
-                },
+                (WitnessScope::Drive(_), Status::Holds) => Check { note: c.note.or(Some(DRIVE)), ..c },
                 (WitnessScope::Moment { world: Some(w), .. }, status) if status != Status::Unknown => match w.confirmed(v, c.evidence.clone()) {
                     Some(evidence) => Check { evidence, held: c.held.clone().map(|h| w.held(v, h)), ..c },
                     None => return Ok(Try::RetryWorld),
@@ -760,9 +767,9 @@ fn solved_over_t(v: &ModelView, roots: &[u32], span: (f64, f64)) -> Result<(), S
     let mut guarded = Ok(());
     let unbounded = |i: &usize| {
         let s = &v.doc.solves[*i];
-        let Some(guard) = crate::estimate::Estimate::of(&v.doc.ext[s.ext]).filter(|_| s.on_t) else { return s.on_t };
-        let mut over = Ctx { t: ink_core::eval::span_mid(span), t_span: Some(span), ..v.ctx.clone() };
-        if let (Err(why), true) = (guard.provide_over(&mut over), guarded.is_ok()) {
+        let over = Ctx { t: ink_core::eval::span_mid(span), t_span: Some(span), ..v.ctx.clone() };
+        let Some(shown) = v.doc.guard_within_allowances(*i, &over) else { return s.on_t };
+        if let (Err(why), true) = (shown, guarded.is_ok()) {
             guarded = Err(crate::estimate::not_over(&why, span));
         }
         false

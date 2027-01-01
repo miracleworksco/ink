@@ -139,7 +139,7 @@ fn a_drive_substituted_sum_sizes_rounding_over_the_full_drive_range() {
     let dk = v.doc.g.var(Var::Param(tk));
     let sum = v.doc.g.replace(original, &[(dr.node, dk)].into());
     let scope = v.ctx.with_band(tk, SPAN);
-    let bound = v.at_point(scope, |v| cancel_in_frame(v, &[sum], SPAN, tk, Some(&dr))[&sum]);
+    let bound = v.at_point(scope, |v| cancel_in_frame(v, &[sum], &[], SPAN, tk, Some(&dr))[&sum]);
     let tape = Tape::new(&v.doc.g, bound);
     let first = v.ctx.with_band(tk, dr.window);
     let enclosure = ink_core::eval::eval_interval(&tape, &first, [interval::I::point(0.0); 3], None);

@@ -398,7 +398,7 @@ fn task_examples() {
     let run = |args: &[String]| Command::new(&ink).args(args).env("INK_NO_PLUGINS", "1").current_dir(&dir).output().unwrap();
     let syntax = dir.ink(["help", "syntax"]).run().stdout;
     let commands: Vec<_> = syntax.lines().filter(|line| line.starts_with("ink ")).collect();
-    assert_eq!(commands.len(), 14);
+    assert_eq!(commands.len(), 15);
     let std = dir.ink(["help", "std.box"]).run().stdout;
     assert_eq!(std.matches("(fn box ").count(), 1);
     assert_eq!(std, dir.ink(["std", "--section", "box"]).run().stdout);
@@ -459,6 +459,9 @@ fn task_examples() {
         let json = || serde_json::from_slice::<Value>(&result.stdout).unwrap();
         if gauge {
             assert_eq!(json()["verdict"], "failed");
+        }
+        if args[0] == "describe" {
+            assert_eq!(json()["require"]["verdict"], "passed");
         }
         if args[0] == "inspect" {
             assert_eq!(json()["verdict"], "passed");

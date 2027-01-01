@@ -529,6 +529,7 @@ mod tests {
             spec_section: Some(section.to_string()),
             spec_file: Some(dir.join(file)),
             executable: dir.join("tool"),
+            manifest: None,
             root: dir.clone(),
             commands: Vec::new(),
             version: None,

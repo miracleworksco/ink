@@ -349,14 +349,14 @@ slow to sample.
   studies are not coupled); large deflection; body loads other than
   gravity (a spinning part's, an accelerating frame's: a load's force
   cannot vary with x, y, z, and is refused if it does). Every static
-  elastic solve that converges finds its linear buckling factor (below).
+  elastic solve that converges checks for linear buckling (below).
   Where its band reaches 1, the loads may buckle it: the study warns
   "buckles", and its stress, safety-factor, displacement and compliance
   claims that hold are `unknown` (Study claims). A safety factor counts
   a buckle as its band's low end, so a claim on it is `unknown` where
   that is under the claim's bound (a column that buckles at 2.8 times
-  its loads holds `> 2`, not `> 5`). Where the eigensolve resolves no
-  factor, it warns "buckling not resolved", and the same claims are
+  its loads holds `> 2`, not `> 5`). Where the solve cannot establish a
+  lower bound, it warns "buckling not resolved", and the same claims are
   `unknown`. A declared mirror includes buckles across its cut. An explicit
   `(excluding buckling)` can ask for the linear response while leaving
   out a buckle in the reflected part. The modeled portion's own factor
@@ -372,20 +372,29 @@ slow to sample.
   theory. It is linear: imperfections lower a real part's buckling load,
   a thin shell's to half or less, so claim a margin; a load that follows
   the surface (a fluid's pressure) is taken as fixed in direction. The
-  factor is a band (`band`), resolved to 1% and checked at its low end; a
-  claim decides on the band widened by its grid error. Where the factor
-  cannot be resolved to 1% it is unknown, saying so; above 1000 the
-  search stops. Where no direction is compressed (a bar pulled) the factor
-  is "at least" what was checked, 100 times the loads, with no top: on a
-  pulled bar `> 3` holds, `> 1e6` is `unknown`, `< 10` fails. Where no
-  cell's stress is compressive, the factor is none (`iterations` 0). One
-stress per cell is read: compression varying inside a cell is not seen.
-With
-  `(mirror name x 0)` the reflected half's symmetric and antisymmetric
+  search aims to resolve the factor to 1% and can stop above 1000.
+  A claim uses the band widened by its grid error (`band`).
+
+  If the search stalls, a separate check can still show stability at
+  100 times the loads. A trial displacement under compression supplies
+  an upper bound on that grid. With both bounds, `ink solve`
+  reports `buckling.low` (at least) and `buckling.high` (at most), with
+  `factor` null and no first mode. `ink require` gives these limits in
+  `grid_bounds`, with `value` null. Its verdict still depends on the
+  widened band.
+
+  If the search finds no compressed direction, the factor is at least
+  what was checked, 100 times the loads, with no upper limit. On a
+  pulled bar `> 3` holds, `> 1e6` is `unknown` and `< 10` fails. Where
+  no cell's stress is compressive, the factor is none (`iterations` 0).
+  The solve reads one stress per cell and misses compression that varies
+  inside a cell.
+  With `(mirror name x 0)` the reflected half's symmetric and antisymmetric
   modes are each searched, up to three perpendicular cuts:
   `sectors_solved` counts the searches, `symmetric_factor` gives the
-  modelled portion's factor, and `antisymmetric_axes` lists the odd
-  reflections of the mode returned.
+  modelled portion's factor (`symmetric_low` and `symmetric_high` if its
+  search stalls), and `antisymmetric_axes` lists the odd reflections of
+  the mode returned.
 - **`(modes n)`** on an elastic study with a density finds its lowest n
   natural frequencies instead of a static response: each mode's frequency
   in Hz and its effective mass fractions (along and about x, y, z). Loads
@@ -464,37 +473,49 @@ With
   edges, including along an oblique taper or at a symmetry cut. A load
   region bounded by planes clips those faces again. Uniform pressure
   then integrates exactly over the selected area.
-- Each such integral is checked against a second count of its region's
-  surface: lines through the cells, as far apart as the mesh's planes
-  (half a cell, half a split cell's finest child) and sampled halfway
-  between them, counting where they cross the surface in the region. It is
-  a second sampling, not a proof: a sheet between two of the mesh's planes
-  thinner than half their spacing can pass both (a feature that thin is
-  split, or its claims are unknown, before this). Where a region's rim may
-  cut a line's cross-section, the line is counted again on 16 sub-lines
-  across the rim, so a strip a line or two wide (a line load, a knife
-  edge) is measured to half a sub-line at each rim; one narrower than a
-  sub-line (1/32 of a cell) is not measured, and never flagged. The two
-  are compared in patches of 4 grid cells to a side and over the region,
-  each against the lines' noise and rim rounding, so a feature's surface
-  lost in a large region still shows. `ink solve` reports
-  `surface_measures`: `covered_mm2`, `lines_mm2`, `uncertainty_mm2` and
-  `shortfall_mm2` (sum |n_a| dA: a face's area where it faces an axis).
-  Even perfect projected coverage can miss a bevel's effect on cooling.
-  For each convection, a single-grid solve warns with the sampled area
-  and how much the mean temperature difference across the film would
-  change with 1% less area at the same heat flow. This is a sensitivity,
-  not an estimate of the area error or a bound on the peak. Compare
-  `landed.area_mm2` and the peak on finer grids and use `ink require`
-  to check a limit.
-  For pressure, `excess_mm2` reports where the applied area exceeds the
-  independent count beyond its uncertainty. Refine across the region's
-  rim when either discrepancy prevents a pressure claim.
-  An integral short of the lines' by more than their own uncertainty, in a
-  patch or over the region, loaded, cooled, heated or held less of the
-  part than written, by how much no claim can say (a load missed on a
-  lever moves a tip far more than its share of the region): it is warned
-  of, and the study's claims are unknown, failing as well as holding.
+- **Check how much surface actually took the load.** A calculation can
+  miss part of the selected face, especially at a thin rim. Ink compares
+  the area covered by its samples with a second estimate made by passing
+  lines through the part along each axis. It compares the two across the
+  whole region and in patches four cells wide. Checking each direction
+  separately catches a facet that adds area on one side of an edge and
+  loses it on the other.
+
+  In `ink solve`, look at `surface_measures`. The fields `covered_mm2`
+  and `lines_mm2` measure projected area (sum of |n_a| dA along each
+  axis, summed over the three axes). `uncertainty_mm2` gives the allowance
+  for the whole region. `shortfall_mm2` and, for pressure and convection,
+  `excess_mm2` give the worst discrepancy **after** subtracting the
+  allowance. A positive value can come from a single patch. A small
+  missed load on the end of a lever can move its tip a long way. Counting
+  a ledge twice can make a cooling film appear too effective. Ink warns
+  about either discrepancy and leaves the study's claims unknown, even
+  if the sampled result suggests failure. Refine the grid across the rim.
+
+  The line spacing starts at half a cell, or half the smallest child of
+  a split cell. Where bounds on the part and region leave the number of
+  crossings uncertain, Ink checks the corners and traces changes in the
+  count near a rim at an eighth of that spacing. At a step, Ink follows
+  the slope on each side to look for a second crossing. Where a row of
+  lines reveals separate strips, Ink halves the spacing again. Close
+  strips, small caps on curved faces and features entirely between lines
+  can still escape both measurements. Near a step, lines can undercount
+  a face even when the samples cover it correctly.
+
+  The allowance near a rim accounts for tracing error, and is at least
+  1/256 of the area, which is empirical. Away
+  from rims, the allowance of one line per square can miss several
+  percent of a small face. The comparison is more sensitive near a rim,
+  where it can flag a discrepancy as small as half a percent.
+
+  A bevel can change cooling even when both projected areas match.
+  For each convection region a single-grid solve reports the sampled
+  area and how much the mean temperature difference across the film
+  would change with 1% less area at the same heat flow. This measures
+  sensitivity. It cannot bound the area error or peak temperature.
+  Compare `landed.area_mm2` and the peak on finer grids and use
+  `ink require` to check a limit.
+
   For pressure the solver also bounds the variation of the specified
   pressure field over each covered facet, including facets whose sample
   reads zero. Each facet is checked against its own sampled force.
@@ -847,7 +868,7 @@ returns its result as a sampled field, usable anywhere a field is
 `displacement` (mm), `displacement-x`, `-y`, `-z` from elastic studies,
 `temperature` and `heat-flux` from heat studies. `(study-field s q (mode
 k))` reads mode k (from 1) of a modal study, its shape 1 mm at its peak;
-of a static elastic study, `(mode 1)` is its buckling mode.
+of a static elastic study, `(mode 1)` is its buckling mode if resolved.
 The deformed part, to first order, is the shape warped back by the
 displacement, `(warp part (- x (study-field s displacement-x)) (- y
 (study-field s displacement-y)) (- z (study-field s displacement-z)))`,

@@ -4,11 +4,11 @@
 //! text and the codecs' (cache/codec.rs), and each value is read here by a type written here: a field that is added,
 //! renamed or of another type does not compile until this text says so, and then the files of before are not found.
 use crate::compiled::{self, Changing, Step};
-use crate::ink_open::cache::codec::{Reader, decode_motion, decode_paint, encode_motion, encode_paint};
+use crate::ink_open::cache::codec::{Reader, decode_motion, encode_motion};
 use crate::ink_open::cache::{self, Key, Keyed, Motion};
 use crate::ink_open::*;
 use crate::lit::looks::Finish;
-use crate::paint::{Cells, Paint};
+use crate::paint::Paint;
 use crate::scene::Instance;
 use crate::shapes::Part;
 use crate::strands::Hanging;
@@ -376,8 +376,7 @@ impl Pack for Changing {
     }
 }
 
-// Parts keep their own formulas. Their paint trees follow separately, once per shared tree,
-// so the interpreter still emits just one copy of each tree's programs after a reopen.
+// A part keeps its formula. Its paint tree is in the body cache under its paint key.
 impl Pack for Paint {
     fn put(&self, out: &mut Vec<u8>) {
         self.f.put(out);
@@ -386,16 +385,6 @@ impl Pack for Paint {
     fn get(r: &mut Reader) -> Option<Self> {
         let (f, roots) = <(Changing, [i32; 6])>::get(r)?;
         Some(Paint { f, roots, cells: None })
-    }
-}
-
-impl Pack for Arc<Cells> {
-    fn put(&self, out: &mut Vec<u8>) {
-        Bytes(encode_paint(&Some(self.clone())).unwrap_or_default()).put(out);
-    }
-    fn get(r: &mut Reader) -> Option<Self> {
-        let len = usize::get(r)?;
-        decode_paint(r.take(len)?)?
     }
 }
 
@@ -414,22 +403,7 @@ impl Pack for DocumentStudy {
 pub(super) fn pack(x: &Opened, out: &mut Vec<u8>) {
     (x.shapes.t0, x.shapes.t1).put(out);
     put_apart(&x.shapes.parts, out);
-    let mut trees = Vec::new();
-    let mut shared = std::collections::HashMap::new();
-    let mut indices = Vec::new();
-    for p in x.shapes.parts.iter().filter_map(|p| p.paint.as_ref()) {
-        let index = p.cells.as_ref().map(|cells| {
-            *shared.entry(Arc::as_ptr(cells)).or_insert_with(|| {
-                trees.push(cells.clone());
-                trees.len() - 1
-            })
-        });
-        indices.push(index);
-    }
-    put_apart(&trees, out);
-    for index in indices {
-        index.put(out);
-    }
+    x.paint_keys.put(out);
     x.cut_variants.put(out);
     x.looks.put(out);
     x.finishes.put(out);
@@ -447,12 +421,10 @@ pub(super) fn pack(x: &Opened, out: &mut Vec<u8>) {
 /// (Its bodies and their fits are `open`'s to add.)
 pub(super) fn unpack(r: &mut Reader) -> Option<Opened> {
     let (t0, t1) = <(f64, f64)>::get(r)?;
-    let mut parts = get_apart::<Part>(r)?;
-    let trees = get_apart::<Arc<Cells>>(r)?;
-    for paint in parts.iter_mut().filter_map(|p| p.paint.as_mut()) {
-        if let Some(i) = Option::<usize>::get(r)? {
-            paint.cells = Some(trees.get(i)?.clone());
-        }
+    let parts = get_apart::<Part>(r)?;
+    let paint_keys = Vec::<Option<Key>>::get(r)?;
+    if parts.len() != paint_keys.len() || parts.iter().zip(&paint_keys).any(|(p, k)| p.paint.is_some() != k.is_some()) {
+        return None;
     }
     let shapes = Shapes { t0, t1, parts, grids: Default::default() };
     let cut_variants = Vec::<u32>::get(r)?;
@@ -474,6 +446,7 @@ pub(super) fn unpack(r: &mut Reader) -> Option<Opened> {
         dump: Dump::default(),
         fitted: Vec::new(),
         fit_keys: Vec::new(),
+        paint_keys,
         shapes,
         cut_variants,
         looks,

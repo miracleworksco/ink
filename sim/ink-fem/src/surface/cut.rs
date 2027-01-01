@@ -1,5 +1,5 @@
 use super::measure::quarter;
-use super::{Facet, polygon_facets, surface_facets};
+use super::{Facet, conforming_facets, fan, over_face, surface_facets};
 use crate::cells::Placed;
 use crate::eval::{Ctx, eval_interval};
 use crate::octree::{Cell, Grid};
@@ -12,8 +12,13 @@ pub(crate) const ON_SURFACE: f64 = 1.0 / 3.0;
 
 /// Dunavant's degree-4 triangle rule: exact for a trilinear shape function times an affine pressure.
 pub(crate) fn six_points(f: &Facet) -> impl Iterator<Item = (V3, f64)> + '_ {
+    let area = f.area_at();
     [(0.108103018168070, 0.223381589678011), (0.816847572980459, 0.109951743655322)].into_iter().flat_map(move |(corner, weight)| {
-        (0..3).map(move |j| (std::array::from_fn(|a| corner * f.corners[j][a] + 0.5 * (1.0 - corner) * (f.corners[(j + 1) % 3][a] + f.corners[(j + 2) % 3][a])), weight * f.area))
+        [0, 1, 2].map(|j| {
+            let mut w = [0.5 * (1.0 - corner); 3];
+            w[j] = corner;
+            (std::array::from_fn(|a| corner * f.corners[j][a] + 0.5 * (1.0 - corner) * (f.corners[(j + 1) % 3][a] + f.corners[(j + 2) % 3][a])), weight * area(w))
+        })
     })
 }
 
@@ -111,7 +116,7 @@ pub(crate) fn facet_cut(f: &Facet, field: &dyn Fn(V3) -> f64, range: Option<&dyn
     let same_sign = (v[0] <= 0.0) == (v[1] <= 0.0) && (v[1] <= 0.0) == (v[2] <= 0.0);
     if (!affine || (same_sign && range.is_some())) && depth > 0 {
         for corners in parts {
-            if let Some(part) = Facet::new(corners, Some(f.normal), f.step) {
+            if let Some(part) = f.part(corners) {
                 facet_cut(&part, field, range, depth - 1, within, without);
             }
         }
@@ -142,15 +147,18 @@ pub(crate) fn facet_cut(f: &Facet, field: &dyn Fn(V3) -> f64, range: Option<&dyn
             }
             poly.extend(crossings[k]);
         }
-        out.extend(polygon_facets(&poly, f.normal, f.step, std::convert::identity));
+        out.extend(fan(&poly, std::convert::identity).filter_map(|c| f.part(c)));
     }
 }
 
 pub(crate) fn facet_cut_tape(f: &Facet, rt: &Tape, ctx: &Ctx, carried: &dyn Fn(V3) -> V3, depth: u8, within: &mut Vec<Facet>, without: &mut Vec<Facet>) {
-    let on = |x: V3| eval::eval_point(rt, ctx, carried(x));
+    // Read on the face over the facet.
+    let face = f.face();
+    let over = over_face(face.as_ref(), carried);
+    let on = |x: V3| eval::eval_point(rt, ctx, over(x));
     let range = |corners: [V3; 3]| {
-        let cs = corners.map(carried);
-        let b: [interval::I; 3] = std::array::from_fn(|a| interval::I::new(cs[0][a].min(cs[1][a]).min(cs[2][a]), cs[0][a].max(cs[1][a]).max(cs[2][a])));
+        let (cs, bow) = (corners.map(&over), face.as_ref().map_or(0.0, |f| f.bow(&corners)));
+        let b: [interval::I; 3] = std::array::from_fn(|a| interval::I::new(cs[0][a].min(cs[1][a]).min(cs[2][a]) - bow, cs[0][a].max(cs[1][a]).max(cs[2][a]) + bow));
         eval_interval(rt, ctx, b, None)
     };
     facet_cut(f, &on, Some(&range), depth, within, without);
@@ -170,7 +178,7 @@ pub(crate) fn integrate_pressure(pt: &Tape, ctx: &Ctx, facet: &Facet, tolerance:
         if visits > MAX_VISITS {
             return false;
         }
-        let triangles: Vec<_> = polygon_facets(&poly, facet.normal, facet.step, std::convert::identity).collect();
+        let triangles: Vec<_> = fan(&poly, std::convert::identity).filter_map(|c| facet.part(c)).collect();
         let area: f64 = triangles.iter().map(|p| p.area).sum();
         if area == 0.0 {
             continue;
@@ -270,8 +278,32 @@ pub(crate) fn part_surface_filtered(
     out
 }
 
+/// `part_surface` on the part's own faces and rims, for what is integrated over them.
+pub(crate) fn conforming_surface(shape: &Arc<Tape>, local: &crate::octree::Local, ctx: &Ctx, grid: &Grid, lo: V3, hi: V3, split: &[([i64; 3], u8)]) -> Vec<Facet> {
+    let mut out = Vec::new();
+    visit_surface(&conforming_facets, shape, Some(local), ctx, grid, lo, hi, split, None, &mut |batch| out.extend_from_slice(batch));
+    out
+}
+
 /// Base facets then refined blocks in grid order. A stress read needs only one batch at a time.
 pub(crate) fn visit_part_surface(
+    shape: &Arc<Tape>,
+    local: Option<&crate::octree::Local>,
+    ctx: &Ctx,
+    grid: &Grid,
+    lo: V3,
+    hi: V3,
+    split: &[([i64; 3], u8)],
+    regions: Option<&[&Tape]>,
+    visit: &mut dyn FnMut(&[Facet]),
+) {
+    visit_surface(&|shape, _, ctx, lo, hi, h| surface_facets(shape, ctx, lo, hi, h), shape, local, ctx, grid, lo, hi, split, regions, visit);
+}
+
+type Draw<'a> = dyn Fn(&Arc<Tape>, Option<&crate::octree::Local>, &Ctx, V3, V3, f64) -> Vec<Facet> + Sync + 'a;
+
+fn visit_surface(
+    draw: &Draw,
     shape: &Arc<Tape>,
     local: Option<&crate::octree::Local>,
     ctx: &Ctx,
@@ -323,15 +355,16 @@ pub(crate) fn visit_part_surface(
                 for z in a[2]..=b[2] {
                     let i = [x, y, z];
                     if keep(i) {
+                        // A hair over, for a face on the cell's own side: a rounding past it, it was no cell's.
                         let (lo, hi) = grid.cell_bounds(Cell { i, size: 1 });
-                        out.extend(f.clipped(lo, hi).into_iter().filter(|p| owner(p) == i));
+                        out.extend(f.clipped(lo.map(|x| x - 1e-9 * h), hi.map(|x| x + 1e-9 * h)).into_iter().filter(|p| owner(p) == i));
                     }
                 }
             }
         }
         out
     };
-    let base = surface_facets(shape, ctx, lo, hi, h);
+    let base = draw(shape, local, ctx, lo, hi, h);
     for chunk in base.chunks(65536) {
         let batch: Vec<Facet> = chunk.par_iter().flat_map_iter(|f| pieces(f, &|i| !is_split(i))).collect();
         visit(&batch);
@@ -364,7 +397,7 @@ pub(crate) fn visit_part_surface(
         } else {
             shape.clone()
         };
-        surface_facets(&block_shape, ctx, lo, hi, step).iter().flat_map(|f| pieces(f, &ours)).collect::<Vec<Facet>>()
+        draw(&block_shape, None, ctx, lo, hi, step).iter().flat_map(|f| pieces(f, &ours)).collect::<Vec<Facet>>()
     };
     for chunk in blocks.chunks(128) {
         let batch: Vec<Facet> = chunk.par_iter().flat_map_iter(refine).collect();

@@ -1367,30 +1367,41 @@ impl Doc {
     /// ride one part from end to end, and it is short, over the whole way at once.
     pub(super) fn ways_in(&mut self, run: &Run, loom: &Loom) -> Vec<usize> {
         let (sections, through) = parted(&run.steps);
+        if through.is_empty() {
+            return Vec::new();
+        }
         let stands: Vec<Vec<Xf>> = sections.iter().map(|s| s.iter().filter_map(|s| self.step_stands(s, loom)).collect()).collect();
-        // Of a stretch from one place to the next: whether they move apart, and how far that is.
-        let leg = |me: &mut Self, j: usize, from: Xf, to: Xf| -> (usize, f64) {
-            let all: Vec<Xf> = std::iter::once(from).chain(stands[j].iter().copied()).chain([to]).collect();
-            all.windows(2).fold((0, 0.0), |(n, far), w| (n + usize::from(!me.together(&w[0], &w[1])), far + norm(sub(me.stood_at(&w[0])[0], me.stood_at(&w[1])[0]))))
+        // A free stretch that comes apart in time can prevent the wire being laid at all. Among equal choices,
+        // keep its ends together on the sliders, then choose the shorter way at the loaded pose.
+        type Cost = (usize, usize, f64);
+        let less = |a: &Cost, b: &Cost| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.total_cmp(&b.2));
+        let leg = |me: &mut Self, (mut timed, mut sliders, far): Cost, j: usize, from: Xf, to: Xf| {
+            let mut length = 0.0;
+            let stops = &stands[j];
+            for (a, b) in std::iter::once(&from).chain(stops).zip(stops.iter().chain([&to])) {
+                if !me.together(a, b) {
+                    timed += 1;
+                } else if (me.slider_moves(a) || me.slider_moves(b)) && !me.slides_as_one(a, b) {
+                    sliders += 1;
+                }
+                length += norm(sub(me.stood_at(a)[0], me.stood_at(b)[0]));
+            }
+            (timed, sliders, far + length)
         };
         // The best way so far that leaves the last chain at each of its clamps.
-        let mut best: Vec<((usize, f64), Vec<usize>, Xf)> = vec![((0, 0.0), Vec::new(), run.ends[0].0)];
-        let less = |a: &(usize, f64), b: &(usize, f64)| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1));
+        let mut best: Vec<(Cost, Vec<usize>, Xf)> = vec![((0, 0, 0.0), Vec::new(), run.ends[0].0)];
         for (j, &k) in through.iter().enumerate() {
             let clamps = loom.chains[k].chain.clamps;
             let on = [0, 1].map(|turned| {
                 let ways = best.iter().map(|(cost, ways, from)| {
-                    let (n, far) = leg(self, j, *from, clamps[turned]);
-                    ((cost.0 + n, cost.1 + far), ways.iter().copied().chain([turned]).collect::<Vec<_>>(), clamps[1 ^ turned])
+                    let next = leg(self, *cost, j, *from, clamps[turned]);
+                    (next, ways.iter().copied().chain([turned]).collect::<Vec<_>>(), clamps[1 ^ turned])
                 });
                 ways.min_by(|a, b| less(&a.0, &b.0)).expect("there is a way to it")
             });
             best = on.into();
         }
-        let ends = best.into_iter().map(|((n, far), ways, from)| {
-            let (m, more) = leg(self, through.len(), from, run.ends[1].0);
-            ((n + m, far + more), ways)
-        });
+        let ends = best.into_iter().map(|(cost, ways, from)| (leg(self, cost, through.len(), from, run.ends[1].0), ways));
         ends.min_by(|a, b| less(&a.0, &b.0)).expect("a wire has an end").1
     }
 

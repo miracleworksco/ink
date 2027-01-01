@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
+mod foot;
 mod geometry;
 mod groove;
 mod mirror;
@@ -305,7 +306,7 @@ impl Corners {
             }
         }
         if !compute.is_empty() {
-            let computed: Vec<(usize, Option<Crease>)> = compute.par_iter().map(|&c| (c, geo.find_crease(&self.shape, self.judge, c))).collect();
+            let computed: Vec<(usize, Option<Crease>)> = compute.par_iter().map(|&c| (c, geo.find_crease(self, c))).collect();
             let mut shared = geo.surface.creases.lock().expect("surface creases");
             for &(c, cr) in &computed {
                 shared[c].get_or_insert(cr);

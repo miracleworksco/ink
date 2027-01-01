@@ -1,0 +1,19 @@
+[package]
+name = "ink-hosted"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+description = "Package registry and language specification for Ink, including parts search and scene export."
+workspace = "../../runtime"
+publish = false
+
+[dependencies]
+ink = { path = "../../kernel/crates/ink" }
+ink-cli = { path = "../../kernel/crates/ink-cli" }
+ink-ext = { path = "../../sim/ink-ext" }
+ink-parts = { path = "../../catalog/ink-parts" }
+ink-share = { path = "../ink-share" }
+
+[lints]
+clippy = { neg_cmp_op_on_partial_ord = "allow", needless_range_loop = "allow", too_many_arguments = "allow", type_complexity = "allow", large_enum_variant = "allow", result_large_err = "allow" }

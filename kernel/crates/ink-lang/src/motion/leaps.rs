@@ -158,7 +158,8 @@ fn of_shape(v: &mut ModelView, root: u32, span: (f64, f64), tol: f64, solid: boo
         return parts.into_iter().filter_map(|n| v.per_body(key, n, &[], Some(tol), |v| of_shape(v, n, span, tol, solid, stopped)).as_ref().clone()).reduce(plainer);
     }
     // A body and where it is put, each on its own: every copy of the body is asked with it.
-    if let Some(p) = v.doc.placement_of(root).filter(|p| p.shape != root && !p.at.entries().iter().any(|&n| v.doc.g.depends_on_spatial(n))) {
+    // (A shape is written before it is placed: one that is not is this same part, turned back.)
+    if let Some(p) = v.doc.placement_of(root).filter(|p| p.shape < root && !p.at.entries().iter().any(|&n| v.doc.g.depends_on_spatial(n))) {
         let body = v.per_body(key, p.shape, &[], Some(tol), |v| of_shape(v, p.shape, span, tol, solid, stopped)).as_ref().clone();
         let entries = p.at.entries();
         let read: Vec<u32> = entries.into_iter().filter(|&n| claims::reads_t(v, &[n])).collect();

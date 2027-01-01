@@ -378,11 +378,21 @@ impl Doc {
         all
     }
 
+    // An exponential is defined everywhere, so it needn't inhibit folding. In a scalar
+    // input to a solve, though, its rounding to zero or infinity can lose a whole load.
+    fn check_solve_input(&self, f: NodeId) -> bool {
+        use graph::Node;
+        self.g.may_lack_a_result(f)
+            || (!matches!(self.g.nodes[f as usize], Node::Const(_) | Node::Var(_))
+                && !self.g.depends_on_spatial(f)
+                && self.g.reachable(&[f]).into_iter().any(|n| matches!(self.g.nodes[n as usize], Node::Un(UnOp::Exp, _))))
+    }
+
     /// The numbers a package works by, of all under the assembly `top` and of its forms, that may have no result: what is
     /// measured of a part, where each stands and what moves it.
     fn numbers_in(&self, top: &str) -> Vec<NodeId> {
         let mut out = self.numbers_of(top);
-        out.extend(self.ext.iter().filter(|e| !OWN.contains(&e.package)).flat_map(|e| self.form_inputs(e)).filter(|&f| self.g.may_lack_a_result(f)));
+        out.extend(self.ext.iter().filter(|e| !OWN.contains(&e.package)).flat_map(|e| self.form_inputs(e)).filter(|&f| self.check_solve_input(f)));
         out
     }
 
@@ -414,9 +424,9 @@ impl Doc {
                 out.extend(j.clauses.iter().flat_map(|c| self.inputs_of(&c.reads, true)));
             }
         }
-        out.retain(|&f| self.g.may_lack_a_result(f));
         out.sort_unstable();
         out.dedup();
+        out.retain(|&f| self.check_solve_input(f));
         out
     }
 
@@ -429,7 +439,7 @@ impl Doc {
     /// The numbers of `on` that may have no result.
     pub(crate) fn numbers_on(&self, on: &Rests) -> Vec<NodeId> {
         match on {
-            Rests::Form(e) => self.form_inputs(&self.ext[*e]).into_iter().filter(|&f| self.g.may_lack_a_result(f)).collect(),
+            Rests::Form(e) => self.form_inputs(&self.ext[*e]).into_iter().filter(|&f| self.check_solve_input(f)).collect(),
             Rests::At(path) => self.numbers_at(path),
         }
     }

@@ -17,6 +17,77 @@ fn a_speed_of_simulated_and_written_motion_together_is_not_read_at_the_simulatio
 }
 
 #[test]
+fn screw_slip_uses_the_simulated_rate_only_for_a_single_drive() {
+    let w = Scratch::new("simulated-screw");
+    // A free turn isolates the slip check. A force coupling would refuse
+    // to run as soon as the declared lead disagreed with the motion.
+    let run = |lead: i32, offset: &str, speed: f64| {
+        let f = w.model(
+            "screw.ink",
+            &format!(
+                r#"(import "std") (gravity 0 0 0) (t-span 0 1s)
+        (body screw (shape (cylinder-z 2 20)) (attr mass 2g))
+        (body nut (shape (box 8 8 4)) (attr mass 1g))
+        (assembly (lift (q 0))
+          (instance a screw (at) (turn z (* 360 (/ q 8))))
+          (instance b nut (at (move 0 0 {offset})) (slide z q))
+          (relate a b (lambda (fa fb sa sb) (relation lead-screw (claim cancelled (* 0 (diff q t)) 0 0 (accuracy 1e-6)) (data lead {lead})))))
+        (assembly root (instance m (lift (simulate 0 {speed}))))"#
+            ),
+        );
+        let d = w.ink(["require", &f]).any();
+        // The motion requirement belongs only to the generated slip claim,
+        // even when another value on this drive also cancels exactly.
+        assert_eq!(verdict(claim(&d, "relate:root/m/a~b/cancelled")), "holds estimate");
+        assert_eq!(verdict(claim(&d, "relate:root/m/a~b/on-thread")), "unknown");
+        claim(&d, "relate:root/m/a~b/screw-slip").clone()
+    };
+    let right = run(8, "6", 8.);
+    assert_eq!(verdict(&right), "holds estimate", "{}", pretty(&right));
+    assert_eq!(right["proven"], false);
+    assert!(n(&right["motion"]["steps"]) >= 32., "{}", pretty(&right));
+    for lead in [7, 8] {
+        let still = run(lead, "6", 0.);
+        assert_eq!(verdict(&still), "unknown", "{}", pretty(&still));
+        assert!(s(&still["not_checked"]).contains("no relative screw motion"));
+        assert!(n(&still["motion"]["steps"]) >= 32.);
+    }
+    // At a 1 mm/revolution mismatch, these straddle 1e-6 mm/s of slip.
+    assert_eq!(verdict(&run(7, "6", 4e-6)), "holds estimate");
+    assert_eq!(verdict(&run(7, "6", 16e-6)), "fails estimate");
+    let wrong = run(7, "6", 8.);
+    assert_eq!(verdict(&wrong), "fails estimate", "{}", pretty(&wrong));
+    assert!(close(n(&wrong["terms"]["screw-slip"]), 1., 1e-6), "{}", pretty(&wrong));
+    let mixed = run(8, "(select (- t 0.5s) 6 7)", 8.);
+    assert_eq!(verdict(&mixed), "unknown", "{}", pretty(&mixed));
+}
+
+#[test]
+fn a_screw_needs_travel_distinguishable_from_rest() {
+    let w = Scratch::new("balanced-screw");
+    // The nut's mass is integrated from its shape. The smaller force
+    // balances its weight within that uncertainty despite nominal drift.
+    let lift = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 1.5625s)
+        (body screw (shape (move (cylinder-z 2 200) 0 0 100)) (attr mass 2g) (attr spin-inertia 8000g*mm2))
+        (body nut (shape (subtract (cylinder-z 20 50) (cylinder-z 2.1 60))) (attr density 1g/cm3))
+        (def q (simulate 0))
+        (assembly (lift (travel 0))
+          (instance a screw (at) (turn z (* 360 (/ travel 8))))
+          (instance b nut (at (move 0 0 40)) (slide z travel) (effort-limits -2N 2N))
+          (relate a b (lead-screw 8 1)))
+        (assembly root (instance m (lift q)))
+        (command root/m/b 0.6096)"#;
+    for (force, expected) in [("0.6096", "unknown"), ("0.62", "holds estimate")] {
+        let f = w.model("balanced.ink", &lift.replace("0.6096", force));
+        for args in [vec!["require", &f], vec!["require", &f, "--t", "1.5625"]] {
+            let d = w.ink(args).any();
+            let slip = claim(&d, "relate:root/m/a~b/screw-slip");
+            assert_eq!(verdict(slip), expected, "{}", pretty(slip));
+        }
+    }
+}
+
+#[test]
 fn a_simulated_motion_says_which_coordinates_are_simulated_and_how() {
     let w = Scratch::new("dyn-effort-simulated");
     let sim = w.model(

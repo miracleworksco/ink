@@ -168,9 +168,7 @@ fn members(g: &mut ink_core::graph::Graph, f: u32, depth: usize) -> Option<Vec<u
 /// A side's members as placed: the one instance it is made of taken apart in its
 /// own frame and placed again, so each still rides the frame and turns with it.
 fn side_members(v: &mut ModelView, side: u32) -> Option<Vec<u32>> {
-    let reached: std::collections::HashSet<u32> = v.doc.g.reachable(&[side]).into_iter().collect();
-    let placed: Vec<(u32, crate::Placed)> = v.doc.placements().into_iter().filter(|(w, _)| reached.contains(w)).collect();
-    let outer: Vec<(u32, crate::Placed)> = placed.iter().filter(|(w, _)| !placed.iter().any(|(o, _)| o != w && v.doc.g.reachable(&[*o]).contains(w))).copied().collect();
+    let outer = outer_on(&v.doc, side);
     // The side is the instance alone, under names: a member placed is the side's.
     let alone = |g: &ink_core::graph::Graph, w: u32| {
         let mut n = side;

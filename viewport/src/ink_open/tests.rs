@@ -275,9 +275,10 @@ fn an_apps_bodies_all_get_their_shapes_before_the_model_is_whole() {
         "(import \"std\")\n(t-span 0 1s)\n(body ring (shape (torus-z 9 2)))\n(body wide (shape (torus-z 12 3)))\n(body painted (shape (torus-z 6 2)) (attr color (vec (* 0.1 x) 0.5 0.5)))\n\
          (assembly root (instance ring ring) (instance wide wide (at (move 30 (* 9 (/ t 1s)) 0))) (instance painted painted (at (move 60 0 0))))\n",
     );
-    let o = Options { fit_grid: 60.0, fit_seconds: 0.0, ..Options::default() };
-    for at_once in [true, false] {
+    for (at_once, over_whole) in [(true, false), (false, false), (true, true)] {
+        let o = Options { fit_grid: 60.0, fit_seconds: 0.0, over_whole, ..Options::default() };
         let (mut shown, mut motion) = (None, None);
+        let mut changed = 0;
         UPDATE_AT_ONCE.store(at_once, Ordering::Relaxed);
         let last = open_progressive(&file, &o, &BodyCache::new(), 0.0, &Arc::default(), &|_| {}, |frame| {
             match frame {
@@ -295,7 +296,9 @@ fn an_apps_bodies_all_get_their_shapes_before_the_model_is_whole() {
                     let (scene, keys) = shown.as_mut().unwrap();
                     // (As far as it moves by now, say.)
                     scene.hi[2] = 99.0;
+                    let before = keys.bodies.clone();
                     assert!(batch.append(scene, keys).is_some(), "a patch onto {} boxes", scene.boxes);
+                    changed += before.iter().zip(&keys.bodies).filter(|(a, b)| a != b).count();
                     assert_eq!(scene.hi[2], 99.0, "it keeps the room it moves in");
                 }
                 PreviewFrame::Moving(moving) => {
@@ -311,6 +314,9 @@ fn an_apps_bodies_all_get_their_shapes_before_the_model_is_whole() {
         let boxes: Vec<usize> = scene.placing.iter().map(|p| p.boxes).collect();
         assert!(boxes.len() == 3 && boxes.iter().all(|&n| n > 8), "{boxes:?}: bodies not shown yet");
         let last = last.unwrap();
+        if over_whole {
+            assert_eq!(changed, 3, "each stand-in was already drawn and needs only its exact shape");
+        }
         assert_eq!(last.fit.pending, 0);
         for (k, key) in last.fit_keys.iter().enumerate() {
             assert!(keys.bodies[k] == key.map(|key| (key, true)), "body {k} is drawn as it was fitted");

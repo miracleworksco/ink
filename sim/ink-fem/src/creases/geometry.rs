@@ -28,7 +28,7 @@ pub(crate) struct Surface {
 pub(crate) struct Geometry {
     pub(crate) surface: Arc<Surface>,
     pub(super) creased: Option<Arc<CreasedCache>>,
-    ctx: Ctx,
+    pub(super) ctx: Ctx,
     pub(super) cells: Blocks,
     pub(crate) reach: f64,
     pub(crate) near_read: Blocks,
@@ -181,7 +181,8 @@ impl Geometry {
         }
     }
 
-    pub(super) fn find_crease(&self, shape: &Arc<Tape>, judge: f64, c: usize) -> Option<Crease> {
+    pub(super) fn find_crease(&self, corners: &Corners, c: usize) -> Option<Crease> {
+        let (shape, judge) = (&corners.shape, corners.judge);
         let (_, ctr, own) = self.surface.cands[c];
         if let Some((i, _, x, along)) = self.surface.sharpest(c)
             && self.creased_about(shape, x, self.surface.pts[i].2.min(judge))
@@ -190,15 +191,27 @@ impl Geometry {
         }
         // (surveyed at about its own height, and at a few sizes: points on a lattice in line with a step can all miss its
         // foot, and at twice its height most do)
-        // (each foot once: every facet of a bump finds the same one)
+        // (each foot once: every facet of a bump finds the same one. Beside it, across the step, may stand another as high)
         let mut done: Vec<(V3, f64)> = Vec::new();
-        self.surface.rises(c).into_iter().find_map(|rise| {
-            let (x, along, high) = self.low_step(shape, rise, own)?;
-            if done.iter().any(|(y, h)| v3::norm(v3::sub(x, *y)) < 0.25 * own && (0.8..1.25).contains(&(high / h))) {
+        let mut sharp = |(x, along, high): (V3, Option<V3>, f64)| {
+            let same = |&(y, h): &(V3, f64)| {
+                let apart = v3::sub(x, y);
+                let across = along.map_or(apart, |a| v3::sub(apart, v3::scale(a, v3::dot(apart, a))));
+                v3::norm(apart) < 0.25 * own && v3::norm(across) < 0.5 * high && (0.8..1.25).contains(&(high / h))
+            };
+            if done.iter().any(same) {
                 return None;
             }
             done.push((x, high));
             [1.0, 0.7, 0.45].iter().any(|k| self.creased_about(shape, x, k * high.min(judge))).then(|| Crease::within(x, along, ctr, own))
+        };
+        // (a step on a face that turns as much as it rises shows in no two facets: it is looked for along the surface itself)
+        let step = self.surface.rises(c).into_iter().find_map(|rise| sharp(self.low_step(shape, rise, own)?));
+        step.or_else(|| {
+            self.feet(shape, c).into_iter().find_map(|(p, q)| {
+                let ((p, n), (q, m)) = (self.on(shape, p)?, self.on(shape, q)?);
+                sharp(self.side(shape, (p, n), (q, m), v3::dot(v3::sub(q, p), n))?)
+            })
         })
     }
 
@@ -218,17 +231,29 @@ impl Geometry {
     /// along it, and how high it is. Its foot is as sharp a corner as a high one's.
     fn low_step(&self, shape: &Arc<Tape>, (p, q): (V3, V3), own: f64) -> Option<(V3, Option<V3>, f64)> {
         // Read again on the surface itself: beside an edge the facets of one flat face lie some off it, each its own way.
-        let on = |x: V3, g: [f64; 4]| {
-            let g2 = g[1] * g[1] + g[2] * g[2] + g[3] * g[3];
-            Some((v3::sub(x, v3::scale([g[1], g[2], g[3]], g[0] / g2)), v3::direction([g[1], g[2], g[3]])?))
-        };
-        let g = crate::eval::eval_grads(shape, &self.ctx, &[p, q]);
-        let ((p, n), (q, m)) = (on(p, g[0])?, on(q, g[1])?);
-        let high = rise(p, n, q, m, own).filter(|high| *high > 0.0)?;
+        let ((p, n), (q, m)) = (self.on(shape, p)?, self.on(shape, q)?);
+        self.side(shape, (p, n), (q, m), rise(p, n, q, m, own)?)
+    }
+
+    /// The surface beside `x`, and the way it faces there.
+    fn on(&self, shape: &Arc<Tape>, x: V3) -> Option<(V3, V3)> {
+        let [f, g @ ..] = crate::eval::eval_grads(shape, &self.ctx, &[x])[0];
+        Some((v3::sub(x, v3::scale(g, f / v3::dot(g, g))), v3::direction(g)?))
+    }
+
+    /// The side of a step `high` over the face at `p`, facing `n`, up to `q`, facing `m`: about halfway up it, along it, and how high it is.
+    fn side(&self, shape: &Arc<Tape>, (p, n): (V3, V3), (q, m): (V3, V3), high: f64) -> Option<(V3, Option<V3>, f64)> {
+        if !(high > 0.0) {
+            return None;
+        }
         let holds = |x: V3| ink_core::eval::eval_point(shape, &self.ctx, x) < 0.0;
         // Level with the middle of the rise it is air over the low facet and material under the high one.
         let across = v3::sub(v3::sub(q, p), v3::scale(n, high));
         let (mut air, mut solid) = (v3::add(p, v3::scale(n, 0.5 * high)), v3::add(p, v3::add(across, v3::scale(n, 0.5 * high))));
+        if !holds(solid) {
+            // (`q` is on the side itself, which leans out over the low face)
+            solid = v3::sub(q, v3::scale(m, 0.5 * high));
+        }
         if holds(air) || !holds(solid) {
             return None;
         }

@@ -61,26 +61,31 @@ pub(crate) fn plan(s: &mut Session, items: Vec<Item>, target: Option<&ink::lang:
     let moment = moment_of(s);
     ink::lang::interfere::plan_where(s, items, target, res, accuracy, &mut |s, a, b, still| {
         let (sa, sb) = (spec_of(s, a), spec_of(s, b));
-        let screw = |s: &Option<FastenerSpec>| s.as_ref().is_some_and(|s| ink::fastener::thread_of(s).is_some());
-        let ((spec, screw), (nut, mate)) = match (screw(&sa), screw(&sb)) {
-            (true, false) => ((sa, a), (sb, b)),
-            (false, true) => ((sb, b), (sa, a)),
+        let thread = |s: &Option<FastenerSpec>| s.as_ref().and_then(ink::fastener::thread_of);
+        let ((spec, screw), (nut, mate), (d, _, span)) = match (thread(&sa), thread(&sb)) {
+            (Some(t), None) => ((sa, a), (sb, b), t),
+            (None, Some(t)) => ((sb, b), (sa, a), t),
             _ => return Excuse::Stands,
         };
         let Some(spec) = spec else { return Excuse::Stands };
         let places = isometry_of(s, screw, &moment).zip(isometry_of(s, mate, &moment));
-        if let Some((at, stands)) = places {
+        let found = if let Some((at, stands)) = places {
             if nut.is_some_and(|nut| other_nut(&spec, &nut, at.det() * stands.det() < 0.0)) {
                 return Excuse::SetAside;
             }
             let tapes = [screw, mate].map(|it| Tape::new(&s.doc.g, it.shape));
-            let field = |k: usize, x: V3| ink::eval::eval_point(&tapes[k], &moment, x);
-            let meeting = Meeting { spec: &spec, screw: &|x| field(0, x), mate: &|x| field(1, x) };
-            if still && other_thread(meeting, &compose(&inverse(&stands), &at)) {
-                return Excuse::SetAside;
+            if still {
+                let axis = compose(&inverse(&stands), &at);
+                let bore = BoreField::new(&tapes[1], &moment, &axis, d, span);
+                let meeting = Meeting { spec: &spec, screw: &|x| ink::eval::eval_point(&tapes[0], &moment, x), mate: &|x| bore.at(x) };
+                if other_thread(meeting, &axis) {
+                    return Excuse::SetAside;
+                }
             }
-        }
-        let found = places.and_then(|_| threads::reached(s, &spec, [screw, mate], still, &moment));
+            threads::reached(s, &spec, [screw, mate], &tapes, still, &moment)
+        } else {
+            None
+        };
         let found = found.unwrap_or_else(|| threads::Reached { other: vec![], unread: vec![s.doc.g.constant(-1.0)] });
         let unread = (!found.unread.is_empty()).then_some(UNREAD_THREAD);
         let Some(not) = found.other.into_iter().chain(found.unread).reduce(|a, b| s.doc.g.min(a, b)) else { return Excuse::Stands };
@@ -90,6 +95,61 @@ pub(crate) fn plan(s: &mut Session, items: Vec<Item>, target: Option<&ink::lang:
         };
         Excuse::But { not, unread }
     })
+}
+
+/// Most thread samples are near the screw. Drop branches of the mating part
+/// that cannot win there. A recentered hole or a probe past either end can
+/// still need the whole part.
+struct BoreField<'a> {
+    mate: &'a Tape,
+    ctx: &'a Ctx,
+    region: [ink::interval::I; 3],
+    local: Option<Tape>,
+}
+
+impl<'a> BoreField<'a> {
+    fn new(mate: &'a Tape, ctx: &'a Ctx, axis: &Rigid, diameter: f64, (lo, hi): (f64, f64)) -> Self {
+        let r = diameter * 0.5;
+        let (low, high) = axis.aabb([-r, -r, lo], [r, r, hi]);
+        let region = std::array::from_fn(|k| ink::interval::I::new(low[k], high[k]));
+        let local = if lo < hi && ctx.in_scope() && region.iter().all(|x| x.is_finite()) { Self::pruned(mate, ctx, region) } else { None };
+        Self { mate, ctx, region, local }
+    }
+
+    fn pruned(mate: &Tape, ctx: &Ctx, region: [ink::interval::I; 3]) -> Option<Tape> {
+        use ink::graph::BinOp;
+        use ink::tape::{BOTH, Op};
+        // A grid's extrema can be finite even when an interpolated sample is NaN.
+        if !mate.grids.is_empty() {
+            return None;
+        }
+        // Replay the rounded operations. Identities like preserving the radius
+        // under rotation can move a sample across zero by a rounding error.
+        let mut v = Vec::new();
+        ink::eval::eval_interval_rounded_while(mate, ctx, region, &[], &mut v, || Ok::<_, ()>(())).unwrap();
+        // In particular a missing parameter can be NaN at the sampled pose.
+        if v.iter().any(|x| !x.is_finite()) {
+            return None;
+        }
+        let choices: Vec<_> = mate
+            .ssa
+            .iter()
+            .map(|ins| match ins.op {
+                Op::Bin(op @ (BinOp::Min | BinOp::Max | BinOp::Emax)) => ink::interval::bin(op, v[ins.a as usize], v[ins.b as usize]).1,
+                Op::Select => ink::interval::select(v[ins.a as usize], v[ins.b as usize], v[ins.c as usize]).1,
+                _ => BOTH,
+            })
+            .collect();
+        choices.iter().any(|&c| c != BOTH).then(|| mate.simplify(&choices))
+    }
+
+    fn tape(&self, points: &[V3]) -> &Tape {
+        self.local.as_ref().filter(|_| points.iter().all(|p| (0..3).all(|i| self.region[i].contains(p[i])))).unwrap_or(self.mate)
+    }
+
+    fn at(&self, p: V3) -> f64 {
+        ink::eval::eval_point(self.tape(&[p]), self.ctx, p)
+    }
 }
 
 /// Why a pair is undecided whose contact would excuse a thread nobody could read.
@@ -481,4 +541,65 @@ fn an_untold_pair_is_excused_only_in_its_own_thread() {
     ] {
         assert!(!excused(thread, tap, at), "{what}");
     }
+}
+
+#[test]
+fn bore_samples_past_the_screw_still_read_the_full_part() {
+    use ink::graph::{BinOp, Graph, Var};
+    let mut g = Graph::new();
+    let x = g.var(Var::X);
+    let edge = g.constant(2.5);
+    let wall = g.sub(x, edge);
+    let z = g.var(Var::Z);
+    let outside = g.bin(BinOp::Emax, wall, z);
+    let mate = Tape::new(&g, outside);
+    let ctx = Ctx::new(0.0, vec![]);
+    let bore = BoreField::new(&mate, &ctx, &Rigid::IDENTITY, 4.0, (0.0, 1.0));
+    let points = [[2.0, 0.0, 0.0], [3.0, 0.0, 0.0], [2.0, 0.0, -1.0]];
+    assert!(bore.tape(&points[..1]).len() < mate.len());
+    assert_eq!(bore.tape(&points).len(), mate.len());
+    for p in points {
+        assert_eq!(bore.at(p).to_bits(), ink::eval::eval_point(&mate, &ctx, p).to_bits());
+    }
+}
+
+#[test]
+fn a_bore_reads_the_actual_parameter_even_when_missing_or_outside_its_range() {
+    use ink::graph::{Graph, UnOp, Var};
+    let mut g = Graph::new();
+    let (x, k, far) = (g.var(Var::X), g.var(Var::Param(0)), g.constant(20.0));
+    let side = g.select(x, far, k);
+    let side = g.un(UnOp::Abs, side);
+    let (lo, hi) = (g.constant(-1.0), g.constant(5.0));
+    let wall = g.max(side, lo);
+    let field = g.min(wall, hi);
+    let mate = Tape::new(&g, field);
+    let mut ranged = Ctx::new(0.0, vec![0.0]);
+    ranged.p_spans = ranged.p_spans.with_band(0, (10.0, 20.0));
+    for ctx in [ranged, Ctx::new(0.0, vec![f64::NAN])] {
+        let bore = BoreField::new(&mate, &ctx, &Rigid::IDENTITY, 2.0, (-1.0, 1.0));
+        let p = [0.5, 0.5, 0.0];
+        assert_eq!(bore.at(p).to_bits(), ink::eval::eval_point(&mate, &ctx, p).to_bits());
+    }
+}
+
+#[test]
+fn a_twisted_bore_keeps_the_rounded_radius_at_the_wall() {
+    use ink::graph::{Graph, UnOp, Var};
+    let mut g = Graph::new();
+    let (x, y, z) = (g.var(Var::X), g.var(Var::Y), g.var(Var::Z));
+    let (c, s) = (g.un(UnOp::Cos, z), g.un(UnOp::Sin, z));
+    let (cx, sy, cy, sx) = (g.mul(c, x), g.mul(s, y), g.mul(c, y), g.mul(s, x));
+    let (u, v) = (g.add(cx, sy), g.sub(cy, sx));
+    let (u2, v2) = (g.un(UnOp::Square, u), g.un(UnOp::Square, v));
+    let r2 = g.add(u2, v2);
+    // At this angle the rotated sum lands one float beyond the real bound's next float.
+    let edge = g.constant(0.5283920000000002);
+    let outside = g.max(r2, edge);
+    let field = g.sub(edge, outside);
+    let mate = Tape::new(&g, field);
+    let ctx = Ctx::new(0.0, vec![]);
+    let bore = BoreField::new(&mate, &ctx, &Rigid::IDENTITY, 1.028, (-8.0, 1.0));
+    let p = [0.514, 0.514, -2.1875];
+    assert_eq!(bore.at(p).to_bits(), ink::eval::eval_point(&mate, &ctx, p).to_bits());
 }

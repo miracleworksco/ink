@@ -455,6 +455,41 @@ fn the_saved_model_keeps_the_placements_but_starts_fresh_wire_histories() {
     assert!((arcs[0].last().unwrap().b[0] - 115.).abs() < 1e-6);
 }
 
+/// Both the preview and the search for what surrounds the unit defer the good wire.
+#[test]
+fn a_blocked_loop_keeps_its_refusal_beside_a_moving_wire() {
+    let dir = Scratch::new("blocked-loop");
+    let file = dir.join("head.ink");
+    let length = 130. + crate::tests::loose::new_mm();
+    let src = format!(
+        r#"(import "std")
+        (param u 100 (limits 98 102))
+        (body socket (shape (box-bounds -2 2 -2 2 -4 0)) (port p (at) (pins pin) (lead 4)))
+        (body clamp (shape (box-bounds -3 3 -3 0 -3 3)) (hold eye (at) (grip 6)))
+        (assembly unit
+          (instance a socket (at (rot-y 90))) (instance b socket (at (rot-y -90) (move u 0 0)))
+          (instance post clamp (at (rot-y 90) (move 40 0 0)))
+          (instance c socket (at (rot-y 90) (move 0 40 0))) (instance d socket (at (rot-y -90) (move u 40 0)))
+          (wiring loom
+            (wire bad a/p b/p (fep-wire 24) (spare 0) post/eye (stretch 80))
+            (wire good c/p d/p (fep-wire 24) (length {length}))))
+        (assembly root (instance head unit))"#
+    );
+    std::fs::write(&file, src).unwrap();
+    let mut preview = Doc::load_guess(&CORE, &file, &[], &[], None, None, None, false).unwrap();
+    let mut items = preview.items("root").unwrap();
+    let refused = preview.show_guesses(&mut items);
+    assert!(refused.iter().any(|g| g.label == "root/head/loom/bad-2" && g.why.contains("post")));
+    assert_eq!(preview.drop_unlaid(&mut items, &refused), 1);
+    let mut d = Doc::load_file_importing(&CORE, &file, &[], &[]).unwrap();
+    let items = d.items("root").unwrap();
+    let refused = d.wires_not_laid(&items);
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].wire, "root/head/loom/bad");
+    assert!(refused[0].why.contains("would be in 'post'"), "{refused:?}");
+    assert_eq!(d.live_wires()[0].paths, ["root/head/loom/good"]);
+}
+
 #[test]
 fn a_loop_keeps_its_cut_between_two_grips() {
     let through = "(stretch 45) (held left/clip) (stretch 80) (held right/clip) (stretch 45)";
@@ -1946,4 +1981,50 @@ fn reopening_keeps_a_wire_laid_before_its_neighbour() {
     );
     std::fs::write(&model, src).unwrap();
     assert_eq!(load(), load());
+}
+
+/// Swapping the posts changes neither the walk nor which of two coincident walls is blamed.
+#[test]
+fn moving_wire_ignores_instance_order() {
+    use crate::services::route::FOUND;
+    let _alone = crate::HoldAhead::new();
+    let len = 130. + crate::tests::loose::new_mm();
+    let build = |extra: &str| {
+        format!(
+            r#"(import "std")
+            (t-span 0 1s)
+            (def u (+ 100 (* 10 (/ t 1s))))
+            (body socket (shape (box-bounds -2 2 -2 2 -4 0)) (port p (at) (pins pin) (lead 4)))
+            (body post (shape (box-bounds -2 2 -2 2 -25 0)))
+            (body wall (shape (box-bounds -2 2 -2 2 -25 25)))
+            (assembly root
+              (instance a socket (at (rot-y 90)))
+              (instance b socket (at (rot-y -90) (move u 0 0)))
+              {extra}
+              (wiring loom (clearance 0.1) (wire lead a/p b/p (fep-wire 24) (length {len}))))"#
+        )
+    };
+    let p1 = "(instance p1 post (at (move 35 15 0)))";
+    let p2 = "(instance p2 post (at (move 65 -15 0)))";
+    let load = |extra: &str| {
+        let before = FOUND.get();
+        Doc::load_str_in(&CORE, &build(extra), "t", Path::new("."), &[]).unwrap();
+        FOUND.get() - before
+    };
+    assert_eq!(load(&format!("{p1} {p2}")), 1);
+    assert_eq!(load(&format!("{p2} {p1}")), 0);
+
+    // Two identical blocking walls right across the wire's lead: swapping their declaration order
+    // must report the same blocker.
+    let block_a = "(instance blocker_a wall (at (move 3 0 0)))";
+    let block_b = "(instance blocker_b wall (at (move 3 0 0)))";
+    let blame = |extra: &str| {
+        let mut d = Doc::load_str_in(&CORE, &build(extra), "t", Path::new("."), &[]).unwrap();
+        let items = d.items("root").unwrap();
+        d.wires_not_laid(&items).into_iter().map(|r| r.why).collect::<Vec<_>>()
+    };
+    let ab = blame(&format!("{block_a} {block_b}"));
+    let ba = blame(&format!("{block_b} {block_a}"));
+    assert_eq!(ab.len(), 1, "expected refusal against blocking walls: {ab:?}");
+    assert_eq!(ab, ba, "blocker diagnosis must not depend on instance declaration order");
 }

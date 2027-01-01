@@ -22,7 +22,7 @@ pub(crate) fn session(reg: &'static Registry, a: &Args) -> Result<Session, InkEr
         }
     }
     reg.check_command(a)?;
-    let record_construction = a.cmd == "inspect" && a.flag("construction")?;
+    let record_construction = a.cmd == "describe" || a.cmd == "inspect" && a.flag("construction")?;
     let t = parse_moment(a)?;
     let picture = a.cmd == "render" && a.flag("load-pose")?;
     if picture && t != 0. {
@@ -43,7 +43,9 @@ pub(crate) fn session(reg: &'static Registry, a: &Args) -> Result<Session, InkEr
         let given = ["target", "targets", "a", "b"].iter().flat_map(|k| a.opts.get(*k).into_iter().flatten()).chain(&a.extra);
         s = s.laid_for(given.flat_map(|g| g.split(|c: char| c == ',' || c.is_whitespace() || "[]\"".contains(c))).filter(|n| !n.is_empty()))?;
     }
-    if over_ranges && let Some((k, (lo, hi))) = params.values.iter().find_map(|(k, _)| s.doc.ranged_named(k).map(|r| (k, r.1))) {
+    if (over_ranges || a.cmd == "describe")
+        && let Some((k, (lo, hi))) = params.values.iter().find_map(|(k, _)| s.doc.ranged_named(k).map(|r| (k, r.1)))
+    {
         return Err(InkError {
             hint: Some(format!("look at one value with ink eval, ink check (its conditions), ink render --param {k}=V")),
             ..InkError::msg(format!("--param {k}: '{k}' is (ranged {lo} {hi}), a range of the question. '{}' answers each claim over all of it", a.cmd))

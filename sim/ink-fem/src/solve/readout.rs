@@ -604,6 +604,8 @@ pub(super) fn buckling(
         }
         if !cuts.is_empty() {
             modeled_buckle = Some(b.clone());
+            // A stalled sector can still contain the first mode unless another sector buckles below its checked load.
+            let mut stalled_low = if b.stalled { b.low } else { f64::INFINITY };
             if !incomplete.is_empty() {
                 b.failure = Some("the reflected part needs a resolved base study".into());
             } else if let Some((m, why)) = measures.iter().find_map(|m| m.unseen().map(|why| (m, why))) {
@@ -708,6 +710,9 @@ pub(super) fn buckling(
                     break;
                 }
                 let low = b.low.min(next.low);
+                if next.stalled {
+                    stalled_low = stalled_low.min(next.low);
+                }
                 let iterations = b.iterations + next.iterations;
                 let ms = b.ms + next.ms;
                 if next.factor < b.factor {
@@ -723,6 +728,7 @@ pub(super) fn buckling(
                 b.iterations = iterations;
                 b.ms = ms;
             }
+            b.stalled = stalled_low.is_finite() && stalled_low <= b.factor;
         }
         buckle_out = Some(b);
     }

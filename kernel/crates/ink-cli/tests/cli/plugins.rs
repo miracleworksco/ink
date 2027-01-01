@@ -20,6 +20,7 @@ fn mock(s: &Scratch) -> String {
     std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
     let manifest = json!({
         "name": "mock",
+        "supplier_protocol": "ink-account-v1",
         "summary": "A mock plugin.",
         "spec_section": "Mockery",
         "spec_file": "../GUIDE.md",
@@ -75,6 +76,56 @@ fn old_electronics_warns_once_beside_the_answer() {
         assert_eq!(ran.stdout, old.stdout);
         assert_eq!(ran.stderr.is_empty(), version != "0.3.9", "{ran:?}");
     }
+}
+
+#[test]
+fn pcb_never_sends_supplier_work_to_a_legacy_plugin_even_with_the_same_version() {
+    let s = Scratch::new("pcb-upgrade");
+    let home = s.path("home");
+    let dir = "home/.ink/plugins";
+    let exe = "electronics/bin/ink-electronics";
+    let ran = s.join("ran");
+    let script = s.model(&format!("{dir}/{exe}"), "#!/bin/sh\ntouch \"$INK_PLUGIN_DIR/../../../ran\"\necho '{\"ok\":true}'\n");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut current: Value = serde_json::from_str(include_str!("../../../../../electronics/bin/ink-electronics.ink-plugin.json")).unwrap();
+    current["executable"] = json!(exe);
+    let mut old = current.clone();
+    old.as_object_mut().unwrap().remove("supplier_protocol");
+    let file = s.model(&format!("{dir}/ink-electronics.ink-plugin.json"), &old.to_string());
+    for args in [
+        &["search", "LED", "--sources=jlcpcb"][..],
+        &["import", "C123"],
+        &["build", "b.tsx"],
+        &["export", "b.tsx", "--no-parts-engine", "--parts-engine"],
+        &["--root", "here", "check", "b.tsx", "--parts-engine=true"],
+        &["mcp"],
+        &["tsci", "search", "LED"],
+    ] {
+        let out = s.ink(["pcb"].iter().chain(args)).env("INK_NO_PLUGINS", "0").env("INK_PLUGINS", "").env("HOME", &home).env("INK_OFFLINE", "1").run();
+        assert!(out.code == Some(1) && out.stdout.contains("ink plugins install") && !ran.exists(), "{args:?}: {out:?}");
+    }
+    let mut srv = Server::start(&s.to_string_lossy(), &s, &[("INK_NO_PLUGINS", "0"), ("INK_PLUGINS", ""), ("HOME", &home), ("INK_PRIVATE_WORKSPACE", "1")]);
+    for (id, args) in [
+        (1, json!({"command":"pcb","query":"search LED","options":{"sources":"jlcpcb"}})),
+        (2, json!({"operation":"pcb.build","input":{"file":"b.tsx","parts_engine":true,"no_parts_engine":true}})),
+        (3, json!({"command":"pcb","query":"export b.tsx"})),
+    ] {
+        let (err, blocks) = srv.call_on(id, "ink_write", args);
+        assert!(err && blocks[0]["text"].as_str().unwrap().contains("ink plugins install") && !ran.exists(), "{blocks:?}");
+    }
+    let (err, _) = srv.call(4, json!({"command":"pcb","query":"check b.tsx"}));
+    assert!(!err && ran.exists(), "an ordinary check never needed the parts engine");
+    srv.close();
+    std::fs::write(&file, current.to_string()).unwrap();
+    let mut srv = Server::start(&s.to_string_lossy(), &s, &[("INK_NO_PLUGINS", "0"), ("INK_PLUGINS", ""), ("HOME", &home)]);
+    let build = json!({"command":"pcb","query":"build b.tsx"});
+    assert!(!srv.call_on(1, "ink_write", build.clone()).0);
+    // A running MCP server outlives a replacement of a plugin on disk.
+    std::fs::remove_file(&ran).unwrap();
+    std::fs::write(file, old.to_string()).unwrap();
+    assert!(srv.call_on(2, "ink_write", build).0 && !ran.exists());
+    srv.close();
 }
 
 #[test]
@@ -194,6 +245,52 @@ fn a_plugin_is_on_the_mcp_tools_that_read_and_write() {
     let (err, c) = srv.call(9, json!({"command": "pcb", "query": "look", "file": "board.tsx", "options": {"views": []}}));
     let out: Value = serde_json::from_str(c[0]["text"].as_str().unwrap()).unwrap();
     assert!(!err && out["args"] == json!(["look", "board.tsx"]), "empty plugin list omits the flag: {out}");
+    srv.close();
+}
+
+#[test]
+fn pcb_supplier_calls_need_approval_before_the_plugin_gets_account_access() {
+    let s = Scratch::new("pcb-approval");
+    let dir = mock(&s);
+    // Observe only whether the variable is passed. No key, Bun or network.
+    s.model("plugin/bin/mock", "#!/bin/sh\nif [ \"${INK_CLOUD_API_KEY+x}\" ]; then echo '{\"account\":true}'; else echo '{\"account\":false}'; fi\n");
+    let manifest = json!({"name":"mock", "executable":"bin/mock", "supplier_protocol":"ink-account-v1", "commands":[{"name":"pcb","help":"Boards","reads_words":true,
+        "writes":"by_action", "reads_when_action":["check","search"], "writes_when_action":["import","build","export"]}]});
+    s.model("plugin/mock.ink-plugin.json", &manifest.to_string());
+    let home = s.path("home");
+    let mut srv = Server::start(&s.to_string_lossy(), &s, &[("INK_NO_PLUGINS", "0"), ("INK_PLUGINS", &dir), ("HOME", &home), ("INK_CLOUD_API_KEY", "")]);
+    let mut id = 0;
+    let mut check = |args: Value, writes: bool, supplier: bool| {
+        let read = if args.get("operation").is_some() { "ink_run" } else { "ink" };
+        for name in [read, "ink_write"] {
+            id += 1;
+            let (err, c) = srv.call_on(id, name, args.clone());
+            let text = c[0]["text"].as_str().unwrap();
+            if (writes || supplier) == (name == "ink_write") {
+                assert!(!err && serde_json::from_str::<Value>(text).unwrap()["account"] == supplier, "{name} {args}: {text}");
+            } else {
+                assert!(err && text.contains(if name == read { "ink_write" } else { read }), "{name} {args}: {text}");
+            }
+        }
+    };
+    check(json!({"operation":"pcb.check","input":{"file":"b.tsx"}}), false, false);
+    check(json!({"operation":"pcb.check","input":{"file":"b.tsx","parts_engine":true}}), false, true);
+    check(json!({"operation":"pcb.search","input":{"args":"USB-C"}}), false, true);
+    check(json!({"operation":"pcb.search","input":{"args":"USB-C","sources":"kicad, tscircuit,datasheets"}}), false, false);
+    check(json!({"command":"pcb","query":"search","options":{"help":true}}), false, false);
+    for (sources, live) in
+        [(json!([]), true), (json!(", ,"), true), (json!(["tscircuit", "digikey", "kicad"]), true), (json!("mouser,ti"), true), (json!(["kicad", "datasheets"]), false)]
+    {
+        check(json!({"command":"pcb","query":"search USB-C","options":{"sources":sources}}), false, live);
+    }
+    for action in ["check", "build", "export"] {
+        for (options, live) in [(json!({"parts-engine":true}), true), (json!({"parts_engine":"false"}), false), (json!({"parts-engine":true,"no-parts-engine":true}), false)] {
+            check(json!({"command":"pcb","query":action,"file":"b.tsx","options":options}), action != "check", live);
+        }
+    }
+    for (part, registry, live) in [("C123", false, true), ("LCSC:C123", true, true), ("registry:pkg", false, false), ("C123", true, false)] {
+        check(json!({"command":"pcb","query":format!("import {part}"),"options":{"tscircuit":registry}}), true, live);
+    }
     srv.close();
 }
 
@@ -392,7 +489,7 @@ fn a_plugin_installs_by_name_with_its_bun_packages_or_says_how() {
     let bun = s.model("fakebin/bun", "#!/bin/sh\nmkdir -p node_modules && echo \"$@\" > node_modules/args\n");
     std::fs::set_permissions(&bun, std::fs::Permissions::from_mode(0o755)).unwrap();
     let path = format!("{}:/usr/bin:/bin", s.path("fakebin"));
-    let run = plugins_cmd(&s, &["install", "boards", "--json"], &[("INK_PLUGINS_SOURCE_DIR", &sources), ("PATH", &path)]);
+    let run = plugins_cmd(&s, &["install", "boards", "--json"], &[("INK_PLUGINS_SOURCE_DIR", &sources), ("PATH", &path), ("INK_OFFLINE", "0")]);
     assert_eq!(run.code, Some(0), "{run:?}");
     let v = run.json();
     let dir = s.path("home/.ink/plugins/boards");
@@ -405,6 +502,9 @@ fn a_plugin_installs_by_name_with_its_bun_packages_or_says_how() {
     assert_eq!(listed["plugins"][0]["health"], "ok", "{listed}");
     let listed = plugins_cmd(&s, &["list", "--json"], &[("PATH", "")]).json();
     assert_eq!(listed["plugins"][0]["health"], "needs bun", "{listed}");
+    let offline = plugins_cmd(&s, &["install", "boards"], &[("INK_PLUGINS_SOURCE_DIR", &sources), ("PATH", &path), ("INK_OFFLINE", "1")]);
+    assert_eq!(offline.code, Some(0), "{offline:?}");
+    assert_eq!(std::fs::read_to_string(format!("{dir}/node_modules/args")).unwrap(), "install --production --frozen-lockfile --offline\n");
     let removed = plugins_cmd(&s, &["uninstall", "boards"], &[]);
     assert!(removed.code == Some(0) && !std::path::Path::new(&dir).exists(), "{removed:?}");
 }

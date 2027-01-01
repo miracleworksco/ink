@@ -525,6 +525,7 @@ fn motors_that_share_a_load_no_way_is_known_are_past_it_where_all_together_are()
         )
     };
     for (gives, motion, want) in [
+        ("-10N*mm 10N*mm", "0mm", Status::Unknown),
         ("-24N*mm 24N*mm", "(* 5mm (/ t 1s))", Status::Fails),
         ("-26N*mm 26N*mm", "(* 5mm (/ t 1s))", Status::Unknown),
         // Going down, the load drives them, and what is lost helps to hold it.
@@ -534,10 +535,18 @@ fn motors_that_share_a_load_no_way_is_known_are_past_it_where_all_together_are()
         let limits: Vec<_> = c.iter().filter(|c| c.0.starts_with("effort-limits")).collect();
         assert!(limits.len() == 2 && limits.iter().all(|c| c.1 == want), "{gives} {motion}: {c:?}");
     }
+    // A thrust split still leaves static friction on each thread open.
+    let still = bed("-10N*mm 10N*mm", "0mm").replace("8 0.5", "8 0.4 -0.5 (share 1)");
+    let checks = "(require cool (value (effort-rms root/l/a) < 10N*mm))
+                  (require guide (value (abs (nth (reaction root/l/bed) 5)) < 10N*mm))";
+    let c = every_claim_at(&format!("{still} {checks}"), &[]);
+    for name in ["cool", "guide", "effort-limits:root/l/a", "effort-limits:root/l/b"] {
+        assert_eq!(c.iter().find(|v| v.0 == name).unwrap().1, Status::Unknown, "{name}");
+    }
 }
 
 /// At rest a screw's friction holds what it can. 10 N on an 8 mm lead asks 12.73 N mm with none, 0.3 efficient 42.44 creeping up,
-/// and creeping down, self-locking, (2 - 1 / 0.3) x 12.73 = -16.98: a motor of 10 may hold it. At 0.9 down asks 11.32, past 10.
+/// and creeping down, an estimated (2 - 1 / 0.3) x 12.73 = -16.98: a motor of 10 may hold it. At 0.9 down asks 11.32, past 10.
 #[test]
 fn a_load_a_still_screws_friction_may_hold_is_not_called_too_much() {
     let jack = |eff: &str, motion: &str, gives: &str| {
@@ -554,6 +563,9 @@ fn a_load_a_still_screws_friction_may_hold_is_not_called_too_much() {
     let still = "(* 0mm (/ t 1s))";
     for (eff, motion, gives, want) in [
         ("0.3", still, "10", Status::Unknown),
+        ("0.3 -1", still, "10", Status::Holds),
+        ("0.3 0.9", still, "10", Status::Fails),
+        ("0.9 0", still, "10", Status::Holds),
         ("0.3", still, "13", Status::Holds),
         ("0.9", still, "10", Status::Fails),
         ("0.9", still, "12", Status::Unknown),
@@ -568,4 +580,17 @@ fn a_load_a_still_screws_friction_may_hold_is_not_called_too_much() {
         assert!(limit.1 == want, "{eff} {motion} {gives}: {c:?}");
         assert!(want != Status::Unknown || format!("{c:?}").contains("friction"), "{c:?}");
     }
+    let opposite = jack("0.5 0", still, "10").replace("-10N)", "10N)");
+    assert_eq!(claims(&opposite)[0].1, Status::Holds);
+    assert_eq!(claims(&opposite.replace("0.5 0)", "0.5)"))[0].1, Status::Unknown);
+    // Neither speed nor acceleration separates this reversal from a hold at its middle.
+    let reverse = jack("0.3 -1", "(* 1mm (square (square (- (/ t 1s) 0.5))))", "10");
+    let m = model(&reverse);
+    assert!(m.point_effort(0, 0.5, 0.0).is_err());
+    assert_eq!(claims(&reverse)[0].1, Status::Fails);
+    let varying_efficiency = jack("(+ 0.3 (* 0.6 (/ t 1s)))", still, "10");
+    assert!(model(&varying_efficiency).point_effort(0, 0.0, 0.0).is_err());
+    assert_eq!(claims(&varying_efficiency)[0].1, Status::Fails);
+    let variable = jack("0.3 -1", still, "10").replace("-10N)", "(* -10N (+ 1 (/ t 1s))))");
+    assert_eq!(claims(&variable)[0].1, Status::Unknown);
 }

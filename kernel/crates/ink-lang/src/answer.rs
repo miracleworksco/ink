@@ -97,12 +97,15 @@ fn attained_fields(r: &mut J, attained: Option<(f64, bool)>, means: &str) -> Str
 fn hunt_fields(r: &mut J, hunt: Option<Hunt>) -> String {
     let Some(Hunt { cells, stopped }) = hunt else { return String::new() };
     let (by, why) = match stopped {
-        HuntEnd::Cap => ("cap", "at its cap (as many cells as the proof tested)".to_string()),
-        HuntEnd::Budget => ("budget", format!("at the search's budget of {} cells", ink_kernel::query::BOXES)),
-        HuntEnd::Time => ("time limit", "by the call's time limit (a larger timeout_s hunts further)".to_string()),
-        HuntEnd::Stuck => ("refinement limit", "with every cell left at the refinement limit".to_string()),
+        HuntEnd::Cap => ("cap", "at its cap (as many cells as the proof tested)"),
+        HuntEnd::Budget => ("budget", "at the search's budget"),
+        HuntEnd::Time => ("time limit", "by the call's time limit (a larger timeout_s hunts further)"),
+        HuntEnd::Stuck => ("refinement limit", "with every cell left at the refinement limit"),
     };
     r["hunt"] = json!({"cells": cells, "stopped_by": by});
+    if cells == 0 {
+        return format!(". The hunt for a violation stopped {why}");
+    }
     format!(". It then tested {cells} more cells without finding a certified violation, stopped {why}")
 }
 
@@ -277,6 +280,10 @@ pub fn check_json(c: &Check, all: &[String]) -> J {
                 Ok(x) if *x == f64::INFINITY => {
                     r["value"] = json!(v.band.as_ref().filter(|b| b.low.is_finite()).map_or("none".to_string(), |b| format!("at least {}", crate::claims::sig_down(b.low))))
                 }
+                Ok(_) if let Some(b) = v.search_bounds() => {
+                    r["value"] = J::Null;
+                    r["grid_bounds"] = json!({"low": n(b.low), "high": n(b.high)});
+                }
                 Ok(x) => r["value"] = n(*x),
                 Err(why) => {
                     r["value"] = J::Null;
@@ -359,7 +366,7 @@ pub fn check_json(c: &Check, all: &[String]) -> J {
                         "a piece of the ranged params stays undecided at the refinement limit ({} halvings of each ranged param): narrower ranges halve finer",
                         result.halvings
                     ),
-                    Ended::Limit => format!("the proof stopped at the search's limit of {} pieces", ink_kernel::query::BOXES),
+                    Ended::Limit => format!("the search budget stopped the proof after {} pieces", result.pieces),
                     Ended::Stopped => STOPPED.into(),
                 };
                 let hint = proof + &hunt_fields(&mut r, result.hunt);
@@ -599,6 +606,9 @@ mod tests {
             assert!(hint.contains("tested 7 more cells without finding a certified violation") && hint.contains(says), "{hint}");
             assert_eq!(r["hunt"], json!({"cells": 7, "stopped_by": by}));
         }
+        let mut r = json!({});
+        let hint = hunt_fields(&mut r, Some(Hunt { cells: 0, stopped: HuntEnd::Budget }));
+        assert_eq!(hint, ". The hunt for a violation stopped at the search's budget");
         let mut r = json!({});
         assert_eq!((hunt_fields(&mut r, None), r), (String::new(), json!({})));
     }

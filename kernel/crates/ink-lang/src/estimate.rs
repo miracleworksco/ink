@@ -15,18 +15,20 @@ pub(super) struct Estimate {
     on_t: bool,
     reason: String,
     deferred: bool,
+    /// Allowances of what stands round a wire and of nothing that holds it, which its rest is worked out at one value of.
+    round: Vec<usize>,
 }
 
 pub(super) const KEPT: &[super::Kept] = &[super::Kept::form::<Estimate>()];
 
 impl Save for Estimate {
     fn save(&self, w: &mut Saver) {
-        let Estimate { owns, root, condition: _, on_t, reason, deferred } = self;
-        ink_core::saved!(to w; owns, root, on_t, reason, deferred);
+        let Estimate { owns, root, condition: _, on_t, reason, deferred, round } = self;
+        ink_core::saved!(to w; owns, root, on_t, reason, deferred, round);
     }
     fn load(r: &mut Loader) -> Option<Estimate> {
-        let (owns, root, on_t, reason, deferred) = Save::load(r)?;
-        Some(Estimate { owns, root, condition: Tape::new(r.graph()?, root), on_t, reason, deferred })
+        let ((owns, root, on_t, reason, deferred), round) = Save::load(r)?;
+        Some(Estimate { owns, root, condition: Tape::new(r.graph()?, root), on_t, reason, deferred, round })
     }
 }
 
@@ -40,22 +42,27 @@ pub(super) fn read(doc: &mut Doc, env: &mut Env, e: &Sexp, args: &[Sexp]) -> R<V
 }
 
 pub(crate) fn marker(doc: &mut Doc, site: &Sexp, root: NodeId, reason: String) -> R<NodeId> {
-    condition(doc, site, root, reason, false)
+    condition(doc, site, root, reason, false, Vec::new())
+}
+
+/// [`marker`] of a wire laid where what stands round it is at the numbers written, whatever within these allowances is built.
+pub(crate) fn marker_round(doc: &mut Doc, site: &Sexp, root: NodeId, reason: String, round: Vec<usize>) -> R<NodeId> {
+    condition(doc, site, root, reason, false, round)
 }
 
 /// A question deliberately left for a fuller load. It has no value here,
 /// but asking about feasibility at load must not report it as impossible.
 pub(crate) fn deferred(doc: &mut Doc, site: &Sexp, reason: String) -> R<NodeId> {
     let zero = doc.g.constant(0.);
-    condition(doc, site, zero, reason, true)
+    condition(doc, site, zero, reason, true, Vec::new())
 }
 
-fn condition(doc: &mut Doc, site: &Sexp, root: NodeId, reason: String, deferred: bool) -> R<NodeId> {
+fn condition(doc: &mut Doc, site: &Sexp, root: NodeId, reason: String, deferred: bool, round: Vec<usize>) -> R<NodeId> {
     if doc.g.depends_on_spatial(root) {
         return Err(doc.err(site, "an estimate's condition must be independent of position"));
     }
     let k = doc.add_param(Param { name: "conditional estimate".into(), default: f64::NAN, tol: None });
-    let estimate = Estimate { owns: [k], root, condition: Tape::new(&doc.g, root), on_t: doc.g.depends_on_t(root), reason, deferred };
+    let estimate = Estimate { owns: [k], root, condition: Tape::new(&doc.g, root), on_t: doc.g.depends_on_t(root), reason, deferred, round };
     doc.solved_params.insert(k);
     doc.keep_form("std", "estimate-when", site, Arc::new(estimate), Reads { fields: vec![root], ..Reads::default() })?;
     Ok(doc.g.marker(k as u32))
@@ -71,13 +78,13 @@ pub(super) fn retime(doc: &mut Doc, site: &Sexp, value: &Value, map: &mut Vec<(V
             && needed.contains(&guard.owns[0])
         {
             needed.extend(doc.params_read(&[guard.root]));
-            guards.push((guard.owns[0], guard.root, guard.reason.clone()));
+            guards.push((guard.owns[0], guard.root, guard.reason.clone(), guard.round.clone()));
         }
     }
-    for (k, root, reason) in guards.into_iter().rev() {
+    for (k, root, reason, round) in guards.into_iter().rev() {
         let at_time = doc.g.subst(root, map);
         if at_time != root {
-            map.push((Var::Param(k as u32), marker(doc, site, at_time, reason)?));
+            map.push((Var::Param(k as u32), marker_round(doc, site, at_time, reason, round)?));
         }
     }
     Ok(())
@@ -278,6 +285,22 @@ impl Doc {
     pub(crate) fn guard_over(&self, i: usize, over: &Ctx) -> Option<Result<(), String>> {
         let guard = Estimate::of(&self.ext[self.solves[i].ext])?;
         Some(guard.provide_over(&mut over.clone()))
+    }
+
+    /// [`Doc::guard_over`], at every value too of the allowances its condition reads, but for those of what stands round a wire:
+    /// they are ranged where that itself is asked, and the wire is an estimate laid at the numbers written.
+    pub(crate) fn guard_within_allowances(&self, i: usize, over: &Ctx) -> Option<Result<(), String>> {
+        let guard = Estimate::of(&self.ext[self.solves[i].ext])?;
+        let read = self.params_read(&[guard.root]);
+        let mut band: Vec<(usize, f64)> = Vec::new();
+        for &(k, w) in self.allowances.iter().filter(|(k, _)| read.contains(k) && !guard.round.contains(k) && over.p_spans.get(*k as u32).is_none()) {
+            match band.iter_mut().find(|b| b.0 == k) {
+                Some(b) => b.1 = ink_core::interval::add_up(b.1, w.abs()),
+                None => band.push((k, w.abs())),
+            }
+        }
+        // (At the numbers written for the rest.)
+        Some(guard.provide_over(&mut crate::claims::over_band_in(over, &band)))
     }
 
     pub(crate) fn show_guard(&self, i: usize, ctx: &Ctx) -> Option<Result<(), String>> {

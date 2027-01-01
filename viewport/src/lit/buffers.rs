@@ -659,6 +659,7 @@ impl Passes {
             pre: std::cell::RefCell::new(pre),
             interp: paint_interp.is_some(),
             room: 0,
+            peak_pixels: 0,
             checked,
             roots: tables.roots,
             robot_bytes: 0,
@@ -721,8 +722,43 @@ impl Passes {
     }
 
     pub fn make_room(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, pixels: u64) -> Result<bool, String> {
-        if pixels <= self.room {
-            return Ok(false);
+        self.reserve(device, queue, pixels, pixels.max(self.room))
+    }
+
+    /// A window drag can add a few pixels every frame. Leave a little room to grow,
+    /// but never require a larger binding than the picture itself needs. Give back
+    /// a large window's buffers once the area falls to a quarter.
+    pub(crate) fn resize(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, pixels: u64) -> Result<bool, String> {
+        if pixels <= self.room / 4 {
+            // If there isn't room for both sets, the existing buffers still fit.
+            return Ok(self.reserve(device, queue, pixels, pixels).unwrap_or(false));
+        }
+        let capacity = super::grow(self.room, pixels);
+        self.reserve(device, queue, pixels, capacity).or_else(|err| if capacity > pixels { self.make_room(device, queue, pixels) } else { Err(err) })
+    }
+
+    fn reserve(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, pixels: u64, room: u64) -> Result<bool, String> {
+        // Keep temporal guesses independent of spare capacity. A new peak always
+        // starts cold. After a shrink or regrowth the last picture still seeds the next.
+        let changed = room != self.room;
+        if changed {
+            let old = (pixels <= self.peak_pixels).then(|| self.gbuf.clone());
+            self.allocate(device, queue, room, pixels.max(self.peak_pixels))?;
+            self.pre.get_mut().old_hits = old;
+        } else if self.formula.is_some() && self.peak_pixels < FORMULA_CARRIED && pixels > self.peak_pixels {
+            let cap = pixels.min(FORMULA_CARRIED) as u32;
+            queue.write_buffer(&self.flay, std::mem::offset_of!(frame::FLay, carry_cap) as u64, bytemuck::bytes_of(&cap));
+        }
+        if pixels > self.peak_pixels {
+            self.peak_pixels = pixels;
+            self.pre.get_mut().forget();
+        }
+        Ok(changed)
+    }
+
+    fn allocate(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, pixels: u64, peak: u64) -> Result<(), String> {
+        if pixels.checked_mul(GBUF_BYTES.max(VEIL_BYTES)).is_none() {
+            return Err(format!("{pixels} pixels exceed max_buffer_size"));
         }
         fits(device, "what each pixel of a picture sees", pixels * GBUF_BYTES, true)?;
         fits(device, "the clear walls and ghosts in front of each pixel of a picture", pixels * VEIL_BYTES, true)?;
@@ -734,9 +770,10 @@ impl Passes {
         let job_words = slots * (size_of::<frame::FormulaJob>() as u64 / 4);
         // One piece per box (F_WALK_ARGS above), hence at most one proof request each.
         let list_words = 3 * slots + 2 * (pool / 4).max(1 << 18).min(boxes);
-        let carry_cap = pixels.min(FORMULA_CARRIED);
-        // carry_in and carry_out each use one half of carry_cap.
-        let carry_words = carry_cap * 8;
+        // As before, half the peak can carry work into the next round. A smaller
+        // picture never needs to carry more than every pixel, even after a shrink.
+        let carry_cap = peak.min(FORMULA_CARRIED).min(2 * pixels);
+        let carry_words = carry_cap.max(pixels.min(FORMULA_CARRIED)) * 8;
         let box_words = boxes * frame::FORMULA_BOX_WORDS;
         // (And fbin: a word a box, lit/formula_walk.wgsl `fbin_scatter`.)
         let fmem_bytes = (job_words + list_words + carry_words + box_words + boxes) * 4;
@@ -748,18 +785,22 @@ impl Passes {
         let empty = |label: &str, size: u64| {
             device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: U::STORAGE | U::COPY_SRC | U::COPY_DST, mapped_at_creation: false })
         };
-        self.gbuf = empty("what each pixel sees", pixels * GBUF_BYTES);
-        self.veil = empty("clear walls and ghosts in front", pixels * VEIL_BYTES);
-        self.image = empty("picture and resting sum", pixels * (IMAGE_BYTES + SUM_BYTES));
-        self.todo = empty("the pixels to draw again", pixels * 4);
-        self.left = empty("the pixels left unfinished", LEFT_BYTES + left_words(pixels, self.split.is_some()) * 4);
+        // Keep the old bindings intact until the driver accepts the whole allocation.
+        let scratch = |old: &wgpu::Buffer, label, size| {
+            if self.formula.is_some() && old.size() != size { empty(label, size) } else { old.clone() }
+        };
+        [self.gbuf, self.veil, self.image, self.todo, self.left, self.fmem, self.fatom] = crate::readback::gpu_errors(device, || {
+            Ok([
+                empty("what each pixel sees", pixels * GBUF_BYTES),
+                empty("clear walls and ghosts in front", pixels * VEIL_BYTES),
+                empty("picture and resting sum", pixels * (IMAGE_BYTES + SUM_BYTES)),
+                empty("the pixels to draw again", pixels * 4),
+                empty("the pixels left unfinished", LEFT_BYTES + left_words(pixels, self.split.is_some()) * 4),
+                scratch(&self.fmem, "the formula pass's memory", fmem_bytes),
+                scratch(&self.fatom, "the formula pass's atomics", fatom_bytes),
+            ])
+        })?;
         if self.formula.is_some() {
-            if self.fmem.size() != fmem_bytes {
-                self.fmem = empty("the formula pass's memory", fmem_bytes);
-            }
-            if self.fatom.size() != fatom_bytes {
-                self.fatom = empty("the formula pass's atomics", fatom_bytes);
-            }
             let flay = frame::FLay {
                 cap: slots as u32,
                 carry_cap: carry_cap as u32,
@@ -774,10 +815,13 @@ impl Passes {
         }
         self.layout.sum_at = pixels as u32;
         queue.write_buffer(&self.lay, 0, bytemuck::bytes_of(&self.layout));
+        if pixels < self.room {
+            self.pre.get_mut().shrink(pixels);
+        }
         self.room = pixels;
         self.count_bytes();
-        self.bind(device);
-        Ok(true)
+        self.rebind(device);
+        Ok(())
     }
 
     /// Every compiled pass, including any lazily compiled listed-sheets retry entry.
@@ -806,9 +850,12 @@ impl Passes {
     }
 
     pub(super) fn bind(&mut self, device: &wgpu::Device) {
-        let pre = self.pre.get_mut();
-        pre.bind(&self.cam, &self.gbuf);
-        pre.forget();
+        self.pre.get_mut().forget();
+        self.rebind(device);
+    }
+
+    fn rebind(&mut self, device: &wgpu::Device) {
+        self.pre.get_mut().bind(&self.cam, &self.gbuf);
         let pre = self.pre.borrow();
         for p in self.passes() {
             *p.group.borrow_mut() = Some(self.group(device, &pre, &p.pipeline, &p.bindings));

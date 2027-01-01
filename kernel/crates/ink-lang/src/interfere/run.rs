@@ -115,8 +115,14 @@ impl Plan {
     }
 
     pub(super) fn proven_box(&self, v: &mut ModelView, k: usize, res: Option<f64>) -> Option<motion::ProvenBox> {
+        (!self.facts[k].inexact.any()).then(|| self.search_box(v, k, res)).flatten()
+    }
+
+    /// Where a search of the pair has to look: the plan's own box of the very fields it is asked of. Of an estimate too, whose
+    /// answer stays one ([`claims::finish_later`]): over a whole motion its box takes longer to find again than the pair to search.
+    fn search_box(&self, v: &mut ModelView, k: usize, res: Option<f64>) -> Option<motion::ProvenBox> {
         let span = v.motion.filter(|_| v.ctx.t_span.is_none())?;
-        if !self.boxed[k] || self.facts[k].inexact.any() {
+        if !self.boxed[k] {
             return None;
         }
         let (a, b) = placed_fields(v, &self.items, self.candidates[k]);
@@ -149,7 +155,7 @@ impl Plan {
         let f = v.doc.g.max(a, b);
         let at = crate::validity::scope(v);
         let key = v.reach_ahead(&at, f)?;
-        if let Some(pb) = self.proven_box(v, k, res) {
+        if let Some(pb) = self.search_box(v, k, res) {
             return Some((key, Judgement::Region(crate::Reach { lo: pb.region.0, hi: pb.region.1, whole: true, stopped: false })));
         }
         Some((key, Judgement::Search(v.reach_search(&at, f))))
@@ -177,19 +183,39 @@ impl Plan {
     /// `run`, showing `found` the pairs answered so far each time a stage ends, and about every `BEAT` between: the
     /// clashes seen first, long before the last proof.
     pub fn run_watched(self, v: &mut ModelView, res: Option<f64>, row: &Row, found: &mut Watch) -> Result<Vec<Pair>, InkError> {
+        self.run_with_progress(v, res, row, found, &mut |_, _| {})
+    }
+
+    /// Like `run_watched`, also showing the answers and the number of motion checks left
+    /// as each batch of longer searches begins. A first answer can still change in this pass.
+    pub fn run_with_progress(
+        self,
+        v: &mut ModelView,
+        res: Option<f64>,
+        row: &Row,
+        found: &mut Watch,
+        rechecking: &mut dyn FnMut(&[Option<Pair>], usize),
+    ) -> Result<Vec<Pair>, InkError> {
         v.known = self.known(v);
-        let out = self.run_as_planned(v, res, row, found);
+        let out = self.run_as_planned(v, res, row, found, rechecking);
         v.known.clear();
         out
     }
 
     /// Which parts are apart, what a contact excuses and every question are of the numbers planned under: refused under
     /// others, and as soon as `found` changes them.
-    fn run_as_planned(mut self, v: &mut ModelView, res: Option<f64>, row: &Row, found: &mut Watch) -> Result<Vec<Pair>, InkError> {
+    fn run_as_planned(
+        mut self,
+        v: &mut ModelView,
+        res: Option<f64>,
+        row: &Row,
+        found: &mut Watch,
+        rechecking: &mut dyn FnMut(&[Option<Pair>], usize),
+    ) -> Result<Vec<Pair>, InkError> {
         // None were planned where the time limit came first.
         let Some(planned) = self.planned.take() else { return Ok(Vec::new()) };
         planned.still(v)?;
-        self.run_inner(v, res, row, &mut |v, rows, near| {
+        self.run_inner(v, res, row, rechecking, &mut |v, rows, near| {
             // Its boxes are of those numbers too, and `found` may ask of others.
             let known = std::mem::take(&mut v.known);
             found(v, rows, near);
@@ -237,7 +263,7 @@ impl Plan {
         }
     }
 
-    fn run_inner(mut self, v: &mut ModelView, res: Option<f64>, row: &Row, found: &mut Shown) -> Result<Vec<Pair>, InkError> {
+    fn run_inner(mut self, v: &mut ModelView, res: Option<f64>, row: &Row, rechecking: &mut dyn FnMut(&[Option<Pair>], usize), found: &mut Shown) -> Result<Vec<Pair>, InkError> {
         claims::progress(serde_json::json!({"total": self.candidates.len(), "of": "pairs", "kept": true}));
         if ink_kernel::progress::reporting() {
             claims::progress(serde_json::json!({"estimates": self.estimates(v)}));
@@ -408,6 +434,16 @@ impl Plan {
         let again: HashMap<usize, usize> = brief.into_iter().filter(|(k, n)| *n > beside_cells.get(k).copied().unwrap_or(boxes)).collect();
         let most = |k: usize| beside_cells.get(&k).copied().unwrap_or(boxes);
         let settled = |rows: &[Option<Pair>], k: usize| rows[k].as_ref().is_some_and(|p| p.status() != claims::Status::Unknown);
+        // Share the sweep before the long searches, after fixing each pair's budget: settling
+        // one group must not change how far the other pairs are searched.
+        let pending: Vec<_> = left.iter().filter(|l| rows[l.k].is_none() && self.zones[l.k].is_none()).map(|l| l.k).collect();
+        let start = Instant::now();
+        let clear: HashSet<_> = rigids.by_centres(v, plan, &pending).into_iter().collect();
+        let shared = start.elapsed().div_f64(clear.len().max(1) as f64);
+        for l in left.iter().filter(|l| clear.contains(&l.k)) {
+            let shown = Said { clear: Clear::Outright, took: l.shown.took + shared, kept: false };
+            self.told_clear(v, l.k, (Some(&l.asked), l.look), shown, res, &mut rows, row);
+        }
         moving.retain(|&k| rows[k].is_none());
         margins.order(&mut moving);
         found(v, &mut rows, &margins.separation)?;
@@ -452,7 +488,7 @@ impl Plan {
                             let before = misses();
                             claims::progress(serde_json::json!({"running": plan.facts[k].items}));
                             let (a, b) = placed_fields(v, &plan.items, plan.candidates[k]);
-                            let proven = plan.proven_box(v, k, res);
+                            let proven = plan.search_box(v, k, res);
                             let opts = ClaimOptions { accuracy: Some(plan.tols[k]), level: level[k], ..opts };
                             let asked = v.with_most_boxes(most(k), |v| over_motion(v, (a, b), plan.zones[k], proven, opts))?;
                             (k, asked, start.elapsed(), ahead || misses() > before)
@@ -517,6 +553,7 @@ impl Plan {
         let mut to_ask = deferred.len();
         let mut beside = if v.abreast() > 1 { deferred.iter().filter(|d| last.contains_key(&d.0)).count() } else { 0 };
         while !deferred.is_empty() && !reached() {
+            rechecking(&rows, to_ask);
             let some: Vec<_> = deferred.drain(..std::mem::take(&mut beside).max(1)).map(|d| std::sync::Mutex::new(Some(d))).collect();
             let shared = |v: &mut ModelView| {
                 v.on_copies(&some, |v, d| {
@@ -524,7 +561,7 @@ impl Plan {
                     let start = Instant::now();
                     if let Some(&more) = again.get(&k) {
                         let opts = ClaimOptions { accuracy: Some(self.tols[k]), level: level[k], ..opts };
-                        let (fields, proven) = (placed_fields(v, &self.items, self.candidates[k]), self.proven_box(v, k, res));
+                        let (fields, proven) = (placed_fields(v, &self.items, self.candidates[k]), self.search_box(v, k, res));
                         let told = v.with_most_boxes(more, |v| over_motion(v, fields, self.zones[k], proven, opts).and_then(|asked| asked.wait(v)));
                         v.upgrades.clear();
                         match told {
@@ -765,9 +802,9 @@ fn prove_pairs(
             };
             let open = || of.iter().map(|&a| (asks[a].0, Told::Open)).collect();
             let result = prove(tape, except.as_ref(), opts);
-            // Only exact separation transfers from the envelope. A near-overlap
-            // there may be in empty space, so ask the nominal pair instead.
-            if q.outer && !result.as_ref().is_some_and(|p| p.exact && matches!(p.verdict, Verdict::Proven)) {
+            // Only separation transfers from the envelope. An overlap there may
+            // be in empty space, so ask the nominal pair instead.
+            if q.outer && !result.as_ref().is_some_and(|p| matches!(p.verdict, Verdict::Proven)) {
                 return of.iter().map(|&a| (asks[a].0, Told::Elsewhere)).collect();
             }
             let Some(mut p) = result else { return open() };
@@ -778,7 +815,7 @@ fn prove_pairs(
                 claims::try_ball(&mut p, tape, &ctx, q.region);
             }
             // Found at one value of an allowance, it is an overlap where it is one at every value.
-            let mut everywhere = q.ready.as_ref().is_none_or(|r| r.at_every_value(g, &p.verdict));
+            let mut everywhere = q.ready.as_ref().is_none_or(|r| r.at_every_value(g, &mut p));
             if let (false, false, Some((node, except))) = (everywhere, matches!(p.verdict, Verdict::Proven), q.thinnest) {
                 let Some(least) = prove(&Arc::new(Tape::new(g, node)), but(except).as_ref(), world) else { return open() };
                 if matches!(least.verdict, Verdict::Disproven { .. }) {
@@ -792,20 +829,28 @@ fn prove_pairs(
             let check = |c: Proof, k: usize, fr: Option<&Framed>| {
                 let held = Some(match fr {
                     Some(fr) if p.exact && fr.error > 0.0 => claims::Held::ToAccuracy { near: None },
+                    // Where the envelopes nearly meet, the parts may not.
+                    None if q.outer && !p.exact => claims::Held::ToAccuracy { near: None },
                     _ => {
                         let points: Vec<(V3, ink_kernel::scope::At)> = match p.exact {
                             true => Vec::new(),
                             false => candidates
                                 .get_or_init(|| claims::Held::scoped(&p, tape, &ctx))
                                 .iter()
-                                .map(|(c, at)| (q.turn.as_ref().map_or_else(|| fr.map_or(*c, |fr| fr.world(*c).0), |t| t.point(g, &ctx, &at.params, *c).1), at.clone()))
+                                .map(|(c, at)| match &q.turn {
+                                    Some(turn) => {
+                                        let (pose, map) = turn.pose(g, &ctx, &at.params);
+                                        (map.apply(*c), ink_kernel::scope::At::of(&pose))
+                                    }
+                                    None => (fr.map_or(*c, |fr| fr.world(*c).0), at.clone()),
+                                })
                                 .collect(),
                         };
-                        let world = match (fr.is_some() || q.turn.is_some(), facts[k].world) {
-                            (true, Some(w)) if !points.is_empty() => Arc::new(Tape::new(g, w)),
-                            _ => tape.clone(),
-                        };
-                        claims::Held::confirmed_at(p.exact, points, &world, &ctx)
+                        let original = q.ready.as_ref().and_then(|r| r.original()).or_else(|| facts[k].world.filter(|_| fr.is_some() || q.turn.is_some()).map(|f| (f, &ctx)));
+                        match original {
+                            Some((f, over)) if !points.is_empty() => claims::Held::confirmed_at(p.exact, points, &Tape::new(g, f), over),
+                            _ => claims::Held::confirmed_at(p.exact, points, tape, &ctx),
+                        }
                     }
                 });
                 let inexact = if q.outer { Inexact::default() } else { facts[k].inexact.clone() };
@@ -822,7 +867,7 @@ fn prove_pairs(
                             let proof = q.turn.as_ref().map_or_else(|| Some(p.clone()), |f| f.confirmed(g, &ctx, &p));
                             proof.map(|proof| Answer::Still { check: check(proof, *k, None), volume: volume().map(|estimate| Volume { estimate }) })
                         }
-                        Some(fr) => framed(&p, fr, tape, &ctx, tol).map(|proof| {
+                        Some(fr) => framed(&p, fr, tape, &ctx, tol, || facts[*k].world.map(|f| Tape::new(g, f))).map(|proof| {
                             let volume = volume().map(|x| Volume { estimate: x * fr.det.mid() });
                             Answer::Still { check: check(proof, *k, Some(fr)), volume }
                         }),
@@ -839,11 +884,7 @@ fn prove_pairs(
                     let pair = answer.filter(settled).map(|answer| {
                         let ms = if first { proof_ms } else { start.elapsed() };
                         let cached = (!std::mem::take(&mut first) || kept).then_some(true);
-                        let mut pair = facts[*k].pair(answer, Some(ms.as_secs_f64() * 1e3), cached);
-                        if q.outer {
-                            pair.inexact = Inexact::default();
-                        }
-                        report(pair, row)
+                        report(facts[*k].pair(answer, Some(ms.as_secs_f64() * 1e3), cached), row)
                     });
                     (*k, pair.map_or(Told::Elsewhere, Told::Pair))
                 })
@@ -859,11 +900,12 @@ fn at_witness(found: &Verdict, ctx: &Ctx) -> Option<Ctx> {
     Some(ranged.fold(ctx.clone(), |at, &(k, x)| at.with_param(k, (x, x))))
 }
 
-fn framed(p: &Proof, fr: &Framed, tape: &Tape, ctx: &Ctx, tol: f64) -> Option<Proof> {
+fn framed(p: &Proof, fr: &Framed, tape: &Tape, ctx: &Ctx, tol: f64, world: impl FnOnce() -> Option<Tape>) -> Option<Proof> {
     use ink_core::interval::I;
+    let mut deepest = None;
     let verdict = match &p.verdict {
         Verdict::Proven => Verdict::Proven,
-        Verdict::Disproven { witness, t, value, params } => {
+        Verdict::Disproven { witness, t, params, .. } => {
             let (w, off) = fr.world(*witness);
             let h = fr.cube(tol, off);
             let at = at_witness(&p.verdict, ctx)?;
@@ -871,7 +913,11 @@ fn framed(p: &Proof, fr: &Framed, tape: &Tape, ctx: &Ctx, tol: f64) -> Option<Pr
             if !(ink_core::eval::eval_interval(tape, &at, cube, None).all_inside()) {
                 return None;
             }
-            Verdict::Disproven { witness: w, t: *t, value: *value, params: params.clone() }
+            // The enlarged cube covers placement error. The local depths do not.
+            let deeper = p.deepest.map(|(point, _)| fr.world(point).0);
+            let value;
+            (value, deepest) = claims::bound_depth(&world()?, &at, w, deeper);
+            Verdict::Disproven { witness: w, t: *t, value, params: params.clone() }
         }
         Verdict::Unknown { cells, volume, ended, cell, hunt, .. } => {
             let cell = cell.map(|[lo, hi]| {
@@ -881,7 +927,7 @@ fn framed(p: &Proof, fr: &Framed, tape: &Tape, ctx: &Ctx, tol: f64) -> Option<Pr
             Verdict::Unknown { cells: *cells, volume: volume * fr.det.mid(), ended: *ended, cell, attained: None, hunt: *hunt }
         }
     };
-    Some(Proof { verdict, res: p.res, tol, exact: p.exact, loose: Vec::new(), deepest: p.deepest.map(|(at, depth)| (fr.world(at).0, depth)) })
+    Some(Proof { verdict, res: p.res, tol, exact: p.exact, loose: Vec::new(), deepest })
 }
 
 pub(super) fn over_motion(v: &mut ModelView, fields: (u32, u32), zone: Option<u32>, proven: Option<motion::ProvenBox>, opts: ClaimOptions) -> Result<Asked<Answer>, InkError> {

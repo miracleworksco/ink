@@ -1,6 +1,6 @@
 //! The model as it was last opened, kept on disk: what the language and the bodies' bounds came to, by
 //! the files it all came from. A model opened again with every one of them unchanged is this, at once, but where a load of it
-//! may come to something else (`Opened::checking`); its fits are where every fit is (`cache`), by their keys.
+//! may come to something else (`Opened::checking`); its fits and paint trees are in `cache`, by their keys.
 //!
 //! What it rests on is what a live reload watches: each file read, by its bytes and its real path, and
 //! each looked for and absent; with what decides where imports are found (`imports_rest_on`), what the open was asked
@@ -119,10 +119,19 @@ fn made(path: &Path, o: &Options, cache: &BodyCache, opened: &Opened) -> Option<
     // (A guess proves nothing: the model behind it does.)
     let done = if opened.guessed > 0 { opened.fit.lacking.is_empty() } else { opened.fit.pending == 0 };
     let done = done && opened.fit.rough.is_empty() && opened.fit.unfit.is_empty();
-    let read = opened.load_s + opened.boxes_s;
-    let dir = cache.kept_dir().filter(|_| done && read >= cache.worth && opened.shapes.grids.is_empty())?;
+    let dir = cache.kept_dir().filter(|_| opened.shapes.grids.is_empty())?;
+    let settings = opened.settings?;
+    let worth = cache.worth_keeping(settings, opened.load_s + opened.boxes_s);
+    if !done {
+        return None;
+    }
+    // A warm edit can take less than a restart. Refresh a model already kept by this
+    // build, excluding the empty marker left by another_builds.
+    if !worth && std::fs::metadata(file_of(&dir, &settings, cache::build())).ok()?.len() == 0 {
+        return None;
+    }
     // (Another state of the catalog, or another folder of it, may have come while it was opened.)
-    let key = place(path, o).filter(|&key| opened.settings == Some(key))?;
+    let key = place(path, o).filter(|&key| settings == key)?;
     let mut rests: Rests = Vec::new();
     let mut seen = HashMap::new();
     for (p, k) in &opened.file_keys {
@@ -150,6 +159,10 @@ fn made(path: &Path, o: &Options, cache: &BodyCache, opened: &Opened) -> Option<
         _ => None,
     };
     let fits = (0..d.bodies.len()).map(fit).collect::<Option<Fits>>()?;
+    // Paint cut just for a preview has no key. Only keep the full model.
+    if opened.shapes.parts.iter().zip(&opened.paint_keys).any(|(p, k)| p.paint.is_some() && k.is_none()) {
+        return None;
+    }
     let mut rest = Vec::new();
     pack(opened, &mut rest);
     let (lo, hi, cell, bodies, instances) = (d.lo, d.hi, d.cell, d.bodies.clone(), d.instances.clone());
@@ -268,6 +281,7 @@ pub(super) fn open(path: &Path, o: &Options, cache: &BodyCache) -> Option<Opened
     let fit_keys: Vec<Option<Key>> = fits.iter().map(|f| f.map(|(key, ..)| key)).collect();
     let dir = cache.fits_dir()?;
     // Side by side: whether it is as it was, its bodies' packed words, and the rest of it. Edited, the rest is let go of.
+    let generation = std::sync::LazyLock::new(|| cache.begin_in(Layers::of(path)));
     let edited = AtomicBool::new(false);
     let (same, (ready, rest)) = rayon::join(
         || {
@@ -281,7 +295,18 @@ pub(super) fn open(path: &Path, o: &Options, cache: &BodyCache) -> Option<Opened
                 || {
                     let body = inflated(&chunks, &edited)?;
                     let mut r = Reader(&body);
-                    unpack(&mut r).filter(|_| r.0.is_empty())
+                    let mut x = unpack(&mut r).filter(|_| r.0.is_empty())?;
+                    // A shared paint must reopen as one tree, even with an empty in-memory cache.
+                    if edited.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    let paints = fit_pass::kept_all(&x.paint_keys, |key| cache.saved_paint(key, *generation));
+                    for (part, key) in x.shapes.parts.iter_mut().zip(&x.paint_keys) {
+                        if let Some(key) = key {
+                            part.paint.as_mut()?.cells = paints[key].as_deref()?.clone();
+                        }
+                    }
+                    Some(x)
                 },
             )
         },
@@ -297,8 +322,7 @@ pub(super) fn open(path: &Path, o: &Options, cache: &BodyCache) -> Option<Opened
     opened.fitted = vec![None; fit_keys.len()];
     if ready.is_none() {
         // (Each key read once: a scene knows bodies that share a fit by its being one object.)
-        let generation = cache.begin_in(Layers::of(path));
-        let kept = fit_pass::kept_all(&fit_keys, |k| cache.fitted(k, generation));
+        let kept = fit_pass::kept_all(&fit_keys, |k| cache.fitted(k, *generation));
         opened.fitted = fit_keys.iter().map(|k| k.as_ref().map_or(Some(None), |k| kept[k].clone().map(Some))).collect::<Option<_>>()?;
         opened.gpu_cache = cache.gpu_cache(&opened.fitted, &fit_keys);
     }
@@ -403,6 +427,44 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_preview_keeps_the_model_once_complete() {
+        let (path, dir, mut cache) = design("slow-preview");
+        let preview = open_unless(&path, &options(), Some(&cache), FitNow::For(0.0), None).unwrap();
+        assert!(preview.fit.pending > 0);
+        assert!(!cache.kept_dir().unwrap().exists());
+        cache.worth = f64::INFINITY;
+        let done = opened(&path, &cache);
+        let next = BodyCache::with_disk(dir.join("cache/fit-v2"));
+        let kept = open_kept(&path, &options(), &next).expect("the complete model at the next start");
+        assert_eq!(drawn(kept), drawn(done));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_fast_edit_refreshes_a_model_that_was_worth_keeping() {
+        let (path, dir, mut cache) = design("fast-edit");
+        // Force the two sides of the threshold regardless of machine speed.
+        cache.worth = f64::INFINITY;
+        let first = opened(&path, &cache);
+        let saved = cache.kept_dir().unwrap();
+        assert!(!saved.exists());
+        std::fs::create_dir_all(&saved).unwrap();
+        std::fs::write(file_of(&saved, &first.settings.unwrap(), cache::build()), []).unwrap();
+        assert!(made(&path, &options(), &cache, &first).is_none());
+        cache.worth = 0.0;
+        keep(&path, &options(), &cache, &first);
+        let fresh = || BodyCache::with_disk(dir.join("cache/fit-v2"));
+        let mut cache = fresh();
+        assert!(open_kept(&path, &options(), &cache).is_some());
+        cache.worth = f64::INFINITY;
+        std::fs::write(dir.join("lib/look.json"), r#"{"r":3.5}"#).unwrap();
+        let edited = opened(&path, &cache);
+        let kept = open_kept(&path, &options(), &fresh()).expect("the edited model at the next start");
+        assert_eq!(drawn(kept), drawn(edited));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn what_another_build_kept_is_shown_and_said_to_be_its() {
         let (path, dir, cache) = design("update");
         let first = opened(&path, &cache);
@@ -431,13 +493,32 @@ mod tests {
         let block = format!("(shape (box 10 10 10)) (attr color (vec (clamp (+{field}) 0 1) 0 1))");
         std::fs::write(&path, format!("(import \"std\") (body a {block}) (body b {block}) (assembly root (instance a a) (instance b b (at (move 12 0 0))))")).unwrap();
         let first = opened(&path, &cache);
-        let kept = open_kept(&path, &options(), &cache).unwrap();
+        let fresh = || BodyCache::with_disk(dir.join("cache").join("fit-v2"));
+        let next = fresh();
+        let kept = open_kept(&path, &options(), &next).unwrap();
         for x in [&first, &kept] {
             let cells: Vec<_> = x.shapes.parts.iter().filter_map(|p| p.paint.as_ref()?.cells.as_ref()).collect();
             assert_eq!(cells.len(), 2);
             assert!(Arc::ptr_eq(cells[0], cells[1]));
         }
-        assert_eq!(drawn(kept), drawn(first));
+        let expected = drawn(first);
+        assert_eq!(drawn(kept), expected);
+        // Losing the tree means loading from source, never drawing the part without it.
+        let root = cache.fits_dir().unwrap();
+        let paint = std::fs::read_dir(root)
+            .unwrap()
+            .flatten()
+            .flat_map(|d| std::fs::read_dir(d.path()).unwrap().flatten())
+            .find(|p| p.path().extension().is_some_and(|e| e == "paint"))
+            .unwrap();
+        std::fs::remove_file(paint.path()).unwrap();
+        assert!(open_kept(&path, &options(), &next).is_none());
+        assert_eq!(drawn(open_kept(&path, &options(), &cache).unwrap()), expected);
+        assert!(paint.path().exists(), "a warm tree must repair its missing file");
+        assert_eq!(drawn(open_kept(&path, &options(), &fresh()).unwrap()), expected);
+        std::fs::remove_file(paint.path()).unwrap();
+        assert_eq!(drawn(opened(&path, &fresh())), expected);
+        assert_eq!(drawn(open_kept(&path, &options(), &fresh()).unwrap()), expected);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -595,6 +676,7 @@ mod tests {
             let read = |x: &Opened| x.file_keys.iter().find(|f| f.0.ends_with("four.json")).map(|f| f.1.is_some());
             assert_eq!(read(&first), Some(was.is_some()), "{was:?} {rest}");
             assert!(first.files.len() == first.file_keys.len() && first.files.iter().any(|f| f.0.ends_with("four.json") && f.1.is_some() == was.is_some()));
+            assert!(first.file_keys.iter().all(ink::lang::is_as_read), "loaded stale data for {was:?} {rest}");
             // Nothing has changed: it is the model at once, with none loaded behind it.
             let kept = open_kept(&path, &options(), &cache).expect("the files are as they were");
             assert!(!kept.checking && read(&kept) == read(&first), "{was:?} {rest}");

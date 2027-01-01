@@ -104,11 +104,23 @@ pub(crate) fn boxes_of(v: &mut ModelView, items: &[crate::Item], motions: &[Fiel
     // Those that read params with bands, by which: one question of the machine for each such set, and not for each item.
     let mut banded: std::collections::BTreeMap<Vec<(usize, u64)>, Vec<Banded>> = std::collections::BTreeMap::new();
     let mut turns: HashMap<Xf, Option<TurnBounds>> = HashMap::new();
+    if over.is_none() && !v.ctx.p_spans.is_empty() {
+        ranged_boxes(v, items, motions, &mut out);
+    }
     for (k, (it, &motion)) in items.iter().zip(motions).enumerate() {
+        if out[k].is_some() {
+            continue;
+        }
         // A nominal box can discard a pair before the claim sees its
         // allowance. Bound affected fields in the world over the full band.
         if !v.doc.allowances.is_empty() || !v.doc.solves.is_empty() {
             let f = v.doc.placed_field(it);
+            // Still or moving, nothing is boxed on a condition that an allowance breaks.
+            let at = over.as_ref().unwrap_or(&v.ctx);
+            if v.doc.solves_read(&[f]).into_iter().any(|i| matches!(v.doc.guard_within_allowances(i, at), Some(Err(_)))) {
+                out[k] = Some((None, false, Vec::new()));
+                continue;
+            }
             let bands = claims::banded_reads(v, &[f]);
             if !bands.is_empty() {
                 let at = at_moment(v, f);
@@ -149,7 +161,7 @@ pub(crate) fn boxes_of(v: &mut ModelView, items: &[crate::Item], motions: &[Fiel
                 let over = over.as_ref().expect("a moving item spans time");
                 let f = v.doc.placed_field(it);
                 if v.inexact(&[f], &[]).inexact_geometry() {
-                    Some((None, false, Vec::new()))
+                    Some(shown_over(v, f, over).then(|| room(v, f, over)).flatten().unwrap_or((None, false, Vec::new())))
                 } else {
                     // A shape drawn where it stands (a belt, a rope) is its own shape at the identity.
                     let stands = (f, v.doc.identity());
@@ -271,6 +283,104 @@ pub(crate) fn boxes_of(v: &mut ModelView, items: &[crate::Item], motions: &[Fiel
     }
     out.into_iter().map(|b| b.expect("every item boxed")).collect()
 }
+
+/// Whether all `f` reads that is no exact number is conditional estimates, each shown to apply at every moment of `over`
+/// and value of its allowances: the field is then the one written, and is boxed as it is searched. What it says of the thing
+/// itself stays an estimate.
+fn shown_over(v: &ModelView, f: u32, over: &Ctx) -> bool {
+    let x = v.inexact(&[f], &[]);
+    let solves = v.doc.solves_read(&[f]);
+    if !(x.samples.is_empty() && x.typical.is_empty() && x.offsets.is_empty()) || solves.is_empty() {
+        return false;
+    }
+    solves.iter().all(|&i| matches!(v.doc.guard_within_allowances(i, over), Some(Ok(()))))
+}
+
+/// The box of a shape drawn along points that move (a wire, whose field reads each coordinate less where a point of it is),
+/// over each of some pieces of the motion. The points say about where it is. That it is nowhere past each side of a box
+/// about them is then shown of its own field, over all of the piece and all of space on that side.
+fn room(v: &ModelView, f: u32, over: &Ctx) -> Option<ItemBox> {
+    use ink_core::interval::I;
+    use ink_core::tape::Op;
+    use rayon::prelude::*;
+    let tape = Tape::new(&v.doc.g, f);
+    let points: Vec<(usize, u32)> = (tape.ssa.iter())
+        .filter_map(|ins| match ins.op {
+            Op::Bin(BinOp::Sub) if tape.axes_read(ins.b as usize) == 0 => match tape.ssa[ins.a as usize].op {
+                Op::Var(x) => Some((x.axis()?, ins.b)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    if points.is_empty() {
+        return None;
+    }
+    let limit = ink_kernel::stop::Limit::current();
+    let piece = |s: (f64, f64)| -> Option<(V3, V3)> {
+        let ctx = Ctx { t: ink_core::eval::span_mid(s), t_span: Some(s), ..over.clone() };
+        let at = ink_core::eval::eval_interval_by_rates(&tape, &ctx, [I::point(0.0); 3]);
+        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for &(k, n) in &points {
+            let x = at[n as usize];
+            (lo[k], hi[k]) = (lo[k].min(x.lo), hi[k].max(x.hi));
+        }
+        // (A coordinate every point has 0 of is read as itself.)
+        for k in 0..3 {
+            if lo[k] > hi[k] {
+                (lo[k], hi[k]) = (0.0, 0.0);
+            }
+        }
+        let width = (0..3).map(|k| hi[k] - lo[k]).fold(0.0, f64::max);
+        if !(width > 0.0 && width.is_finite()) {
+            return None;
+        }
+        let held = tape.held_in(&ctx);
+        let still = Ctx::new(ctx.t, ctx.params.clone());
+        let out = |k: usize, x: I| {
+            let mut side = [I::ENTIRE; 3];
+            side[k] = x;
+            ink_core::eval::eval_interval(&held, &still, side, None).none_inside()
+        };
+        if !held.stands(&ctx) {
+            return None;
+        }
+        [0.02, 0.05, 0.1, 0.2].into_iter().map(|r| r * width).find_map(|pad| {
+            let (a, b) = (lo.map(|x| x - pad), hi.map(|x| x + pad));
+            (0..3).all(|k| out(k, I::new(f64::NEG_INFINITY, a[k])) && out(k, I::new(b[k], f64::INFINITY))).then_some((a, b))
+        })
+    };
+    // Halved where its points move too far within a piece for its field to be told from what is past them.
+    fn over_pieces(
+        piece: &(dyn Fn((f64, f64)) -> Option<(V3, V3)> + Sync),
+        stopped: &(dyn Fn() -> bool + Sync),
+        s: (f64, f64),
+        halvings: u32,
+    ) -> Option<Vec<((f64, f64), (V3, V3))>> {
+        if stopped() {
+            return None;
+        }
+        if let Some(b) = piece(s) {
+            return Some(vec![(s, b)]);
+        }
+        let m = ink_core::eval::span_mid(s);
+        if halvings == 0 || !(s.0 < m && m < s.1) {
+            return None;
+        }
+        let mut first = over_pieces(piece, stopped, (s.0, m), halvings - 1)?;
+        first.extend(over_pieces(piece, stopped, (m, s.1), halvings - 1)?);
+        Some(first)
+    }
+    let span = over.t_span?;
+    let end = |k: usize| if k == ROOMS { span.1 } else { span.0 + (span.1 - span.0) * k as f64 / ROOMS as f64 };
+    let pieces: Option<Vec<Vec<_>>> = (0..ROOMS).into_par_iter().map(|k| over_pieces(&piece, &|| limit.reached(), (end(k), end(k + 1)), 5)).collect();
+    let pieces: Vec<_> = pieces?.into_iter().flatten().collect();
+    let (lo, hi) = pieces.iter().map(|p| p.1).reduce(ink_core::v3::box_union)?;
+    Some((Some((lo, hi, 0.0)), true, pieces))
+}
+
+/// Pieces a motion is cut into at first for that.
+const ROOMS: usize = 64;
 
 /// An item that reads params with bands: its placed field, and that at the moment asked.
 struct Banded {
@@ -394,11 +504,70 @@ fn found(v: &mut ModelView, fs: &[u32]) -> Vec<(bool, Option<(V3, V3, f64)>)> {
     fs.iter().map(|&f| if v.whole(f) { v.bounds_checked(f).map_or((false, None), |b| (true, b)) } else { (false, None) }).collect()
 }
 
-pub(super) fn swept(g: &ink_core::graph::Graph, ctx: &Ctx, at: &Sweep, (lo, hi): (V3, V3), span: (f64, f64), refine: bool) -> Option<Vec<((f64, f64), (V3, V3))>> {
+// Even at one instant a slider can turn a joint. Searching the placed field
+// directly loses the fact that the axes turn together. Carry each body's own
+// box over the slider and every independent allowance in one shared scope.
+fn ranged_boxes(v: &mut ModelView, items: &[crate::Item], motions: &[FieldMotion], out: &mut [Option<ItemBox>]) {
+    let (mut placements, mut shapes, mut roots) = (Vec::new(), Vec::new(), Vec::new());
+    for (k, (it, &motion)) in items.iter().zip(motions).enumerate() {
+        let Some((_, at)) = &it.instance else { continue };
+        let entries = at.entries();
+        if motion != FieldMotion::Still || entries.iter().any(|&n| v.doc.g.depends_on_spatial(n)) {
+            continue;
+        }
+        // Split a turn before a translation. All other inputs retain their full intervals.
+        let varies = |nodes: &[u32]| v.ranged_reads(nodes).into_iter().find(|&(_, (a, b))| a < b);
+        let Some(slider) = varies(at.r.as_flattened()).or_else(|| varies(&at.t)) else { continue };
+        let fields = v.doc.placed_reads(std::slice::from_ref(it));
+        if !v.doc.solves_read(&fields).is_empty() || v.inexact(&fields, &[]).inexact_geometry() {
+            continue;
+        }
+        placements.push((k, at, slider));
+        shapes.push(it.shape);
+        roots.extend(fields);
+    }
+    if !placements.is_empty() {
+        over_bands(v, &roots, |v, _| {
+            use rayon::prelude::*;
+            let bodies = found(v, &shapes);
+            // Use the same enclosure for composed turns as for motion over time.
+            let mut turns = HashMap::new();
+            let scope = v.ctx.clone();
+            let sweeps: Vec<_> = placements.into_iter().map(|(k, at, slider)| (k, sweep(v, &items[k], at, &scope, &mut turns), slider)).collect();
+            let (g, ctx) = (&v.doc.g, &v.ctx);
+            let limit = ink_kernel::stop::Limit::current();
+            let carried: Vec<_> = sweeps
+                .into_par_iter()
+                .zip(bodies)
+                .filter_map(|((k, at, (slider, span)), (whole, b))| {
+                    if !whole || limit.reached() {
+                        return None;
+                    }
+                    let (lo, hi, h) = b?;
+                    let pieces = swept_by(g, ctx, &at?, (lo, hi), span, true, Some(slider))?;
+                    let (lo, hi) = pieces.into_iter().map(|p| p.1).reduce(ink_core::v3::box_union)?;
+                    Some((k, (lo, hi, h)))
+                })
+                .collect();
+            for (k, bounds) in carried {
+                out[k] = Some((Some(bounds), true, Vec::new()));
+            }
+            Some(())
+        });
+    }
+}
+
+pub(super) fn swept(g: &ink_core::graph::Graph, ctx: &Ctx, at: &Sweep, bounds: (V3, V3), span: (f64, f64), refine: bool) -> Option<Vec<((f64, f64), (V3, V3))>> {
+    swept_by(g, ctx, at, bounds, span, refine, None)
+}
+
+fn swept_by(g: &ink_core::graph::Graph, ctx: &Ctx, at: &Sweep, (lo, hi): (V3, V3), span: (f64, f64), refine: bool, slider: Option<u32>) -> Option<Vec<((f64, f64), (V3, V3))>> {
     use interval::I;
     let entry = |n: u32| Tape::new(g, n);
     let r: Vec<Tape> = at.r.iter().flatten().map(|&n| entry(n)).collect();
     let t: Vec<Tape> = at.t.iter().map(|&n| entry(n)).collect();
+    // Narrowing a slider updates derived parameters. Only recompute the ones this placement needs.
+    let slider = slider.map(|k| (k, ctx.project(&r.iter().chain(&t).collect::<Vec<_>>())));
     let far = lo.into_iter().chain(hi).map(f64::abs).fold(0.0, f64::max);
     let o = [I::point(0.0); 3];
     let size = |b: &(V3, V3)| (0..3).map(|k| b.1[k] - b.0[k]).fold(0.0, f64::max);
@@ -407,7 +576,10 @@ pub(super) fn swept(g: &ink_core::graph::Graph, ctx: &Ctx, at: &Sweep, (lo, hi):
     // None where the piece is too wide to bound: its entries have no finite range over it, or are no turn within theirs.
     // `last`, for a piece halved no further: an angle that passes 180 reads as any over it, and the algebra still shows a turn.
     let boxed = |s: (f64, f64), last: bool| -> Option<(V3, V3)> {
-        let c = Ctx { t: ink_core::eval::span_mid(s), t_span: Some(s), ..ctx.clone() };
+        let c = match &slider {
+            Some((k, ctx)) => ctx.with_param(*k, s),
+            None => Ctx { t: ink_core::eval::span_mid(s), t_span: Some(s), ..ctx.clone() },
+        };
         let read = |t: &Tape| Some(ink_core::eval::eval_interval(t, &c, o, None)).filter(|x| x.lo.is_finite() && x.hi.is_finite());
         let r: Vec<I> = r.iter().map(read).collect::<Option<_>>()?;
         let algebra = || last.then(|| ink_kernel::rigid::turn_bounds(g, &at.r, &c)).flatten().and_then(|b| b.slack());

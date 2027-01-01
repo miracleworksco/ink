@@ -712,7 +712,7 @@ impl Doc {
                         None => (v, shape),
                         Some((a, near)) => {
                             let c = self.g.sub(shape, near);
-                            (self.apply_builtin("select", vec![Value::Field(c, None), v, a], e)?, self.g.min(near, shape))
+                            (self.apply_builtin("select", &[Value::Field(c, None), v, a], e)?, self.g.min(near, shape))
                         }
                     });
                 }

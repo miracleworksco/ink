@@ -15,7 +15,7 @@ const WIDTH: usize = 2 * STEPS as usize + 1;
 /// a slope by well under `SLIGHT`.
 const HALVINGS: u32 = 8;
 /// Where a line ends either side of its middle, in those gaps.
-const LAST: i32 = STEPS << HALVINGS;
+pub(super) const LAST: i32 = STEPS << HALVINGS;
 /// How many gaps, evenly spread, are followed on a line that may turn in more than `WIDTH`.
 const FOLLOWED: usize = 8;
 /// A turn (radians) that raises stress by under the 4% every peak's stated read error holds: a shallow groove of slopes
@@ -110,27 +110,27 @@ fn profile(s: &Survey, origin: V3, n: V3, own: f64) -> Option<V3> {
 }
 
 /// Lines across a patch, in the direction `n` it faces.
-struct Profiles<'a> {
-    s: &'a Survey<'a>,
+pub(super) struct Profiles<'a> {
+    pub(super) s: &'a Survey<'a>,
     /// Each line's middle and direction, and whether it is read between its samples: a narrow cut is long beside a
     /// cell, so two lines each way find it, clear of the ones the next cells read.
-    rows: Vec<(V3, V3, bool)>,
-    n: V3,
-    own: f64,
+    pub(super) rows: Vec<(V3, V3, bool)>,
+    pub(super) n: V3,
+    pub(super) own: f64,
 }
 
 impl Profiles<'_> {
     /// A place along a line, counted in the least gap `HALVINGS` leaves.
-    fn length(&self, k: i32) -> f64 {
+    pub(super) fn length(&self, k: i32) -> f64 {
         f64::from(k) * self.own / f64::from(LAST)
     }
 
-    fn at(&self, (row, k): (usize, i32), height: f64) -> V3 {
+    pub(super) fn at(&self, (row, k): (usize, i32), height: f64) -> V3 {
         let (middle, along, _) = self.rows[row];
         v3::add(v3::add(middle, v3::scale(along, self.length(k))), v3::scale(self.n, height))
     }
 
-    fn heights(&self, at: &[(usize, i32)]) -> Vec<f64> {
+    pub(super) fn heights(&self, at: &[(usize, i32)]) -> Vec<f64> {
         self.s.heights(&at.iter().map(|&k| (self.at(k, 0.0), self.n, [0.0; 3], self.s.step)).collect::<Vec<_>>())
     }
 
@@ -160,9 +160,9 @@ impl Profiles<'_> {
         eval::eval_grads(&self.s.shape, self.s.ctx, &points).iter().enumerate().all(facing).then_some(points[2])
     }
 
-    /// Whether the surface surely turns by no more than `turn` (at most `SLIGHT`) between two of a line's samples, all in
+    /// Whether the surface surely turns by no more than `turn` (under 60 degrees) between two of a line's samples, all in
     /// the box about `held`. Both lie on it, so all of it between them then lies nearer their chord than the box is deep.
-    fn straight(&self, held: &[V3], turn: f64) -> bool {
+    pub(super) fn straight(&self, held: &[V3], turn: f64) -> bool {
         let deep = self.n.map(|n| n.abs() * 0.125 * v3::norm(v3::sub(held[1], held[0])));
         let g = eval::eval_interval_grad(
             &self.s.shape,

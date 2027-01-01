@@ -1,0 +1,24 @@
+[package]
+name = "ink-buy-cli"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+description = "CLI and Ink capability plugin binary for `ink buy` (4-rung external vendor procurement and quoting)."
+workspace = "../../../../runtime"
+publish = false
+
+[lib]
+doctest = false
+name = "ink_buy_cli"
+path = "src/lib.rs"
+
+[dependencies]
+http = "1"
+tempfile = "3"
+ink-buy = { path = "../ink-buy" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+clippy = { neg_cmp_op_on_partial_ord = "allow", needless_range_loop = "allow", too_many_arguments = "allow", type_complexity = "allow", large_enum_variant = "allow", result_large_err = "allow" }

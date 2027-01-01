@@ -4,13 +4,14 @@
 
 use super::index::{self, NodeIndex, Slots};
 use super::motion::Domains;
+use super::shapes::Shapes;
 use super::{ALIAS, BinOp, EXACT, Graph, Node, NodeId, Quick, REAL, UnOp, Var, WRITTEN};
 use crate::save::{Loader, Save, Saver, threads};
 use std::mem::MaybeUninit;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
-const BLOCK: usize = 1 << 15;
+pub(super) const BLOCK: usize = 1 << 15;
 /// The first block's place among the parts: its sizes stand first, then all but its arrays.
 const BLOCKS: usize = 2;
 /// Of node kinds (`put`): the operations of one operand and of two, each at its `index`.
@@ -132,7 +133,7 @@ fn indexed((flags, vars): (&u8, &u8)) -> bool {
 struct Room<'a> {
     first: usize,
     nodes: &'a mut [MaybeUninit<Node>],
-    shapes: &'a mut [MaybeUninit<u128>],
+    shapes: &'a mut Vec<u128>,
     domains: &'a mut [MaybeUninit<u32>],
     flags: &'a mut [MaybeUninit<u8>],
     vars: &'a mut [MaybeUninit<u8>],
@@ -159,7 +160,7 @@ impl Room<'_> {
         }
         self.flags.iter_mut().zip(flags).for_each(|(at, &b)| _ = at.write(b));
         self.vars.iter_mut().zip(vars).for_each(|(at, &b)| _ = at.write(b));
-        self.shapes.iter_mut().zip(shapes).for_each(|(at, b)| _ = at.write(u128::from_le_bytes(*b)));
+        self.shapes.extend(shapes.iter().copied().map(u128::from_le_bytes));
         for (i, (node, made)) in self.nodes.iter().zip(flags.iter().zip(vars)).enumerate() {
             if indexed(made) {
                 // SAFETY: each of `self.nodes` was written above.
@@ -214,7 +215,7 @@ impl Graph {
                 read().for_each(|(i, &d)| (number(&mut out, i as u32), number(&mut out, d)).0);
                 out.extend_from_slice(&self.flags[at.clone()]);
                 out.extend_from_slice(&self.var_mask[at.clone()]);
-                self.shapes[at].iter().for_each(|s| out.extend_from_slice(&s.to_le_bytes()));
+                self.shapes.block(b).iter().for_each(|s| out.extend_from_slice(&s.to_le_bytes()));
                 mine.push((b, out));
             }
         });
@@ -272,15 +273,16 @@ impl Graph {
     fn arrays(n: usize, found: usize, part: &(dyn Fn(usize, &mut Vec<u8>) -> Option<()> + Sync)) -> Option<Graph> {
         let mut g = Graph::default();
         g.nodes.reserve_exact(n);
-        g.shapes.reserve_exact(n);
+        let blocks = n.div_ceil(BLOCK);
+        let mut shapes = vec![Vec::new(); blocks];
         g.domains.of.reserve_exact(n);
         g.flags.reserve_exact(n);
         g.var_mask.reserve_exact(n);
-        let arrays = (g.nodes.spare_capacity_mut()[..n].chunks_mut(BLOCK).zip(g.shapes.spare_capacity_mut()[..n].chunks_mut(BLOCK)))
+        let arrays = (g.nodes.spare_capacity_mut()[..n].chunks_mut(BLOCK).zip(&mut shapes))
             .zip(g.domains.of.spare_capacity_mut()[..n].chunks_mut(BLOCK).zip(g.flags.spare_capacity_mut()[..n].chunks_mut(BLOCK)))
             .zip(g.var_mask.spare_capacity_mut()[..n].chunks_mut(BLOCK));
         let rooms = arrays.enumerate().map(|(b, (((nodes, shapes), (domains, flags)), vars))| Room { first: b * BLOCK, nodes, shapes, domains, flags, vars });
-        let (blocks, slots) = (n.div_ceil(BLOCK), Slots::holding(found));
+        let slots = Slots::holding(found);
         let rooms = Mutex::new(rooms);
         let words = threads(blocks, || {
             let mut words: Vec<Vec<u64>> = (0..slots.parts()).map(|_| Vec::with_capacity(found / slots.parts() / 4)).collect();
@@ -292,10 +294,10 @@ impl Graph {
             }
         });
         let words = words.into_iter().collect::<Option<Vec<_>>>()?;
-        // SAFETY: each block filled its own places in all five, every one of them, or this returned above.
+        g.shapes = Shapes::from_blocks(shapes);
+        // SAFETY: each block filled its own places in all four, every one of them, or this returned above.
         unsafe {
             g.nodes.set_len(n);
-            g.shapes.set_len(n);
             g.domains.of.set_len(n);
             g.flags.set_len(n);
             g.var_mask.set_len(n);

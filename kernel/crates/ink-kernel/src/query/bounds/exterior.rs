@@ -5,10 +5,9 @@ use ink_core::eval::{eval_interval_rounded_far, eval_interval_rounded_while};
 
 /// Linear forms collect terms over the reals. Replay the original tape on the
 /// complement before accepting a sector or compact-box cover of the rounded field.
-/// Undecided while the exterior is not accounted for within `reads`, fewer than the most: `kept` then holds what is
-/// left of it, and asked again of the same proposal with more reads goes on from there. The boxes are read in one
-/// order whatever the budget, so it ends as it would have from the start.
-pub(super) fn certify_on(tape: &Tape, ctx: &Ctx, proposal: Extent, limit: Limit, reads: usize, kept: &mut Option<Exterior>) -> Result<Option<Extent>, Undecided> {
+/// When the box walk runs out of reads, keep the unexplored boxes for the next
+/// round. It visits them in the same order as a single walk with the full budget.
+pub(super) fn certify_on(tape: &Tape, ctx: &Ctx, proposal: Extent, limit: Limit, (cones, reads): (usize, usize), kept: &mut Option<Exterior>) -> Result<Option<Extent>, Undecided> {
     let mut proof = RoundedCover { tape, ctx, limit, clamps: Vec::new(), values: Vec::new() };
     Ok(match proposal {
         Extent::Bounded(lo, hi) => {
@@ -17,7 +16,7 @@ pub(super) fn certify_on(tape: &Tape, ctx: &Ctx, proposal: Extent, limit: Limit,
                 return Ok(Some(proposal));
             }
             proof.clamp_material();
-            if kept.is_none() && proof.air_by_cones(lo, hi, reads) {
+            if kept.is_none() && proof.air_by_cones(lo, hi, cones) {
                 return Ok(Some(proposal));
             }
             let Some(mut left) = kept.take().or_else(|| Exterior::of((lo, hi), EVERYWHERE)) else { return Ok(widened.map(|(lo, hi)| Extent::Bounded(lo, hi))) };
@@ -38,14 +37,16 @@ pub(super) fn certify_on(tape: &Tape, ctx: &Ctx, proposal: Extent, limit: Limit,
 /// `certify_on`, from the start.
 #[cfg(test)]
 pub(super) fn certify_cover(tape: &Tape, ctx: &Ctx, proposal: Extent, limit: Limit, reads: usize) -> Result<Option<Extent>, Undecided> {
-    certify_on(tape, ctx, proposal, limit, reads, &mut None)
+    certify_on(tape, ctx, proposal, limit, (reads, reads), &mut None)
 }
 
-/// Most exteriors are accounted for within a few thousand reads, but one with a rounding seam
-/// far out stays undecided for every read it is given. The first budget gives 32 thousand,
-/// each doubling twice as many, up to the most any certification reads.
-pub(super) fn certify_reads(budget: usize) -> usize {
-    budget.saturating_mul(1 << 12).min(EXTERIOR_READS)
+/// Cones get one attempt. The box walk can resume, so advance it alongside the
+/// walks proposing covers. A hard exterior can otherwise use a million reads
+/// before a simpler bound is tried. The last round still allows the full search.
+pub(super) fn certify_reads(budget: usize) -> (usize, usize) {
+    let cones = budget.saturating_mul(1 << 12).min(EXTERIOR_READS);
+    let boxes = if budget < super::extent::EXTENT_BUDGET { budget } else { EXTERIOR_READS };
+    (cones, boxes)
 }
 
 pub(in crate::query) const EXTERIOR_READS: usize = 1 << 20;
@@ -107,7 +108,9 @@ fn a_cover_undecided_within_its_reads_is_certified_with_more() {
     let proposal = Extent::Bounded([-3.001, -2.601, -1.001], [3.001, 2.601, 1.001]);
     assert_eq!(certify_cover(&tape, &ctx, proposal, Limit::NEVER, 1), Err(Undecided));
     assert_eq!(certify_cover(&tape, &ctx, proposal, Limit::NEVER, EXTERIOR_READS), Ok(Some(proposal)));
-    assert_eq!(certify_reads(EXTENT_BUDGET), EXTERIOR_READS);
+    let (cones, boxes) = certify_reads(EXTENT_BUDGET >> 10);
+    assert!(boxes < cones);
+    assert_eq!(certify_reads(EXTENT_BUDGET), (EXTERIOR_READS, EXTERIOR_READS));
     // Asked a little more at a time it ends as it does asked once, having read each box once.
     let whole = {
         let mut left = Exterior::of(([-3.001, -2.601, -1.001], [3.001, 2.601, 1.001]), EVERYWHERE).unwrap();

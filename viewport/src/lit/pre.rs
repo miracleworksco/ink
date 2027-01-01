@@ -74,6 +74,7 @@ pub(super) struct Pre {
     now: Option<Shown>,
     rows: u32,
     forgot: bool,
+    pub(super) old_hits: Option<wgpu::Buffer>,
 }
 
 impl Pre {
@@ -97,6 +98,7 @@ impl Pre {
             now: None,
             rows: 0,
             forgot: false,
+            old_hits: None,
         }
     }
 
@@ -109,8 +111,19 @@ impl Pre {
         &self.tex.view
     }
 
+    pub(super) fn shrink(&mut self, pixels: u64) {
+        let (w, h) = self.tex.size;
+        if u64::from(w) * u64::from(h) > pixels {
+            self.tex = Tex::new(&self.device, (1, 1));
+        }
+    }
+
     pub(super) fn bind(&mut self, cam: &wgpu::Buffer, gbuf: &wgpu::Buffer) {
-        self.group = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        self.group = Some(self.group_for(cam, gbuf));
+    }
+
+    fn group_for(&self, cam: &wgpu::Buffer, gbuf: &wgpu::Buffer) -> wgpu::BindGroup {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &self.seed.get_bind_group_layout(0),
             entries: &[
@@ -119,7 +132,7 @@ impl Pre {
                 wgpu::BindGroupEntry { binding: 2, resource: gbuf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.tex.view) },
             ],
-        }));
+        })
     }
 
     /// What the picture before saw is gone (its buffer made again): no guesses from it.
@@ -135,7 +148,8 @@ impl Pre {
     /// A picture's camera and light set: returns the camera as the passes read it (`right.w` = 1
     /// for packed 16+16 eye+blocker guesses when `inst_count < 65535`, 2 for raw 32-bit eye
     /// guesses otherwise) and whether the texture grew (seed readers' bind groups need rebinding).
-    pub(super) fn set(&mut self, queue: &wgpu::Queue, eye: [f64; 3], cam: &Cam, light: &Lit, moving: bool, inst_count: usize) -> (Cam, bool) {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn set(&mut self, queue: &wgpu::Queue, eye: [f64; 3], cam: &Cam, light: &Lit, moving: bool, inst_count: usize, room: u64) -> (Cam, bool) {
         let kept = !std::mem::take(&mut self.forgot);
         let before = self.now.take().filter(|n| kept && self.rows >= n.cam.height);
         (self.stale, self.seeding, self.rows) = (false, false, 0);
@@ -155,7 +169,15 @@ impl Pre {
         }) {
             grown = cam.width > self.tex.size.0 || cam.height > self.tex.size.1;
             if grown {
-                self.tex = Tex::new(&self.device, (self.tex.size.0.max(cam.width), self.tex.size.1.max(cam.height)));
+                // A tall window after a wide one must not allocate their bounding square.
+                let grow = |old, need| super::grow(u64::from(old), u64::from(need)).min(u64::from(most)) as u32;
+                let (w, h) = (grow(self.tex.size.0, cam.width), grow(self.tex.size.1, cam.height));
+                let exact = (cam.width, cam.height);
+                self.tex = if (w, h) != exact && u64::from(w) * u64::from(h) <= room {
+                    crate::readback::gpu_errors(&self.device, || Ok(Tex::new(&self.device, (w, h)))).unwrap_or_else(|_| Tex::new(&self.device, exact))
+                } else {
+                    Tex::new(&self.device, exact)
+                };
             }
             let from: [f32; 3] = std::array::from_fn(|k| (b.eye[k] - eye[k]) as f32);
             let far = (0..3).map(|k| (light.centre[k] as f64 - eye[k]).powi(2)).sum::<f64>().sqrt() as f32;
@@ -168,7 +190,14 @@ impl Pre {
     }
 
     /// Before the eye's pass over `pixels`: generate moving-frame guesses once before `gbuf` is overwritten.
-    pub(super) fn encode<'a>(&mut self, enc: &mut wgpu::CommandEncoder, pixels: Set, clock: &mut dyn FnMut(usize, bool, bool) -> Option<wgpu::ComputePassTimestampWrites<'a>>) {
+    pub(super) fn encode<'a>(
+        &mut self,
+        enc: &mut wgpu::CommandEncoder,
+        cam: &wgpu::Buffer,
+        pixels: Set,
+        clock: &mut dyn FnMut(usize, bool, bool) -> Option<wgpu::ComputePassTimestampWrites<'a>>,
+    ) {
+        let old = self.old_hits.take();
         let Some(now) = self.now else { return };
         let (w, h) = (now.cam.width, now.cam.height);
         if let Set::Rows { from, rows } = pixels
@@ -179,7 +208,8 @@ impl Pre {
         if !std::mem::take(&mut self.stale) || !self.seeding {
             return;
         }
-        let group = self.group.as_ref().expect("bound");
+        let previous = old.map(|b| self.group_for(cam, &b));
+        let group = previous.as_ref().or(self.group.as_ref()).expect("bound");
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(PASS_NAMES[SEED_PASS]), timestamp_writes: clock(SEED_PASS, true, true) });
         pass.set_pipeline(&self.seed);
         pass.set_bind_group(0, group, &[]);

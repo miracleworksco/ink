@@ -240,10 +240,17 @@ impl Doc {
                 let (back, along) = (self.of(BinOp::Mul, back, out), self.of(BinOp::Mul, c, along));
                 let ends = [self.of(BinOp::Add, back, along), self.of(BinOp::Sub, back, along)];
                 let over = self.of(BinOp::Sub, half, Float(std::f64::consts::FRAC_PI_2));
+                // For a short arc the two end planes almost coincide on the far side of the ring.
+                // Inside both, out is nonnegative and -out is no larger than their maximum.
+                let both = |me: &mut Self| {
+                    let behind = me.un_of(UnOp::Neg, out);
+                    me.all_of(BinOp::Max, &[behind, ends[0], ends[1]])
+                };
                 let between = match over {
-                    Float(over) => self.all_of(if over < 0. { BinOp::Max } else { BinOp::Min }, &ends),
+                    Float(over) if over < 0. => both(self),
+                    Float(_) => self.all_of(BinOp::Min, &ends),
                     Node(over) => {
-                        let (both, either) = (self.all_of(BinOp::Max, &ends), self.all_of(BinOp::Min, &ends));
+                        let (both, either) = (both(self), self.all_of(BinOp::Min, &ends));
                         let (both, either) = (self.node(both), self.node(either));
                         Node(self.g.select(over, both, either))
                     }

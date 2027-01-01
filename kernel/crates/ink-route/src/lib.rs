@@ -154,6 +154,12 @@ fn rounded(points: &[V3], a: Port, b: Port, radius: f64) -> Option<Vec<Piece>> {
 // wire, stations less than half a bend circumference apart are local:
 // bounded curvature keeps their normal discs disjoint for reach < bend.
 fn apart(a: Piece, b: Piece, gap: f64, local: f64, depth: u32) -> bool {
+    parted(a, b, gap, local, depth, false)
+}
+
+/// [`apart`], and `closely`: to the very gap, as a proof wants it. A search that is told so lays wires with nothing between
+/// them and their gap, which no later claim of it can settle.
+fn parted(a: Piece, b: Piece, gap: f64, local: f64, depth: u32, closely: bool) -> bool {
     if local >= a.length() + b.length() {
         return true;
     }
@@ -162,15 +168,29 @@ fn apart(a: Piece, b: Piece, gap: f64, local: f64, depth: u32) -> bool {
     if (0..3).map(|i| (x[i].lo - y[i].hi).max(y[i].lo - x[i].hi).max(0.0).powi(2)).sum::<f64>() > gap * gap {
         return true;
     }
-    if depth == 0 {
+    // Boxes of two arcs side by side on a slant only part once they are cut as short as what is left between them. Seen
+    // from between their chords they part as soon as their bows are less than that. Along any direction at all they are no
+    // nearer than they look, so how well it is found is only a matter of speed.
+    let error = ROUND * (1. + norm(a.a) + norm(a.b) + norm(b.a) + norm(b.b));
+    let across = || {
+        let (_, on) = between([a.a, a.b], [b.a, b.b]);
+        let (_, by) = between([b.a, b.b], [on, on]);
+        let n = unit(sub(by, on));
+        dot(n, b.a).min(dot(n, b.b)) - dot(n, a.a).max(dot(n, a.b)) - a.sagitta() - b.sagitta() - error
+    };
+    if closely && across() > gap {
+        return true;
+    }
+    // Two ends this near are no farther apart however they are cut.
+    if depth == 0 || local <= 0. && [a.a, a.b].iter().any(|p| [b.a, b.b].iter().any(|q| norm(sub(*p, *q)) + error <= gap)) {
         return false;
     }
     if a.length() > b.length() {
         let (l, r) = a.split();
-        apart(l, b, gap, local - r.length(), depth - 1) && apart(r, b, gap, local, depth - 1)
+        parted(l, b, gap, local - r.length(), depth - 1, closely) && parted(r, b, gap, local, depth - 1, closely)
     } else {
         let (l, r) = b.split();
-        apart(a, l, gap, local, depth - 1) && apart(a, r, gap, local - l.length(), depth - 1)
+        parted(a, l, gap, local, depth - 1, closely) && parted(a, r, gap, local - l.length(), depth - 1, closely)
     }
 }
 
@@ -780,6 +800,28 @@ impl Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Arcs that run beside each other on a slant, and across: shown apart up to the gap there is, and never past it.
+    #[test]
+    fn arcs_are_shown_apart_by_no_more_than_they_are() {
+        let arc = |c: V3, tilt: f64, r: f64, from: f64, angle: f64| {
+            let (sin, cos) = libm::sincos(tilt);
+            let (u, v) = ([0.6, 0.8, 0.], [-0.8 * cos, 0.6 * cos, sin]);
+            let at = move |t: f64| add(c, scale(add(scale(u, libm::cos(t)), scale(v, libm::sin(t))), r));
+            (Piece { a: at(from), b: at(from + angle), arc: Some((c, cross(u, v), r, angle)) }, move |k: usize| at(from + angle * k as f64 / 400.))
+        };
+        let (a, on_a) = arc([0.; 3], 0., 20., 0.2, 0.5);
+        let mut depths = 0;
+        for (shift, tilt, r) in [([0., 0., 1.5], 0., 20.), ([0., 0., 1.5], 1e-8, 20.), ([0.3, 0.4, 1.4], 0.05, 20.), ([0., 0., 0.], 0., 21.5), ([0.2, -0.1, 2.], 0.6, 19.)] {
+            let (b, on_b) = arc(shift, tilt, r, 0.25, 0.5);
+            let true_gap = (0..=400).flat_map(|i| (0..=400).map(move |j| (i, j))).map(|(i, j)| norm(sub(on_a(i), on_b(j)))).fold(f64::INFINITY, f64::min);
+            assert!(!parted(a, b, true_gap + 1e-6, 0., 26, true), "{shift:?} are {true_gap} apart");
+            // Sampled, it is over what it is by under a sag of a step.
+            let shown = (0..26).find(|&d| parted(a, b, true_gap - 1e-3, 0., d, true));
+            depths = depths.max(shown.unwrap_or_else(|| panic!("{shift:?} are not shown {true_gap} apart")));
+        }
+        assert!(depths <= 14, "{depths} halvings");
+    }
 
     #[test]
     fn the_reach_box_of_half_a_bow_can_extend_past_the_whole_bows_box() {

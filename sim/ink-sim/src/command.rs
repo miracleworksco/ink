@@ -267,6 +267,8 @@ fn study_summary(sv: &SolvedStudy, study: &Study) -> J {
                     // Only the no-search case has an infinite low end.
                     Some((_, f)) if f.is_infinite() => json!({"factor": "none", "note": "no buckling mode: no cell's stress is compressive, so nothing can buckle",
                         "iterations": b.iterations, "solve_ms": n(b.ms)}),
+                    Some((low, high)) if b.stalled => json!({"factor": null, "low": n(low), "high": n(high), "note": sv.buckling_limits(low, high),
+                        "iterations": b.iterations, "solve_ms": n(b.ms)}),
                     Some((low, f)) => json!({"factor": n(f), "low": n(low), "at": v3(b.at), "mode": "(study-field study displacement (mode 1))",
                         "iterations": b.iterations, "solve_ms": n(b.ms)}),
                     None => json!({"factor": null, "unavailable": b.failure, "iterations": b.iterations}),
@@ -274,12 +276,20 @@ fn study_summary(sv: &SolvedStudy, study: &Study) -> J {
             }
             if let Some(half) = &r.modeled_buckle {
                 if let Some(b) = &r.buckle
-                    && b.answer().is_some_and(|(_, f)| f.is_finite())
+                    && res["buckling"]["factor"].is_number()
                 {
                     res["buckling"]["antisymmetric_axes"] = json!(["x", "y", "z"].into_iter().zip(b.antisymmetric).filter_map(|(a, odd)| odd.then_some(a)).collect::<Vec<_>>());
                 }
                 res["buckling"]["sectors_solved"] = json!(r.parity_sectors);
-                res["buckling"]["symmetric_factor"] = half.answer().map_or(J::Null, |(_, f)| n(f));
+                res["buckling"]["symmetric_factor"] = half.answer().filter(|_| !half.stalled).map_or(J::Null, |(_, f)| n(f));
+                if let Some((low, high)) = half.answer()
+                    && half.stalled
+                {
+                    res["buckling"]["symmetric_low"] = n(low);
+                    if high.is_finite() {
+                        res["buckling"]["symmetric_high"] = n(high);
+                    }
+                }
             }
             if let StudyPhysics::Elastic { yield_strength: Some(_), .. } = sv.physics {
                 let y = sv.yield_strength.map_or(json!("a field"), n);

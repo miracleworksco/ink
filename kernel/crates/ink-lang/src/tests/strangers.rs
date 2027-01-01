@@ -74,8 +74,8 @@ fn a_published_project_reads_only_its_folder_and_the_catalog() {
     }
     let model = project.join("models/m.ink");
     let inside = "(import \"../lib/a.ink\") (import \"../models/../b.ink\" as b) (import \"parts/m/part.ink\")";
-    let secret = dir.join("secret");
-    let outside = ["../../secret", "../lib/../../secret", secret.to_str().unwrap(), "//host/share/x", "\\\\\\\\host\\\\share\\\\x", "C:/x"];
+    let secret = dir.join("secret").to_string_lossy().replace('\\', "\\\\");
+    let outside = ["../../secret", "../lib/../../secret", &secret, "//host/share/x", "\\\\\\\\host\\\\share\\\\x", "C:/x"];
 
     // Not a published project: all of it as ever, the reads outside it too.
     load(&model, inside, std::slice::from_ref(&catalog)).unwrap();
@@ -369,4 +369,50 @@ fn every_long_step_of_a_load_stops_once_nobody_waits_for_it() {
         d.until_asked = load::ASK_EVERY;
         assert_eq!(d.run_forms(&parse(form).unwrap(), Path::new(".")).unwrap_err().message, "cancelled", "{form}");
     }
+}
+
+#[test]
+fn project_imports_check_the_snapshot_before_confining_it() {
+    let dir = Scratch::new("project-imports");
+    let root = dir.join("design");
+    write(&dir.join("outside.ink"), "(def x 1)");
+    write(&root.join("lib/model.ink"), "(def x 2)");
+    write(&root.join("lib/sub/part.ink"), "(import \"../model.ink\")");
+    write(&root.join("data.json"), "{}");
+    write(&root.join("parts/custom.ink"), "(def p 1)");
+    write(&root.join("lib/families.json"), r#"{"pin":{"members":{"M5":{}}}}"#);
+    write(&root.join("lib/pin.ink"), "(members m)");
+    let mut files = std::collections::BTreeMap::from([
+        (PathBuf::from("main.ink"), "(import \"std\") (import \"lib/model.ink\") (import \"parts/bolt.ink\") (def x (font \"sans\"))".to_string()),
+        (PathBuf::from("data.json"), "{}".to_string()),
+    ]);
+    let model = PathBuf::from("lib/model.ink");
+    let mut check = |src: &str| {
+        files.insert(model.clone(), src.into());
+        project_import_problem(&root, &files)
+    };
+    assert_eq!(check("; (import \"../../outside.ink\")\n(def d (read-json \"../data.json\")) (import \"draft.ink\") (def"), None);
+    for (input, path) in [
+        ("(import ; note\n \"../../outside.ink\") (def", "../../outside.ink"),
+        ("(import \"../../design/data.json\")", "../../design/data.json"),
+        ("(import \"//host/share.ink\")", "//host/share.ink"),
+        ("(import \"../parts/custom.ink\")", "parts/custom.ink"),
+        ("(import \"M5.ink\")", "families.json"),
+        ("(def d (read-json \"M5.json\"))", "families.json"),
+    ] {
+        let problem = check(input).unwrap();
+        assert!(problem.contains("model.ink") && problem.contains(path), "{problem}");
+    }
+    for (src, ext) in readers("omitted").iter().zip(["ink", "ink", "json", "ttf", "stl"]) {
+        let name = format!("omitted.{ext}");
+        write(&root.join("lib").join(&name), "excluded");
+        assert!(check(src).unwrap().contains(&name));
+    }
+    files.insert(model, "(def x 2)".into());
+    let nested = PathBuf::from("lib/sub/part.ink");
+    files.insert(nested.clone(), "(import \"../model.ink\")".into());
+    assert_eq!(project_import_problem(&root, &files), None);
+    files.insert(nested, "(import \"../../parts/custom.ink\")".into());
+    assert!(project_import_problem(&root, &files).unwrap().contains("parts/custom.ink"));
+    assert!(!root.join(".ink").exists());
 }

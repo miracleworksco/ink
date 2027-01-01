@@ -18,6 +18,23 @@ pub(crate) struct Followed {
 }
 }
 
+ink_core::saved! {
+/// A moving wire: what it is drawn from, its length, tightest bend and how fast its row turns, and its radius.
+#[derive(Clone)]
+pub(crate) struct Strung {
+    of: ink_route::moving::Strung,
+    fit: [f64; 3],
+    radius: f64,
+}
+}
+
+#[cfg(test)]
+impl Strung {
+    pub(crate) fn radius(&self) -> f64 {
+        self.radius
+    }
+}
+
 /// A field without the names put on it and the guards that only say where it is known (`Doc::rest_guard`): neither says
 /// anything of where it is. The guards are asked themselves.
 fn bare(doc: &Doc, mut f: NodeId) -> NodeId {
@@ -33,6 +50,55 @@ fn bare(doc: &Doc, mut f: NodeId) -> NodeId {
 impl Doc {
     pub(crate) fn nothing_followed(&self) -> bool {
         self.followed.is_empty()
+    }
+
+    /// A wire that moves as std draws it, and what it is drawn from kept.
+    pub(crate) fn moving_wire(&mut self, c: ink_route::moving::Conductor, fit: [f64; 3], radius: f64, at: &Sexp) -> R<NodeId> {
+        let said = self.route_moved(fit, &c);
+        let up = Value::list(c.strung.row().map(|n| Value::Field(n, None)).to_vec());
+        let path = self.std_call("moving-path", vec![said, up], at)?;
+        let wide = Value::Field(self.g.constant(radius), None);
+        let shape = self.std_field("moving-wire", vec![path, wide], at)?;
+        self.strung.insert(shape, Strung { of: c.strung, fit, radius });
+        Ok(shape)
+    }
+
+    /// The moving wires `roots` read.
+    pub(crate) fn wires_in(&self, roots: &[NodeId]) -> Vec<NodeId> {
+        if self.strung.is_empty() { Vec::new() } else { self.g.reachable(roots).into_iter().filter(|n| self.strung.contains_key(n)).collect() }
+    }
+
+    /// `f` as it is placed by `at`, each moving wire in it drawn there anew: from where its ends and joints are in that frame,
+    /// where all it shares with the frame's own motion is gone before a proof bounds any of it. Warped (`Doc::warped`), each
+    /// point of space goes the whole way the frame does, and so do the wire's own, and what they share is never seen to
+    /// cancel. None where it reads no moving wire, or `at` is no true turn and move.
+    pub(crate) fn wire_seen(&mut self, f: NodeId, at: &Xf, over: &Ctx) -> Option<NodeId> {
+        let wires = self.wires_in(&[f]);
+        if wires.is_empty() {
+            return None;
+        }
+        ink_kernel::rigid::Isometry::over(&self.g, &at.r, &at.t, over)?;
+        let there = |g: &mut Graph, p: [NodeId; 3], point: bool| -> [NodeId; 3] {
+            std::array::from_fn(|i| {
+                let [x, y, z] = std::array::from_fn(|k| g.mul(at.r[i][k], p[k]));
+                let s = g.add(x, y);
+                let s = g.add(s, z);
+                if point { g.add(s, at.t[i]) } else { s }
+            })
+        };
+        // (A port that rides the frame stands still in it, and is written so. A joint is a long formula, that never does.)
+        let still = |g: &mut Graph, p: [NodeId; 3], point: bool| {
+            let p = there(g, p, point);
+            ink_kernel::rigid::simplified(g, &p, over).and_then(|p| p.try_into().ok()).unwrap_or(p)
+        };
+        let mut map: HashMap<NodeId, NodeId> = self.inverse_map(at).into_iter().map(|(v, n)| (self.g.var(v), n)).collect();
+        let nowhere = Sexp::new(sexp::SK::List([].into()), 0, 0);
+        for w in wires {
+            let Strung { of, fit, radius } = self.strung[&w].clone();
+            let c = of.seen(&mut self.g, still, there).drawn(&mut self.g);
+            map.insert(w, self.moving_wire(c, fit, radius, &nowhere).ok()?);
+        }
+        Some(self.g.replace(f, &map))
     }
 
     /// `of`: the parts it was followed past with nothing cut out of them.

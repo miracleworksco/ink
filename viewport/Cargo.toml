@@ -1,6 +1,6 @@
 [package]
 name = "ink-viewport"
-version = "0.3.12"
+version = "0.3.13"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -20,7 +20,7 @@ pollster = "1"
 rayon = "1"
 # Bundles gzipped (bundle.rs `gzip`), as browsers inflate them.
 flate2 = "1"
-sha2 = "0.10"
+sha2 = "0.11"
 bytemuck = { version = "1", features = ["derive"] }
 # The kernel: what a formula means. The renderer has no evaluator of its
 # own: every value it works out on the CPU is the kernel's (compiled.rs

@@ -1,4 +1,4 @@
-use super::{ModelView, Rested, Scope};
+use super::{Fields, ModelView, Rested, Scope};
 use crate::load_reads::Rests;
 use crate::{Doc, Reach};
 use ink_core::V3;
@@ -95,42 +95,50 @@ impl ModelView {
     /// Why a number that `on` works by has no result at the moment of `ctx`, or for a while of its span or the model's: a
     /// solve follows the whole of the motion, whatever moment is asked.
     pub(crate) fn no_result(&mut self, on: &Rests, ctx: &Ctx) -> Option<String> {
-        use crate::validity::{no_result, no_result_for_a_while};
         let of = self.rested(on);
-        if of.own.is_empty() && of.solved.is_empty() {
+        if of.own.roots.is_empty() && of.solved.roots.is_empty() {
             return None;
         }
-        let (mut now, mut held) = (of.solved.clone(), false);
+        let mut now = of.solved.roots.to_vec();
         if let Some(span) = ctx.t_span.or(self.doc.t_span) {
             let over = Ctx { t: span.0, t_span: Some(span), ..ctx.clone() };
-            let key = (on.clone(), Scope::of(&over, &of.reads));
-            let left = self.lacking.entry(key).or_insert_with(|| no_result_for_a_while(&self.doc, &over, span, &of.own).map(Arc::new));
-            match left {
+            match self.over_span(&of.own, &over, span) {
                 Err(why) => return Some(why.clone()),
-                Ok(left) => now.extend(left.iter()),
+                Ok(_) if ctx.t_span.is_some() => return self.over_span(&of.solved, &over, span).as_ref().err().cloned(),
+                Ok(left) => now.extend_from_slice(left),
             }
-            held = span.0 <= ctx.t && ctx.t <= span.1;
-            if ctx.t_span.is_some() {
-                return no_result_for_a_while(&self.doc, &over, span, &of.solved).err();
+            if span.0 <= ctx.t && ctx.t <= span.1 {
+                return crate::validity::no_result(&self.doc, ctx, &now);
             }
         }
-        if !held {
-            now.extend(&of.own);
-        }
-        no_result(&self.doc, ctx, &now)
+        now.extend_from_slice(&of.own.roots);
+        crate::validity::no_result(&self.doc, ctx, &now)
+    }
+
+    // Different actuators and the assembly itself can rest on the same
+    // fields. Include the actual solved values in their scope.
+    fn over_span(&mut self, fields: &Fields, over: &Ctx, span: (f64, f64)) -> &Result<Vec<u32>, String> {
+        let key = (fields.roots.clone(), Scope::of(over, &fields.reads));
+        self.lacking.entry(key).or_insert_with(|| crate::validity::no_result_for_a_while(&self.doc, over, span, &fields.roots))
     }
 
     fn rested(&mut self, on: &Rests) -> Arc<Rested> {
         if let Some(of) = self.rests.get(on) {
             return of.clone();
         }
-        let mut reads = Vec::new();
         let (doc, inputs) = (&self.doc, &mut self.inputs);
-        let (solved, own): (Vec<u32>, Vec<u32>) = doc.numbers_on(on).into_iter().partition(|&f| doc.params_read(&[f]).iter().any(|k| doc.solved_params.contains(k)));
-        own.iter().for_each(|&f| reads.extend(Self::inputs_of(doc, inputs, f)));
-        reads.sort_unstable();
-        reads.dedup();
-        let of = Arc::new(Rested { own, solved, reads });
+        // Keep the first occurrence, as the diagnostic follows that order.
+        let mut seen = std::collections::HashSet::new();
+        let roots = doc.numbers_on(on).into_iter().filter(|&f| seen.insert(f));
+        let (solved, own) = roots.partition(|&f| doc.params_read(&[f]).iter().any(|k| doc.solved_params.contains(k)));
+        let mut fields = |roots: Vec<u32>| {
+            let mut reads = Vec::new();
+            roots.iter().for_each(|&f| reads.extend(Self::inputs_of(doc, inputs, f)));
+            reads.sort_unstable();
+            reads.dedup();
+            Fields { roots: roots.into(), reads }
+        };
+        let of = Arc::new(Rested { own: fields(own), solved: fields(solved) });
         self.rests.insert(on.clone(), of.clone());
         of
     }

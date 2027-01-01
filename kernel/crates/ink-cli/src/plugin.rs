@@ -18,6 +18,8 @@ pub struct Plugin {
     pub spec_section: Option<String>,
     pub spec_file: Option<PathBuf>,
     pub executable: PathBuf,
+    /// The exact manifest selected at discovery. Built-in tools have none.
+    pub manifest: Option<PathBuf>,
     /// The manifest's directory, given to the executable as `INK_PLUGIN_DIR`.
     pub root: PathBuf,
     pub commands: Vec<Cmd>,
@@ -126,6 +128,7 @@ fn builtin_plugin(t: &'static crate::BuiltinTool, executable: PathBuf, root: Pat
         spec_section: t.spec_section.map(str::to_string),
         spec_file: None,
         executable,
+        manifest: None,
         root,
         commands: vec![Cmd {
             name: t.name.to_string(),
@@ -166,12 +169,24 @@ pub fn command(name: &str) -> Option<(&'static Plugin, &'static Cmd)> {
 // pass arguments (including paths with spaces) exactly as they do on Unix.
 fn plugin_command(exe: &Path, windows: bool) -> Command {
     use std::io::Read;
-    if windows && exe.extension().is_none() {
-        let mut header = [0; 20];
-        if let Ok(n) = std::fs::File::open(exe).and_then(|mut file| file.read(&mut header))
-            && (header[..n].starts_with(b"#!/usr/bin/env bun\n") || header[..n].starts_with(b"#!/usr/bin/env bun\r\n"))
-        {
+    let mut header = [0; 128];
+    if windows
+        && exe.extension().is_none()
+        && let Ok(n) = std::fs::File::open(exe).and_then(|mut file| file.read(&mut header))
+        && let Some(end) = header[..n].iter().position(|b| *b == b'\n')
+    {
+        let line = header[..end].strip_suffix(b"\r").unwrap_or(&header[..end]);
+        let isolated = line == b"#!/usr/bin/env -S PATH=${HOME}/.bun/bin:${PATH} bun --no-install --no-env-file --config=/dev/null";
+        if line == b"#!/usr/bin/env bun" || isolated {
             let mut cmd = Command::new(crate::cli::plugins::find_bun().unwrap_or_else(|| "bun".into()));
+            if isolated {
+                // Electronics starts in a project. Use the plugin's empty config
+                // in place of /dev/null. Bun needs --config=PATH as one argument.
+                let Some(root) = exe.parent().and_then(Path::parent) else { return Command::new(exe) };
+                let mut config = std::ffi::OsString::from("--config=");
+                config.push(root.join("src").join("bunfig.toml"));
+                cmd.args(["--no-install", "--no-env-file"]).arg(config);
+            }
             cmd.arg(exe);
             return cmd;
         }
@@ -179,9 +194,33 @@ fn plugin_command(exe: &Path, windows: bool) -> Command {
     Command::new(exe)
 }
 
+// Electronics 0.3.10 shipped both with and without account-only suppliers. The old one
+// contacted suppliers directly, even offline, and --parts-engine beat --no-parts-engine.
+// Keep its local actions working. Never guess an action after leading CLI options.
+fn needs_supplier_protocol(args: &[String]) -> bool {
+    match args.first().map(String::as_str) {
+        None | Some("help" | "guide" | "-h" | "erc" | "inspect" | "simulate" | "contract" | "topper" | "catalog-board") => false,
+        Some("--help") => args.len() > 1,
+        Some("check") => args.iter().any(|w| matches!(w.split('=').next(), Some("--parts-engine" | "--parts_engine"))),
+        _ => true,
+    }
+}
+
 /// The plugin's executable, told which plugin, command, and `ink` binary it runs for. A built-in
 /// tool's is this binary, given the tool's name first (`ink NAME ARGS...`).
-pub fn process(p: &Plugin, c: &Cmd) -> Command {
+pub fn process(p: &Plugin, c: &Cmd, args: &[String]) -> Result<Command, &'static str> {
+    if c.name == "pcb" && p.builtin.is_none() && needs_supplier_protocol(args) {
+        // MCP can outlive a reinstall. Check the manifest still describes this executable.
+        let manifest = p.manifest.as_deref().and_then(|path| read_manifest(path).ok());
+        if !manifest.is_some_and(|m| {
+            m["supplier_protocol"] == "ink-account-v1"
+                && m["executable"].as_str().and_then(|exe| crate::winpath::resolve_executable_for_platform(&p.root, exe, cfg!(windows))).as_ref() == Some(&p.executable)
+        }) {
+            return Err(
+                "This electronics plugin may contact suppliers directly. Update your electronics source, run ink plugins install path/to/electronics, then restart any running Ink MCP server.",
+            );
+        }
+    }
     let mut run = plugin_command(&p.executable, cfg!(windows));
     match p.builtin {
         Some(t) => run.arg(t.name),
@@ -196,7 +235,7 @@ pub fn process(p: &Plugin, c: &Cmd) -> Command {
     if let Some(dirs) = default_ink_path() {
         run.env("INK_PATH", dirs);
     }
-    run
+    Ok(run)
 }
 
 /// The `INK_PATH` a tool is given when the user set none: the catalog this `ink` finds on its own
@@ -244,7 +283,7 @@ pub fn update_notice(p: &Plugin, c: &Cmd) -> Option<String> {
         }
     };
     (!WARNED.swap(true, Ordering::Relaxed))
-        .then(|| format!("This electronics plugin {reason}. Update your electronics source, run ink plugins install path/to/ink/electronics, then build the board again."))
+        .then(|| format!("This electronics plugin {reason}. Update your electronics source, run ink plugins install path/to/electronics, then build the board again."))
 }
 
 /// `ink CMD ARGS...`: the executable's exit code, its output ink's.
@@ -259,14 +298,14 @@ pub fn run(p: &Plugin, c: &Cmd, args: &[String]) -> i32 {
     };
     let takes = crate::option_names(&c.name, args);
     let args = &takes.as_ref().map_or_else(|| args.to_vec(), |t| crate::spelling::words(args, |k| t.contains(&k)));
-    let ran = match crate::spelling::compact(args, takes.is_some_and(|t| t.contains(&"json"))) {
-        Some(asked) => crate::spelling::print_compact({
-            let mut run = process(p, c);
-            run.args(asked);
-            run
-        }),
-        None => process(p, c).args(args).status().map(|s| s.code().unwrap_or(1)),
+    let compact = crate::spelling::compact(args, takes.is_some_and(|t| t.contains(&"json")));
+    let args = compact.as_deref().unwrap_or(args);
+    let mut run = match process(p, c, args) {
+        Ok(run) => run,
+        Err(e) => return crate::fail(ink::InkError::msg(e), &crate::Args::parse(std::slice::from_ref(&c.name))),
     };
+    run.args(args);
+    let ran = if compact.is_some() { crate::spelling::print_compact(run) } else { run.status().map(|s| s.code().unwrap_or(1)) };
     match ran {
         Ok(code) => code,
         Err(e) => {
@@ -452,6 +491,7 @@ fn parse_manifest(file: &Path, is_windows: bool, m: J) -> Result<Plugin, String>
         version: text(&m, "version").filter(|s| !s.trim().is_empty()),
         shadowed: Vec::new(),
         executable,
+        manifest: Some(file.to_path_buf()),
         root,
         builtin: None,
     })
@@ -543,7 +583,7 @@ mod tests {
         let words = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!([c.writes(&words(&["export"])), c.writes(&words(&["inspect"])), c.writes(&words(&["order"]))], [Some(true), Some(false), None]);
         assert!(c.reads_words && c.on_tool(true) && c.on_tool(false));
-        let run = process(&p, c);
+        let run = process(&p, c, &[]).unwrap();
         assert_eq!(run.get_program(), exe.as_os_str());
         assert_eq!(run.get_args().collect::<Vec<_>>(), ["bom"]);
         let envs: std::collections::HashMap<_, _> = run.get_envs().collect();
@@ -596,7 +636,7 @@ mod tests {
         let file = dir.join("p.ink-plugin.json");
         std::fs::write(&file, json!({"name": "p", "executable": "bin/tool", "commands": [{"name": "step", "help": "h"}]}).to_string()).unwrap();
         let p = manifest(&file).unwrap();
-        let cmd = process(&p, &p.commands[0]);
+        let cmd = process(&p, &p.commands[0], &[]).unwrap();
         let envs: std::collections::HashMap<_, _> = cmd.get_envs().collect();
         assert_eq!(envs.get(std::ffi::OsStr::new("INK_PLUGIN_COMMAND")), Some(&Some(std::ffi::OsStr::new("step"))));
         if std::env::var_os("INK_BIN").is_none() {
@@ -635,13 +675,23 @@ mod tests {
     #[test]
     fn windows_launches_bun_scripts_without_a_shell() {
         let dir = std::env::temp_dir().join(format!("Ink Bun {}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
         let script = dir.join("tool");
+        let pcb = dir.join("bin").join("ink-electronics");
+        let launcher = include_str!("../../../../electronics/bin/ink-electronics");
         for ending in ["\n", "\r\n"] {
             std::fs::write(&script, format!("#!/usr/bin/env bun{ending}import './tool.ts';")).unwrap();
             let command = plugin_command(&script, true);
             assert_eq!(command.get_args().collect::<Vec<_>>(), [script.as_os_str()]);
             assert_eq!(plugin_command(&script, false).get_program(), script);
+
+            std::fs::write(&pcb, format!("{}{ending}", launcher.lines().next().unwrap())).unwrap();
+            let mut command = plugin_command(&pcb, true);
+            command.args(["check", "board with spaces.tsx"]);
+            let config = format!("--config={}", dir.join("src").join("bunfig.toml").display());
+            assert_eq!(command.get_args().collect::<Vec<_>>(), ["--no-install", "--no-env-file", &config, pcb.to_str().unwrap(), "check", "board with spaces.tsx"]);
+            assert_eq!(command.get_current_dir(), None);
+            assert_eq!(plugin_command(&pcb, false).get_program(), pcb);
         }
         std::fs::write(&script, "#!/usr/bin/env bunny\n").unwrap();
         assert_eq!(plugin_command(&script, true).get_program(), script);

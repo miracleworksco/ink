@@ -2,6 +2,8 @@ use super::*;
 
 const KERNEL_CLAUSES: &[&str] = &["zone", "claim", "data", "turn", "slide", "limits", "speed-limits"];
 
+const NO_RATE: &str = "the relative screw motion reads a time-dependent solve whose rate is unavailable";
+
 impl Doc {
     /// The body or assembly an instance path ends on.
     pub(super) fn end_child(&self, path: &str) -> Result<String, String> {
@@ -246,6 +248,10 @@ impl Doc {
             args.push(self.end_attrs(c, pa)?);
             args.push(self.end_attrs(c, pb)?);
         }
+        let ends = match &args[..] {
+            [Value::Frame(a, _), Value::Frame(b, _), ..] => Some((*a, *b)),
+            _ => None,
+        };
         let r = match self.call(&f, args, kind)? {
             Value::Relation(r) => r,
             other => return Err(self.err_hint(kind, format!("KIND gave a {}, not a (relation ...)", other.kind()), Some(usage.into()))),
@@ -280,7 +286,24 @@ impl Doc {
             ));
         }
         let mut claims = Vec::new();
-        for (n, v, lo, hi, (tol, strict)) in &r.claims {
+        let mut motion = None;
+        if r.kind == "lead-screw"
+            && let Some((a, b)) = ends
+            && let Some((_, Value::Field(lead, _))) = r.data.iter().find(|(k, _)| k == "lead")
+        {
+            match self.screw_slip(a, b, *lead) {
+                Ok((slip, rate)) => {
+                    let zero = self.g.constant(0.);
+                    motion = Some((("screw-slip".to_string(), slip, zero, zero, (Some(1e-6), false)), rate));
+                }
+                Err(reason) => self.dropped_limits.entry(asm.into()).or_default().push((
+                    format!("{pa}~{pb}/screw-slip"),
+                    UncheckedClaim { name: "relate".into(), file: file.clone(), line, reason, claim: "nut travel matches screw rotation", declared_at: None },
+                )),
+            }
+        }
+        let declared = r.claims.iter().map(|c| (c, None));
+        for ((n, v, lo, hi, (tol, strict)), rate) in declared.chain(motion.as_ref().map(|(c, rate)| (c, *rate))) {
             let name = format!("relate:{asm}/{pa}~{pb}/{n}");
             if self.asserts.iter().any(|x| x.name == name) {
                 return Err(self.err(c, format!("'{pa}' and '{pb}' are related twice with a claim '{n}'")));
@@ -289,6 +312,13 @@ impl Doc {
             let (cmp, lt, gt) = if *strict { (Cmp::Gt, "<", ">") } else { (Cmp::Ge, "<=", ">=") };
             let claim = Claim::Value(self.g.min(l, h), cmp, 0.0);
             let mut text = format!("{} {pa}~{pb}: lo {lt} {n} {lt} hi, as value = min({n} - lo, hi - {n}) {gt} 0", r.kind);
+            if r.kind == "lead-screw" && n == "screw-slip" {
+                text.push_str(". Slip in mm/s is nut speed minus signed lead times relative turns per second. Name the turning shaft instead of its fixed parent. For a right-hand screw a +z turn draws the nut toward -z, so use a negative lead");
+            }
+            if let Some(rate) = rate {
+                self.simulated_screw_rates.insert(self.asserts.len(), rate);
+                text.push_str(". This estimates slip on the simulated trajectory. At rest, zero slip checks neither pitch nor handedness");
+            }
             if r.kind == "gear-mesh" && n == "faces-meet" {
                 text.push_str(". Positive axial overlap alone establishes neither full face engagement nor torque capacity");
             }
@@ -310,6 +340,102 @@ impl Doc {
             claims.push(name);
         }
         Ok((r, claims))
+    }
+
+    // Only a plain relative z turn and slide, each affine in the same
+    // integrated coordinate. Subtract per unit of q before applying the
+    // rate, since both speeds share the same uncertainty in q'.
+    fn simulated_slip(&mut self, rel: Xf, lead: NodeId, q: NodeId) -> Option<(NodeId, NodeId)> {
+        use graph::Node;
+        let g = &mut self.g;
+        let [x, y, _] = rel.r;
+        let constant = |g: &Graph, n| g.as_const(n).is_some_and(f64::is_finite);
+        let Node::Un(UnOp::Cos, rad) = g.nodes[x[0] as usize] else { return None };
+        let Node::Un(UnOp::Rad, deg) = g.nodes[rad as usize] else { return None };
+        let sin = g.un_real(UnOp::Sin, rad);
+        if x[1] != sin || y[0] != g.neg(sin) || y[1] != x[0] || [x[2], y[2]].iter().any(|&f| g.constant_value(f) != Some(0.0)) || !constant(g, lead) {
+            return None;
+        }
+        let mut slope = |mut f| {
+            let mut k = g.constant(1.);
+            while f != q {
+                f = match g.nodes[f as usize] {
+                    Node::Real(a) | Node::Tag(_, a) => a,
+                    Node::Bin(BinOp::Add, a, b) if constant(g, a) => b,
+                    Node::Bin(BinOp::Add | BinOp::Sub, a, b) if constant(g, b) => a,
+                    Node::Bin(BinOp::Mul, a, b) if constant(g, a) => {
+                        k = g.bin_real(BinOp::Mul, k, a);
+                        b
+                    }
+                    Node::Bin(op @ (BinOp::Mul | BinOp::Div), a, b) if g.as_const(b).is_some_and(|v| v.is_finite() && v != 0.) => {
+                        k = g.bin_real(op, k, b);
+                        a
+                    }
+                    Node::Un(UnOp::Neg, a) => {
+                        k = g.neg(k);
+                        a
+                    }
+                    _ => return None,
+                };
+            }
+            Some(k)
+        };
+        let travel = slope(rel.t[2])?;
+        let angle = slope(deg)?;
+        let revolution = g.constant(360.);
+        let turns = g.bin_real(BinOp::Div, angle, revolution);
+        let advance = g.bin_real(BinOp::Mul, lead, turns);
+        let slip = g.bin_real(BinOp::Sub, travel, advance);
+        // Mark the result even when the two ratios cancel exactly. The
+        // simulation and the drives it reads still have to cover the span.
+        let rate = g.diff(q, Var::T);
+        let value = g.mul(slip, rate);
+        let mut checked = g.mark_speed(value, &[q]);
+        for f in x.into_iter().chain(y).chain([rel.t[2]]) {
+            checked = g.with_reads_of(checked, f);
+        }
+        Some((checked, rate))
+    }
+
+    // Read B in A's frame. Row x differentiated and dotted with row y
+    // gives A's spin relative to B about A's z, even over whole turns.
+    fn screw_slip(&mut self, a: Xf, b: Xf, lead: NodeId) -> Result<(NodeId, Option<NodeId>), &'static str> {
+        let back = self.inverse(&a);
+        let rel = self.compose(&b, &back);
+        let [x, y, _] = rel.r;
+        let fields = [rel.t[2], x[0], x[1], x[2], y[0], y[1], y[2]];
+        let mut moving = self.solves_read(&fields).into_iter().filter(|&i| self.solves[i].on_t);
+        let coordinate = match (moving.next(), moving.next()) {
+            (None, _) => None,
+            (Some(i), None) => Some(self.ext[self.solves[i].ext].form.integrated_coordinate().ok_or(NO_RATE)?),
+            _ => return Err(NO_RATE),
+        };
+        // Cancel common motion before asking whether the drive moves.
+        // Keep parameters symbolic even when only one pose is selected.
+        let timed = |doc: &Doc, nodes: &[NodeId]| nodes.iter().any(|&f| doc.g.depends_on_t(f));
+        if !timed(self, &fields) || {
+            let mut ctx = Ctx::new(0., self.load_params());
+            ctx.p_spans = ink_core::eval::ParamSpans::new(self.params_read(&fields).into_iter().map(|k| (k as u32, (f64::MIN, f64::MAX))));
+            ink_kernel::rigid::simplified(&mut self.g, &fields, &ctx).is_some_and(|nodes| !timed(self, &nodes))
+        } {
+            return Err(
+                "no relative screw motion over time. Name the turning shaft instead of its fixed parent, drive the motion with t and declare a t-span to check signed travel per turn",
+            );
+        }
+        if let Some(q) = coordinate {
+            return self.simulated_slip(rel, lead, q).map(|(slip, rate)| (slip, Some(rate))).ok_or(NO_RATE);
+        }
+        let mut spin = self.g.constant(0.);
+        for (x, y) in x.into_iter().zip(y) {
+            let dx = self.derivative(x, Var::T);
+            let term = self.g.mul(dx, y);
+            spin = self.g.add(spin, term);
+        }
+        let turns = self.g.constant(1. / std::f64::consts::TAU);
+        let h = self.g.mul(lead, turns);
+        let advance = self.g.mul(h, spin);
+        let travel = self.derivative(rel.t[2], Var::T);
+        Ok((self.g.sub(travel, advance), None))
     }
 
     pub(crate) fn optional_clauses(

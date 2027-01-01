@@ -77,10 +77,13 @@ impl Doc {
                 roots.push(part);
             }
             self.hold_route(&ctx, roots.iter_mut());
+            let order = self.moving_order(&roots, &labels, &ctx);
+            roots = order.iter().map(|&i| roots[i]).collect();
+            let labels: Vec<_> = order.iter().map(|&i| std::mem::take(&mut labels[i])).collect();
             let fields = self.route_fields(&roots);
             roots.extend(axes);
             let key = self.route_key("clamped wire", &(start, &drive, gap, &joins), &roots, &ctx);
-            let followed = crate::services::route::kept_route(ink_route::code(), key, || {
+            let followed = crate::services::route::kept_walk(key, |_| {
                 let answer = start.follow(&drive, fields, &ctx, Gravity::Turning(&tapes, &ctx), gap, &joins, &stop);
                 if stop() { Err(self.unwaited(c)) } else { Ok(answer) }
             })?;
@@ -94,11 +97,7 @@ impl Doc {
             let ends = start.ends(&mut self.g);
             let run = Moving { ends: ends.each_ref(), kind: start.kind, length: start.length };
             let drawn = run.drawn(&mut self.g, &drive, &answer);
-            let said = self.route_moved(&answer, &drawn);
-            let up = Value::list(ends[0].nodes[2].map(|n| Value::Field(n, None)).to_vec());
-            let path = self.std_call("moving-path", vec![said, up], c)?;
-            let r = Value::Field(self.g.constant(radius), None);
-            shapes.push(self.std_field("moving-wire", vec![path, r], c)?);
+            shapes.push(self.moving_wire(drawn, answer.fit(), radius, c)?);
         }
         let shape = self.reduce(BinOp::Min, &shapes);
         // The arc fit represents the motion. Exactly at load use the original

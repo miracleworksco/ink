@@ -1,0 +1,28 @@
+{
+  "name": "buy",
+  "summary": "Prepare shopping lists and manufacturing files locally. Sign in to check live supplier prices or request quotes.",
+  "spec_section": "Buy",
+  "spec_file": "GUIDE.md",
+  "executable": "ink-buy",
+  "commands": [
+    {
+      "name": "buy",
+      "help": "Plan purchases, prepare files, list shops or request a quote. Live supplier checks require Ink sign-in. Never places paid orders.",
+      "read_help": "Plan purchases, inspect vendors or check a part without contacting vendors. Prices may be estimates or require a live quote.",
+      "write_help": "Write an order packet locally. Signed-in live requests can upload selected CAD and create unpaid draft carts. INK_OFFLINE=1 blocks vendor requests.",
+      "writes": "by_action",
+      "reads_when_action": [
+        "plan",
+        "preflight",
+        "quote",
+        "vendors",
+        "help"
+      ],
+      "writes_when_action": [
+        "export"
+      ],
+      "reads_words": true,
+      "image_fields": []
+    }
+  ]
+}

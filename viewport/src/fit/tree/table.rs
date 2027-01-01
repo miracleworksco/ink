@@ -33,10 +33,8 @@ pub(super) struct Lists {
     pub(super) memo: Vec<i32>,
     pub(super) seen: Vec<bool>,
     pub(super) forced: Vec<bool>,
-    pub(super) outer: RefCell<Vec<[f64; 27]>>,
-    pub(super) outer_axes: RefCell<Vec<u8>>,
-    pub(super) inner: RefCell<Vec<[f64; 64]>>,
-    pub(super) inner_axes: RefCell<Vec<u8>>,
+    pub(super) outer: RefCell<Vec<([f64; 27], u8)>>,
+    pub(super) inner: RefCell<Vec<([f64; 64], u8)>>,
     pub(super) sample_stack: RefCell<Vec<u32>>,
     pub(super) pt: RefCell<[[f64; 3]; 27]>,
     pub(super) pt_ready: Cell<bool>,
@@ -55,8 +53,7 @@ pub(super) struct Lists {
     pub(super) db: Vec<Dec>,
     pub(super) sel_e: Vec<Dec>,
     pub(super) sel_wd: Vec<Dec>,
-    pub(super) made0: Vec<Piece>,
-    pub(super) made1: Vec<Piece>,
+    pub(super) lost: Vec<Option<bool>>,
     pub(super) real: Vec<bool>,
     pub(super) rises: Vec<u8>,
 }
@@ -83,9 +80,7 @@ impl Lists {
         self.forced.clear();
         self.forced.resize(2 * n, false);
         self.outer.get_mut().clear();
-        self.outer_axes.get_mut().clear();
         self.inner.get_mut().clear();
-        self.inner_axes.get_mut().clear();
         self.pt_ready.set(false);
         self.todo.clear();
         self.need.clear();

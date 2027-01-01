@@ -601,8 +601,51 @@ fn patch_handles_edge_cases_and_rejects_invalid_inputs_without_mutation() {
     // 4. Patching a body to an empty/zero-cell `Dump` succeeds without panicking.
     let empty_store = Dump { lo: [0.0; 3], hi: [8.0; 3], bodies: vec![Body { start: 0, count: 0, full: 0, lo: [0.0; 3], hi: [8.0; 3] }], ..Dump::default() };
     let stores_empty = [Some(&s0), Some(&empty_store)];
-    let _ = scene.patch(&d, &stores_empty, &[1], Anchor::Block(3)).unwrap();
+    let empty = scene.patch(&d, &stores_empty, &[1], Anchor::Block(3)).unwrap();
+    assert_eq!(empty.words, [0, 0]); // Even an empty body needs a tree root.
+    assert!(scene.patch_prefix(&d, &stores_empty, &[1, 0], Anchor::Block(3), empty.at as usize + 2).is_none());
     assert_eq!(scene.boxes, s0.cells.len());
+}
+
+/// The third change copies the first. The fourth adds a second ops blob
+/// whose bytes must disappear from the first blob's padding after a cut.
+#[test]
+fn a_preview_keeps_the_same_words_as_patching_its_fitting_prefix_alone() {
+    let anchor = Anchor::Block(3);
+    let a = body_of(8., &[([0.; 3], [4.; 3])]);
+    let b = body_of(8., &[([0.; 3], [2.; 3]), ([4.; 3], [8.; 3])]);
+    let with_ops = |ops: Vec<u8>| {
+        let mut c = body_of(8., &[([4.; 3], [8.; 3])]);
+        c.quads.push(Quad { c: [-6., 1., 0., 0., 0., 0., 0., 0., 0., 0.] });
+        c.atoms.push(Atom { p: 0, q: -1, k: 0. });
+        c.atom_idx.push(0);
+        c.programs[0].qcount = 1;
+        c.programs[0].count = ops.len() as i32;
+        c.ops = ops;
+        c
+    };
+    let c = with_ops(steps(&[[2, 0, 0]]));
+    let second = with_ops(steps(&[[2, 0, 0], [5, 0, 0]]));
+    let d = Dump { bodies: vec![a.bodies[0]; 7], ..Dump::default() };
+    let base = Scene::build(&d, &[Some(&a); 7], anchor).unwrap();
+    let stores = [&c, &b, &c, &second, &c, &second, &a].map(Some);
+    let changed = [0, 1, 2, 3, 4, 5, 6];
+    let mut whole = base.clone();
+    let full = whole.patch_within(&d, &stores, &changed, anchor, (f64::INFINITY, usize::MAX)).unwrap();
+    assert_eq!(full.ops.len(), 2);
+    let tail = full.at as usize;
+    for cap in tail..=tail + full.words.len() + 1 {
+        let (mut old, mut new) = (base.clone(), base.clone());
+        let expected = [7, 3, 1].into_iter().find_map(|n| old.patch_within(&d, &stores, &changed[..n], anchor, (f64::INFINITY, cap)).ok().map(|patch| (patch, n)));
+        assert_eq!(new.patch_prefix(&d, &stores, &changed, anchor, cap), expected, "cap {cap}");
+        assert_eq!((new.boxes, &new.patch_ops), (old.boxes, &old.patch_ops));
+        assert_eq!(new.surf.len(), old.surf.len());
+        assert!(new.placing.iter().zip(&old.placing).all(|(a, b)| a.root == b.root));
+    }
+    let mut missing = stores;
+    missing[3] = None;
+    let first = base.clone().patch_within(&d, &missing, &changed[..3], anchor, (f64::INFINITY, usize::MAX)).unwrap();
+    assert_eq!(base.clone().patch_prefix(&d, &missing, &changed, anchor, usize::MAX), Some((first, 3)));
 }
 
 /// A patch counts boxes as `build` does: once for each body, or for copies of one (one store, one

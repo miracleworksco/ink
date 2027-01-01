@@ -1,5 +1,5 @@
 use super::blob::BuiltBody;
-use super::pack::{Slices, encode_surf, local_tree, ops_blob, pack_slices};
+use super::pack::{Slices, Surfaces, local_tree, ops_blob, pack_slices};
 use super::{Anchor, Body, Built, COMPACT, Dump, MOST_PLACED, REFUSED, Scene, TLAS_DEPTH};
 use crate::ink_open::cache::Key;
 use ink_core::hash::MixHash;
@@ -13,19 +13,8 @@ impl BuiltBody {
     /// packed representation. Keep the compact shader records and pack
     /// overlapping runs of surface indices once, on a miss.
     pub(super) fn pack(b: &Built, d: &Dump, body: &Body) -> Self {
-        let mut surf = Vec::new();
-        let mut surfaces = HashMap::with_hasher(MixHash::default());
-        let mut local = HashMap::with_hasher(MixHash::default());
-        let mut surface = |r: u32| {
-            *local.entry(r).or_insert_with(|| {
-                let (kind, words, len) = encode_surf(&b.surf_f64, r);
-                *surfaces.entry((kind, words)).or_insert_with(|| {
-                    let off = surf.len() as u32;
-                    surf.extend_from_slice(&words[..len]);
-                    kind << 30 | off
-                })
-            })
-        };
+        let mut surfaces = Surfaces::default();
+        let mut surface = surfaces.of(b);
         let mut slices = Slices::default();
         let mut slice_ids = HashMap::with_hasher(MixHash::default());
         let mut ops = Vec::new();
@@ -85,6 +74,8 @@ impl BuiltBody {
                 at as u32
             }));
         }
+        drop(surface);
+        let surf = surfaces.words;
         let (aidx, starts) = pack_slices(&slices);
         for i in fix {
             progs[i] = starts[progs[i] as usize];

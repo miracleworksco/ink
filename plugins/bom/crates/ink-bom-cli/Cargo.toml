@@ -1,0 +1,25 @@
+[package]
+name = "ink-bom-cli"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+description = "CLI for generating procurement and fabrication BOMs from Ink assemblies and PCBs."
+workspace = "../../../../runtime"
+publish = false
+
+[lib]
+test = false
+doctest = false
+name = "ink_bom_cli"
+path = "src/lib.rs"
+
+[dependencies]
+ink = { path = "../../../../kernel/crates/ink" }
+ink-bom = { path = "../ink-bom" }
+ink-cli = { path = "../../../../kernel/crates/ink-cli" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+clippy = { neg_cmp_op_on_partial_ord = "allow", needless_range_loop = "allow", too_many_arguments = "allow", type_complexity = "allow", large_enum_variant = "allow", result_large_err = "allow" }

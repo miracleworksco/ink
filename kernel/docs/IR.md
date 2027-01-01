@@ -969,14 +969,13 @@ record, and `spec` is the record of the member the file is drawn as
 own: `DIR/NAME.ink`, where `DIR/families.json` names member NAME, is
 that member, the family file loaded with `spec` its record, and
 `DIR/NAME.json` is its record to `read-json`. So a member is imported,
-checked and found like any part (`(import
-"parts/fastener/ISO4762-M3x8.ink" as s)`, `ink check
-parts/fastener/ISO4762-M3x8.ink`), its path its identity and its name in
-errors and imports, though no file holds it. A name is one part: a
-file of a member's name (`NAME.ink` or `NAME.json`) beside it is an
-error. The family file loaded as itself is its table's first member.
-`(members spec its-name)` also names the member's own name, a string
-(`"ISO4762-M3x8"`): what a file of its own would have written out.
+checked and found like any part. For the family below, `(import
+"cube-S.ink" as s)` and `ink check cube-S.ink` both name the small cube.
+Its path identifies it in errors and imports, though no file holds it.
+A file named `NAME.ink` or `NAME.json` beside the family conflicts with
+a member named `NAME` and is an error. Loading the family file itself
+selects the first member in its table. `(members spec its-name)` also
+binds the member's name as a string, here `"cube-S"`.
 
 ```lisp fragment
 ; cube.ink
@@ -2376,6 +2375,32 @@ catalog record's `family` or your own part's `(attr spec (data family "emergency
 each that no wire goes to or whose part says no contacts, and mains wired into a machine
 with metal parts of which none is asked to be `earthed`.
 
+**Check a pinout.** Two encoder signals can be electrically alike. To catch a swap, name
+the pins that should reach one another, even through plugs and intermediate wires.
+
+```lisp
+(import "std")
+(body socket (shape (box-bounds -8 8 -5 5 -5 0))
+  (port header (at) (pins A B) (pitch 6)))
+(body plug (shape (box-bounds -8 8 -5 5 0 5))
+  (port pins (at (rot-x 180)) (pins A B) (pitch 6)))
+(assembly root (instance encoder socket) (instance cable plug)
+  (wiring harness (mate encoder/header cable/pins)))
+(require quadrature (pin-map
+  (root/encoder/header/A root/cable/pins/A)
+  (root/encoder/header/B root/cable/pins/B)))
+```
+
+Give each pin's full path on the machine being checked. A port passed on by an assembly
+works too. Put all the maps for one machine in its file. For a single body, name it
+`root`. Quote the whole path if a pin name contains a space.
+Each pair must share a fixed connection. Two pairs in one map must be on different nets.
+Further pins may share those nets. The check follows declared wires, mates and
+unconditional copper joins. It ignores loads, resistors, switches and fuses. Ink rejects
+a drawing that names a nonexistent pin. A port with just one pin can stand for that pin.
+A match means `no fault found` in the drawing. Check the physical contacts, polarity and
+isolation separately.
+
 On two-wire AC mains, mark the source terminals L and N. A second path between
 neutral and protective earth outside a supply that bonds them is a fault. If the
 source bond is unknown, Ink asks where neutral is meant to meet earth. For a
@@ -2824,6 +2849,10 @@ when the file loads (an `if`, an index, a def, an argument, a text).
 Ink also loads the file at the reference size when that size selects
 geometry, such as a count of holes. If that load has no such part or
 another mass, give the reference configuration with `mass-params`.
+It reads the design only as far as the form that makes the part, since
+nothing later can change it. A later part that does not fit at that size
+takes nothing from this weight. The whole design is loaded where a wire
+or a package may decide.
 An assembly built again with a different mass weighs that amount.
 Other sizes use the definition's density. If a body or assembly takes a
 catalog weight as an argument, supplying an independent weight in its
@@ -3494,7 +3523,7 @@ Its other fields say what the answer rests on:
 | `value` | fails; a number claim | a positive clearance's witness distance rounded up for a conservative upper bound, a shape claim's field at the witness, negative (`-depth`), or a value, volume, metric, integral or mean claim's number (a mass is an integral). Of several fields, each is under `integrals` or `means`, with its status |
 | `gap`, `gap_note` | a positive clearance fails | `gap` estimates the distance between the points in `witness_pair` and can round down. The search stops as soon as one pair violates the clearance. Only `value` rounds up to bound the minimum separation from above. Even a positive gap can occur during overlap. Neither `gap` nor `value` measures penetration depth. `gap_note` explains how to get distance bounds at the witness pose. |
 | `depth` | an emptiness claim fails (`empty`, `disjoint`, `subset`, `range`, a clearance of 0) | how deep the deepest point found lies in what violates the claim (inside both shapes for disjoint; inside a and outside b for subset), as the fields measure distance: the field walked down from `witness` as far as it leads. The overlap is at least this deep (two blocks overlapping 2.5 mm: 1.25). `depth_at` is that point, where it is deeper than `witness` |
-| `held`, `near` | an emptiness claim holds, guaranteed (over a motion, with t ranged; an `interfere` pair as placed, with its zones) | `held`: `outright` (nothing violates it) or `to the accuracy` (some cells held only by its allowance). Then `near`, where measured: `depth`, the deepest violating point found in those cells, by bounds of the field as placed there at one moment and value of the ranged params (to a µm: seated faces read 0), and where above 0 `at` and `params`, those values (t's over a motion) |
+| `held`, `near` | an emptiness claim holds, guaranteed (over a motion, with t ranged; an `interfere` pair as placed, with its zones) | `held`: `outright` (nothing violates it) or `to the accuracy` (some cells held only by its allowance). Then `near`, where measured: `depth`, the deepest violating point found in those cells, by bounds of the field as placed there at one moment and value of the ranged params (to a µm: seated faces read 0), and where above 0 `at` and `params`, those values (t's over a motion). It is read off the field, as the accuracy is, and is seldom the deepest there is: 0 is no proof that nothing overlaps. Of a requirement written in the file that passes, `near_note` says it in words, as `--plain` does, and `ink check --stage proof` in `headline` and `not_checked` |
 | `params`, `t` | fails over ranged params or a motion | the params' values and the moment there |
 | `hint` | unknown, where it can say; measured over a motion | what would decide it: a smaller `(accuracy x)`, a finer `(res r)`, a probe. Over a motion, why ranging t did not, and that search's hint (`motion.t_ranged`) |
 | `undecided_cells`, `undecided_volume`, `undecided_cell` | unknown, by a search that kept them | how many cells it left undecided, their total volume, and one of them (the cell that ended the proof, where one did): `centre` and `size` |
@@ -3625,11 +3654,15 @@ the instructions an evaluation runs there; each case it is asked at), and
 `class` (`under a second`, `seconds`, `tens of seconds`, `minutes`,
 `over ten minutes`, on this machine's threads) where what that work costs is
 measured: a body's thickness (good to about its class; classes from `minutes` up
-are extrapolated), a value at one point, a refusal. `class` is null
+are extrapolated), a direct evaluation at one point, a refusal. `class` is null
 where the work is counted but its time is not known: a proof (its basis
-gives its budget and its field's size), a value over ranged params or
-the motion (a search), an integral, and a thickness of a shape no body
-is. The key is left out where nothing is
+gives its budget and its field's size), a search over ranged params or
+the motion, an integral, and a thickness of a shape no body
+is. An estimate that depends on a solve names it in `basis`
+and also has a null `class`. Even a single number such as `effort-rms`
+can require solving the whole motion. For cases, the estimate uses the
+loaded declaration and counts how many times it could be asked. Another
+case can change or omit the declaration. The key is left out where nothing is
 estimated (a package's solve, a shape not proven bounded) and with
 `--load`. A thickness estimated at minutes is cheaper at a coarser
 `(res r)`.
@@ -5128,7 +5161,25 @@ where it says (`ink std --section holes`, `moulded`, `frame`, `shafts`).
   ends of the nut. Travel remains open unless `member-frames` finds exactly
   one body with both marks on each side. `nut-skew` checks that the nut's
   ends are parallel to the thread (sideways displacement between ends
-  within 1e-6 mm). Lateral offset and thread fit remain unchecked.
+  within 1e-6 mm). For time-dependent placements, `screw-slip` checks
+  axial nut speed relative to the screw against signed lead times screw
+  turns per second relative to the nut (accuracy 1e-6 mm/s). Use a
+  negative lead when a positive turn about the screw's z draws the nut
+  toward -z. The check uses the declared sign. Catalog lead comparisons
+  check magnitude only, since a positive catalog dimension alone does
+  not establish handedness. This check needs no thread marks. A fixed
+  relative pose leaves the question open. A parameter alone sets a pose.
+  Drive the motion with t and declare a t-span. For a fixed lead, a
+  screw turn and nut slide driven at fixed ratios by one `(simulate ...)`
+  coordinate can use its simulated rate. This estimates slip along that
+  trajectory. At least one measured rate must exclude zero within the
+  simulation's uncertainty. Otherwise the question stays open. Zero slip
+  at rest verifies neither pitch nor handedness. Other rates that depend
+  on time-dependent solves remain open. For an integral NEMA screw use
+  the catalog drive, e.g. `(instance motor (m.drive angle))`
+  and `(relate motor/rotor nut (lead-screw -4))` for a 4 mm right-hand
+  lead. When splitting your own motor put `(attr spec record)` on the rotor.
+  Lateral offset and thread fit remain unchecked.
 - **Fits**, two parts meant to share space, for `interfere` to allow just
   that much: `(relate INSERT PART (heat-set rx.spec [HOLE-D]))`, a heat-set
   insert by its catalog record in a hole of HOLE-D (mm; the record's if not

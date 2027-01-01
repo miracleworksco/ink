@@ -221,11 +221,9 @@ impl Ahead {
             return;
         }
         drop(jobs);
-        let mut doc = doc.clone();
+        let mut doc = copy(doc, loom);
         let Some(origin) = &mut doc.source else { return };
         (origin.read_as, origin.cancel) = (As::Guess, Some(laid.clone()));
-        doc.drawing = Some(Default::default());
-        doc.route_rooms = Some(Box::new(Rooms { loom: loom.clone(), answers: FxMap::default(), bytes: 0 }));
         let (began, e, loom, ties) = (Instant::now(), e.clone(), loom.clone(), ties.to_vec());
         let passes = move |ahead: &Arc<Self>| {
             let mut seen = usize::MAX;
@@ -244,6 +242,16 @@ impl Ahead {
         // (As deep a stack as the viewer loads on: a model's words nest.)
         self.spawn(&mut jobs, std::thread::Builder::new().name("settle ahead".into()).stack_size(256 << 20), passes);
     }
+}
+
+/// What passes over this loom go on: with the wires that lie already, which a copy leaves out. A job's parts are in order by where
+/// those begin, so without them no key is one the load asks for.
+fn copy(doc: &Doc, loom: &Arc<holds::Loom>) -> Doc {
+    let mut copy = doc.clone();
+    copy.route_wires = doc.route_wires.clone();
+    copy.drawing = Some(Default::default());
+    copy.route_rooms = Some(Box::new(Rooms { loom: loom.clone(), answers: FxMap::default(), bytes: 0 }));
+    copy
 }
 
 /// While the load lays a loom: passes go over that, and end with it.
@@ -334,6 +342,8 @@ mod tests {
         let path = Piece { a: [2.; 3], b: [3.; 3], arc: None };
         doc.route_wires.insert(n, (Arc::from([path]), 1.));
         assert_eq!(near(&mut doc), [true]);
+        // One that lies when a pass begins is a wire to it too, by its path and not its field.
+        assert_eq!(copy(&doc, &loom).route_near(&loom.nodes, &[[I::new(-3., -2.); 3]], &loom.ctx), [false]);
     }
 
     /// A pass begins what no guess is near, and nothing else: not what lies on wires that are guesses, moved and drawn

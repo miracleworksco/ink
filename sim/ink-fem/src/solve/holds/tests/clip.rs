@@ -20,7 +20,7 @@ fn film_facets_clip_to_cells_and_land_over_absorbed_slivers_with_exact_area() {
 
     let mut surf = Surfaces::new(&st, &cells);
     let holds = hold_fixes(&st, &cells, &mut surf).unwrap();
-    let (facets, samples) = surf.sampled(&st, false);
+    let (facets, samples) = surf.conforming_sampled(&st);
     let active_area: f64 = facets.iter().zip(setup.fixes[1].region.on_surface(&ctx, facets, samples, st.h)).filter(|(_, w)| w.0 > 0.0).map(|(f, w)| f.area * w.0).sum();
     let film_clamps: Vec<&Clamp> = holds.clamps.iter().filter(|cl| cl.fix == 1).collect();
     let clamped_area: f64 = film_clamps.iter().map(|cl| cl.vol).sum();
@@ -184,6 +184,7 @@ fn face_fix_clips_to_cells_and_lands_over_absorbed_slivers_with_exact_reaction()
     let want_fix: f64 = t_facets.iter().zip(t_setup.fixes[0].region.on_surface(&ctx, t_facets, t_samples, t_st.h)).filter(|(_, w)| w.0 > 0.0).map(|(f, w)| f.area * w.0).sum();
     let got_fix: f64 = t_holds.held_parts.iter().filter(|p| p.fix == 0).flat_map(|p| &p.traces).map(|t| t.w).sum();
     assert!((got_fix - want_fix).abs() < 1e-11 * want_fix, "tilted face fix area: {got_fix} vs {want_fix}");
+    let (t_facets, t_samples) = t_surf.conforming_sampled(&t_st);
     let want_film: f64 = t_facets.iter().zip(t_setup.fixes[1].region.on_surface(&ctx, t_facets, t_samples, t_st.h)).filter(|(_, w)| w.0 > 0.0).map(|(f, w)| f.area * w.0).sum();
     let got_film: f64 = t_holds.clamps.iter().filter(|cl| cl.fix == 1).map(|cl| cl.vol).sum();
     assert!((got_film - want_film).abs() < 1e-11 * want_film, "tilted film area: {got_film} vs {want_film}");

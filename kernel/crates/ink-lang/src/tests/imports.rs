@@ -34,6 +34,31 @@ fn size(d: &Doc) -> f64 {
 }
 
 #[test]
+fn a_checkout_supplies_only_catalog_imports_to_an_unconfigured_local_load() {
+    let dir = Scratch::new("checkout-imports");
+    let root = catalog(&dir, "checkout", 3.0);
+    let model = away(&root);
+    let load = || Doc::load_file_in(&CORE, &model, &[]);
+    assert!(load().is_err(), "a project's own parts directory is not a catalog");
+    std::fs::write(root.join("parts").join(crate::old_names::NOTICE), "a catalog").unwrap();
+    if installed_import_dirs().is_empty() {
+        assert_eq!(size(&load().unwrap()), 3.0);
+    } else {
+        assert!(load().is_err(), "a part missing from an installed catalog stays missing");
+    }
+    assert!(Doc::load_file_importing(&CORE, &model, &[], &[dir.join("other")]).is_err());
+    assert!(Doc::load_saved_drawing(&CORE, &model, &[], &Default::default()).is_err());
+    std::fs::write(root.join("other.ink"), "(def value 1)").unwrap();
+    let other = root.join("away/other-model.ink");
+    std::fs::write(&other, "(import \"other.ink\")").unwrap();
+    assert!(Doc::load_file_in(&CORE, &other, &[]).is_err());
+    std::fs::create_dir(root.join("away/.ink")).unwrap();
+    std::fs::write(root.join("away/.ink/origin.json"), "{}").unwrap();
+    assert!(load().is_err(), "a published project needs an explicitly provided catalog");
+    assert_eq!(size(&Doc::load_file_importing(&CORE, &model, &[], &[root]).unwrap()), 3.0);
+}
+
+#[test]
 fn a_load_given_import_dirs_finds_imports_there_alone() {
     let dir = Scratch::new("import-dirs");
     let (one, two, model) = (catalog(&dir, "one", 1.0), catalog(&dir, "two", 2.0), away(&dir));

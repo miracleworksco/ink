@@ -39,6 +39,7 @@ pub const SEEN: MeshHow = MeshHow {
     paint_color_only: false,
     paint_transmission_only: false,
     first_color_only: false,
+    picture: false,
     stl: false,
 };
 

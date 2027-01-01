@@ -397,6 +397,42 @@ fn a_charger_needs_the_packs_full_voltage() {
 }
 
 #[test]
+fn a_plug_fitted_to_a_port_reads_the_gauge_of_each_wire() {
+    let s = Scratch::new("fitted-gauge");
+    s.model("plug.json", r#"{"contact-current":{"source":"test","wire-port":"wires","at-awg":24}}"#);
+    s.model(
+        "plug.ink",
+        r#"(import "std")
+(body part (shape (box-bounds -3 3 -2 2 0 5)) (attr spec (read-json "plug.json"))
+  (frame mate (at (rot-x 180)))
+  (port wires (at (move 0 0 5)) (pins 1 2) (pitch 2) (limit 2A 100V))
+  (port contacts (at (rot-x 180)) (pins 1 2) (pitch 2) (limit 2A 100V))
+  (joins wires contacts))"#,
+    );
+    let file = s.model(
+        "case.ink",
+        r#"(import "std")
+(import "plug.ink" as ph)
+(body board (shape (box-bounds -10 10 -5 5 -2 0))
+  (port source (at) (pins + -) (pitch 2) (mates ph.part) (gives (+ -) 24V 1A (trip 1.5A))))
+(body lamp (shape (box-bounds -10 10 -5 5 0 2))
+  (port in (at (rot-x 180)) (pins + -) (pitch 2) (takes (+ -) 24V 0.5A)))
+(assembly root (instance pcb board) (instance load lamp (at (move 0 0 100)))
+  (wiring loom
+    (wire red pcb/source/+ load/in/+ (fep-wire 24))
+    (wire black pcb/source/- load/in/- (fep-wire 26))))"#,
+    );
+    let d = s.ink(["require", &file, "--name", "wiring:current/*", "--name", "wiring:protected/*"]).any();
+    let rows = d["requirements"].as_array().unwrap();
+    for what in ["current", "protected"] {
+        let name = format!("wiring:{what}/root/loom/pcb.source-plug/wires/1");
+        let r = rows.iter().find(|r| r["name"] == name).unwrap();
+        assert!(r["why"] == "no fault found" && r["notes"][0].as_str().unwrap().contains("2 A on 24 AWG"), "{r}");
+    }
+    assert!(rows.iter().any(|r| r["verdict"] == "not available" && r["lacks"][0]["figure"] == "what one contact of {} may carry on 26 AWG"), "{rows:?}");
+}
+
+#[test]
 fn a_fixed_lead_and_its_crimp_are_distinct_from_the_contact_they_meet() {
     let s = Scratch::new("lead-current");
     let model = |leads: &str, end: &str| {
@@ -438,6 +474,85 @@ fn a_fixed_lead_and_its_crimp_are_distinct_from_the_contact_they_meet() {
     assert!(small["requirements"].as_array().unwrap().iter().any(|r| r["name"] == "wiring:root/fits" && r["verdict"] == "no"), "{}", pretty(&small));
     assert!(rows(&small).iter().any(|r| r["notes"].to_string().contains("what its contacts carry")));
     assert!(check(known, "(limit as-wire)")["error"]["message"].as_str().unwrap().contains("needs (takes-wire"));
+}
+
+#[test]
+fn pin_maps_check_fixed_connections_only() {
+    let s = Scratch::new("pin-map");
+    let wires = r#"(wire feed psu/out/+ stop/c/11 (pvc-wire 20 "red")) (wire lit stop/c/12 lamp/in/+ (pvc-wire 20 "red"))"#;
+    let cases = [
+        ("right", "(root/psu/out/+ root/stop/c/11) (root/lamp/in/+ root/stop/c/12)", "not settled", "distinct nets"),
+        ("swapped", "(root/psu/out/+ root/stop/c/12) (root/lamp/in/+ root/stop/c/11)", "no", "reaches root/stop/c/11"),
+        ("switch", "(root/psu/out/+ root/lamp/in/+)", "no", "no fixed connection"),
+        ("same", "(root/stop/c/11 root/stop/c/11)", "no", "same pin"),
+        ("joined", "(root/psu/out/+ root/stop/c/11) (root/stop/c/11 root/psu/out/+)", "no", "share a net"),
+        ("unplaced", "(supply/out/+ root/stop/c/11)", "no", "not a pin of this machine"),
+    ];
+    for (name, pairs, verdict, why) in cases {
+        let text = lit(wires, &format!("(require harness (pin-map {pairs}))"));
+        let j = s.ink(["require", &s.model(&format!("{name}.ink"), &text)]).run().json();
+        let row = j["requirements"].as_array().unwrap().iter().find(|r| r["name"] == "harness").unwrap();
+        assert_eq!(row["verdict"], verdict, "{row}");
+        assert!(row["notes"].to_string().contains(why), "{row}");
+    }
+}
+
+/// A misspelt pin must not turn the check off, even if another pair is right.
+#[test]
+fn a_pin_map_must_name_real_pins() {
+    let s = Scratch::new("pin-map-typo");
+    let alone = r#"(import "std")
+(body brd (shape (box-bounds -8 8 -10 10 0 20)) (port p (at) (pins A B) (pitch 6)))
+(require harness (pin-map (brd/p/A brd/p/B)))"#;
+    let j = s.ink(["check", &s.model("alone.ink", alone), "--stage", "proof"]).err();
+    assert!(j["error"]["message"].as_str().is_some_and(|m| m.contains("pin-map needs a machine")), "{j}");
+    for (pin, why) in [("stop/c/21", "has no pin '21'"), ("stop/C/11", "has no port 'C'"), ("stop/c", "needs one pin"), ("bad/c/11", "names no pin")] {
+        let text = lit("", &format!("(require harness (pin-map (root/psu/out/- root/lamp/in/-) (root/psu/out/+ root/{pin})))"));
+        let j = s.ink(["check", &s.model("typo.ink", &text), "--stage", "proof"]).err();
+        assert!(j["error"]["message"].as_str().is_some_and(|m| m.contains(why)), "{pin}: {j}");
+    }
+}
+
+/// A pin may be named by the port an assembly passes on.
+#[test]
+fn a_pin_map_reads_ports_passed_on_and_every_pair() {
+    let s = Scratch::new("pin-map-names");
+    let ask = |name: &str, pairs: &str| {
+        let text = format!(
+            r#"(import "std")
+(body sock (shape (box-bounds -8 8 -5 5 -5 0)) (port p (at) (pins A B) (pitch 6)))
+(body plug (shape (box-bounds -8 8 -5 5 0 5)) (port q (at (rot-x 180)) (pins A B) (pitch 6)))
+(assembly mod (instance g plug) (port enc (frame-of g q)))
+(assembly root (instance s sock) (instance g mod) (wiring loom (mate s/p g/enc)))
+(require harness (pin-map {pairs}))"#
+        );
+        let j = s.ink(["require", &s.model(&format!("{name}.ink"), &text)]).run().json();
+        let row = j["requirements"].as_array().unwrap_or_else(|| panic!("{}", pretty(&j))).iter().find(|r| r["name"] == "harness").unwrap();
+        (row["verdict"].as_str().unwrap().to_string(), row["notes"].to_string())
+    };
+    for port in ["g/enc", "g/g/q"] {
+        assert_eq!(ask("right", &format!("(root/s/p/A root/{port}/A) (root/s/p/B root/{port}/B)")).0, "not settled", "{port}");
+        let (verdict, why) = ask("wrong", &format!("(root/s/p/B root/{port}/B) (root/s/p/A root/{port}/B)"));
+        assert!(verdict == "no" && why.contains("root/s/p/A has no fixed connection to root/g/g/q/B"), "{port}: {verdict} {why}");
+    }
+}
+
+/// A pin whose name has a space is named in quotes, as a wire names it.
+#[test]
+fn a_pin_map_takes_the_quoted_paths_a_wire_takes() {
+    let s = Scratch::new("pin-map-quoted");
+    for (name, on_a, on_b, verdict) in [("right", "A 1", "B 1", "not settled"), ("swapped", "B 1", "A 1", "no")] {
+        let text = format!(
+            r#"(import "std")
+(body sock (shape (box-bounds -8 8 -5 5 -5 0)) (port p (at) (pins "A 1" "B 1") (pitch 6)))
+(body plug (shape (box-bounds -8 8 -5 5 0 5)) (port q (at (rot-x 180)) (pins "A 1" "B 1") (pitch 6)))
+(assembly root (instance s sock) (instance g plug) (wiring loom (mate s/p g/q)))
+(require harness (pin-map ("root/s/p/A 1" "root/g/q/{on_a}") ("root/s/p/B 1" "root/g/q/{on_b}")))"#
+        );
+        let j = s.ink(["require", &s.model(&format!("{name}.ink"), &text)]).run().json();
+        let row = j["requirements"].as_array().unwrap_or_else(|| panic!("{}", pretty(&j))).iter().find(|r| r["name"] == "harness").unwrap();
+        assert_eq!(row["verdict"], verdict, "{row}");
+    }
 }
 
 /// A wiring is searched for faults and never called safe: nothing it says is a yes, a proof passes beside it and says so,

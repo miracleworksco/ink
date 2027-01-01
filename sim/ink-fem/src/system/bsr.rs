@@ -75,14 +75,9 @@ fn rows_of_cell(sys: &System, row_of: &[u32], c: &SimCell, single: &mut [(u32, f
     }
 }
 
-/// Each row's incident cells in CSR (`cell_off`, `cell_list`), cells ascending.
-fn incident_cells(sys: &System, row_of: &[u32], n_rows: usize) -> (Vec<u32>, Vec<u32>) {
-    incident_of(sys, row_of, n_rows, 0..sys.cells.len() as u32)
-}
-
 /// Each row's incident cells among `cells` in CSR, as places in `cells`, ascending.
 pub(crate) fn incident_of(sys: &System, row_of: &[u32], n_rows: usize, cells: impl Iterator<Item = u32>) -> (Vec<u32>, Vec<u32>) {
-    let mut deg = vec![0u32; n_rows];
+    let mut cell_off = vec![0u32; n_rows + 1];
     let mut active_cells: Vec<(u32, u32)> = Vec::new();
     let mut touched: Vec<u32> = Vec::with_capacity(32);
     let mut single = [(0u32, 1.0)];
@@ -91,22 +86,25 @@ pub(crate) fn incident_of(sys: &System, row_of: &[u32], n_rows: usize, cells: im
         if !touched.is_empty() {
             active_cells.push((at as u32, ci));
             for &r in &touched {
-                deg[r as usize] += 1;
+                cell_off[r as usize + 1] += 1;
             }
         }
     }
-    let mut cell_off = vec![0u32; n_rows + 1];
-    for i in 0..n_rows {
-        cell_off[i + 1] = cell_off[i] + deg[i];
+    // Each row's count becomes its write cursor. Filling the row advances that
+    // cursor from its start to its final end offset, leaving cell_off[0] at zero.
+    let mut total = 0;
+    for end in &mut cell_off[1..] {
+        let count = *end;
+        *end = total;
+        total += count;
     }
-    let mut cell_list = vec![0u32; cell_off[n_rows] as usize];
-    let mut cursor = cell_off[..n_rows].to_vec();
+    let mut cell_list = vec![0u32; total as usize];
     for &(at, ci) in &active_cells {
         rows_of_cell(sys, row_of, &sys.cells[ci as usize], &mut single, &mut touched);
         for &r in &touched {
-            let pos = cursor[r as usize] as usize;
-            cell_list[pos] = at;
-            cursor[r as usize] = (pos + 1) as u32;
+            let end = &mut cell_off[r as usize + 1];
+            cell_list[*end as usize] = at;
+            *end += 1;
         }
     }
     (cell_off, cell_list)
@@ -152,21 +150,42 @@ pub(crate) struct BsrIncidence {
     cell_list: Vec<u32>,
 }
 
+impl BsrIncidence {
+    fn cells(&self, row: usize) -> &[u32] {
+        &self.cell_list[self.cell_off[row] as usize..self.cell_off[row + 1] as usize]
+    }
+}
+
+/// Drop the node-to-row map before allocating the matrix.
+fn indexed_rows(sys: &System, nodes: usize, keep: impl Fn(usize) -> bool) -> (Vec<u32>, BsrIncidence) {
+    let (row_nodes, row_of) = rows(sys, nodes, keep);
+    if row_nodes.is_empty() {
+        return (row_nodes, BsrIncidence { cell_off: vec![0], cell_list: Vec::new() });
+    }
+    let (cell_off, cell_list) = incident_of(sys, &row_of, row_nodes.len(), 0..sys.cells.len() as u32);
+    (row_nodes, BsrIncidence { cell_off, cell_list })
+}
+
 /// Builds an `ExteriorBsr3` covering every non-hanging node (keeping every structural neighbour
 /// column regardless of current numerical values) together with its row-to-cell incidence so
 /// `update_bsr3_vals` can refresh `vals` in place when cell stiffness multipliers change.
 pub(super) fn build_all_bsr3_with_incidence(sys: &System, nodes: usize) -> (ExteriorBsr3, BsrIncidence) {
-    let (row_nodes, ext_id) = rows(sys, nodes, |_| true);
-    let n_ext = row_nodes.len();
-    if n_ext == 0 {
-        return (ExteriorBsr3 { row_nodes, row_ptr: vec![0], col_idx: Vec::new(), vals: vec![0.0] }, BsrIncidence { cell_off: vec![0], cell_list: Vec::new() });
-    }
-    let (cell_off, cell_list) = incident_cells(sys, &ext_id, n_ext);
-    let (row_ptr, col_idx, mut vals) = chunked_rows(n_ext, 18, 9, |rows, lens, cols, vals| {
+    let (row_nodes, inc) = indexed_rows(sys, nodes, |_| true);
+    (assemble_bsr3(sys, row_nodes, &inc, true), inc)
+}
+
+pub(super) fn build_exterior_bsr3(sys: &System, nodes: usize, is_interior: &[bool]) -> ExteriorBsr3 {
+    let (row_nodes, inc) = indexed_rows(sys, nodes, |n| !is_interior[n]);
+    assemble_bsr3(sys, row_nodes, &inc, false)
+}
+
+fn assemble_bsr3(sys: &System, row_nodes: Vec<u32>, inc: &BsrIncidence, keep_zeros: bool) -> ExteriorBsr3 {
+    let (row_ptr, col_idx, mut vals) = chunked_rows(row_nodes.len(), 18, 9, |rows, lens, cols, vals| {
         let mut nbrs: Vec<(u32, [f64; 9])> = Vec::with_capacity(32);
         let mut single_a = [(0u32, 1.0)];
         let mut single_b = [(0u32, 1.0)];
 
+        /// Adds `w` times corner pair (a, b)'s 3x3 block of `k` to column `col`'s.
         #[inline(always)]
         fn add_block(nbrs: &mut Vec<(u32, [f64; 9])>, col: u32, k: &[f64], a: usize, b: usize, w: f64) {
             let add: [f64; 9] = std::array::from_fn(|i| w * k[(b * 3 + i / 3) * 24 + a * 3 + i % 3]);
@@ -179,8 +198,7 @@ pub(super) fn build_all_bsr3_with_incidence(sys: &System, nodes: usize) -> (Exte
         for eid in rows {
             let ga = row_nodes[eid];
             nbrs.clear();
-            let cs = &cell_list[cell_off[eid] as usize..cell_off[eid + 1] as usize];
-            for &ci in cs {
+            for &ci in inc.cells(eid) {
                 let c = &sys.cells[ci as usize];
                 let (k, s) = sys.matrix(c);
                 if !sys.hangs(c) {
@@ -209,15 +227,19 @@ pub(super) fn build_all_bsr3_with_incidence(sys: &System, nodes: usize) -> (Exte
                 }
             }
             nbrs.sort_unstable_by_key(|x| x.0);
+            let mut count = 0u32;
             for &(col, blk) in &nbrs {
-                cols.push(col);
-                vals.extend_from_slice(&blk);
+                if keep_zeros || blk.iter().any(|&v| v != 0.0) {
+                    cols.push(col);
+                    vals.extend_from_slice(&blk);
+                    count += 1;
+                }
             }
-            lens.push(nbrs.len() as u32);
+            lens.push(count);
         }
     });
     vals.push(0.0);
-    (ExteriorBsr3 { row_nodes, row_ptr, col_idx, vals }, BsrIncidence { cell_off, cell_list })
+    ExteriorBsr3 { row_nodes, row_ptr, col_idx, vals }
 }
 
 /// Refreshes `bsr.vals` in place for updated cell matrices/multipliers without rebuilding sparsity.
@@ -229,8 +251,6 @@ pub(super) fn update_bsr3_vals(bsr: &mut ExteriorBsr3, sys: &System, inc: &BsrIn
     let row_nodes = &bsr.row_nodes;
     let row_ptr = &bsr.row_ptr;
     let col_idx = &bsr.col_idx;
-    let cell_off = &inc.cell_off;
-    let cell_list = &inc.cell_list;
     let vp = Ptr(bsr.vals.as_mut_ptr());
 
     const ROW_CHUNK: usize = 512;
@@ -248,8 +268,7 @@ pub(super) fn update_bsr3_vals(bsr: &mut ExteriorBsr3, sys: &System, inc: &BsrIn
             // SAFETY: each row `eid` owns the disjoint slice `s*9 .. e*9` of `bsr.vals`.
             let rvals = unsafe { std::slice::from_raw_parts_mut(vp.0.add(s * 9), (e - s) * 9) };
             rvals.fill(0.0);
-            let cs = &cell_list[cell_off[eid] as usize..cell_off[eid + 1] as usize];
-            for &ci in cs {
+            for &ci in inc.cells(eid) {
                 let c = &sys.cells[ci as usize];
                 let (k, scale) = sys.matrix(c);
                 if !sys.hangs(c) {
@@ -306,77 +325,6 @@ pub(super) fn update_bsr3_vals(bsr: &mut ExteriorBsr3, sys: &System, inc: &BsrIn
     } else {
         (0..n_chunks).for_each(run_chunk);
     }
-}
-
-pub(super) fn build_exterior_bsr3(sys: &System, nodes: usize, is_interior: &[bool]) -> ExteriorBsr3 {
-    let (row_nodes, ext_id) = rows(sys, nodes, |n| !is_interior[n]);
-    let n_ext = row_nodes.len();
-    if n_ext == 0 {
-        return ExteriorBsr3 { row_nodes, row_ptr: vec![0], col_idx: Vec::new(), vals: vec![0.0] };
-    }
-    let (cell_off, cell_list) = incident_cells(sys, &ext_id, n_ext);
-    // Per-row 3x3 block assembly.
-    let (row_ptr, col_idx, mut vals) = chunked_rows(n_ext, 18, 9, |rows, lens, cols, vals| {
-        let mut nbrs: Vec<(u32, [f64; 9])> = Vec::with_capacity(32);
-        let mut single_a = [(0u32, 1.0)];
-        let mut single_b = [(0u32, 1.0)];
-
-        /// Adds `w` times corner pair (a, b)'s 3x3 block of `k` to column `col`'s.
-        #[inline(always)]
-        fn add_block(nbrs: &mut Vec<(u32, [f64; 9])>, col: u32, k: &[f64], a: usize, b: usize, w: f64) {
-            let add: [f64; 9] = std::array::from_fn(|i| w * k[(b * 3 + i / 3) * 24 + a * 3 + i % 3]);
-            match nbrs.iter_mut().find(|nb| nb.0 == col) {
-                Some((_, blk)) => blk.iter_mut().zip(add).for_each(|(x, y)| *x += y),
-                None => nbrs.push((col, add)),
-            }
-        }
-
-        for eid in rows {
-            let ga = row_nodes[eid];
-            nbrs.clear();
-            let cs = &cell_list[cell_off[eid] as usize..cell_off[eid + 1] as usize];
-            for &ci in cs {
-                let c = &sys.cells[ci as usize];
-                let (k, s) = sys.matrix(c);
-                if !sys.hangs(c) {
-                    for a in 0..8 {
-                        if c.nodes[a] == ga {
-                            for b in 0..8 {
-                                add_block(&mut nbrs, c.nodes[b], k, a, b, s);
-                            }
-                        }
-                    }
-                } else {
-                    for a in 0..8 {
-                        let ma = sys.node_masters(c.nodes[a], &mut single_a);
-                        for &(m, wa) in ma {
-                            if m == ga {
-                                let swa = s * wa;
-                                for b in 0..8 {
-                                    let mb = sys.node_masters(c.nodes[b], &mut single_b);
-                                    for &(gb, wb) in mb {
-                                        add_block(&mut nbrs, gb, k, a, b, swa * wb);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            nbrs.sort_unstable_by_key(|x| x.0);
-            let mut count = 0u32;
-            for &(col, blk) in &nbrs {
-                if blk.iter().any(|&v| v != 0.0) {
-                    cols.push(col);
-                    vals.extend_from_slice(&blk);
-                    count += 1;
-                }
-            }
-            lens.push(count);
-        }
-    });
-    vals.push(0.0);
-    ExteriorBsr3 { row_nodes, row_ptr, col_idx, vals }
 }
 
 pub(super) fn apply_bsr3<const M: usize>(bsr: &ExteriorBsr3, x: &[&[f64]; M], yp: &[Ptr; M], tier: Simd) {
@@ -489,13 +437,8 @@ pub(super) struct ExteriorCsr1 {
 }
 
 pub(super) fn build_exterior_csr1(sys: &System, nodes: usize, is_interior: &[bool]) -> ExteriorCsr1 {
-    let (row_nodes, ext_id) = rows(sys, nodes, |n| !is_interior[n]);
-    let n_ext = row_nodes.len();
-    if n_ext == 0 {
-        return ExteriorCsr1 { row_nodes, row_ptr: vec![0], col_idx: Vec::new(), vals: Vec::new() };
-    }
-    let (cell_off, cell_list) = incident_cells(sys, &ext_id, n_ext);
-    let (row_ptr, col_idx, vals) = chunked_rows(n_ext, 18, 1, |rows, lens, cols, vals| {
+    let (row_nodes, inc) = indexed_rows(sys, nodes, |n| !is_interior[n]);
+    let (row_ptr, col_idx, vals) = chunked_rows(row_nodes.len(), 18, 1, |rows, lens, cols, vals| {
         let mut nbrs: Vec<(u32, f64)> = Vec::with_capacity(32);
         let mut single_a = [(0u32, 1.0)];
         let mut single_b = [(0u32, 1.0)];
@@ -511,8 +454,7 @@ pub(super) fn build_exterior_csr1(sys: &System, nodes: usize, is_interior: &[boo
         for eid in rows {
             let ga = row_nodes[eid];
             nbrs.clear();
-            let cs = &cell_list[cell_off[eid] as usize..cell_off[eid + 1] as usize];
-            for &ci in cs {
+            for &ci in inc.cells(eid) {
                 let c = &sys.cells[ci as usize];
                 let (k, s) = sys.matrix(c);
                 if !sys.hangs(c) {

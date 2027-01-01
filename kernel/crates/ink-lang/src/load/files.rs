@@ -51,9 +51,9 @@ pub(crate) struct Stamp {
     pub(crate) file: (u64, u64),
 }
 
-/// The stamp of the file at `path`: none for what is no file, or where the system keeps only the date anyone may set
-/// (its bytes must tell).
-pub(crate) fn stamp(path: &Path) -> std::io::Result<Option<Stamp>> {
+/// Only trust a stamp that predates the read by two seconds. On a coarse clock two saves can have the same
+/// length and both times, even if the file was replaced and its inode reused. Compare the bytes in that case.
+pub(crate) fn stamp(path: &Path, began: SystemTime) -> std::io::Result<Option<Stamp>> {
     let meta = std::fs::metadata(path)?;
     if !meta.is_file() {
         return Ok(None);
@@ -68,7 +68,9 @@ pub(crate) fn stamp(path: &Path) -> std::io::Result<Option<Stamp>> {
     let (changed, file) = (change_time(path)?, (0, 0));
     #[cfg(not(any(unix, windows)))]
     let (changed, file) = (None, (0, 0));
-    Ok(changed.zip(meta.modified().ok()).map(|(changed, modified)| Stamp { len: meta.len(), modified, changed, file }))
+    let Some((changed, modified)) = changed.zip(meta.modified().ok()) else { return Ok(None) };
+    let old = |t| began.duration_since(t).is_ok_and(|d| d.as_secs() >= 2);
+    Ok((old(changed) && old(modified)).then_some(Stamp { len: meta.len(), modified, changed, file }))
 }
 
 /// Std does not say it yet (`windows_change_time`). None on a disk that keeps none (FAT).

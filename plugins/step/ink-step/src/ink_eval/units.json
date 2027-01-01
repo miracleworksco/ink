@@ -1,0 +1,782 @@
+{
+ "mm": {
+  "quantity": "Length",
+  "scale": 1.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "cm": {
+  "quantity": "Length",
+  "scale": 10.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "m": {
+  "quantity": "Length",
+  "scale": 1000.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "um": {
+  "quantity": "Length",
+  "scale": 0.001,
+  "zero": 0.0,
+  "angle": false
+ },
+ "in": {
+  "quantity": "Length",
+  "scale": 25.4,
+  "zero": 0.0,
+  "angle": false
+ },
+ "ft": {
+  "quantity": "Length",
+  "scale": 304.8,
+  "zero": 0.0,
+  "angle": false
+ },
+ "thou": {
+  "quantity": "Length",
+  "scale": 0.0254,
+  "zero": 0.0,
+  "angle": false
+ },
+ "mil": {
+  "quantity": "Length",
+  "scale": 0.0254,
+  "zero": 0.0,
+  "angle": false
+ },
+ "mm2": {
+  "quantity": "Area",
+  "scale": 1.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "cm2": {
+  "quantity": "Area",
+  "scale": 100.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "m2": {
+  "quantity": "Area",
+  "scale": 1000000.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "in2": {
+  "quantity": "Area",
+  "scale": 645.16,
+  "zero": 0.0,
+  "angle": false
+ },
+ "ft2": {
+  "quantity": "Area",
+  "scale": 92903.04000000001,
+  "zero": 0.0,
+  "angle": false
+ },
+ "mm3": {
+  "quantity": "Volume",
+  "scale": 1.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "cm3": {
+  "quantity": "Volume",
+  "scale": 1000.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "m3": {
+  "quantity": "Volume",
+  "scale": 1000000000.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "mL": {
+  "quantity": "Volume",
+  "scale": 1000.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "L": {
+  "quantity": "Volume",
+  "scale": 1000000.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "in3": {
+  "quantity": "Volume",
+  "scale": 16387.064,
+  "zero": 0.0,
+  "angle": false
+ },
+ "ft3": {
+  "quantity": "Volume",
+  "scale": 28316846.592000004,
+  "zero": 0.0,
+  "angle": false
+ },
+ "g": {
+  "quantity": "Mass",
+  "scale": 1.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "mg": {
+  "quantity": "Mass",
+  "scale": 0.001,
+  "zero": 0.0,
+  "angle": false
+ },
+ "kg": {
+  "quantity": "Mass",
+  "scale": 1000.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "lb": {
+  "quantity": "Mass",
+  "scale": 453.59237,
+  "zero": 0.0,
+  "angle": false
+ },
+ "oz": {
+  "quantity": "Mass",
+  "scale": 28.349523125,
+  "zero": 0.0,
+  "angle": false
+ },
+ "g/mm3": {
+  "quantity": "Density",
+  "scale": 1.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "g/cm3": {
+  "quantity": "Density",
+  "scale": 0.001,
+  "zero": 0.0,
+  "angle": false
+ },
+ "kg/m3": {
+  "quantity": "Density",
+  "scale": 1e-06,
+  "zero": 0.0,
+  "angle": false
+ },
+ "lb/in3": {
+  "quantity": "Density",
+  "scale": 0.027679904710203124,
+  "zero": 0.0,
+  "angle": false
+ },
+ "lb/ft3": {
+  "quantity": "Density",
+  "scale": 1.6018463373960138e-05,
+  "zero": 0.0,
+  "angle": false
+ },
+ "N": {
+  "quantity": "Force",
+  "scale": 1.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "kN": {
+  "quantity": "Force",
+  "scale": 1000.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "lbf": {
+  "quantity": "Force",
+  "scale": 4.4482216152605,
+  "zero": 0.0,
+  "angle": false
+ },
+ "MPa": {
+  "quantity": "Pressure",
+  "scale": 1.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "Pa": {
+  "quantity": "Pressure",
+  "scale": 1e-06,
+  "zero": 0.0,
+  "angle": false
+ },
+ "kPa": {
+  "quantity": "Pressure",
+  "scale": 0.001,
+  "zero": 0.0,
+  "angle": false
+ },
+ "GPa": {
+  "quantity": "Pressure",
+  "scale": 1000.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "bar": {
+  "quantity": "Pressure",
+  "scale": 0.1,
+  "zero": 0.0,
+  "angle": false
+ },
+ "psi": {
+  "quantity": "Pressure",
+  "scale": 0.006894757293168361,
+  "zero": 0.0,
+  "angle": false
+ },
+ "ksi": {
+  "quantity": "Pressure",
+  "scale": 6.894757293168361,
+  "zero": 0.0,
+  "angle": false
+ },
+ "Msi": {
+  "quantity": "Pressure",
+  "scale": 6894.757293168361,
+  "zero": 0.0,
+  "angle": false
+ },
+ "N*mm": {
+  "quantity": "Torque",
+  "scale": 1.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "N*m": {
+  "quantity": "Torque",
+  "scale": 1000.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "lbf*in": {
+  "quantity": "Torque",
+  "scale": 112.98482902761668,
+  "zero": 0.0,
+  "angle": false
+ },
+ "lbf*ft": {
+  "quantity": "Torque",
+  "scale": 1355.8179483314004,
+  "zero": 0.0,
+  "angle": false
+ },
+ "in*lbf": {
+  "quantity": "Torque",
+  "scale": 112.98482902761668,
+  "zero": 0.0,
+  "angle": false
+ },
+ "ft*lbf": {
+  "quantity": "Torque",
+  "scale": 1355.8179483314004,
+  "zero": 0.0,
+  "angle": false
+ },
+ "J": {
+  "quantity": "Torque",
+  "scale": 1000.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "kJ": {
+  "quantity": "Torque",
+  "scale": 1000000.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "Wh": {
+  "quantity": "Torque",
+  "scale": 3600000.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "mWh": {
+  "quantity": "Torque",
+  "scale": 3600.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "kWh": {
+  "quantity": "Torque",
+  "scale": 3600000000.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "degC": {
+  "quantity": "Temperature",
+  "scale": 1.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "degF": {
+  "quantity": "Temperature",
+  "scale": 0.5555555555555556,
+  "zero": 32.0,
+  "angle": false
+ },
+ "K": {
+  "quantity": "Temperature",
+  "scale": 1.0,
+  "zero": 273.15,
+  "angle": false
+ },
+ "s": {
+  "quantity": "Time",
+  "scale": 1.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "ms": {
+  "quantity": "Time",
+  "scale": 0.001,
+  "zero": 0.0,
+  "angle": false
+ },
+ "min": {
+  "quantity": "Time",
+  "scale": 60.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "h": {
+  "quantity": "Time",
+  "scale": 3600.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "Hz": {
+  "quantity": "Frequency",
+  "scale": 1.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "kHz": {
+  "quantity": "Frequency",
+  "scale": 1000.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "W": {
+  "quantity": "Power",
+  "scale": 1.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "mW": {
+  "quantity": "Power",
+  "scale": 0.001,
+  "zero": 0.0,
+  "angle": false
+ },
+ "kW": {
+  "quantity": "Power",
+  "scale": 1000.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "hp": {
+  "quantity": "Power",
+  "scale": 745.6998715822702,
+  "zero": 0.0,
+  "angle": false
+ },
+ "BTU/h": {
+  "quantity": "Power",
+  "scale": 0.2930710701722222,
+  "zero": 0.0,
+  "angle": false
+ },
+ "mm/s": {
+  "quantity": "Speed",
+  "scale": 1.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "m/s": {
+  "quantity": "Speed",
+  "scale": 1000.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "in/s": {
+  "quantity": "Speed",
+  "scale": 25.4,
+  "zero": 0.0,
+  "angle": false
+ },
+ "ft/s": {
+  "quantity": "Speed",
+  "scale": 304.8,
+  "zero": 0.0,
+  "angle": false
+ },
+ "ft/min": {
+  "quantity": "Speed",
+  "scale": 5.08,
+  "zero": 0.0,
+  "angle": false
+ },
+ "deg": {
+  "quantity": "Angle",
+  "scale": 1.0,
+  "zero": 0.0,
+  "angle": true
+ },
+ "rad": {
+  "quantity": "Angle",
+  "scale": 57.29577951308232,
+  "zero": 0.0,
+  "angle": true
+ },
+ "deg/s": {
+  "quantity": "AngularSpeed",
+  "scale": 1.0,
+  "zero": 0.0,
+  "angle": true
+ },
+ "rpm": {
+  "quantity": "AngularSpeed",
+  "scale": 6.0,
+  "zero": 0.0,
+  "angle": true
+ },
+ "rad/s": {
+  "quantity": "AngularSpeed",
+  "scale": 57.29577951308232,
+  "zero": 0.0,
+  "angle": true
+ },
+ "deg/s2": {
+  "quantity": "AngularAcceleration",
+  "scale": 1.0,
+  "zero": 0.0,
+  "angle": true
+ },
+ "rad/s2": {
+  "quantity": "AngularAcceleration",
+  "scale": 57.29577951308232,
+  "zero": 0.0,
+  "angle": true
+ },
+ "m/s2": {
+  "quantity": "Acceleration",
+  "scale": 1.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "mm/s2": {
+  "quantity": "Acceleration",
+  "scale": 0.001,
+  "zero": 0.0,
+  "angle": false
+ },
+ "ft/s2": {
+  "quantity": "Acceleration",
+  "scale": 0.3048,
+  "zero": 0.0,
+  "angle": false
+ },
+ "in/s2": {
+  "quantity": "Acceleration",
+  "scale": 0.0254,
+  "zero": 0.0,
+  "angle": false
+ },
+ "mm3/s": {
+  "quantity": "FlowRate",
+  "scale": 1.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "mL/s": {
+  "quantity": "FlowRate",
+  "scale": 1000.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "mL/min": {
+  "quantity": "FlowRate",
+  "scale": 16.666666666666668,
+  "zero": 0.0,
+  "angle": false
+ },
+ "L/s": {
+  "quantity": "FlowRate",
+  "scale": 1000000.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "L/min": {
+  "quantity": "FlowRate",
+  "scale": 16666.666666666668,
+  "zero": 0.0,
+  "angle": false
+ },
+ "in3/s": {
+  "quantity": "FlowRate",
+  "scale": 16387.064,
+  "zero": 0.0,
+  "angle": false
+ },
+ "gpm": {
+  "quantity": "FlowRate",
+  "scale": 63090.19639999999,
+  "zero": 0.0,
+  "angle": false
+ },
+ "cfm": {
+  "quantity": "FlowRate",
+  "scale": 471947.44320000004,
+  "zero": 0.0,
+  "angle": false
+ },
+ "Pa*s": {
+  "quantity": "Viscosity",
+  "scale": 1.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "mPa*s": {
+  "quantity": "Viscosity",
+  "scale": 0.001,
+  "zero": 0.0,
+  "angle": false
+ },
+ "cP": {
+  "quantity": "Viscosity",
+  "scale": 0.001,
+  "zero": 0.0,
+  "angle": false
+ },
+ "W/m/K": {
+  "quantity": "Conductivity",
+  "scale": 1.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "BTU/h/ft/degF": {
+  "quantity": "Conductivity",
+  "scale": 1.730734666371391,
+  "zero": 0.0,
+  "angle": false
+ },
+ "J/kg/K": {
+  "quantity": "Capacity",
+  "scale": 1.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "BTU/lb/degF": {
+  "quantity": "Capacity",
+  "scale": 4186.8,
+  "zero": 0.0,
+  "angle": false
+ },
+ "W/m2/K": {
+  "quantity": "FilmCoefficient",
+  "scale": 1.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "BTU/h/ft2/degF": {
+  "quantity": "FilmCoefficient",
+  "scale": 5.678263341113487,
+  "zero": 0.0,
+  "angle": false
+ },
+ "W/mm2": {
+  "quantity": "HeatFlux",
+  "scale": 1.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "W/in2": {
+  "quantity": "HeatFlux",
+  "scale": 0.0015500031000062,
+  "zero": 0.0,
+  "angle": false
+ },
+ "N/mm": {
+  "quantity": "Stiffness",
+  "scale": 1.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "lbf/in": {
+  "quantity": "Stiffness",
+  "scale": 0.17512683524647638,
+  "zero": 0.0,
+  "angle": false
+ },
+ "g*mm2": {
+  "quantity": "Inertia",
+  "scale": 1.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "kg*m2": {
+  "quantity": "Inertia",
+  "scale": 1000000000.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "lb*in2": {
+  "quantity": "Inertia",
+  "scale": 292639.65342919994,
+  "zero": 0.0,
+  "angle": false
+ },
+ "A": {
+  "quantity": "Current",
+  "scale": 1.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "mA": {
+  "quantity": "Current",
+  "scale": 0.001,
+  "zero": 0.0,
+  "angle": false
+ },
+ "uA": {
+  "quantity": "Current",
+  "scale": 1e-06,
+  "zero": 0.0,
+  "angle": false
+ },
+ "kA": {
+  "quantity": "Current",
+  "scale": 1000.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "V": {
+  "quantity": "Voltage",
+  "scale": 1.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "mV": {
+  "quantity": "Voltage",
+  "scale": 0.001,
+  "zero": 0.0,
+  "angle": false
+ },
+ "uV": {
+  "quantity": "Voltage",
+  "scale": 1e-06,
+  "zero": 0.0,
+  "angle": false
+ },
+ "kV": {
+  "quantity": "Voltage",
+  "scale": 1000.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "ohm": {
+  "quantity": "Resistance",
+  "scale": 1.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "mohm": {
+  "quantity": "Resistance",
+  "scale": 0.001,
+  "zero": 0.0,
+  "angle": false
+ },
+ "kohm": {
+  "quantity": "Resistance",
+  "scale": 1000.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "Mohm": {
+  "quantity": "Resistance",
+  "scale": 1000000.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "C": {
+  "quantity": "Charge",
+  "scale": 1.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "Ah": {
+  "quantity": "Charge",
+  "scale": 3600.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "mAh": {
+  "quantity": "Charge",
+  "scale": 3.6,
+  "zero": 0.0,
+  "angle": false
+ },
+ "F": {
+  "quantity": "Capacitance",
+  "scale": 1.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "mF": {
+  "quantity": "Capacitance",
+  "scale": 0.001,
+  "zero": 0.0,
+  "angle": false
+ },
+ "uF": {
+  "quantity": "Capacitance",
+  "scale": 1e-06,
+  "zero": 0.0,
+  "angle": false
+ },
+ "nF": {
+  "quantity": "Capacitance",
+  "scale": 1e-09,
+  "zero": 0.0,
+  "angle": false
+ },
+ "pF": {
+  "quantity": "Capacitance",
+  "scale": 1e-12,
+  "zero": 0.0,
+  "angle": false
+ },
+ "H": {
+  "quantity": "Inductance",
+  "scale": 1.0,
+  "zero": 0.0,
+  "angle": false
+ },
+ "mH": {
+  "quantity": "Inductance",
+  "scale": 0.001,
+  "zero": 0.0,
+  "angle": false
+ },
+ "uH": {
+  "quantity": "Inductance",
+  "scale": 1e-06,
+  "zero": 0.0,
+  "angle": false
+ },
+ "nH": {
+  "quantity": "Inductance",
+  "scale": 1e-09,
+  "zero": 0.0,
+  "angle": false
+ }
+}

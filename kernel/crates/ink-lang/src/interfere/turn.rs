@@ -68,7 +68,7 @@ pub(super) fn question(v: &mut ModelView, items: [&Item; 2], world: &Question) -
 impl Frame {
     // Projection can discard the carrier parameter entirely. Choose a real
     // point in its span and report it along with the surviving parameters.
-    pub fn point(&self, g: &Graph, ctx: &Ctx, params: &[(u32, f64)], p: V3) -> (Ctx, V3) {
+    pub fn pose(&self, g: &Graph, ctx: &Ctx, params: &[(u32, f64)]) -> (Ctx, Rigid) {
         let mut at = ctx.clone();
         for s in ctx.p_spans.iter().filter(|s| !s.derived) {
             at.params[s.k as usize] = params.iter().find(|(k, _)| *k == s.k).map_or_else(|| span_mid(s.span), |p| p.1);
@@ -76,7 +76,7 @@ impl Frame {
         let at = at.point();
         let num = |n| eval_point(&Tape::new(g, n), &at, [0.0; 3]);
         let map = Rigid { r: self.to_world.r.map(|row| row.map(num)), t: self.to_world.t.map(num) };
-        (at, map.apply(p))
+        (at, map)
     }
 
     pub fn confirmed(&self, g: &Graph, ctx: &Ctx, p: &Proof) -> Option<Proof> {
@@ -84,14 +84,15 @@ impl Frame {
         out.loose.clear();
         match &mut out.verdict {
             Verdict::Disproven { witness, params, value, .. } => {
-                let (at, w) = self.point(g, ctx, params, *witness);
+                let (at, map) = self.pose(g, ctx, params);
+                let w = map.apply(*witness);
                 let world = Arc::new(Tape::new(g, self.world));
                 if !claims::contains_ball(&world, &at, w, p.tol) {
                     return None;
                 }
                 *params = at.p_spans.values(&at.params);
                 *witness = w;
-                *value = eval_point(&world, &at, w);
+                (*value, out.deepest) = claims::bound_depth(&world, &at, w, p.deepest.map(|(point, _)| map.apply(point)));
             }
             Verdict::Unknown { cell, .. } => *cell = None,
             Verdict::Proven => {}

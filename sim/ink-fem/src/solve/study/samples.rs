@@ -6,7 +6,7 @@ use crate::eval::{Ctx, eval_points};
 use crate::gaps::Around;
 use crate::occupancy::{Classified, Cov, at_xi, occupied_spread, occupied_spread_with_raw, spread_moments};
 use crate::octree::Cell;
-use crate::surface::{Facet, part_surface, part_surface_filtered, surface_samples};
+use crate::surface::{Facet, conforming_surface, part_surface, part_surface_filtered, surface_samples};
 use crate::tape::Tape;
 use crate::{Fix, Held, RegionSel};
 use ink_core::{V3, interval, v3};
@@ -379,6 +379,11 @@ impl<'a> Study<'a> {
     pub(in crate::solve) fn whole_surface(&self, split: &[([i64; 3], u8)]) -> Vec<Facet> {
         let Study { s, ctx, ref grid, ref local, .. } = *self;
         part_surface(&s.shape, Some(local), ctx, grid, s.lo, s.hi, split)
+    }
+
+    pub(in crate::solve) fn conforming_surface(&self, split: &[([i64; 3], u8)]) -> Vec<Facet> {
+        let Study { s, ctx, ref grid, ref local, .. } = *self;
+        conforming_surface(&s.shape, local, ctx, grid, s.lo, s.hi, split)
     }
 
     pub(in crate::solve) fn whole_surface_near(&self, split: &[([i64; 3], u8)], regions: &[&Tape]) -> Vec<Facet> {

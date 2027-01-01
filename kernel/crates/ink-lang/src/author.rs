@@ -504,11 +504,9 @@ impl Doc {
         }
         if let Callable::Builtin(name) = f
             && let Some(Builtin::Variadic(_)) = builtin(name)
+            && items.iter().all(|v| matches!(v, Value::Field(..)))
         {
-            let ids: Option<Vec<NodeId>> = items.iter().map(|v| if let Value::Field(n, _) = v { Some(*n) } else { None }).collect();
-            if ids.is_some() {
-                return self.apply_builtin(name, items.to_vec(), at);
-            }
+            return self.apply_builtin(name, items, at);
         }
         let (m, mark) = (items.len() / 2, self.lists.mark());
         let a = self.reduce_values(f, &items[..m], at)?;
@@ -854,7 +852,7 @@ fn read_json_cached(path: &Path) -> Result<(Arc<[u8]>, crate::Data, u128, u128),
     const MAX_KEPT: usize = 4096;
     static KEPT: Mutex<Option<HashMap<PathBuf, Entry>>> = Mutex::new(None);
 
-    let (now, id) = (load::stamp(path).map_err(JsonReadErr::Io)?, canonical(path));
+    let (now, id) = (load::stamp(path, std::time::SystemTime::now()).map_err(JsonReadErr::Io)?, canonical(path));
     let label = crate::load::source_name(path);
     let kept = |same: &dyn Fn(&Entry) -> bool| {
         let mut all = KEPT.lock().unwrap_or_else(|e| e.into_inner());

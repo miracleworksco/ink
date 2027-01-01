@@ -148,10 +148,10 @@ impl RegionSel {
     /// Each facet's share of the region and its centroid. The facet's share, not a box's round
     /// its centroid: that box is half outside the part, so a thin slab caught half the face.
     fn on_surface(&self, ctx: &Ctx, facets: &[Facet], samples: &[V3], h: f64) -> Vec<(f64, V3)> {
-        self.surface_shares(ctx, facets, samples, h, &[])
+        self.surface_shares(ctx, facets, samples, h, &Default::default())
     }
 
-    fn surface_shares(&self, ctx: &Ctx, facets: &[Facet], samples: &[V3], h: f64, masks: &[&RegionSel]) -> Vec<(f64, V3)> {
+    fn surface_shares(&self, ctx: &Ctx, facets: &[Facet], samples: &[V3], h: f64, masks: &surface::FaceMasks) -> Vec<(f64, V3)> {
         match self {
             RegionSel::Face { .. } => {
                 let pts: Vec<V3> = facets.iter().map(|f| f.at).collect();
@@ -175,8 +175,15 @@ impl RegionSel {
                         let mean = (off[0] + off[1] + off[2]) / 3.0;
                         let corner: [V3; 3] = std::array::from_fn(|k| v3::add(f.corners[k], v3::scale(f.normal, 2.0 * off[k] - mean)));
                         let slack = (off[3] - mean).abs() + tie;
-                        let Self::Field(t) = masks.get(i).copied().unwrap_or(self) else { unreachable!() };
-                        region_share(t, ctx, corner, slack, tie)
+                        let f = &f.through(off);
+                        let face = f.face();
+                        let corner = if face.is_some() { f.corners } else { corner };
+                        let Self::Field(t) = masks.get(i).unwrap_or(self) else { unreachable!() };
+                        let (share, at) = if face.is_some() { surface::share_under(t, ctx, corner, face.as_ref(), tie) } else { region_share(t, ctx, corner, slack, tie) };
+                        // Between a round rim and its chord a facet runs past the part, where a region just clear
+                        // of the part would hold it.
+                        let real = |shape| share == 0.0 || share == 1.0 || surface::any_on_surface(t, shape, ctx, f, corner, tie);
+                        (if masks.shape.is_none_or(real) { share } else { 0.0 }, at)
                     })
                     .collect()
             }

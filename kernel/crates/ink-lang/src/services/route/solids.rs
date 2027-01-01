@@ -101,21 +101,32 @@ impl Doc {
             let hold = &holds[h];
             let on: Vec<(usize, holds::Place)> = places.range((h, 0)..(h + 1, 0)).map(|(&(_, w), (p, _))| (w, *p)).collect();
             let gap = on.iter().map(|(w, _)| wires[*w].gap).fold(0., f64::max);
-            let own: Vec<usize> = (0..solids.len()).filter(|&s| solids[s].holds.contains(&h)).collect();
             let around: Vec<NodeId> = nodes.iter().copied().chain(solids.iter().map(|s| s.node)).collect();
             let sizes: Vec<f64> = on.iter().flat_map(|(w, p)| [p.at[0], p.at[1], wires[*w].kind.radius]).chain([hold.grip, gap]).collect();
             // (Which solids are its own, and which the model places, decides what is asked of each.)
             let asked: Vec<(bool, bool)> = solids.iter().map(|s| (s.holds.contains(&h), s.placed)).collect();
             let key = self.route_key("a hold", &(hold.at, hold.axes, sizes, asked, self.finest()), &around, ctx);
             let clashes = kept_route(crate::code(), key, || {
+                use rayon::prelude::*;
                 let mut found: Vec<Clash> = Vec::new();
                 let of_hold = |solid: &Solid| solid.holds.contains(&h);
-                'wires: for &(w, p) in &on {
+                // One box round everything checked here. A part shown clear of it is clear of every grip,
+                // mount and tie in it. Keep the others in order so the first clash named stays the same.
+                let gripped = on.iter().map(|&(w, p)| {
                     let [a, b] = [-0.5, 0.5].map(|s| add(hold.on(p), scale(hold.axes[2], s * hold.grip)));
-                    let bore = [Piece { a, b, arc: None }];
+                    (w, Piece { a, b, arc: None })
+                });
+                let stands = (0..solids.len()).filter(|&s| of_hold(&solids[s]) && !solids[s].placed);
+                let bounds = gripped.clone().map(|(w, p)| p.bounds(wires[w].kind.radius + gap)).chain(stands.clone().map(|s| solids[s].bounds));
+                let Some(bounds) = bounds.reduce(holds::hull) else { return Ok(()) };
+                let fields = self.route_fields(nodes);
+                let near: Vec<_> =
+                    nodes.par_iter().zip(&fields).filter_map(|(&n, field)| (!eval::eval_interval(field, ctx, bounds, None).clear_of_surface()).then_some(n)).collect();
+                'wires: for (w, piece) in gripped {
+                    let bore = [piece];
                     let drawn = |doc: &mut Self, r: f64| Ok::<_, Vec<Clash>>((doc.route_drawn(e, &bore, r).map_err(|no| vec![Clash::Own(no)])?, round(&bore, r)));
                     let (wide, bare) = (drawn(self, wires[w].kind.radius + gap)?, drawn(self, wires[w].kind.radius)?);
-                    for &n in nodes {
+                    for &n in &near {
                         if let Some(at) = self.route_within(wide, n, ctx) {
                             found.push(Clash::Wire(w, Err(n), at));
                             continue 'wires;
@@ -128,8 +139,8 @@ impl Doc {
                         }
                     }
                 }
-                'solids: for &s in own.iter().filter(|s| !solids[**s].placed) {
-                    for other in nodes.iter().map(|n| Err(*n)).chain((0..solids.len()).filter(|&o| o < s && !(solids[o].placed && solids[o].holds.contains(&h))).map(Ok)) {
+                'solids: for s in stands {
+                    for other in near.iter().map(|n| Err(*n)).chain((0..solids.len()).filter(|&o| o < s && !(solids[o].placed && solids[o].holds.contains(&h))).map(Ok)) {
                         if let Some(at) = self.route_within((solids[s].node, solids[s].bounds), other.map_or_else(|n| n, |o: usize| solids[o].node), ctx) {
                             found.push(Clash::Solid(s, other, at));
                             break 'solids;

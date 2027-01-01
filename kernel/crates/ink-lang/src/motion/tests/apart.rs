@@ -103,6 +103,12 @@ fn distant_members_leave_the_foot_to_check_and_must_miss_even_at_the_limit() {
     assert!(!clear("(move (box (+ 1 (* 45 T)) 2 2) 20 0 0)", turn, 60., 0., 14.));
     assert!(!clear(arm, turn, 5., 0., 1.));
 
+    // The orbiting block dips to height - hypot(31, 31). The wide sweep
+    // reaches the gap in both cases, the finer one only in the second.
+    let block = "(move (box 2 2 2) 30 0 30)";
+    assert!(clear(block, "(at (move 0 0 49)) (turn y (* 360 T))", 60., 0., 2.));
+    assert!(!clear(block, "(at (move 0 0 47.6)) (turn y (* 360 T))", 60., 0., 2.));
+
     let block = "(move (box 10 10 10) 0 0 p)";
     let slide = "(at (move 0 0 8.5)) (slide z (* 20mm (square (- 1 T))))";
     assert!(clear(block, slide, 60., 0.01, 1.));

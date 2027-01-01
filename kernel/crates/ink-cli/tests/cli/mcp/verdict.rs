@@ -132,21 +132,22 @@ fn evidence_survives_plain_text_and_column_selection() {
     assert_eq!(printed["verdict"], "incomplete");
 }
 
-// The public kernel does not ship a catalog. Exercise the real distribution
-// alongside the plugin commands in docs::task_examples.
+// Exercise the real distribution with a catalog of our own. The public kernel ships without one.
 #[test]
 fn catalog_verdict_matrix() {
     let Ok(binary) = std::env::var("INK_DOCS_RUNTIME") else { return };
     let s = Scratch::new("catalog-verdict");
-    let catalog = root("../catalog");
+    let catalog = s.path("catalog");
+    s.model("catalog/parts/cubes/cube.ink", r#"(import "std") (members spec) (def size (get spec "size")) (body part (shape (box size size size)))"#);
+    s.model("catalog/parts/cubes/families.json", r#"{"cube":{"members":{"cube-S":{"name":"small cube","size":1}}}}"#);
     let start = |flags: &[&str]| Server::with_binary(&binary, ROOT, &s, flags, &[("INK_PATH", &catalog)], true);
     let mut compact = start(&[]);
     let mut full = start(&["--tools=full"]);
     for server in [&mut compact, &mut full] {
         server.rpc(1, "initialize", json!({"protocolVersion":"2025-06-18"}));
     }
-    let good = "parts/fastener/ISO4762-M3x8.ink";
-    let bad = "parts/fastener/missing.ink";
+    let good = "parts/cubes/cube-S.ink";
+    let bad = "parts/cubes/missing.ink";
     for (id, paths) in [(2, vec![bad]), (3, vec![good, bad]), (4, vec![good])] {
         let result =
             Command::new(&binary).env("INK_PATH", &catalog).env("INK_NO_PLUGINS", "1").args(["parts", "info", "--require-proven"]).arg("--").args(&paths).output().unwrap();

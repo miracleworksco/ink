@@ -25,8 +25,11 @@ pub(crate) fn across(v: [f64; 3], axis: usize) -> f64 {
     (0..3).filter(|&k| k != axis).map(|k| v[k]).fold(0.0, f64::hypot)
 }
 
-pub(crate) fn rounding_note(rounding: f64, unit: &str) -> Option<String> {
+pub(crate) fn rounding_note(rounding: f64, unit: &str, screw: impl FnOnce() -> Option<String>) -> Option<String> {
     (round3(rounding) > 0.0).then(|| {
+        if let Some(note) = screw() {
+            return format!("The band includes static friction and numerical rounding. {note}");
+        }
         format!(
             "and within {} {unit} more either way: its rounding, of the sums it is read from and of what each balance's rounding moves it by through the couplings",
             ceil3(rounding)

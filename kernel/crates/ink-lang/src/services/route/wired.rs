@@ -323,7 +323,14 @@ impl Doc {
             parts.iter().chain(loose.iter().map(|l| &l.0)).filter(|p| !holds.iter().any(|h| h.parts.contains(p))).flat_map(|&p| self.route_parts(p, None)).collect();
         let mut seen = HashSet::new();
         nodes.retain(|n| seen.insert(*n));
-        let mut asked: HashMap<NodeId, f64> = loose.iter().flat_map(|&(n, gap)| self.route_parts(n, None).into_iter().map(move |n| (n, gap))).collect();
+        // Identical fields can come from different wires or coincide only after
+        // fixing a slider or time. Keep the largest clearance any of them asks for.
+        let mut asked = HashMap::new();
+        for &(node, gap) in loose {
+            for n in self.route_parts(node, None) {
+                asked.entry(n).and_modify(|by: &mut f64| *by = by.max(gap)).or_insert(gap);
+            }
+        }
         let what = "wires among moving parts";
         let (moving, mut still): (Vec<NodeId>, Vec<NodeId>) = nodes.iter().partition(|n| self.g.depends_on_t(**n) && self.g.value_depends_on(**n, |v| v == Var::T));
         let union = self.reduce(BinOp::Min, &still);
@@ -334,22 +341,41 @@ impl Doc {
         let all = self.reduce(BinOp::Min, &nodes);
         let over = self.load_scope(e, all, what)?;
         let Some(span) = over.t_span else { return self.settled_among(e, &asks, &holds, &ties, nodes, &asked, over) };
+        // A drawing already fixed its sliders. Do the same here after recording their
+        // ranges, before substituting time, so the same motion has the same route key.
+        // Keep the originals for their gaps, placements and names.
+        let mut held = moving.clone();
+        self.hold_route(&over, held.iter_mut());
+        self.route_known(&held, &over);
+        let mut moving: Vec<_> = moving.into_iter().zip(held).collect();
+        moving.sort_by(|(a, x), (b, y)| {
+            self.route_fps.1[x]
+                .cmp(&self.route_fps.1[y])
+                .then_with(|| asked.get(b).map(|g| g.to_bits()).cmp(&asked.get(a).map(|g| g.to_bits())))
+                .then_with(|| self.route_named(*a).cmp(&self.route_named(*b)))
+        });
         // It lies among them as they stand at load, too: that is where it is let go.
         let now = self.g.constant(ctx.t);
-        for &n in &moving {
-            let stands = self.g.subst(n, &[(Var::T, now)]);
+        for &(n, held) in &moving {
+            let stands = self.g.subst(held, &[(Var::T, now)]);
             if let Some(label) = self.route_named(n) {
+                self.placed_labels.entry(held).or_insert_with(|| label.clone());
                 self.placed_labels.entry(stands).or_insert(label);
             }
-            asked.extend(asked.get(&n).map(|&gap| (stands, gap)));
+            if let Some(&gap) = asked.get(&n) {
+                asked.entry(stands).and_modify(|by| *by = by.max(gap)).or_insert(gap);
+            }
             still.push(stands);
         }
-        let mut by: Vec<(NodeId, (f64, f64))> = Vec::new();
+        let mut by: Vec<(usize, (f64, f64))> = Vec::new();
         for _ in 0..PASSES {
             let (mut among, mut ctx) = (still.clone(), ctx.clone());
-            for &(n, part) in &by {
-                let piece = self.going_by(n, part, span);
-                asked.extend(asked.get(&n).map(|&gap| (piece, gap)));
+            for &(i, part) in &by {
+                let (n, held) = moving[i];
+                let piece = self.going_by(held, part, span);
+                if let Some(&gap) = asked.get(&n) {
+                    asked.entry(piece).and_modify(|by| *by = by.max(gap)).or_insert(gap);
+                }
                 among.push(piece);
                 ctx = over.clone();
             }
@@ -419,19 +445,14 @@ impl Doc {
         let mut given = self.wires_given(e, asks, holds)?;
         let barred = asks.iter().enumerate().filter_map(|(w, ask)| Some((w, ask.barred.clone()?))).collect();
         let ended: Vec<[[V3; 2]; 2]> = given.iter().map(|w| w.ends.each_ref().map(|(p, _)| [p.point, ink_core::v3::add(p.point, scale(p.exit, p.lead))])).collect();
-        if ctx.p_spans.is_empty() {
-            self.route_known(&nodes, &ctx);
-            let mut seen = HashSet::new();
-            nodes.retain(|n| seen.insert(self.route_fps.1[n]));
-            nodes.sort_by_key(|n| self.route_fps.1[n]);
-        }
+        self.distinct_obstacles(&mut nodes, asked, &ctx);
         for (wire, ask) in given.iter_mut().zip(asks) {
             for (side, sign) in [1.0, -1.0].into_iter().enumerate() {
                 let part: Vec<NodeId> = ask.part[side].iter().flat_map(|&n| self.route_parts(n, None)).collect();
-                wire.part[side] = (0..nodes.len()).filter(|&k| part.iter().any(|n| self.route_alike(*n, nodes[k]))).collect();
+                wire.part[side] = (0..nodes.len()).filter(|&k| part.iter().any(|n| self.route_alike(*n, nodes[k], &ctx))).collect();
                 for &(own, face) in &ask.into[side] {
                     let own = self.route_parts(own, None);
-                    let is = |n: &NodeId| own.iter().any(|&o| self.route_alike(o, *n));
+                    let is = |n: &NodeId| own.iter().any(|&o| self.route_alike(o, *n, &ctx));
                     let mm = if face { 0.0 } else { wire.ends[side].0.lead.max(ask.deep[side]) } + ink_route::rim(wire.kind.radius) + ask.gap;
                     wire.enters.extend(nodes.iter().enumerate().filter(|(_, n)| is(n)).map(|(k, _)| (k, sign * mm)));
                 }
@@ -488,9 +509,22 @@ impl Doc {
         Ok(Settled { wires: wires.collect(), ties: drawn })
     }
 
+    /// Equal fields can have different nodes and different clearances. Keep the
+    /// stricter one unless a parameter band can separate them.
+    fn distinct_obstacles(&mut self, nodes: &mut Vec<NodeId>, asked: &HashMap<NodeId, f64>, ctx: &Ctx) {
+        if ctx.p_spans.is_empty() {
+            self.route_known(nodes, ctx);
+            let gap = |n: &NodeId| asked.get(n).copied().unwrap_or(0.);
+            nodes.sort_by(|a, b| {
+                self.route_fps.1[a].cmp(&self.route_fps.1[b]).then_with(|| gap(b).total_cmp(&gap(a))).then_with(|| self.route_named(*a).cmp(&self.route_named(*b)))
+            });
+            nodes.dedup_by_key(|n| self.route_fps.1[n]);
+        }
+    }
+
     /// Whether these are one shape, as far as is known here.
-    fn route_alike(&self, a: NodeId, b: NodeId) -> bool {
-        a == b || self.route_fps.1.get(&a).is_some_and(|f| self.route_fps.1.get(&b) == Some(f))
+    fn route_alike(&self, a: NodeId, b: NodeId, ctx: &Ctx) -> bool {
+        a == b || ctx.p_spans.is_empty() && self.route_fps.1.get(&a).is_some_and(|f| self.route_fps.1.get(&b) == Some(f))
     }
 
     /// The parts that these holds are, as solids: one that is several holds once, with all of them.
@@ -739,31 +773,36 @@ impl Doc {
 
     /// Which of these moving parts are not shown to keep clear of the wires as they lie, and in what stretches of the motion:
     /// kept wire by wire, as another load asks again for each that lies as it did. None in a load that has no time to look.
-    fn near_while(&mut self, e: &Sexp, wires: &[Laid], asks: &[Ask], moving: &[NodeId], asked: &HashMap<NodeId, f64>, over: &Ctx) -> R<Option<Vec<(NodeId, (f64, f64))>>> {
+    fn near_while(&mut self, e: &Sexp, wires: &[Laid], asks: &[Ask], moving: &[(NodeId, NodeId)], asked: &HashMap<NodeId, f64>, over: &Ctx) -> R<Option<Vec<(usize, (f64, f64))>>> {
         use rayon::prelude::*;
+        let held: Vec<_> = moving.iter().map(|&(_, n)| n).collect();
         let of = |(wire, ask): (&Laid, &Ask)| {
             let lie: Vec<Piece> = wire.path.iter().flat_map(|p| p.cuts(NEAR)).collect();
-            let reach: Vec<f64> = moving.iter().map(|n| wire.radius + asked.get(n).map_or(ask.gap, |a| a.max(ask.gap))).collect();
+            let reach: Vec<f64> = moving.iter().map(|(n, _)| wire.radius + asked.get(n).map_or(ask.gap, |a| a.max(ask.gap))).collect();
             // (Which part it is goes by its number: a node is not the same one in another load.)
-            (self.route_key("passing parts", &(&lie, &reach), moving, over), lie, reach)
+            (self.route_key("passing parts", &(&lie, &reach), &held, over), lie, reach)
         };
         let wires: Vec<_> = wires.iter().zip(asks).filter(|(_, ask)| ask.barred.is_none()).map(of).collect();
-        let (tapes, stop, quick) = (self.route_fields(moving), self.nobody_waits(), self.quick());
-        let goes: Vec<Option<&Goes>> = moving.iter().map(|n| self.part_goes.get(n).map(|g| &**g)).collect();
+        let (tapes, stop, quick) = (self.route_fields(&held), self.nobody_waits(), self.quick());
+        let goes: Vec<Option<&Goes>> = moving.iter().map(|(n, _)| self.part_goes.get(n).map(|g| &**g)).collect();
         let found = wires.par_iter().map(|(key, lie, reach)| {
             let near = || -> Result<Vec<(usize, (f64, f64))>, ()> {
                 if quick {
                     return Err(());
                 }
+                // Most moving parts miss even the box of the entire wire. Enclose it once for all their gaps.
+                let widest = reach.iter().copied().fold(0., f64::max);
+                let whole = lie.iter().map(|p| p.bounds(widest)).reduce(hull);
+                let passes = |&i: &usize| goes[i].is_none_or(|g| whole.is_some_and(|b| meet(&b, &g.over(over))));
                 let near = |i: usize| while_near((&tapes[i], goes[i]), lie, reach[i], over).into_iter().map(move |part| (i, part));
-                let near = (0..moving.len()).into_par_iter().flat_map_iter(near).collect();
+                let near = (0..moving.len()).into_par_iter().filter(passes).flat_map_iter(near).collect();
                 if stop() { Err(()) } else { Ok(near) }
             };
             kept_route(crate::code(), *key, near)
         });
         let found: Result<Vec<_>, ()> = found.collect();
         match found {
-            Ok(near) => Ok(Some(near.into_iter().flatten().map(|(i, part)| (moving[i], part)).collect())),
+            Ok(near) => Ok(Some(near.into_iter().flatten().collect())),
             Err(()) if quick => Ok(None),
             Err(()) => Err(self.unwaited(e)),
         }
@@ -773,46 +812,61 @@ impl Doc {
 /// In what stretches of the motion this is not shown to keep `reach` clear of what lies so. A stretch is halved for as long as it
 /// blurs the solid there, which is nowhere so far out at any of its moments, or none of them shows it in the way. Only what is
 /// shown over a whole stretch is left out, and the stretches make up the whole motion.
-fn while_near((tape, goes): (&Tape, Option<&Goes>), lie: &[Piece], reach: f64, over: &Ctx) -> Vec<(f64, f64)> {
+fn while_near((tape, goes): (&Arc<Tape>, Option<&Goes>), lie: &[Piece], reach: f64, over: &Ctx) -> Vec<(f64, f64)> {
     // (What two motions share counts twice in the plain bound, which is the quicker.)
-    let least = |ctx: &Ctx, b: [I; 3]| match ink_core::eval::eval_interval(tape, ctx, b, None).lo {
+    let least = |ctx: &Ctx, b: [I; 3]| match eval::eval_interval(tape, ctx, b, None).lo {
         far if far > 0. => far,
-        _ => ink_core::eval::eval_interval_scope_once(tape, ctx, b).lo,
+        _ => eval::eval_interval_scope_once(tape, ctx, b).lo,
     };
-    let clear = |ctx: &Ctx, p: &Piece| ink_route::shown_clear(tape, ctx, *p, reach, CELLS);
     let (mut kept, mut open) = (Vec::new(), vec![(over.t_span.expect("what moves is read over the motion"), lie.to_vec(), 0)]);
     let mut looks = 0;
-    while let Some((part, mut lie, halved)) = open.pop() {
+    'spans: while let Some((part, mut lie, halved)) = open.pop() {
         looks += 1;
         let may = halved < HALVED && looks < LOOKS;
         let at = |share: f64| part.0 + share * (part.1 - part.0);
         let ctx = Ctx { t_span: Some(part), t: at(0.5), ..over.clone() };
-        let moments = MOMENTS.map(|share| Ctx { t_span: None, t: at(share), ..over.clone() });
         if let Some(goes) = goes {
             let stays = goes.over(&ctx);
             lie.retain(|p| meet(&stays, &p.bounds(reach)));
         }
         let Some(all) = lie.iter().map(|p| p.bounds(reach)).reduce(hull) else { continue };
-        if least(&ctx, all) > 0. {
+        let bound = least(&ctx, all);
+        if bound > 0. {
             continue;
         }
-        let mut near: Vec<(Piece, f64)> = lie.iter().map(|p| (*p, least(&ctx, p.bounds(reach)))).filter(|p| !(p.1 > 0.)).collect();
+        let near: Vec<_> = if let [p] = &lie[..] { vec![(*p, bound)] } else { lie.iter().map(|p| (*p, least(&ctx, p.bounds(reach)))).filter(|p| !(p.1 > 0.)).collect() };
         // By boxes while the stretch still blurs them, and then by the solid.
+        let moments = MOMENTS.map(|share| Ctx { t_span: None, t: at(share), ..over.clone() });
         let blurs = |then: &Ctx, (p, all): &(Piece, f64)| least(then, p.bounds(reach)) - all >= BLUR;
         let mid = Ctx { t_span: None, ..ctx.clone() };
-        let mut halve = may && near.iter().any(|p| halved < FINE && blurs(&mid, p) || moments.iter().all(|then| blurs(then, p)));
-        if !halve {
-            near.retain(|(p, _)| !clear(&ctx, p));
-            halve = may && near.iter().all(|(p, _)| moments.iter().all(|then| clear(then, p)));
+        let halve = may && near.iter().any(|p| halved < FINE && blurs(&mid, p) || moments.iter().all(|then| blurs(then, p)));
+        lie.clear();
+        for (p, _) in near {
+            if !halve {
+                // Every cell and moment is within this swept box. Keep the field's value there
+                // so its Lipschitz bound still holds, even where the sign alone would suffice.
+                let mut choices = vec![tape::BOTH; tape.len()];
+                if tape.jumps.is_empty() {
+                    eval::eval_interval_scope(tape, &ctx, p.bounds(reach), Some(&mut choices));
+                } else {
+                    // Following both sides of nested jumps for their rates can double the work at each.
+                    eval::eval_interval_plain_in(tape, &ctx, p.bounds(reach), Some(&mut choices), &mut Vec::new());
+                }
+                let field = tape.narrowed(&choices);
+                let clear = |at: &Ctx| ink_route::shown_clear(&field, at, p, reach, CELLS);
+                if clear(&ctx) {
+                    continue;
+                }
+                // One piece unresolved both over the stretch and at a moment keeps the whole stretch.
+                if !may || moments.iter().any(|then| !clear(then)) {
+                    kept.push(part);
+                    continue 'spans;
+                }
+            }
+            lie.push(p);
         }
-        lie = near.into_iter().map(|p| p.0).collect();
-        if lie.is_empty() {
-            continue;
-        }
-        if halve {
+        if !lie.is_empty() {
             open.extend([((at(0.5), part.1), lie.clone(), halved + 1), ((part.0, at(0.5)), lie, halved + 1)]);
-        } else {
-            kept.push(part);
         }
     }
     kept
@@ -824,4 +878,87 @@ pub(super) fn through_hold(at: V3, axis: V3, a: V3, b: V3) -> Result<f64, bool> 
     let part = |d: V3| direction(d).map_or(0., |d| dot(d, axis));
     let (to, on) = (part(sub(at, a)), part(sub(b, at)));
     if (to + on).abs() > 0.05 { Ok((to + on).signum()) } else { Err(to * on < -0.01) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coincident_obstacles_keep_the_larger_gap_in_either_order() {
+        static CORE: Registry = Registry::new(&[]);
+        let mut d = Doc::empty(&CORE);
+        let x = d.g.var(Var::X);
+        let [a, b] = [0, 1].map(|k| {
+            let p = d.g.var(Var::Param(k));
+            d.g.sub(x, p)
+        });
+        assert_ne!(a, b);
+        let asked = HashMap::from([(a, 0.1), (b, 0.8)]);
+        let mut ctx = Ctx::new(0., vec![2., 2.]);
+        for mut nodes in [vec![a, b], vec![b, a]] {
+            d.distinct_obstacles(&mut nodes, &asked, &ctx);
+            assert_eq!(nodes.len(), 1);
+            assert_eq!(asked[&nodes[0]], 0.8);
+        }
+        d.placed_labels.insert(a, "z".into());
+        d.placed_labels.insert(b, "b".into());
+        let mut tied = vec![a, b];
+        d.distinct_obstacles(&mut tied, &HashMap::new(), &ctx);
+        assert_eq!(tied, [b]);
+        ctx.p_spans = ink_core::eval::ParamSpans::new([(0, (1., 3.))]);
+        let mut nodes = vec![a, b];
+        d.distinct_obstacles(&mut nodes, &asked, &ctx);
+        assert_eq!(nodes, [a, b]);
+        // The earlier fixed load left both nominal fingerprints in the document.
+        // Only the actual socket may admit the wire over a tolerance band.
+        assert!(d.route_alike(a, a, &ctx));
+        assert!(!d.route_alike(a, b, &ctx));
+    }
+
+    fn passing(g: &Graph, shape: NodeId) -> Vec<(f64, f64)> {
+        let tape = Arc::new(Tape::new(g, shape));
+        let wire = Piece { a: [0.; 3], b: [0., 0., 1.], arc: None };
+        let over = Ctx { t_span: Some((0., 1.)), ..Ctx::new(0.5, vec![]) };
+        while_near((&tape, None), &[wire], 0.25, &over)
+    }
+
+    #[test]
+    fn both_passes_between_the_sampled_moments_are_kept() {
+        let mut g = Graph::new();
+        let (x, t, speed, radius) = (g.var(Var::X), g.var(Var::T), g.constant(128.), g.constant(0.125));
+        let passes = [0.25, 0.75];
+        let [a, b] = passes.map(|when| {
+            let at = g.constant(when);
+            let dt = g.sub(t, at);
+            let shift = g.mul(speed, dt);
+            let from = g.sub(x, shift);
+            let away = g.un(UnOp::Abs, from);
+            g.sub(away, radius)
+        });
+        // At the midpoint and every sample the cap wins. Across the sweep both slabs reach the wire.
+        let (both, cap) = (g.min(a, b), g.constant(0.0625));
+        let shape = g.min(both, cap);
+        let near = passing(&g, shape);
+        let kept = |t| near.iter().any(|&(a, b)| a <= t && t <= b);
+        assert!(passes.into_iter().all(kept));
+        assert!(MOMENTS.into_iter().all(|t| !kept(t)));
+        assert!(near.windows(2).all(|w| w[0].1 <= w[1].0));
+    }
+
+    #[test]
+    fn the_bound_that_shows_a_passing_face_clear_is_kept() {
+        // 256x + 0.5 - 255x + 0.01t stays clear. The two multiples of x read independently
+        // still leave cells open at the limit. Keeping just the sign loses the Lipschitz bound.
+        let mut g = Graph::new();
+        let (x, t, one, far) = (g.var(Var::X), g.var(Var::T), g.constant(1.), g.constant(4.));
+        let (up, down, base, drift) = (g.constant(256.), g.constant(255.), g.constant(0.5), g.constant(0.01));
+        let (a, b, u) = (g.mul(up, x), g.mul(down, x), g.mul(t, drift));
+        let a = g.add(a, base);
+        let v = g.sub(a, b);
+        let v = g.add(v, u);
+        let v = g.min(v, far);
+        let shape = g.lipschitz(v, one);
+        assert!(passing(&g, shape).is_empty());
+    }
 }

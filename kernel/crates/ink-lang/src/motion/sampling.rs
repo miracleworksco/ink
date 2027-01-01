@@ -90,6 +90,29 @@ pub(crate) fn at_one(v: &mut ModelView, claim: &Claim, t: f64, opts: ClaimOption
     }))
 }
 
+/// The claim shown to fail at `t`, where a search of it, in whatever frame and form, says to look: of the claim as it is
+/// written, at that one moment, with all it rests on asked there, as at a pose. Of a shape that is an estimate, so is this.
+/// None where anything else is said, or is not certain.
+pub(crate) fn clash_at(v: &mut ModelView, claim: &Claim, t: f64, span: (f64, f64), opts: ClaimOptions) -> Option<Check> {
+    if !(span.0 <= t && t <= span.1) || ink_kernel::stop::reached() {
+        return None;
+    }
+    let (t0, motion) = (v.ctx.t, v.motion.take());
+    let opts = ClaimOptions { beside: false, level: None, ..opts };
+    let tol = claims::claim_accuracy(v, claim, opts.accuracy);
+    let shown = (|| {
+        v.set_moment(t).ok()?;
+        let c = claims::check(v, claim.clone(), None, opts).ok().filter(|c| c.status == Status::Fails)?;
+        let estimate = c.inexact.any();
+        let c = certified(v, claim, None, Check { accuracy: c.accuracy.or(estimate.then_some(tol)), ..c }, opts);
+        c.accuracy.is_some().then(|| if estimate { c.estimate() } else { c })
+    })();
+    v.motion = motion;
+    // (It stood there before.)
+    v.set_moment(t0).ok()?;
+    shown.map(|c| failed_at(span, t, c))
+}
+
 pub(super) fn measured(v: &mut ModelView, claim: Claim, bound: Option<u32>, span: (f64, f64), opts: ClaimOptions) -> Check {
     use ink_kernel::ranged::Status as S;
     let roots: Vec<u32> = v.doc.claim_roots(&claim).into_iter().chain(bound).collect();
@@ -284,6 +307,9 @@ fn measured_at(v: &mut ModelView, claim: &Claim, bound: Option<u32>, roots: &[u3
     let middles = steps.ends.windows(2).map(|w| (w[0], w[1])).filter(|&s| !skipped(s)).map(|s| (ink_core::eval::span_mid(s), s));
     let moments: Vec<(f64, (f64, f64))> = std::iter::once((span.0, (span.0, span.0))).chain(middles).chain([(span.1, (span.1, span.1))]).collect();
     let mut before = 0;
+    // Look for motion anywhere in the requested span. A start, stop or reversal
+    // at one moment must not disqualify a screw that moves at another.
+    let mut unseen_rate = opts.simulated_screw_rate;
     for (t, s) in moments {
         if ink_kernel::stop::reached() {
             if worst.is_some() {
@@ -306,6 +332,9 @@ fn measured_at(v: &mut ModelView, claim: &Claim, bound: Option<u32>, roots: &[u3
             m.undecided.push(s);
             deciding = deciding.filter(|d| d.status == Status::Unknown).or(Some(o));
             continue;
+        }
+        if unseen_rate.is_some_and(|rate| claims::screw_moves(v, rate)) {
+            unseen_rate = None;
         }
         let c = v.doc.claim_at(claim, bound, &v.ctx);
         let decided = match banded(v, &c, roots, t, span, opts) {
@@ -367,6 +396,10 @@ fn measured_at(v: &mut ModelView, claim: &Claim, bound: Option<u32>, roots: &[u3
     m.loose.extend(own);
     if !(m.unchecked.is_empty() && m.undecided.is_empty() && m.loose.is_empty()) {
         m.status = ink_kernel::ranged::Status::Unknown;
+    } else if unseen_rate.is_some() {
+        m.status = ink_kernel::ranged::Status::Unknown;
+        m.undecided.push(span);
+        deciding = Some(checked(Status::Unknown, Evidence::NotChecked(claims::NO_SCREW_MOTION)));
     }
     let c = finish(deciding, m, false, None);
     Check { motion: c.motion.map(|s| Stepped { basis: Some(steps.basis), strays: steps.strays, between: between.filter(|_| c.status == Status::Unknown), ..s }), ..c }

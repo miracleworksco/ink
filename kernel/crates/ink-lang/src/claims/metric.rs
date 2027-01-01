@@ -16,6 +16,9 @@ fn metric_status(c: Comparison, measured: &Measured, margin: Option<GridError>, 
         _ => Status::Unknown,
     };
     let crossing = band.filter(|_| status == Status::Unknown).map(|b| {
+        if measured.search_bounds().is_some() && lo == f64::NEG_INFINITY && hi == f64::INFINITY {
+            return ("the search limits apply only to this grid and the grid error is unbounded".into(), "Try finer cells (res r) and check whether the search resolves".into());
+        }
         let parts = b.parts.iter().cloned().chain(margin.map(|e| ("grid".to_string(), e.over)));
         let dominant = parts.max_by(|a, b| a.1.total_cmp(&b.1)).map_or("its band".to_string(), |p| p.0);
         let widened = margin.map_or(String::new(), |e| format!(" with its grid error ({} to {} measured, grid error {})", sig_down(b.low), sig_up(b.high), e.said()));
@@ -96,6 +99,7 @@ fn metric_claim_at(v: &mut ModelView, m: &FormMetric, c: Comparison, res: Option
     let head = v.doc.ext_form(Some(m.package), &m.form).map_or("form", |e| e.head);
     let mut undecided: Option<(Vec<String>, Vec<String>)> = None;
     let mut status = match measured.value {
+        Ok(_) if measured.search_bounds().is_some() => metric_status(c, &measured, None, false).status,
         Ok(x) => point_status(c, x),
         Err(_) => Status::Unknown,
     };
@@ -103,7 +107,9 @@ fn metric_claim_at(v: &mut ModelView, m: &FormMetric, c: Comparison, res: Option
     let mut refused = false;
     let mut margin: Option<GridError> = None;
     let mut exact = measured.proven;
-    if let Ok(x) = measured.value.clone() {
+    if let Ok(x) = measured.value
+        && status != Status::Unknown
+    {
         let measured_status = status;
         // Offer an alternative only when it covers every disputed reading. An unread material, for
         // instance, still prevents a verdict after a user leaves out the bound between samples.
@@ -162,15 +168,15 @@ fn metric_claim_at(v: &mut ModelView, m: &FormMetric, c: Comparison, res: Option
     }
     let mut grid: Option<String> = None;
     let mut grid_err: Option<(f64, &'static str)> = None;
-    let read_as = match status {
-        Status::Holds => "it holds",
-        Status::Fails => "it fails",
-        _ => "its band crosses the bound",
-    };
     let reads = match banded(&measured) {
         true if refused => Status::Unknown,
         true => metric_status(c, &measured, None, false).status,
         false => status,
+    };
+    let read_as = match status {
+        Status::Holds => "it holds",
+        Status::Fails => "it fails",
+        _ => "its band crosses the bound",
     };
     let where_res = if !m.form.is_empty() { format!(" in ({head} {} ...)", m.form) } else { String::new() };
     if (reads != Status::Unknown || banded(&measured) && !refused)
@@ -219,7 +225,8 @@ fn metric_claim_at(v: &mut ModelView, m: &FormMetric, c: Comparison, res: Option
                 grid_err = Some((e, how));
                 let sides = l.sides();
                 margin = Some(sides);
-                let read = format!("{how}: {} on cells of {h2}, {} on cells of {h4}", sig(x2), sig(x4));
+                let on_grid = |m: &Measured, x| m.search_bounds().map_or_else(|| sig(x), |b| format!("at least {} and at most {}", b.low, b.high));
+                let read = format!("{how}: {} on cells of {h2}, {} on cells of {h4}", on_grid(&l.coarser[0], x2), on_grid(&l.coarser[1], x4));
                 let readable = sides.under.is_finite() || sides.over.is_finite();
                 grid = Some(match readable {
                     true => format!("its grid error {} ({read})", sides.said()),
@@ -290,7 +297,10 @@ fn metric_claim_at(v: &mut ModelView, m: &FormMetric, c: Comparison, res: Option
     let quantity = v.doc.registry.metric_quantity(m.metric);
     let held = measured.held.clone();
     let estimate = (!exact).then(|| {
-        let on = measured.res.map_or("a numerical value, not a bound".to_string(), |h| format!("a value on cells of {h} mm, not a bound"));
+        let on = match measured.search_bounds() {
+            Some(b) => b.basis.trim_end_matches('.').to_string(),
+            None => measured.res.map_or("a numerical value, not a bound".to_string(), |h| format!("a value on cells of {h} mm, not a bound")),
+        };
         let read = measured.read_error.filter(|_| status != Status::Unknown);
         let proven = read.filter(|r| r.proven && proven_decides(&measured));
         let proven = proven.map(|r| format!("{on}; bounding the true value ({}), so it {} at any value that allows, with no grid check", r.how, status.as_str()));

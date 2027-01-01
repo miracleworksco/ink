@@ -21,6 +21,11 @@ pub(crate) use compile::{Parallel, Slot};
 pub(crate) use prep::Workers;
 use prep::{Prep, Speed};
 
+/// A first allocation or a large jump fits exactly. A small step leaves room for the next ones.
+pub(crate) fn grow(held: u64, need: u64) -> u64 {
+    if need > held { need.max(held + held / 16) } else { held }
+}
+
 pub const PASS_NAMES: [&str; 12] =
     ["eye", "sheets", "lamp", "shade", "eye formula", "lamp formula", "formula march", "formula proof", "formula walk", "formula between", "ao", "seed"];
 const AO_PASS: usize = 10;
@@ -274,6 +279,7 @@ pub struct Passes {
     pre: std::cell::RefCell<pre::Pre>,
     interp: bool,
     room: u64,
+    peak_pixels: u64,
     checked: bool,
     pub roots: [u32; 2],
     pub robot_bytes: u64,

@@ -482,7 +482,10 @@ pub(crate) fn buckle_with_prestress<'a>(
         let iterations = iterations + checks;
         match failure {
             Some(f) => failed(at, iterations, f),
-            None => (Buckle { factor, low, at, iterations, ms: t0.elapsed().as_secs_f64() * 1e3, ..Default::default() }, if none { Vec::new() } else { vec![shape] }),
+            None => (
+                Buckle { factor, low, stalled: !converged, at, iterations, ms: t0.elapsed().as_secs_f64() * 1e3, ..Default::default() },
+                if none { Vec::new() } else { vec![shape] },
+            ),
         }
     })
 }

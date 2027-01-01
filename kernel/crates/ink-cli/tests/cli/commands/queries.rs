@@ -454,6 +454,63 @@ fn a_published_mass_is_the_same_whoever_else_is_placed_or_overridden() {
     }
 }
 
+/// At its published 40 mm this rail would push one head's wire aside and not the other's, and that machine does not load.
+/// The rail weighs 4 g at 20 mm all the same, as it does by itself. One with a wire in it still asks the machine.
+#[test]
+fn a_part_weighs_the_same_in_a_machine_its_published_size_does_not_fit() {
+    let dir = Scratch::new("published-alone");
+    let head = "(t-span 0 1s) (def u (+ 100 (* 8 (/ t 1s))))
+        (body socket (shape (box-bounds -2 2 -2 2 -4 0)) (port p (at) (pins pin) (lead 4)))
+        (assembly head (instance a socket (at (rot-y 90))) (instance b socket (at (rot-y -90) (move u 0 0)))
+         (wiring loom (clearance 0.1) (wire lead a/p b/p (fep-wire 24) (length 130))))";
+    let rail = |more: &str| {
+        format!(
+            r#"(import "std") (param n 4) {more} (body stock (shape (box (* 10 n) 10 10)))
+            (assembly rail (attr mass 8g) (for k (if (< n 8) (vec 4) (vec)) (attr mass-params (data n k))) (instance r stock))"#
+        )
+    };
+    let m = dir.model(
+        "machine.ink",
+        &format!(
+            r#"(import "std") (import "rail.ink" as p (n 2)) {head}
+            (assembly root (instance first head) (instance next head (at (move 0 400 0))) (instance rail p.rail (at (move 124.5 5.77 0))))"#
+        ),
+    );
+    dir.model("rail.ink", &rail(""));
+    let machine = dir.ink(["check", &m, "--param", "p.n=4"]).any();
+    assert_eq!(machine["ok"], false, "{machine}");
+    let d = dir.ink(["mass", &m, "--target", "root/rail/r"]).ok();
+    assert!((num(&d["total"]["mass"]) - 4.0).abs() < 1e-8, "{d}");
+    dir.model("rail.ink", &rail(head));
+    let d = dir.ink(["mass", &m, "--target", "root/rail/r"]).any();
+    assert!(d.to_string().contains("the file does not load"), "{d}");
+}
+
+/// What stands before an import can shape the part without a value given it: the design's time span, and a catalog's cited weight.
+#[test]
+fn a_part_is_weighed_as_published_with_what_the_design_says_before_its_import() {
+    let dir = Scratch::new("published-span");
+    dir.model(
+        "cover.ink",
+        r#"(import "std") (t-span 0 1s) (param rows 1)
+        (def b (bounds (box-bounds (* 10 (/ t 1s)) (+ 10 (* 10 (/ t 1s))) 0 10 0 10)))
+        (body cover (shape (box (- (nth (nth b 1) 0) (nth (nth b 0) 0)) (* 10 (len (range rows))) 10)) (attr mass 100g) (attr mass-params (data rows 2)))"#,
+    );
+    let m = dir.model("span.ink", r#"(import "std") (t-span 0 4s) (import "cover.ink" as p) (assembly root (instance cover p.cover))"#);
+    assert!((num(&dir.ink(["mass", &m]).ok()["total"]["mass"]) - 50.0).abs() < 1e-6);
+    dir.model("motor.json", r#"{"mass-g": 60, "source-fields": {"mass-g": "data sheet"}}"#);
+    dir.model(
+        "unit.ink",
+        r#"(import "std") (param m 1g) (param n 2) (param l 20)
+        (body unit (shape (box (* 10 (len (range n))) l 10)) (attr mass m) (attr mass-params (data n 4)))"#,
+    );
+    let m = dir.model(
+        "cited.ink",
+        r#"(import "std") (def rec (read-json "motor.json")) (import "unit.ink" as p (m (* 1g (get rec "mass-g"))) (l 30)) (assembly root (instance unit p.unit))"#,
+    );
+    assert!((num(&dir.ink(["mass", &m]).ok()["total"]["mass"]) - 30.0).abs() < 1e-6);
+}
+
 /// An assembly built again with its mass as it was weighs the sizes made for that build at its definition's density, and
 /// what holds it has the rest.
 #[test]
@@ -1652,6 +1709,12 @@ fn a_name_whose_only_zero_is_inside_the_metal_is_not_seen() {
 #[test]
 fn missing_commands_point_to_the_build_that_provides_them() {
     let s = Scratch::new("plugin-commands");
+    let expected = |cmd: &str, plugin: &str| match plugin {
+        "drawings" | "step" => format!(
+            "`ink {cmd}` needs the {plugin} plugin. Use the CLI bundled with the desktop download at https://inkbuild.com/download. It runs offline with the app closed. Look for resources/ink/bin/ink.exe on Windows, Contents/Resources/ink/bin/ink on macOS or resources/ink/bin/ink on Linux."
+        ),
+        _ => format!("`ink {cmd}` requires the {plugin} plugin, available at https://inkbuild.com."),
+    };
     for cmd in ["verify", "draw", "drawing", "step", "bom", "buy", "hw", "export"] {
         let d = s.ink([cmd]).err();
         assert_eq!(d["error"]["message"], format!("unknown command '{cmd}'"));
@@ -1659,7 +1722,7 @@ fn missing_commands_point_to_the_build_that_provides_them() {
         assert!(hint.contains("https://inkbuild.com") && !hint.contains("plugins install"), "{hint}");
         if cmd != "export" {
             let plugin = if matches!(cmd, "draw" | "drawing") { "drawings" } else { cmd };
-            assert_eq!(hint, format!("`ink {cmd}` requires the {plugin} plugin, available at https://inkbuild.com."));
+            assert_eq!(hint, expected(cmd, plugin));
         }
     }
     for cmd in ["solve", "flow", "effort", "topology"] {
@@ -1678,12 +1741,8 @@ fn missing_commands_point_to_the_build_that_provides_them() {
     ] {
         let d = s.ink([cmd]).err();
         let hint = d["error"]["hint"].as_str().unwrap();
-        assert!(
-            d["error"]["message"] == format!("unknown command '{cmd}'")
-                && hint.contains(&format!("requires the {plugin} plugin, available at https://inkbuild.com."))
-                && hint.contains(&format!("If it provides `{action}`, use `{spaced}`.")),
-            "{d}"
-        );
+        assert_eq!(d["error"]["message"], format!("unknown command '{cmd}'"));
+        assert_eq!(hint, format!("{} If it provides `{action}`, use `{spaced}`.", expected(plugin, plugin)));
     }
     for bad in ["frobnicate.bar", "check.xyz", "slice.export", "render.export", "verify.--help"] {
         let d = s.ink([bad]).err();
@@ -2231,6 +2290,22 @@ fn check_reports_canonical_units_on_numeric_defs() {
     assert!(find("weird").get("unit").is_none());
     let drive = d["assemblies"][0]["instances"][0]["joint"]["value"].as_f64().unwrap();
     assert!((drive - 20.0 * 30.0_f64.to_radians().cos()).abs() < 1e-6, "{drive}");
+}
+
+#[test]
+fn a_non_finite_placement_still_names_the_first_bad_instance() {
+    let s = Scratch::new("bad-placement");
+    let file = s.model(
+        "bad.ink",
+        r#"(import "std")
+        (param n 1e200)
+        (body pin (shape (box 2 2 2)))
+        (assembly root (instance a pin)
+          (instance b pin (at (move (* n n) 0 0)))
+          (instance c pin (at (move 0 (* n n) 0))))"#,
+    );
+    let result = ink_err(["check", &file, "--stage", "edit", "--deadline-ms", "60000"]);
+    assert_eq!(result["error"]["message"], "root/b has a non-finite placement");
 }
 
 /// A value that is refused has no number behind it: each of these once gave one, or a picture, and said nothing of it.

@@ -150,6 +150,12 @@ export abstract class RendererPlan extends RendererPasses {
     if (target.resized) this.histValid = false;
     const [tw, th] = target.size;
 
+    // A caller can resize between steps. Both later samples and native tiles need
+    // a whole picture at this stride first. A new tile target starts at tile zero.
+    const [tileW, tileH] = this.display.hiResTexSize;
+    if ((this.restSample && (baseW !== this.renderW || baseH !== this.renderH)) ||
+        (this.hiResTiles.length && (cw !== tileW || ch !== tileH))) this.restartSamples();
+
     // The native target is (re)bound only after the frame buffers, motionBuf and display target
     // are final, so its groups can never be invalidated mid-step.
     const wantHiRes =
@@ -203,10 +209,6 @@ export abstract class RendererPlan extends RendererPasses {
         w = scaled(baseW);
         h = scaled(baseH);
       }
-    }
-    // Never accumulate progressive rest samples across a resolution/stride change.
-    if (!tile && (w !== this.renderW || h !== this.renderH)) {
-      this.restSample = 0;
     }
     const sample = tile ? 1 : (isMoving || this.previewHeld ? 0 : this.restSample + 1);
     if (!tile) {

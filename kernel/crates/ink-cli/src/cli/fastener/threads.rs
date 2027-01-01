@@ -5,7 +5,7 @@
 //! was not read is said to be ([`Reached::unread`]), and only a part that shows none, or none but the screw's own, is
 //! left out.
 
-use super::{compose, inverse};
+use super::{BoreField, compose, inverse};
 use crate::*;
 use ink::eval::{Ctx, eval_interval, eval_point};
 use ink::fastener::{AnnularCylZ, FastenerSpec, Meeting, groove_radius, thread_of, threads_about};
@@ -35,7 +35,7 @@ struct Line {
 }
 
 /// `None` where not even the places the screw can stand at are known.
-pub(super) fn reached(s: &mut Session, spec: &FastenerSpec, [screw, mate]: [&Item; 2], still: bool, moment: &Ctx) -> Option<Reached> {
+pub(super) fn reached(s: &mut Session, spec: &FastenerSpec, [screw, mate]: [&Item; 2], tapes: &[Tape; 2], still: bool, moment: &Ctx) -> Option<Reached> {
     let (d, p, (tip, top)) = thread_of(spec)?;
     let (lo, hi, _) = s.bounds(mate.shape)?;
     let lines = lines(s, spec, [screw, mate], (lo, hi), still, moment)?;
@@ -43,9 +43,10 @@ pub(super) fn reached(s: &mut Session, spec: &FastenerSpec, [screw, mate]: [&Ite
     // A contact then excuses nothing.
     let everywhere = |s: &mut Session| Reached { other: vec![], unread: vec![s.doc.g.constant(-1.0)] };
     for at in shapes_at(s, [screw, mate], moment)? {
-        let tapes = [screw, mate].map(|it| Tape::new(&s.doc.g, it.shape));
-        let field = |k: usize, x: V3| eval_point(&tapes[k], &at, x);
-        let meeting = Meeting { spec, screw: &|x| field(0, x), mate: &|x| field(1, x) };
+        let around = |bore: &BoreField, axis: &Rigid, span| {
+            let meeting = Meeting { spec, screw: &|x| eval_point(&tapes[0], &at, x), mate: &|x| bore.at(x) };
+            threads_about(meeting, axis, span)
+        };
         let Some(axes) = axes(s, mate.shape, &at, &lines, d) else { return Some(everywhere(s)) };
         let mirrored = lines.first().is_some_and(|l| l.at.det() < 0.0);
         let mut found: Vec<(Rigid, AnnularCylZ, Option<bool>)> = Vec::new();
@@ -55,7 +56,9 @@ pub(super) fn reached(s: &mut Session, spec: &FastenerSpec, [screw, mate]: [&Ite
             }
             // A thread it is only a little way into is read as far as the screw is long, to tell whose it is.
             let ((from, to), long) = (inverse(&a.at).aabb(lo, hi), top - tip);
-            found.extend(threads_about(meeting, &a.at, (from[2].max(a.z.0 - long) - p, to[2].min(a.z.1 + long) + p)).into_iter().map(|(ring, takes)| (a.at, ring, takes)));
+            let z = (from[2].max(a.z.0 - long) - p, to[2].min(a.z.1 + long) + p);
+            let bore = BoreField::new(&tapes[1], &at, &a.at, d, z);
+            found.extend(around(&bore, &a.at, z).into_iter().map(|(ring, takes)| (a.at, ring, takes)));
         }
         for l in &lines {
             let (from, to) = inverse(&l.at).aabb(lo, hi);
@@ -63,7 +66,8 @@ pub(super) fn reached(s: &mut Session, spec: &FastenerSpec, [screw, mate]: [&Ite
             if z.0 >= z.1 {
                 continue;
             }
-            let Some(walls) = Walls::read(&tapes[1], &at, &l.at, z, d, p) else { return Some(everywhere(s)) };
+            let bore = BoreField::new(&tapes[1], &at, &l.at, d, z);
+            let Some(walls) = Walls::read(&bore, &l.at, z, d, p) else { return Some(everywhere(s)) };
             if walls.ridges(&found, 1).is_none() {
                 continue;
             }
@@ -77,7 +81,7 @@ pub(super) fn reached(s: &mut Session, spec: &FastenerSpec, [screw, mate]: [&Ite
                     ends.iter().any(|e| f64::hypot(e[0], e[1]) <= known.r_out + ring.r_out) && low <= ring.z_hi && ring.z_lo <= high
                 })
             };
-            let own: Vec<_> = threads_about(meeting, &l.at, z).into_iter().filter(|(ring, _)| !beside(ring)).map(|(ring, takes)| (l.at, ring, takes)).collect();
+            let own: Vec<_> = around(&bore, &l.at, z).into_iter().filter(|(ring, _)| !beside(ring)).map(|(ring, takes)| (l.at, ring, takes)).collect();
             found.extend(own);
             if let Some((from, to)) = walls.ridges(&found, RIDGES) {
                 found.push((l.at, AnnularCylZ { r_in: 0.0, r_out: 0.5 * d + 0.5 * p, z_lo: from - p, z_hi: to + p }, None));
@@ -368,14 +372,14 @@ struct Walls {
 
 impl Walls {
     /// `None` if it is too long to read.
-    fn read(mate: &Tape, at: &Ctx, line: &Rigid, (z0, z1): (f64, f64), d: f64, p: f64) -> Option<Walls> {
+    fn read(bore: &BoreField, line: &Rigid, (z0, z1): (f64, f64), d: f64, p: f64) -> Option<Walls> {
         let (r, n) = (groove_radius(d, p), ((z1 - z0) / (0.125 * p).min(0.06)).ceil().max(1.0));
         if n * ROUND as f64 > POINTS as f64 {
             return None;
         }
         let z: Vec<f64> = (0..=n as usize).map(|k| z0 + (z1 - z0) * k as f64 / n).collect();
         let points: Vec<V3> = z.iter().flat_map(|&z| (0..ROUND).map(move |k| line.apply(round(r, k, z)))).collect();
-        let f = eval_points_many_par(mate, at, &points);
+        let f = eval_points_many_par(bore.tape(&points), bore.ctx, &points);
         let solid = f.chunks(ROUND).map(|c| std::array::from_fn(|k| c[k].is_finite() && c[k] < 0.0)).collect();
         Some(Walls { at: *line, r, z, solid, pitch: p })
     }

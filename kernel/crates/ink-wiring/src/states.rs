@@ -82,6 +82,8 @@ pub struct Plan<'a> {
     /// What lies with each conductor, and which contacts are in one connector with each.
     pub beside: Vec<BTreeMap<usize, bool>>,
     pub contacts: Vec<Vec<Pin>>,
+    /// Wire ends and joins at each pin, even when open or carrying no current.
+    pub connections: Vec<usize>,
 }
 
 /// What of a part is in one of several states, the first being how it runs. One nobody declared runs in none that is known.
@@ -303,7 +305,11 @@ impl<'a> Plan<'a> {
         let ever = Copper::new(w, |_| true);
         let supplies: HashSet<usize> = w.sources.iter().flat_map(|s| &s.pins).map(|&p| wired.net(p)).collect();
         let lines = ever.without(&|_| false, &|p| supplies.contains(&wired.net(p)));
-        Plan { w, silent: silent(w, &ever), ever, wired, lines, moves, switches, beside: crate::insulated::beside(w), contacts: crate::insulated::contacts(w) }
+        let mut connections = vec![0; w.pins.len()];
+        for p in w.cores.iter().flat_map(|c| c.ends).flatten().chain(w.joins.iter().flat_map(|j| [j.a, j.b])) {
+            connections[p] += 1;
+        }
+        Plan { w, silent: silent(w, &ever), ever, wired, lines, moves, switches, beside: crate::insulated::beside(w), contacts: crate::insulated::contacts(w), connections }
     }
 
     pub fn world<'p>(&'p self, state: &State, how: Vec<String>) -> World<'p>

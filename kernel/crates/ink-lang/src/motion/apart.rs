@@ -153,6 +153,13 @@ fn outside(v: &mut ModelView, n: u32, over: &Ctx, region: [interval::I; 3]) -> O
     let slack = ink_kernel::rigid::turn_bounds(g, &at.r, over).and_then(|t| t.slack());
     let sweep = Sweep { r: at.r, t: at.t, slack };
     let (lo, hi, _) = v.whole(shape).then(|| v.bounds_checked(shape).ok().flatten()).flatten()?;
-    let pieces = swept(&v.doc.g, over, &sweep, (lo, hi), over.t_span?, true)?;
-    Some(pieces.iter().all(|(_, (lo, hi))| (0..3).any(|i| lo[i] > region[i].hi || hi[i] < region[i].lo)))
+    // A wide box already clear of the gap needs no finer time slices.
+    // If it reaches the gap, try the tighter sweep before giving up.
+    for refine in [false, true] {
+        let pieces = swept(&v.doc.g, over, &sweep, (lo, hi), over.t_span?, refine)?;
+        if pieces.iter().all(|(_, (lo, hi))| (0..3).any(|i| lo[i] > region[i].hi || hi[i] < region[i].lo)) {
+            return Some(true);
+        }
+    }
+    Some(false)
 }

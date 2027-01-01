@@ -54,7 +54,7 @@ pub(super) fn brick(
     ran: Option<&Ran>,
     root_focused: bool,
 ) -> Option<Brick> {
-    let check = ran.is_some();
+    let check = ran.is_some_and(|r| !r.unsought);
     let own = grid.cell_box(c);
     let near = {
         let mut ch = vec![ink_core::tape::BOTH; tape.len()];
@@ -161,7 +161,7 @@ pub(super) fn brick(
         }
     }
     let (mut open, mut thin, mut searched, mut untried) = (Vec::new(), Vec::new(), None, Vec::new());
-    if let Some(ran) = ran {
+    if let Some(ran) = ran.filter(|_| check) {
         let mut crossed = [false; (B * B * B) as usize];
         for (c, _) in &mixed {
             crossed[c[0] + B as usize * (c[1] + B as usize * c[2])] = true;

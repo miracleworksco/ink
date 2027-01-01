@@ -7,12 +7,13 @@
 //! motion, never sampled: their length to a hundredth or two of a
 //! millimetre, their bend, and their clearance.
 mod free;
+mod series;
 mod travel;
 use super::slack::{ROUNDS, Rods, SUB, Span, Why, path_length, reach, rolled, twist_from};
 use super::*;
 pub use free::{Free, Gravity, Live, Portion, Run, RunError, Unproven, Unsettled, cores, follow_groups, follow_runs, live_runs};
 use ink_core::eval::span_mid;
-use interval::{add_o, div_o, hull, mag, mul_o, sub_o};
+use interval::{add_o, add_up, div_o, hull, mag, mul_o, mul_up, sub_o};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{LazyLock, Mutex};
 pub use travel::{Reach, Travel};
@@ -459,6 +460,20 @@ impl Router {
         if f.ssa.iter().any(|i| matches!(i.op, tape::Op::Var(Var::T | Var::Param(_)))) { Arc::new(f.held(&self.ctx)) } else { f.clone() }
     }
 
+    /// At the middle we have the whole part again. Only its sign
+    /// within reach of this piece matters to the solid test. Keep
+    /// the original field for the endpoint and distance tests.
+    fn clear_at(&self, field: &Tape, piece: Piece, reach: f64, slots: &mut Vec<I>) -> bool {
+        if self.by_solid && eval_point(field, &self.ctx, piece.a) > 0. && eval_point(field, &self.ctx, piece.b) > 0. {
+            let values = eval::eval_interval_every(field, &self.ctx, piece.bounds(reach));
+            let mut choices = vec![tape::BOTH; field.len()];
+            if field.sign_choices(&values, &mut choices) && blockage(&field.simplify(&choices), &self.ctx, piece, reach, SOLID_CELLS, Check::Refine(0.)).is_none() {
+                return true;
+            }
+        }
+        self.clear(field, piece, reach, 0., slots)
+    }
+
     fn held(&self, ctx: Ctx) -> Router {
         let mut r = Router { fields: vec![], ctx, ..*self };
         r.fields = self.fields.iter().map(|f| r.held_field(f)).collect();
@@ -657,8 +672,13 @@ impl Follower<'_> {
 }
 
 impl Stretch {
+    /// Where a moment is in it, from -1 to 1.
+    fn share(&self, at: f64) -> f64 {
+        (((at - self.a) - (self.b - at)) / (self.b - self.a)).clamp(-1., 1.)
+    }
+
     fn basis(&self, mid: f64) -> ([f64; DEGREE + 1], [f64; DEGREE + 1]) {
-        let x = (((mid - self.a) - (self.b - mid)) / (self.b - self.a)).clamp(-1., 1.);
+        let x = self.share(mid);
         let (mut t, mut d) = ([1.; DEGREE + 1], [0.; DEGREE + 1]);
         (t[1], d[1]) = (x, 1.);
         for j in 2..=DEGREE {
@@ -716,12 +736,41 @@ struct Proof<'a> {
     rows: bool,
 }
 
-/// A translated field reads time only through x - X(t), y - Y(t),
-/// z - Z(t). Only such coordinates may replace a world axis, throughout
-/// the field (including the frames of any Lipschitz promises).
-fn translation(field: &Tape, over: &Ctx, half: f64) -> Option<[I; 3]> {
+struct Translation {
+    shift: [I; 3],
+    origin: V3,
+    error: f64,
+    obstacle: Tape,
+}
+
+impl Translation {
+    /// The same distance in this frame. Allow for both the origin's
+    /// uncertainty at the middle and the rounding of the subtraction.
+    fn clear(&self, router: &Router, piece: Piece, gap: f64, stray: f64, reach: f64, slots: &mut Vec<I>) -> bool {
+        let round = ROUND * (1. + norm(self.origin) + norm(piece.a) + norm(piece.b) + piece.length());
+        let pad = add_o(I::point(self.error), I::point(round));
+        let need = add_o(I::point(gap), add_o(I::point(stray), pad)).hi;
+        if !(need < reach) {
+            return false;
+        }
+        let local = Piece { a: sub(piece.a, self.origin), b: sub(piece.b, self.origin), arc: piece.arc.map(|(c, a, r, t)| (sub(c, self.origin), a, r, t)) };
+        let mut choices = vec![tape::BOTH; self.obstacle.len()];
+        eval::eval_interval_plain_in(&self.obstacle, &router.ctx, local.bounds(need), Some(&mut choices), slots).lo > need
+            || router.clear(&self.obstacle.simplify(&choices), local, need, stray, slots)
+    }
+}
+
+/// A moving origin may replace an axis only if *every* read of it,
+/// including in a Lipschitz frame, has the form x - X(t). Hold the
+/// remaining motion (such as a turn about this origin) over the whole cell.
+fn translation(field: &Tape, over: &Ctx, half: f64) -> Option<Translation> {
     use tape::Op;
-    if !over.p_spans.is_empty() || !field.forms.is_empty() || !field.jumps.is_empty() || !field.ssa.iter().any(|i| matches!(i.op, Op::Var(Var::T))) {
+    if !over.p_spans.is_empty()
+        || over.p_spans.has_derivations()
+        || !field.forms.is_empty()
+        || !field.jumps.is_empty()
+        || !field.ssa.iter().any(|i| matches!(i.op, Op::Var(Var::T)))
+    {
         return None;
     }
     // The low three bits track uses of unshifted world coordinates.
@@ -729,6 +778,7 @@ fn translation(field: &Tape, over: &Ctx, half: f64) -> Option<[I; 3]> {
     const TIME: u8 = 8;
     const LOCAL: u8 = 16;
     let mut offsets = [None; 3];
+    let mut local = Vec::new();
     let mut reads = Vec::with_capacity(field.len());
     for ins in &field.ssa {
         let (args, n) = ins.args();
@@ -745,6 +795,7 @@ fn translation(field: &Tape, over: &Ctx, half: f64) -> Option<[I; 3]> {
                 if offsets[axis].replace(ins.b).is_some_and(|old| old != ins.b) {
                     return None;
                 }
+                local.push((reads.len(), v));
                 LOCAL
             }
             Op::Within(_) if deps != 0 => return None,
@@ -753,10 +804,12 @@ fn translation(field: &Tape, over: &Ctx, half: f64) -> Option<[I; 3]> {
         });
     }
     let root = *reads.last()?;
-    if root & TIME != 0 || root & LOCAL == 0 {
+    if root & LOCAL == 0 {
         return None;
     }
     let mut shift = [I::point(0.); 3];
+    let mut centre = [0.; 3];
+    let mut error = [0.; 3];
     for (k, offset) in offsets.into_iter().enumerate() {
         let Some(id) = offset else { continue };
         if root & (1 << k) != 0 {
@@ -766,11 +819,16 @@ fn translation(field: &Tape, over: &Ctx, half: f64) -> Option<[I; 3]> {
         let inputs = eval::Inputs::of([&cone], over);
         let (value, rate) = eval::eval_interval_rates(&cone, over, [I::point(0.); 3], &inputs);
         shift[k] = mul_o(*rate.first()?, I::point(half));
-        if !value.is_finite() || !shift[k].is_finite() {
+        let here = eval::eval_interval(&cone, &over.point(), [I::point(0.); 3], None);
+        centre[k] = here.mid();
+        error[k] = mag(sub_o(here, I::point(centre[k])));
+        if !value.is_finite() || !shift[k].is_finite() || !error[k].is_finite() {
             return None;
         }
     }
-    Some(shift)
+    // In local coordinates x - X(t) is just x.
+    let obstacle = field.with_vars(&local).held(over);
+    Some(Translation { shift, origin: centre, error: interval::norm(error), obstacle })
 }
 
 impl Proof<'_> {
@@ -824,6 +882,24 @@ impl Proof<'_> {
         ctx.fingerprint(&mut fp, &names).then_some(fp.value())
     }
 
+    /// The fit often misses its length or bend as it leaves or reaches
+    /// a pose. Use the same tightened bounds and midpoints as in cell.
+    fn missed_end(&self, s: &Stretch) -> Option<Miss> {
+        let parts = cells(s.a, s.b, Self::CELLS);
+        for (a, b) in [parts[Self::CELLS - 1], parts[0]] {
+            let (mid, half, _) = halved(a, b);
+            let over = self.drive.over(&self.router.ctx, a, b);
+            let mut drawn = self.drawing(s, mid, half, &over, |_| true).zip(&self.lines);
+            if let Some(w) = drawn.position(|(d, line)| {
+                let limit = 1. / line.bend;
+                d.off.v > OFF && d.off.m > OFF || d.curve.v > limit && d.curve.m > limit
+            }) {
+                return Some(Miss { at: mid, what: Unproven::Fit(Some(w)) });
+            }
+        }
+        None
+    }
+
     /// Prove a stretch over every moment of it.
     fn prove(&self, s: &Stretch) -> Result<Shown, Miss> {
         use rayon::prelude::*;
@@ -838,7 +914,12 @@ impl Proof<'_> {
         let router = Router { ctx: self.drive.around(&self.router.ctx, a, b), fields: vec![], ..*self.router };
         let miss = |what| Miss { at: mid, what };
         let fit = |wire| miss(Unproven::Fit(Some(wire)));
-        let drawn = self.drawn(s, mid, half, &self.drive.over(&self.router.ctx, a, b));
+        // A length or a bend that is still open is asked by series, and how a row turns once.
+        let tell = |w: usize| asked.as_ref().is_none_or(|a| a.lengths.contains(&w) || a.bends.contains(&w));
+        let mut drawn: Vec<Drawn> = self.drawing(s, mid, half, &self.drive.over(&self.router.ctx, a, b), tell).collect();
+        if let Some(asked) = &asked {
+            drawn.iter_mut().zip(&asked.turns).for_each(|(d, turn)| d.turn = d.turn.min(*turn));
+        }
         // A wide bound can include a zero chord or tangent even when
         // every arc exists. That loses its midpoint too. On the finest
         // fit, divide the proof before taking that for a failed fit.
@@ -857,6 +938,7 @@ impl Proof<'_> {
             Some(a) => a,
             None => Asked::near(&drawn, &self.lines, router.gap, self.router.fields.len()).ok_or_else(|| miss(Unproven::Fit(None)))?,
         };
+        asked.turns.iter_mut().zip(&drawn).for_each(|(turn, d)| *turn = d.turn);
         let mut shown = Shown::NONE;
         // Its length and bend, of each conductor still asked of.
         asked.lengths.retain(|&w| {
@@ -880,8 +962,13 @@ impl Proof<'_> {
             let (p, q) = (&drawn[w], &drawn[x]);
             let local = if w == x { std::f64::consts::PI * self.lines[w].bend * 0.999 - (q.starts[j] - p.starts[i + 1]) } else { 0. };
             let gap = self.lines[w].radius + self.lines[x].radius + if w == x { 0. } else { router.gap };
-            let reach = if moving { gap + p.stray[i] + q.stray[j] } else { gap };
-            super::apart(p.pieces[i], q.pieces[j], reach, local, 26)
+            // What the two do alike brings neither nearer the other.
+            let stray = || {
+                let shared = Swing::shared(&p.swings[i], &q.swings[j]);
+                add_up(p.swings[i].stray(shared), q.swings[j].stray(shared))
+            };
+            let reach = if moving { add_up(gap, add_up(p.stray[i], q.stray[j]).min(stray())) } else { gap };
+            super::parted(p.pieces[i], q.pieces[j], reach, local, 26, true)
         };
         asked.pairs.retain(|x| !apart(x, true));
         let mut slots = Vec::new();
@@ -903,7 +990,11 @@ impl Proof<'_> {
             let (bounds, most) = if arcs.len() == count { *whole.get_or_insert_with(enclose) } else { enclose() };
             // Only the proven pairs carry over. Hold the original field
             // again on this interval before simplifying it over these arcs.
-            let f = router.held_field(&self.router.fields[*field]);
+            // Bound the part by its rates over the interval before checking
+            // the arcs. Otherwise a shared rotation can move distant parts
+            // into the box just by counting the same motion several times.
+            let original = &self.router.fields[*field];
+            let f = if router.ctx.t_span.is_some() && !original.stands(&router.ctx) { Arc::new(original.held_in(&router.ctx)) } else { router.held_field(original) };
             choices.clear();
             choices.resize(f.len(), tape::BOTH);
             if eval::eval_interval_plain_in(&f, &router.ctx, bounds, Some(choices.as_mut_slice()), &mut slots).lo > most {
@@ -919,7 +1010,6 @@ impl Proof<'_> {
             let mut key = None;
             let f = f.simplify(&choices);
             let mut frame = None;
-            let mut relative: Option<(usize, Vec<f64>)> = None;
             let mut left = Vec::new();
             for &(w, i) in arcs.iter() {
                 let (piece, reach) = (drawn[w].pieces[i], clear(w) + drawn[w].stray[i]);
@@ -939,30 +1029,17 @@ impl Proof<'_> {
                     }
                 }
                 // After the first pass has reduced the list, try to prove
-                // clearance in the obstacle's translating frame. Hold it
-                // at the same midpoint as the piece, including rounding.
+                // clearance from the moving origin of the obstacle. Its
+                // rotation and any other motion still have to clear it.
                 // Only the distance to this part changes frame.
                 if !last
                     && arcs.len() < count
                     && self.drive.var == Var::T
                     && self.drive.tol == (0., 0.)
-                    && let Some((shift, point, obstacle)) = frame.get_or_insert_with(|| {
-                        let original = &self.router.fields[*field];
-                        let shift = translation(original, &router.ctx, half)?;
-                        let ctx = self.drive.over(&self.router.ctx, mid, mid);
-                        let obstacle = original.held(&ctx);
-                        Some((shift, Router { ctx, fields: vec![], ..router }, obstacle))
-                    })
+                    && let Some(local) = frame.get_or_insert_with(|| translation(&self.router.fields[*field], &router.ctx, half))
                 {
-                    // Arcs are ordered by wire. Keep just its excursions,
-                    // and only until the next wire or obstacle.
-                    if relative.as_ref().is_none_or(|(prev, _)| *prev != w) {
-                        let wire = self.in_frame(s, mid, half, &router.ctx, Some(*shift)).nth(w).unwrap();
-                        relative = Some((w, wire.stray));
-                    }
-                    let stray = relative.as_ref().unwrap().1[i];
-                    let need = add_o(I::point(clear(w)), I::point(stray)).hi;
-                    if stray < drawn[w].stray[i] && point.clear(obstacle, piece, need, stray, &mut slots) {
+                    let stray = drawn[w].swings[i].stray(local.shift);
+                    if local.clear(&router, piece, clear(w), stray, reach, &mut slots) {
                         continue;
                     }
                 }
@@ -1002,7 +1079,7 @@ impl Proof<'_> {
                 for (part, arcs) in &asked.clear {
                     let f = point.held_field(&self.router.fields[*part]);
                     for &(wire, i) in arcs.iter() {
-                        if !point.clear(&f, drawn[wire].pieces[i], clear(wire), 0., &mut slots) {
+                        if !point.clear_at(&f, drawn[wire].pieces[i], clear(wire), &mut slots) {
                             return Err(miss(Unproven::Part { wire, part: *part }));
                         }
                     }
@@ -1043,10 +1120,10 @@ impl Proof<'_> {
 
     /// Each conductor at the middle of an interval, and how far it strays over it.
     fn drawn(&self, s: &Stretch, mid: f64, half: f64, over: &Ctx) -> Vec<Drawn> {
-        self.in_frame(s, mid, half, over, None).collect()
+        self.drawing(s, mid, half, over, |_| false).collect()
     }
 
-    fn in_frame(&self, s: &Stretch, mid: f64, half: f64, over: &Ctx, shift: Option<[I; 3]>) -> impl Iterator<Item = Drawn> {
+    fn drawing(&self, s: &Stretch, mid: f64, half: f64, over: &Ctx, tell: impl Fn(usize) -> bool) -> impl Iterator<Item = Drawn> {
         let (t, d) = s.basis(mid);
         // Its rate by half the interval, as a jet's.
         let r = 2. * (half / (s.b - s.a));
@@ -1077,7 +1154,11 @@ impl Proof<'_> {
             }
             joints.push(last);
             rows.push(c.unit(ends[1][2]));
-            Drawn::new(&mut c, line.length, lead, (pin_a, pin_b), &joints, &rows, shift)
+            let mut drawn = Drawn::new(&mut c, line.length, lead, (pin_a, pin_b), &joints, &rows);
+            if tell(w) {
+                drawn.tighten(line, &ends, numbers, &series::Basis::new(s, mid, half), self.rows);
+            }
+            drawn
         })
     }
 }
@@ -1089,12 +1170,36 @@ struct Size {
     m: f64,
 }
 
+/// The motion of a piece's control points and the part of its excursion
+/// independent of the frame (rounding and change of conic weight).
+struct Swing {
+    rates: [[I; 3]; 3],
+    error: f64,
+}
+
+impl Swing {
+    /// After removing a common translation, each point on the conic
+    /// moves by a convex combination of the three displacements, plus
+    /// what changing the weight alone moves it on the middle triangle.
+    fn stray(&self, along: [I; 3]) -> f64 {
+        let far = |v: &[I; 3]| interval::norm(std::array::from_fn(|k| mag(sub_o(v[k], along[k]))));
+        let ends = self.rates.iter().map(far).fold(0., f64::max);
+        if self.error.is_finite() { add_up(ends, self.error) } else { f64::INFINITY }
+    }
+
+    /// The middle of all that two pieces' rates take.
+    fn shared(a: &Self, b: &Self) -> [I; 3] {
+        std::array::from_fn(|k| I::point(a.rates.iter().chain(&b.rates).map(|r| r[k]).reduce(hull).expect("six points").mid()))
+    }
+}
+
 /// A conductor over an interval of the motion.
 struct Drawn {
     room: [I; 3],
     /// Its pieces at the middle, how far each strays from there, and how far along each starts.
     pieces: Vec<Piece>,
     stray: Vec<f64>,
+    swings: Vec<Swing>,
     starts: Vec<f64>,
     off: Size,
     curve: Size,
@@ -1103,16 +1208,17 @@ struct Drawn {
 }
 
 impl Drawn {
-    fn new(c: &mut Over, length: f64, lead: (f64, f64), (pin_a, pin_b): ([Jet; 3], [Jet; 3]), joints: &[Joint<Jet>], rows: &[[Jet; 3]], shift: Option<[I; 3]>) -> Drawn {
+    fn new(c: &mut Over, length: f64, lead: (f64, f64), (pin_a, pin_b): ([Jet; 3], [Jet; 3]), joints: &[Joint<Jet>], rows: &[[Jet; 3]]) -> Drawn {
         let mid = |v: [Jet; 3]| v.map(|x| x.m.mid());
-        // Subtract the motion of the frame before taking magnitudes. The
-        // conic weight and its pull toward the apex are translation invariant.
-        let far = |v: [Jet; 3]| interval::norm(std::array::from_fn(|i| mag(shift.map_or(v[i].d, |r| sub_o(v[i].d, r[i])))));
+        let rate = |v: [Jet; 3]| v.map(|x| x.d);
+        let radius = |v: [Jet; 3]| interval::norm(v.map(|x| mag(sub_o(x.m, I::point(x.m.mid())))));
+        let lead_swing = |a: [Jet; 3], b: [Jet; 3]| Swing { rates: [rate(a), rate(b), rate(b)], error: radius(a).max(radius(b)) };
         let (first, last) = (joints[0].at, joints[joints.len() - 1].at);
         let mut d = Drawn {
             room: std::array::from_fn(|k| hull(pin_a[k].v, pin_b[k].v)),
             pieces: vec![Piece { a: mid(pin_a), b: mid(first), arc: None }],
-            stray: vec![far(pin_a).max(far(first))],
+            stray: vec![],
+            swings: vec![lead_swing(pin_a, first)],
             starts: vec![0., lead.0],
             off: Size { v: f64::INFINITY, m: f64::INFINITY },
             curve: Size { v: 0., m: 0. },
@@ -1141,28 +1247,80 @@ impl Drawn {
                 let (a, b, t, k) = (mid(bow.a), mid(bow.b), mid(bow.t), mid(bow.k));
                 let (l, size) = (bow.length.m.mid(), norm(k));
                 d.curve.m = d.curve.m.max(size);
+                // At fixed conic parameter the apex has share r w/(1+r w)
+                // for 0 <= r <= 1 and w = (1+lean)^(-1/2). Its derivative
+                // in lean has magnitude r w³/(2(1+r w)²) <= 1/8. The rest
+                // is a point on the chord, at most one tangent length away.
+                let tangent = interval::norm(std::array::from_fn(|k| mag(sub_o(bow.apex[k].m, bow.a[k].m))));
+                let change = add_up(mag(bow.lean.d), mag(sub_o(bow.lean.m, I::point(bow.lean.m.mid()))));
+                let mut error = add_up(radius(bow.a).max(radius(bow.b)).max(radius(bow.apex)), mul_up(mul_up(0.125, change), tangent));
                 d.pieces.push(if !(size * l > 1e-9) {
+                    // Replacing the arc by its chord loses the sagitta.
+                    // The apex's share at the middle is at most one half.
+                    let height = interval::norm(std::array::from_fn(|k| mag(sub_o(bow.apex[k].m, mul_o(I::point(0.5), add_o(bow.a[k].m, bow.b[k].m))))));
+                    error = add_up(error, mul_up(0.5, height));
                     Piece { a, b, arc: None }
                 } else {
                     let n = scale(k, 1. / size);
                     Piece { a, b, arc: Some((add(a, scale(n, 1. / size)), cross(t, n), 1. / size, size * l)) }
                 });
-                // An arc is the conic its ends and apex control, its weight
-                // the cosine of half its turn: it strays no more than they
-                // do, and as far as its weight pulls it toward its apex.
-                let ends = far(bow.a).max(far(bow.b)).max(far(bow.apex));
-                let bulge = norm(sub(mid(bow.apex), scale(add(a, b), 0.5)));
-                d.stray.push(ends + 0.5 * mag(bow.lean.d) * (bulge + 2. * ends));
+                d.swings.push(Swing { rates: [rate(bow.a), rate(bow.b), rate(bow.apex)], error });
                 d.starts.push(d.starts[d.starts.len() - 1] + l);
             }
         }
         d.pieces.push(Piece { a: mid(last), b: mid(pin_b), arc: None });
-        d.stray.push(far(pin_b).max(far(last)));
+        d.swings.push(lead_swing(last, pin_b));
+        d.stray = d.swings.iter().map(|s| s.stray([I::point(0.); 3])).collect();
         d.starts.push(d.starts[d.starts.len() - 1] + lead.1);
         let short = c.lit(length);
         let off = c.sub(total, short);
         d.off = Size { v: mag(off.v), m: mag(off.m) };
         d
+    }
+
+    /// The same arcs by series: how far off its length it is, how tightly it bends, how its row turns and where it is,
+    /// over all the interval, where that says more.
+    fn tighten(&mut self, line: &Line, ends: &[[[Jet; 3]; 3]; 2], numbers: &[[f64; DEGREE + 1]], basis: &series::Basis, rows: bool) {
+        let c = &mut series::Terms;
+        let ends = ends.map(|e| e.map(|v| v.map(series::Series::of)));
+        let lead = line.lead();
+        let (pin_a, mut last) = tip(c, ends[0], line.offset, lead.0, false);
+        let (pin_b, end) = tip(c, ends[1], line.offset, lead.1, true);
+        let mut row = c.unit(ends[0][2]);
+        let mut room: [I; 3] = std::array::from_fn(|k| hull(pin_a[k].range(), pin_b[k].range()));
+        let (mut total, mut curve, mut turn) = (c.lit(lead.0 + lead.1), 0f64, 0f64);
+        let joints = numbers[..numbers.len() - 1].chunks_exact(if rows { 9 } else { 6 }).map(Some).chain([None]);
+        for k in joints {
+            let three = |i: usize| k.map(|k| std::array::from_fn(|x| basis.sum(&k[i + x])));
+            let next = three(0).zip(three(3)).map_or(end, |(at, along)| Joint { at, along: c.unit(along) });
+            let turned = rows.then(|| {
+                let next = c.unit(three(6).unwrap_or(ends[1][2]));
+                let w = c.less(next, row);
+                row = next;
+                c.dot(w, w)
+            });
+            for bow in bows(c, last, next) {
+                for p in [bow.a, bow.apex, bow.b] {
+                    for (axis, x) in room.iter_mut().zip(p) {
+                        *axis = hull(*axis, x.range());
+                    }
+                }
+                if let Some(turned) = &turned {
+                    let way = c.less(bow.b, bow.a);
+                    turn = turn.max(series::rate(turned, &c.dot(way, bow.t)));
+                }
+                total = c.add(total, bow.length);
+                curve = curve.max(series::root(&c.dot(bow.k, bow.k)));
+            }
+            last = next;
+        }
+        let short = c.lit(line.length);
+        self.off.v = self.off.v.min(mag(c.sub(total, short).range()));
+        self.curve.v = self.curve.v.min(curve);
+        if rows {
+            self.turn = self.turn.min(turn);
+        }
+        self.room = std::array::from_fn(|k| interval::meet(self.room[k], room[k]));
     }
 }
 
@@ -1174,6 +1332,8 @@ type At = (usize, usize);
 struct Asked {
     lengths: Vec<usize>,
     bends: Vec<usize>,
+    // How fast each row turns at most, as shown so far.
+    turns: Vec<f64>,
     // Only these arcs still need proving against each field. Shared on
     // entry to a cell and when the same fit is bisected. A new stretch
     // starts with every pair again.
@@ -1221,7 +1381,7 @@ impl Asked {
         }
         let arcs: Arc<[At]> = clear.into();
         let clear = (0..fields).map(|part| (part, arcs.clone())).collect();
-        Some(Asked { lengths: (0..lines.len()).collect(), bends: (0..lines.len()).collect(), clear, pairs })
+        Some(Asked { lengths: (0..lines.len()).collect(), bends: (0..lines.len()).collect(), turns: vec![f64::INFINITY; lines.len()], clear, pairs })
     }
 
     fn done(&self) -> bool {
@@ -1406,9 +1566,15 @@ pub struct Conductor {
     pub leads: [(f64, [[NodeId; 3]; 2]); 2],
     pub bows: Vec<Bowed>,
     pub roll: NodeId,
+    pub strung: Strung,
 }
 
 impl Followed {
+    /// Its length, its tightest bend, and how fast its row turns.
+    pub fn fit(&self) -> [f64; 3] {
+        [self.length, self.bend, self.turn]
+    }
+
     /// The cable as formulas of the drive, each conductor in turn.
     pub fn drawn(&self, g: &mut Graph, drive: &Drive, ends: [&End; 2], order: Cable) -> Vec<Conductor> {
         self.conductors(g, drive, ends, order.radius, order.count, order.pitch)
@@ -1456,40 +1622,83 @@ impl Followed {
             }
             sum
         };
-        let lead = (ends[0].lead.max(radius), ends[1].lead.max(radius));
         let per = if count == 1 { 9 } else { 6 };
         (0..count)
             .map(|w| {
-                let offset = pitch * (w as f64 - (count - 1) as f64 / 2.);
-                let (pin_a, first) = tip(g, ends[0].nodes, offset, lead.0, false);
-                let (pin_b, last) = tip(g, ends[1].nodes, offset, lead.1, true);
-                let rows = [0, 1].map(|e| g.unit(ends[e].nodes[2]));
                 let n = self.stretches[0].wires[w].len() - 1;
-                let (mut joints, mut turned) = (vec![first], vec![rows[0]]);
+                let (mut joints, mut rows) = (Vec::new(), (per == 9).then(Vec::new));
                 for k in 0..n / per {
                     let mut three = |i: usize| std::array::from_fn(|x| number(g, w, per * k + i + x));
-                    let (at, along) = (three(0), three(3));
-                    let row = (per == 9).then(|| three(6));
-                    joints.push(Joint { at, along: g.unit(along) });
-                    turned.extend(row.map(|r| g.unit(r)));
+                    joints.push([three(0), three(3)]);
+                    rows.iter_mut().for_each(|r| r.push(three(6)));
                 }
-                joints.push(last);
-                turned.push(rows[1]);
-                let mut drawn = Vec::new();
-                for (i, j) in joints.windows(2).enumerate() {
-                    let half = g.constant(0.5);
-                    let row = (per == 9).then(|| {
-                        let sum = g.plus(turned[i], turned[i + 1]);
-                        [turned[i], g.times(sum, half), turned[i + 1]]
-                    });
-                    for (e, bow) in bows(g, j[0], j[1]).into_iter().enumerate() {
-                        let arc = arc(g, &bow);
-                        drawn.push(Bowed { arc, ends: [[bow.a, bow.t], [bow.b, bow.u]], curve: bow.k, row: row.map(|r| [r[e], r[e + 1]]) });
-                    }
-                }
-                Conductor { leads: [(lead.0, [pin_a, first.at]), (lead.1, [last.at, pin_b])], bows: drawn, roll: number(g, w, n) }
+                let offset = pitch * (w as f64 - (count - 1) as f64 / 2.);
+                Strung { ends: ends.map(|e| (e.nodes, e.lead.max(radius))), offset, joints, rows, roll: number(g, w, n) }.drawn(g)
             })
             .collect()
+    }
+}
+
+ink_core::saved! {
+/// All a conductor is drawn from, as formulas of the drive.
+#[derive(Clone, Debug)]
+pub struct Strung {
+    /// The point, exit and row of its ports, and how long its lead is there.
+    ends: [([[NodeId; 3]; 3], f64); 2],
+    /// How far beside them it runs.
+    offset: f64,
+    /// Where each joint between its leads is, and which way it goes there.
+    joints: Vec<[[NodeId; 3]; 2]>,
+    /// A lone path's row at each.
+    rows: Option<Vec<[NodeId; 3]>>,
+    roll: NodeId,
+}
+}
+
+impl Strung {
+    /// It as it is seen from elsewhere: `end` and `along` say where a point (told so) or a direction is there, of a port and of
+    /// a joint. Every length and angle it is drawn by is the same there, so it is the same wire.
+    pub fn seen(&self, g: &mut Graph, end: impl Fn(&mut Graph, [NodeId; 3], bool) -> [NodeId; 3], along: impl Fn(&mut Graph, [NodeId; 3], bool) -> [NodeId; 3]) -> Strung {
+        Strung {
+            ends: self.ends.map(|([point, exit, row], lead)| ([end(g, point, true), end(g, exit, false), end(g, row, false)], lead)),
+            joints: self.joints.iter().map(|&[at, way]| [along(g, at, true), along(g, way, false)]).collect(),
+            rows: self.rows.as_ref().map(|r| r.iter().map(|&r| along(g, r, false)).collect()),
+            ..*self
+        }
+    }
+
+    /// The row of the port it starts at.
+    pub fn row(&self) -> [NodeId; 3] {
+        self.ends[0].0[2]
+    }
+
+    pub fn drawn(self, g: &mut Graph) -> Conductor {
+        let [(a, lead_a), (b, lead_b)] = self.ends;
+        let (pin_a, first) = tip(g, a, self.offset, lead_a, false);
+        let (pin_b, last) = tip(g, b, self.offset, lead_b, true);
+        let rows = [a, b].map(|e| g.unit(e[2]));
+        let mut joints = vec![first];
+        joints.extend(self.joints.iter().map(|&[at, along]| Joint { at, along: g.unit(along) }));
+        joints.push(last);
+        let turned = self.rows.as_ref().map(|r| {
+            let mut turned = vec![rows[0]];
+            turned.extend(r.iter().map(|&r| g.unit(r)));
+            turned.push(rows[1]);
+            turned
+        });
+        let mut drawn = Vec::new();
+        for (i, j) in joints.windows(2).enumerate() {
+            let half = g.constant(0.5);
+            let row = turned.as_ref().map(|turned| {
+                let sum = g.plus(turned[i], turned[i + 1]);
+                [turned[i], g.times(sum, half), turned[i + 1]]
+            });
+            for (e, bow) in bows(g, j[0], j[1]).into_iter().enumerate() {
+                let arc = arc(g, &bow);
+                drawn.push(Bowed { arc, ends: [[bow.a, bow.t], [bow.b, bow.u]], curve: bow.k, row: row.map(|r| [r[e], r[e + 1]]) });
+            }
+        }
+        Conductor { leads: [(lead_a, [pin_a, first.at]), (lead_b, [last.at, pin_b])], bows: drawn, roll: self.roll, strung: self }
     }
 }
 
@@ -1525,6 +1734,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_flush_cut_at_mid_motion_is_neither_a_gap_nor_material() {
+        let mut g = Graph::new();
+        let (y, z, far, thin) = (g.var(Var::Y), g.var(Var::Z), g.constant(5.), g.constant(1e-6));
+        let side = g.add(z, far);
+        let back = g.neg(y);
+        let deeper = g.sub(back, thin);
+        let [flush, sliver] = [back, deeper].map(|face| {
+            let sheet = g.max(y, face);
+            let part = g.min(sheet, side);
+            Tape::new(&g, part)
+        });
+        let clear = |field, y, by_solid| {
+            let router = Router { fields: vec![], ctx: Ctx::new(0., vec![]), radius: 0.2, gap: 0., bend: 1., by_solid };
+            let wire = Piece { a: [0., y, 0.], b: [1., y, 0.], arc: None };
+            router.clear_at(field, wire, router.radius, &mut Vec::new())
+        };
+        assert!(clear(&flush, 0.1, true));
+        assert!(!clear(&sliver, 0.1, true));
+        assert!(!clear(&flush, 0.1, false));
+        assert!(!clear(&flush, 0., true));
+    }
+
+    #[test]
     fn a_part_that_was_cleared_can_move_into_the_same_fit() {
         let mut g = Graph::new();
         let (t, x, rate) = (g.var(Var::T), g.var(Var::X), g.var(Var::Param(0)));
@@ -1545,6 +1777,13 @@ mod tests {
         let slant = g.add(slant, off);
         let shut = g.mul(t, shut);
         let closing = g.sub(slant, shut);
+        // A stop steps into the path between the initial cell midpoints.
+        // Its rate on either side of a step is zero.
+        let (at, width) = (g.constant(0.37), g.constant(0.0005));
+        let offset = g.sub(t, at);
+        let distance = g.un(UnOp::Abs, offset);
+        let outside = g.sub(distance, width);
+        let stop = g.select(outside, back, far);
         let drive = Drive { var: Var::T, lo: 0., hi: 1., at: 0., tol: (0., 0.) };
         let stretch = Stretch { a: 0., b: 1., wires: vec![vec![[0.; DEGREE + 1]]] };
         let with = |first, rate, gap| {
@@ -1566,7 +1805,46 @@ mod tests {
         // Change just the first field while the second keeps its list.
         assert!(with(wall, 0., 0.).is_ok());
         assert!(matches!(with(entering, 0., 0.), Err(Miss { what: Unproven::Part { wire: 0, part: 0 }, .. })));
+        assert!(matches!(with(stop, 0., 0.), Err(Miss { what: Unproven::Part { wire: 0, part: 0 }, at }) if (0.369..0.371).contains(&at)));
         assert!(prove(0., 0.).is_ok());
+    }
+
+    #[test]
+    fn a_bow_too_shallow_to_draw_still_needs_its_sagitta() {
+        let mut c = Over;
+        let joint = |x, y| Joint { at: [x, 0., 0.].map(|v| Over.lit(v)), along: [1., y, 0.].map(|v| Over.lit(v)) };
+        let joints = [joint(0., -9.9e-10), joint(200., 9.9e-10)];
+        let d = Drawn::new(&mut c, 200., (0., 0.), (joints[0].at, joints[1].at), &joints, &[]);
+        // Both hundred-mm arcs turn through 9.9e-10 radians.
+        assert!(d.pieces[1].sagitta() + d.stray[1] >= 1.23e-8);
+    }
+
+    /// Two wires that swing about together stay as far apart as they were: how far they both go is no reason to ask again.
+    #[test]
+    fn wires_that_go_together_are_shown_apart_at_once() {
+        let mut g = Graph::new();
+        let (t, y0) = (g.var(Var::T), g.constant(0.));
+        let [zero, one, back, far, speed, beside] = [0., 1., -1., 100., 40., 1.45].map(|v| g.constant(v));
+        let y1 = g.add(y0, beside);
+        let slide = g.mul(t, speed);
+        let wire = |y: NodeId| [(zero, one), (far, back)].map(|(x, d)| End::new(&g, [[x, y, slide], [d, zero, zero], [zero, one, zero]], 5.));
+        let ends = [wire(y0), wire(y1)];
+        let drive = Drive { var: Var::T, lo: 0., hi: 1., at: 0., tol: (0., 0.) };
+        let router = Router { fields: vec![], ctx: Ctx::new(0., vec![]), radius: 0., gap: 0., bend: 0., by_solid: true };
+        let lines = |radius: f64| ends.iter().map(|e| Line { ends: e.each_ref(), offset: 0., length: 100., radius, bend: 8. }).collect();
+        let stretch = Stretch { a: 0., b: 1., wires: vec![vec![[0.; DEGREE + 1]]; 2] };
+        let ask = |radius: f64| {
+            let mut spent = 0;
+            let ok = Proof { router: &router, drive: &drive, lines: lines(radius), rows: true }.cell(&stretch, (0., 1.), None, &mut spent).is_ok();
+            (ok, spent)
+        };
+        // Without a speed bound even a straight lead must keep an unbounded excursion.
+        let lead = Swing { rates: [[I::ENTIRE; 3]; 3], error: 0. };
+        assert_eq!(lead.stray([I::point(0.); 3]), f64::INFINITY);
+        let fast = Swing { rates: [[I::point(6e307); 3]; 3], ..lead };
+        assert!(fast.stray([I::point(0.); 3]) >= 1e308);
+        assert_eq!(ask(0.72), (true, 0));
+        assert!(!ask(0.73).0);
     }
 
     #[test]
@@ -1584,10 +1862,12 @@ mod tests {
         let drive = Drive { var: Var::T, lo: 0., hi: 1., at: 0., tol: (0., 0.) };
         let router = Router { fields: vec![Arc::new(Tape::new(&g, post))], ctx: Ctx::new(0., vec![]), radius: 0.2, gap: 0., bend: 1., by_solid: true };
         let over = drive.over(&router.ctx, 0., 1.);
-        assert_eq!(translation(&router.fields[0], &over, 0.5).unwrap()[0], I::point(25.));
+        assert_eq!(translation(&router.fields[0], &over, 0.5).unwrap().shift[0], I::point(25.));
         // The same post together with a stationary wall has no such frame.
         let mixed = g.min(post, x);
         assert!(translation(&Tape::new(&g, mixed), &over, 0.5).is_none());
+        let world_frame = g.lipschitz(post, one);
+        assert!(translation(&Tape::new(&g, world_frame), &over, 0.5).is_none());
         // A vertical wire swings into the post and out again, clear at
         // both ends of the motion. Only the carriage motion cancels.
         let time = g.sub(t, crossing);
@@ -1599,6 +1879,33 @@ mod tests {
         let motion = Motion { router: &router, drive: &drive, ends: ends.each_ref(), count: 1, pitch: 0., length: 100. };
         let stretch = Stretch { a: 0., b: 1., wires: vec![vec![[0.; DEGREE + 1]]] };
         assert!(matches!(motion.prove(&stretch), Err(Miss { what: Unproven::Part { .. }, .. })));
+    }
+
+    #[test]
+    fn a_turn_about_the_moving_origin_can_still_hit_the_wire() {
+        let mut g = Graph::new();
+        let (x, y, t) = (g.var(Var::X), g.var(Var::Y), g.var(Var::T));
+        let [speed, rate, width] = [100., std::f64::consts::TAU, 0.25].map(|v| g.constant(v));
+        let travel = g.mul(speed, t);
+        let local = g.sub(x, travel);
+        let angle = g.mul(rate, t);
+        let (c, s) = (g.un(UnOp::Cos, angle), g.un(UnOp::Sin, angle));
+        let (a, b) = (g.mul(c, local), g.mul(s, y));
+        let normal = g.add(a, b);
+        let slab = g.un(UnOp::Abs, normal);
+        let field = g.sub(slab, width);
+        let field = Tape::new(&g, field);
+        // A vertical wire travels 2 mm off the axis. The slab is clear at
+        // both ends and halfway through, but turns across it twice.
+        let piece = Piece { a: [52., 0., 0.], b: [52., 0., 2.], arc: None };
+        let check = |half: f64| {
+            let ctx = Ctx { t_span: Some((0.5 - half, 0.5 + half)), ..Ctx::new(0.5, vec![]) };
+            let local = translation(&field, &ctx, half).unwrap();
+            let router = Router { fields: vec![], ctx, radius: 0.2, gap: 0., bend: 1., by_solid: true };
+            local.clear(&router, piece, 0.2, 0., 0.2 + 100. * half, &mut Vec::new())
+        };
+        assert!(!check(0.5));
+        assert!(check(0.05));
     }
 
     // A rapid translation of both plugs leaves the straight span

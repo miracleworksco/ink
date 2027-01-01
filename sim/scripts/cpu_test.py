@@ -19,7 +19,8 @@ What a change runs (SIM_TEST_SINCE, the commit the change is measured from):
 The programs are built once and run SIM_JOBS at a time, the longest ready programs first.
 On large hosts the integration suites can start while Cargo finishes the last unit tests.
 On up to four cores one program gets all cores. Otherwise two share them evenly, or four on
-16 cores or more, each held to its share (rayon, and lavapipe's LP_NUM_THREADS); a SOLO_TESTS
+16 cores or more. A 16-core box runs five for the full everyday suite unless the caller sets
+a thread count. Each gets its share of threads (rayon and lavapipe's LP_NUM_THREADS). A SOLO_TESTS
 shard runs beside them from the start, lavapipe on half the cores. See Budget for how each uses its share.
 TEST_THREADS, RAYON_NUM_THREADS and LP_NUM_THREADS, when set, are taken as they are.
 A program prints as it ends; one still running says so every 30 s; one that uses under 0.1 s of
@@ -448,12 +449,17 @@ class Budget:
         return self.tests or max(1, share // INNER.get(target, 1)), self.rayon or share
 
 
-def budget(n: int, alone: bool, env: dict[str, str]) -> Budget:
+def budget(n: int, alone: bool, env: dict[str, str], *, full_everyday: bool = False) -> Budget:
     rayon = int(env["RAYON_NUM_THREADS"]) if env.get("RAYON_NUM_THREADS") else None
     tests = int(env["TEST_THREADS"]) if env.get("TEST_THREADS") else None
     if alone:
         return Budget(1, n, rayon, tests or 1)
     default_jobs = 1 if n <= 4 else (4 if n >= 16 else 2)
+    # On a 16-core box five programs started the CLI tests earlier and left fewer cores idle.
+    # Peak memory grew by up to 5 GiB. Keep other hosts, smaller suites and slow runs as before.
+    override = any(env.get(key) for key in ("RAYON_NUM_THREADS", "TEST_THREADS", "LP_NUM_THREADS"))
+    if full_everyday and n == 16 and env.get("MW_IN_BOX") == "1" and not override:
+        default_jobs = 5
     return Budget(max(1, int(env.get("SIM_JOBS") or default_jobs)), n, rayon, tests)
 
 
@@ -789,7 +795,7 @@ def main(argv: list[str]) -> int:
     else:
         s = scope(graph, git_changed(since), sim_rel())
     n = cores()
-    b = budget(n, False, env)
+    b = budget(n, False, env, full_everyday=s.mode == "all" and not slow)
     log(f"scope: {s.describe()}")
     log(f"{n} cores: {b.jobs} program(s) at once")
     t0 = time.time()

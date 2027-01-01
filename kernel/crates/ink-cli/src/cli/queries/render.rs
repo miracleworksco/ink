@@ -103,6 +103,10 @@ pub(crate) fn cmd_render(s: &mut Session, a: &Args) -> Result<J, InkError> {
     if let Some((flag, _)) = asked.iter().find(|(_, on)| clean && *on) {
         return Err(InkError::msg(format!("--clean and --{flag} cannot be combined: --clean draws no unresolved-region boxes, --show-unresolved (--diagnostics) draws them")));
     }
+    let picture = a.flag("picture-only")?;
+    if picture && (show_unresolved || verbose) {
+        return Err(InkError::msg("--picture-only does not look for what the picture may miss: leave it off to see that with --verbose, --show-unresolved or --diagnostics"));
+    }
     let overhangs = match a.flag("highlight-overhangs")? || a.get("max-overhang").is_some() {
         true => Some(print_opts(a)?),
         false => None,
@@ -125,7 +129,7 @@ pub(crate) fn cmd_render(s: &mut Session, a: &Args) -> Result<J, InkError> {
     // Surface sampling costs roughly div². Grow that allowance with image width
     // (at most 4×), keeping previews and the shared assembly budget unchanged.
     let div = SEEN.div * (size as f64 / DEFAULT_SIZE).max(1.0).sqrt();
-    let (meshed, _) = mesh_items(s, a, &items, MeshHow { div, finest, by_area: false, paint: seams, paint_transmission_only: true, first_color_only: true, ..SEEN })?;
+    let (meshed, _) = mesh_items(s, a, &items, MeshHow { div, finest, by_area: false, paint: seams, paint_transmission_only: true, first_color_only: true, picture, ..SEEN })?;
     // Only what is drawn frames the views: a target meshed empty, or a vertex no triangle uses, would widen them.
     let shown: Vec<usize> = (0..meshed.len()).filter(|&k| !meshed[k].mesh.tris.is_empty()).collect();
     let (worlds, paints): (Vec<Mesh>, Vec<Cow<[[u32; 3]]>>) = meshed.par_iter().map(|m| used_only(m.world(), &m.paint)).unzip();
@@ -260,7 +264,7 @@ pub(crate) fn cmd_render(s: &mut Session, a: &Args) -> Result<J, InkError> {
                 marks.push(m.place.map_or((r.lo, r.hi), |p| p.aabb(r.lo, r.hi)));
             }
         }
-    } else {
+    } else if !picture {
         let k = regions.count();
         if k > 0 {
             let plural = if k == 1 { "" } else { "s" };
@@ -302,8 +306,12 @@ pub(crate) fn cmd_render(s: &mut Session, a: &Args) -> Result<J, InkError> {
         .iter()
         .map(|m| {
             let c = m.colors.first().copied().unwrap_or([0.5; 3]);
-            json!({"target": m.label, "color": format!("#{:02X}{:02X}{:02X}", (c[0]*255.0) as u8, (c[1]*255.0) as u8, (c[2]*255.0) as u8),
-                   "res": n(m.quality.res), "triangles": m.mesh.tris.len(), "unresolved": if verbose { unresolved_json(m) } else { unresolved_summary(m) }})
+            let mut entry = json!({"target": m.label, "color": format!("#{:02X}{:02X}{:02X}", (c[0]*255.0) as u8, (c[1]*255.0) as u8, (c[2]*255.0) as u8),
+                   "res": n(m.quality.res), "triangles": m.mesh.tris.len()});
+            if !picture {
+                entry["unresolved"] = if verbose { unresolved_json(m) } else { unresolved_summary(m) };
+            }
+            entry
         })
         .collect();
     let layout = match cameras.len() {
@@ -330,11 +338,17 @@ pub(crate) fn cmd_render(s: &mut Session, a: &Args) -> Result<J, InkError> {
     if let Some(c) = cut {
         r["cut"] = json!({"axis": AXES[c.axis], "at": n(c.at), "removed": c.removed});
     }
-    let left = left_out_json(&meshed);
-    if !left.is_empty() {
-        r["left_out"] = json!(left);
-    }
-    let mut warnings = mesh_warnings(&meshed);
+    // Some meshes were sought and some not: a list of what those few left out would read as all there is.
+    let mut warnings = if picture {
+        r["not_checked"] = json!(["what the meshes may leave out of the picture. Render without --picture-only to look for it"]);
+        not_drawn(&meshed)
+    } else {
+        let left = left_out_json(&meshed);
+        if !left.is_empty() {
+            r["left_out"] = json!(left);
+        }
+        mesh_warnings(&meshed)
+    };
     warnings.extend(guesses.into_iter().map(|g| g.said));
     if !warnings.is_empty() {
         r["warnings"] = json!(warnings);

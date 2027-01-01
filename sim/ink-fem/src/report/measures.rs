@@ -2,13 +2,15 @@ use super::{Subject, unbounded};
 use crate::cells::{K, MAX_DEPTH, THIN};
 use crate::octree::Grid;
 use crate::surface::{Facet, Patch, SPLIT_BLOCK};
-use ink_core::V3;
-use rayon::prelude::*;
+use ink_core::hash::FxMap;
+use ink_core::{V3, v3};
 
 pub(crate) const PRESSURE_COVERAGE_LIMIT: f64 = 0.03;
 
 /// Facets' and lines' sum |n_a| dA over the region, compared per patch and its neighbours
-/// against 3 sigma of the line count's noise plus rim rounding.
+/// against 3 sigma of the line count's noise plus rim rounding, over the axes together and
+/// along each: a facet bevelled across a rim adds on one axis what the region lost on another.
+/// An axis alone is held to the noise of all three, as a rim's rounding can move between them.
 #[derive(Default, Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SurfaceMeasure {
     pub name: String,
@@ -105,89 +107,141 @@ impl Gather {
 }
 
 pub fn spread_of(pts: impl Iterator<Item = (V3, f64)>) -> V3 {
-    let (mut w, mut m, mut q) = (0.0, [0.0; 3], [0.0; 3]);
-    for (p, a) in pts {
-        w += a;
-        for k in 0..3 {
-            m[k] += a * p[k];
-            q[k] += a * p[k] * p[k];
+    let mut all = Coverage::default();
+    pts.for_each(|(p, a)| all.weigh(p, a));
+    all.spread()
+}
+
+/// What a surface integral took, by patch of the surface: its area as lines along each axis see it.
+#[derive(Default)]
+pub(crate) struct Coverage {
+    by: FxMap<[i64; 3], V3>,
+    area: f64,
+    first: V3,
+    second: V3,
+}
+
+impl Coverage {
+    /// The patch of the material `p` lies on, its surface facing `n`.
+    fn patch(grid: &Grid, p: V3, n: V3) -> [i64; 3] {
+        std::array::from_fn(|a| ((p[a] - 1e-6 * grid.h * n[a] - grid.origin[a]) / grid.h).floor() as i64).map(|x| x.div_euclid(SPLIT_BLOCK))
+    }
+
+    /// An integral's sample at `p` on a facet facing `n`. One that takes load away is negative. Facets leave
+    /// a curved wall by a hair, so where that could cross into the next patch, `wall` puts it back.
+    pub(crate) fn add(&mut self, grid: &Grid, p: V3, n: V3, area: f64, wall: impl Fn(V3) -> V3) {
+        let side = SPLIT_BLOCK as f64 * grid.h;
+        let beside = (0..3).any(|a| {
+            let t = (p[a] - grid.origin[a]) / side;
+            (t - t.round()).abs() * side < 0.1 * grid.h
+        });
+        self.at(Self::patch(grid, if beside { wall(p) } else { p }, n), n.map(|x| area * x.abs()));
+        self.weigh(p, area);
+    }
+
+    /// Shares of facets, spread evenly over each.
+    pub(crate) fn facets(grid: &Grid, all: &[(Facet, f64)]) -> Self {
+        let mut out = Self::default();
+        all.iter().for_each(|(f, share)| out.facet(grid, f, *share));
+        out
+    }
+
+    fn facet(&mut self, grid: &Grid, f: &Facet, share: f64) {
+        self.weigh(f.at, f.area * share);
+        let ps = f.corners.map(|c| Self::patch(grid, c, f.normal));
+        if ps.iter().all(|p| *p == ps[0]) {
+            return self.at(ps[0], v3::scale(f.axial(), share));
+        }
+        let [a, b]: [[i64; 3]; 2] = [i64::min, i64::max].map(|f| std::array::from_fn(|k| f(f(ps[0][k], ps[1][k]), ps[2][k])));
+        for x in a[0]..=b[0] {
+            for y in a[1]..=b[1] {
+                for z in a[2]..=b[2] {
+                    let q = [x, y, z];
+                    let (lo, hi) = (grid.pos(q.map(|v| v * SPLIT_BLOCK)), grid.pos(q.map(|v| (v + 1) * SPLIT_BLOCK)));
+                    for piece in f.clipped(lo, hi).iter().filter(|piece| Self::patch(grid, piece.at, piece.normal) == q) {
+                        self.at(q, v3::scale(piece.axial(), share));
+                    }
+                }
+            }
         }
     }
-    if w <= 0.0 {
-        return [0.0; 3];
+
+    pub(crate) fn merge(&mut self, other: Coverage) {
+        let mut by: Vec<_> = other.by.into_iter().collect();
+        by.sort_unstable_by_key(|b| b.0);
+        by.into_iter().for_each(|(k, v)| self.at(k, v));
+        self.area += other.area;
+        self.first = v3::add(self.first, other.first);
+        self.second = v3::add(self.second, other.second);
     }
-    std::array::from_fn(|k| (q[k] / w - (m[k] / w).powi(2)).max(0.0).sqrt())
+
+    fn at(&mut self, patch: [i64; 3], seen: V3) {
+        let e = self.by.entry(patch).or_default();
+        *e = v3::add(*e, seen);
+    }
+
+    fn weigh(&mut self, p: V3, area: f64) {
+        self.area += area;
+        self.first = v3::add(self.first, v3::scale(p, area));
+        self.second = v3::add(self.second, p.map(|x| area * x * x));
+    }
+
+    /// How far it reaches about its middle along each axis.
+    fn spread(&self) -> V3 {
+        if self.area <= 0.0 {
+            return [0.0; 3];
+        }
+        std::array::from_fn(|k| (self.second[k] / self.area - (self.first[k] / self.area).powi(2)).max(0.0).sqrt())
+    }
 }
 
 impl SurfaceMeasure {
-    pub(crate) fn of(name: &str, kind: &str, subject: Option<Subject>, covered: &[(Facet, f64)], lines: Vec<([i64; 3], Patch)>, grid: &Grid) -> SurfaceMeasure {
-        let h = grid.h;
-        let patch = |p: V3| -> [i64; 3] { std::array::from_fn(|a| ((p[a] - grid.origin[a]) / h).floor() as i64).map(|x| x.div_euclid(SPLIT_BLOCK)) };
-        let under = |p: V3, f: &Facet| patch(std::array::from_fn(|a| p[a] - 1e-6 * h * f.normal[a]));
-        let mut by: Vec<([i64; 3], f64)> = covered
-            .par_iter()
-            .flat_map_iter(|(f, w)| {
-                let ps: Vec<[i64; 3]> = f.corners.iter().map(|c| under(*c, f)).collect();
-                if ps.iter().all(|p| *p == ps[0]) {
-                    return vec![(ps[0], f.axial() * w)];
-                }
-                let (a, b): ([i64; 3], [i64; 3]) =
-                    (std::array::from_fn(|k| ps.iter().map(|p| p[k]).min().unwrap_or(0)), std::array::from_fn(|k| ps.iter().map(|p| p[k]).max().unwrap_or(0)));
-                let mut out = Vec::new();
-                for x in a[0]..=b[0] {
-                    for y in a[1]..=b[1] {
-                        for z in a[2]..=b[2] {
-                            let q = [x, y, z];
-                            let (lo, hi) = (grid.pos(q.map(|v| v * SPLIT_BLOCK)), grid.pos(q.map(|v| (v + 1) * SPLIT_BLOCK)));
-                            out.extend(f.clipped(lo, hi).iter().filter(|piece| under(piece.at, piece) == q).map(|piece| (q, piece.axial() * w)));
-                        }
-                    }
-                }
-                out
-            })
-            .collect();
-        by.sort_unstable_by_key(|b| b.0);
-        let mut facets: Vec<([i64; 3], f64)> = Vec::new();
-        for (k, v) in by {
-            match facets.last_mut() {
-                Some(last) if last.0 == k => last.1 += v,
-                _ => facets.push((k, v)),
-            }
-        }
-        let mut per: std::collections::HashMap<[i64; 3], (f64, f64, f64)> = std::collections::HashMap::new();
+    pub(crate) fn of(name: &str, kind: &str, subject: Option<Subject>, covered: &Coverage, lines: Vec<([i64; 3], Patch)>) -> SurfaceMeasure {
+        let mut facets: Vec<([i64; 3], V3)> = covered.by.iter().map(|(k, v)| (*k, *v)).collect();
+        facets.sort_unstable_by_key(|f| f.0);
+        let mut per: std::collections::HashMap<[i64; 3], [V3; 3]> = std::collections::HashMap::new();
         for (k, c) in &facets {
-            per.entry(*k).or_default().0 -= c;
+            let e = per.entry(*k).or_default();
+            e[0] = v3::sub(e[0], *c);
         }
         for (k, p) in &lines {
             let e = per.entry(*k).or_default();
-            e.0 += p.lines;
-            e.1 += p.var;
-            e.2 += p.rim;
+            *e = [v3::add(e[0], p.lines), v3::add(e[1], p.var), v3::add(e[2], p.rim)];
         }
-        let local = |direction: f64| {
-            per.iter()
-                .filter(|(_, e)| direction * e.0 > e.2 + 3.0 * e.1.sqrt())
-                .map(|(k, _)| {
-                    let (mut ex, mut var, mut rim) = (0.0, 0.0, 0.0);
-                    for d in 0..27 {
-                        if let Some(e) = per.get(&[k[0] + d % 3 - 1, k[1] + d / 3 % 3 - 1, k[2] + d / 9 - 1]) {
-                            ex += e.0;
-                            var += e.1;
-                            rim += e.2;
-                        }
-                    }
-                    direction * ex - rim - 3.0 * var.sqrt()
-                })
-                .fold(0.0, f64::max)
+        let sum = |a: [V3; 3], b: &[V3; 3]| std::array::from_fn(|k| v3::add(a[k], b[k]));
+        // Summed in the patches' order, not the map's: the same solve must read the same.
+        let mut whole = lines.iter().fold([[0.0; 3]; 3], |a, (_, p)| sum(a, &[p.lines, p.var, p.rim]));
+        whole[0] = facets.iter().fold(whole[0], |a, f| v3::sub(a, f.1));
+        let total: f64 = facets.iter().map(|f| f.1.iter().sum::<f64>()).sum();
+        let all: f64 = lines.iter().map(|l| l.1.lines.iter().sum::<f64>()).sum();
+        let noise = |[_, var, rim]: [V3; 3]| rim.iter().sum::<f64>() + 3.0 * var.iter().sum::<f64>().sqrt();
+        let beyond = |e: [V3; 3], direction: f64, axes: V3| direction * v3::dot(e[0], axes) - noise(e);
+        let worst = |direction: f64| {
+            let most = [[1.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].into_iter().fold(0.0, |most: f64, axes| {
+                let near = per.iter().filter(|(_, e)| beyond(**e, direction, axes) > 0.0).map(|(k, _)| {
+                    let around = (0..27).filter_map(|d| per.get(&[k[0] + d % 3 - 1, k[1] + d / 3 % 3 - 1, k[2] + d / 9 - 1])).fold([[0.0; 3]; 3], sum);
+                    beyond(around, direction, axes)
+                });
+                near.fold(most.max(beyond(whole, direction, axes)), f64::max)
+            });
+            // Faces along the grid count exactly, but the two sums still round.
+            if most > 1e-9 * (total + all) { most } else { 0.0 }
         };
-        let (var, rim): (f64, f64) = lines.iter().fold((0.0, 0.0), |a, l| (a.0 + l.1.var, a.1 + l.1.rim));
-        let total: f64 = facets.iter().map(|f| f.1).sum();
-        let all: f64 = lines.iter().map(|l| l.1.lines).sum();
-        let uncertainty = rim + 3.0 * var.sqrt();
-        let shortfall = (all - total - uncertainty).max(local(1.0));
-        let excess = if kind == "load" { (total - all - uncertainty).max(local(-1.0)) } else { 0.0 };
-        let spread = spread_of(covered.iter().map(|(f, w)| (f.at, f.area * w)));
-        SurfaceMeasure { name: name.into(), kind: kind.into(), subject, covered: total, lines: all, uncertainty, shortfall, excess, unused_pressure: false, spread }
+        let uncertainty = noise(whole);
+        let shortfall = worst(1.0);
+        let excess = if matches!(kind, "load" | "convection") { worst(-1.0) } else { 0.0 };
+        SurfaceMeasure {
+            name: name.into(),
+            kind: kind.into(),
+            subject,
+            covered: total,
+            lines: all,
+            uncertainty,
+            shortfall,
+            excess,
+            unused_pressure: false,
+            spread: covered.spread(),
+        }
     }
 
     pub(crate) fn rename(&mut self, loads: &[&str], fixes: &[&str]) {
@@ -201,7 +255,11 @@ impl SurfaceMeasure {
             return None;
         }
         let discrepancy = if self.excess > self.shortfall {
-            format!("covered {:.4} mm2 beyond the pressure region", self.excess)
+            if self.kind == "convection" {
+                format!("counted {:.4} mm2 more than the line survey allows", self.excess)
+            } else {
+                format!("covered {:.4} mm2 beyond the pressure region", self.excess)
+            }
         } else if self.shortfall > 0.0 {
             format!("missed {:.4} mm2 of the region", self.shortfall)
         } else {
@@ -220,11 +278,14 @@ impl SurfaceMeasure {
 pub struct Buckle {
     #[serde(default)]
     pub antisymmetric: [bool; 3],
-    /// The Rayleigh quotient of its mode, so an upper bound on the lowest factor; `low` the lower.
+    /// Upper bound on the lowest factor on this grid. A stalled search gives no point estimate or first mode.
     #[serde(with = "unbounded")]
     pub factor: f64,
     #[serde(default, with = "unbounded")]
     pub low: f64,
+    /// The search stopped short, but a separate stability check established the lower bound.
+    #[serde(default)]
+    pub stalled: bool,
     pub at: V3,
     pub iterations: usize,
     pub ms: f64,
@@ -242,6 +303,7 @@ impl Buckle {
         Buckle { failure: Some(failure), ..Default::default() }
     }
 
+    /// The checked lower bound and upper bound, even when the lowest mode was not resolved.
     pub fn answer(&self) -> Option<(f64, f64)> {
         self.failure.is_none().then_some((self.low, self.factor))
     }

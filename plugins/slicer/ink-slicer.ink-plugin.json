@@ -1,0 +1,30 @@
+{
+  "name": "slicer",
+  "summary": "FDM slicing straight from the exact SDF to verified G-code: adaptive layers, Arachne walls, scarf seams, tree supports, non-planar skins.",
+  "spec_section": "Slicer",
+  "spec_file": "slicer/GUIDE.md",
+  "executable": "slicer/bin/ink-slicer",
+  "commands": [
+    {
+      "name": "print",
+      "help": "Check bed fit, export verified G-code or manage a local printer. See ink spec --section Slicer.",
+      "writes": "by_action",
+      "reads_words": true,
+      "image_fields": [],
+      "read_help": "Check fit FILE with machine and target, discover printers, list printers or read queue and status by printer.",
+      "write_help": "Slice or nest FILE to verified gcode or submit FILE with printer to queue it locally. Neither starts printing.",
+      "reads_when_action": [
+        "fit",
+        "discover",
+        "printers",
+        "queue",
+        "status"
+      ],
+      "writes_when_action": [
+        "slice",
+        "nest",
+        "submit"
+      ]
+    }
+  ]
+}

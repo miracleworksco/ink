@@ -12,18 +12,21 @@ README's [Try it](../README.md#try-it); another MCP client must support
 remote servers with sign-in. inkbuild.com is free up to a weekly limit, and each
 ink call reports what is left.
 
-To run ink on your own machine instead, start your agent in a new folder
-and paste this:
+For local work, use the [full Ink runtime](../../runtime/README.md). Give
+your agent these instructions in a new folder.
 
-> Clone ink from https://github.com/miracleworksco/ink and build its
-> kernel with `cargo build --release` in its `kernel` folder (Rust 1.95 or
-> newer). Put `kernel/target/release` on the PATH, run
-> `ink require examples/frames.ink` in the `kernel` folder and show me the
-> answer. Then add `ink mcp` as an MCP server for yourself.
+> Clone https://github.com/miracleworksco/ink and run
+> `cargo build --manifest-path runtime/Cargo.toml --locked --release --features step --bin ink`
+> from the checkout root with Rust 1.95 or newer. Add `runtime/target/release`
+> to PATH. Run `ink require kernel/examples/frames.ink`, show me the result,
+> then add `ink mcp` as a local stdio server.
 
-The local build has no parts catalog, share links, STEP, shop drawings
-or parts lists (those come with inkbuild.com: Make, below). It writes STL
-and 3MF for you to print yourself; neither build orders a print for you.
+You can design, simulate, verify, make drawings, export STEP and plan
+purchases locally without an account. Search [Ink Parts](https://ink.parts)
+with `ink parts`. Ink downloads missing catalog models as you use them and
+caches them locally under [separate terms](https://inkbuild.com/terms).
+Set `INK_OFFLINE=1` to use local and cached parts only. Live supplier
+checks need an Ink account and your approval.
 
 ## 1. Ask
 
@@ -39,10 +42,9 @@ each hole" can.
 Hand over:
 
 - **Drawings and datasheets**, not photos: a photo has no sizes.
-- **The parts it mates with**, by brand and model number. On inkbuild.com
-  the agent searches a catalog of over 36,000 real parts, which ink drew from
-  what their makers publish. They are not the makers' CAD: check a
-  critical size against the datasheet.
+- **The parts it mates with**, by brand and model number. The agent can
+  search Ink Parts for models based on the makers' published data.
+  Check critical sizes against the datasheet.
 - **Fits and tolerances** ("H8/f7", "±0.1 mm"). ink can check every size
   a tolerance allows.
 - **How it moves**, and **how it will be made**: material, process and
@@ -53,9 +55,28 @@ Those choices are yours to check.
 
 ## 2. Look
 
-Ask for a picture every time: a model can be valid and still not be
-what you meant. The agent can draw a part from any side, cut open, or
-at any moment of its motion (`ink render`).
+Read the source to see how a design is built. For a picture, use
+`ink render model.ink --out model.png` or MCP `ink_render`.
+You can also request a cutaway or another pose.
+
+For measurements and file requirements in one answer, run
+`ink describe model.ink`. In MCP call `ink_run` with
+`{"operation":"describe","input":{"file":"model.ink"}}`.
+
+- The box encloses the model. Each face may be loose by up to
+  `max_face_slack` mm. The estimated volume in mm³ sums the placed parts,
+  counting any overlap twice. Read the bounds with the estimate.
+- Features are hints from the construction. Centres are approximate.
+  When the opening is uncertain, Ink reports the cutter shape.
+  A missing hint does not rule out a feature. Genus and unresolved regions
+  describe the mesh at the reported resolution. They can change with `--res`.
+- `--target` selects geometry at one pose. The nested `require` result
+  still covers the file’s claims. Read warnings even on a pass.
+  No claims gives `nothing_to_check`. Use `ink check model.ink --stage proof`
+  for the assembly.
+- Add `--contacts` for distances and overlaps between all selected pairs.
+  In MCP add `"contacts":true` to `input`. For one pair use
+  `ink distance model.ink A B`.
 
 ### Match fidelity to the stage
 
@@ -64,7 +85,7 @@ at any moment of its motion (`ink render`).
   `(attr status "concept")`. Run only fast envelope and motion checks —
   never waste minutes on bolt-level interference or DFM for stand-ins.
 - **Build-ready:** Once the layout is locked, swap stand-ins for real
-  parts and fasteners (on inkbuild.com, from its catalog), ground every load path (zero floating
+  parts and fasteners from the catalog, ground every load path (zero floating
   brackets), run full clearance and DFM checks, remove
   `(attr status "concept")`, and review the agent's **Assumptions &
   Open Items** list before ordering.
@@ -128,10 +149,10 @@ says it, and `all_yes` is still false. A wiring claim that says no fails.
 
 ### Check an assembly
 
-**`ink check FILE --stage proof`** is the check. In one answer: whether any
-two parts overlap at any moment of the motion (`t-span`), whether a part is
-left loose, whether your requirements hold and, on inkbuild.com, whether the
-screws hold. `blockers` says what is wrong and where. `not_checked` names
+**`ink check FILE --stage proof`** checks whether any two parts overlap
+during the motion (`t-span`), whether a part is left loose, whether your
+requirements hold and whether the screws fit. `blockers` says what is
+wrong and where. `not_checked` names
 the questions it leaves (how it goes together, making it, strength, what to
 buy), with the command for each that one settles, every motor that no
 requirement holds to its speed and torque, and what the design never
@@ -193,38 +214,28 @@ fits. Then ask for the file:
 - **GLB** (`ink mesh`) for any glTF viewer, such as Blender. Moving parts
   move; a part whose shape changes over time is shown at one moment.
 
-On inkbuild.com, plugins add four more (the open-source build has none of
-them; `ink help` lists what yours has):
+The full Ink runtime also includes the following tools. Run
+`ink capabilities --json` to see what your installation supports.
 
-- **STEP** (`ink step export`): analytic solids for other CAD, each
-  checked against the model, with how far apart they are. Shapes with
-  no exact solid (lattices, smooth blends) are refused; mesh those. A
-  thread is refused unless asked for as its plain bore (`--threads
-  tap-drill`); the drawing calls out the thread.
-- **Shop drawings** (`ink drawing`): an SVG sheet and a DXF with views,
-  dimensions and hole callouts. ink never guesses a thread: name each
-  tapped hole's (`--thread`), then check its callout on the sheet.
+- **STEP** (`ink step export`) produces solids for other CAD software and
+  reports how closely they match the model. For a modeled thread, choose
+  a tap-drill bore (`--threads tap-drill`) or a major-diameter cylinder
+  (`--threads nominal`). Check the thread callout on the drawing.
+- **Shop drawings** (`ink drawing`) show dimensioned views, sections and
+  hole callouts. Check each thread designation against the design. For a
+  plain bore that needs tapping, supply the thread with `--thread`.
 - **Print files** (`ink print`): G-code or a Bambu package sliced
   straight from the part, re-read and measured against it before it is
   written, with a report of overhangs, floating islands and thin walls.
-- **Parts lists and buying** (`ink bom`, `ink buy`): what to buy, make
-  and print, from the parts' [attributes](IR.md#bodies), as files and
-  vendor carts. Prices are the catalog's as last seen unless `ink buy`
-  asks the vendor; nothing is ordered or paid for you.
-
-Ordering a print through inkbuild.com isn't available yet: export the file
-and print it yourself, or send it to a print service.
+- **Parts lists and buying** (`ink bom`, `ink buy plan`) use the parts'
+  [attributes](IR.md#bodies) to list what to buy, make and print. Prices
+  come from the catalog unless you request a live check. You review the
+  order and pay the supplier yourself.
 
 ## What ink can't do yet
 
-- **The open-source build reads and writes no STEP and draws no shop
-  drawings**; inkbuild.com does (Make, above, and `ink step import`). Without
-  them, a part you already have comes in as STL.
-- **Simulation is a separate build.** Strength, stiffness, heat, flow,
-  topology and dynamics are packages beside the kernel (../sim/): the
-  kernel's own `ink` has none of them.
-- **No machining toolpaths.** Printing is sliced on inkbuild.com (`ink
-  print`, above); nothing writes a CNC or laser cutter's paths.
+- **Machining toolpaths.** Ink can slice print files and export DXF
+  profiles and STEP solids. Prepare CNC and laser toolpaths in CAM.
 - **Materials** state their grade, condition and evidence in
   `std/materials.ink`: specified strength minimums where available,
   otherwise labelled typical values or explicit sourcing gaps. Give the

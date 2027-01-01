@@ -68,7 +68,7 @@ struct Report {
 
 pub(crate) fn answer(a: &Args, start: Instant, standalone: bool, request: Request) -> (String, i32) {
     let mut report = Report { request: request.clone(), revision: None, pending: None, scope: json!({}), checks: json!({}), active: "load", started: start };
-    let result = report.configure(a).and_then(|budget| if let Some(budget) = budget.filter(|_| standalone) { report.timed(a, start, budget) } else { report.run(a, &|_| {}) });
+    let result = report.configure(a).and_then(|budget| if let Some(budget) = budget.filter(|_| standalone) { report.timed(a, start, budget) } else { report.run(a, None) });
     let out = report.finish(a, result, start);
     let mut text = format_json(&out, a);
     text.push('\n');
@@ -78,6 +78,28 @@ pub(crate) fn answer(a: &Args, start: Instant, standalone: bool, request: Reques
 /// The assemblies a proof is of: the one asked for, else each the file has at its top.
 fn proven_of(s: &Session, a: &Args) -> Vec<String> {
     a.get("target").map(|t| vec![t.to_owned()]).unwrap_or_else(|| s.doc.top_assemblies().into_iter().map(str::to_owned).collect())
+}
+
+/// Check shared joint expressions once for the whole batch. Keep the individual
+/// reads for solves (which can change the pose) and for diagnosing any failure.
+fn placements_finite(s: &mut Session, items: &[Item]) -> bool {
+    let mut roots: Vec<_> = items.iter().flat_map(Item::placement).collect();
+    if !s.doc.solves.is_empty() {
+        let params = s.doc.params_read(&roots);
+        if params.iter().any(|&k| s.ctx.params[k].is_nan()) || !s.doc.solves_under(&params).is_empty() {
+            return false;
+        }
+    }
+    if s.read(&roots).is_err() {
+        return false;
+    }
+    roots.retain(|&f| !s.doc.g.constant_value(f).is_some_and(f64::is_finite));
+    if roots.is_empty() {
+        return true;
+    }
+    let mut values = Vec::new();
+    ink::eval::eval_points_many(&Tape::from_roots(&s.doc.g, &roots), &s.ctx, &[[0.; 3]], &mut values);
+    values.iter().all(|v| v.is_finite())
 }
 
 impl Report {
@@ -92,9 +114,14 @@ impl Report {
         std::thread::Builder::new()
             .stack_size(256 << 20)
             .spawn(move || {
-                let result = worker.run(&args, &|report| {
-                    let _ = tx.send((report.into_owned(), None));
-                });
+                // The one-shot load policy is thread-local. Only standalone checks use this worker.
+                ink::lang::single_command(true);
+                let result = worker.run(
+                    &args,
+                    Some(&|report| {
+                        let _ = tx.send((report.into_owned(), None));
+                    }),
+                );
                 let _ = tx.send((worker, Some(result)));
             })
             .map_err(|e| InkError::msg(e.to_string()))?;
@@ -118,6 +145,13 @@ impl Report {
     fn begin(&mut self, name: &'static str, checkpoint: &dyn Fn(Cow<'_, Self>)) -> Result<(), InkError> {
         self.active = name;
         self.started = Instant::now();
+        if name != "load" {
+            super::watched::at(match name {
+                "bom" => "checking the parts list".into(),
+                "dfm" => "checking manufacturability".into(),
+                _ => format!("checking {name}"),
+            });
+        }
         checkpoint(Cow::Borrowed(self));
         if ink::stop::reached() {
             return Err(InkError::time_limit(name));
@@ -195,13 +229,15 @@ impl Report {
         Ok(timeout.map(|t| std::time::Duration::try_from_secs_f64(t).unwrap_or(std::time::Duration::MAX)))
     }
 
-    fn run(&mut self, a: &Args, save: &dyn Fn(Cow<'_, Self>)) -> Result<(), InkError> {
+    fn run(&mut self, a: &Args, save: Option<&dyn Fn(Cow<'_, Self>)>) -> Result<(), InkError> {
         let start = self.started;
         // Stage boundaries borrow the running report. Pair updates already
         // own a snapshot, so the timeout reader can take it directly.
         let checkpoint = &|report: Cow<'_, Self>| {
             if ink::progress::reporting() {
-                save(Cow::Borrowed(report.as_ref()));
+                if let Some(save) = save {
+                    save(Cow::Borrowed(report.as_ref()));
+                }
                 let report = report.into_owned();
                 // The progress reader uses "answer" if the process is cancelled.
                 // Reserve running/done events for individual pairs and claims.
@@ -209,7 +245,7 @@ impl Report {
                 let mut event = json!({"status":active, "answer":null});
                 event["answer"] = report.finish(a, Err(InkError::time_limit(active)), start);
                 ink::claims::progress(event);
-            } else {
+            } else if let Some(save) = save {
                 save(report);
             }
         };
@@ -282,7 +318,7 @@ impl Report {
             let mut failed = vec![];
             // A lead that contradicts its screw does so in whichever assembly it stands, as a motor's limits do.
             for top in &tops {
-                drive_fit::check(&mut s, top, &mut unstated, &mut failed)?;
+                drive_fit::check(&mut s, top, whole.contains(top), &mut unstated, &mut failed)?;
             }
             if !failed.is_empty() {
                 self.checks["load"]["drive_fit"] = json!(failed);
@@ -329,15 +365,21 @@ impl Report {
             }
         }
         let mut refused = Vec::new();
-        for item in &items {
-            if let Err(e) = s.read(&item.placement()) {
-                refused.push(json!({"target": item.label, "reason": e.message}));
+        // Bound the number of outputs kept live together even for a large pattern.
+        for batch in items.chunks(1024) {
+            if placements_finite(&mut s, batch) {
                 continue;
             }
-            if let Some((_, xf)) = &item.instance
-                && xf.t.iter().chain(xf.r.iter().flatten()).any(|&f| !s.doc.scalar(f, &s.ctx).is_finite())
-            {
-                return Err(InkError::msg(format!("{} has a non-finite placement", item.label)));
+            for item in batch {
+                if let Err(e) = s.read(&item.placement()) {
+                    refused.push(json!({"target": item.label, "reason": e.message}));
+                    continue;
+                }
+                if let Some((_, xf)) = &item.instance
+                    && xf.t.iter().chain(xf.r.iter().flatten()).any(|&f| !s.doc.scalar(f, &s.ctx).is_finite())
+                {
+                    return Err(InkError::msg(format!("{} has a non-finite placement", item.label)));
+                }
             }
         }
         let mut placed = json!({"placements": items.len() - refused.len(), "at_time": s.ctx.t});
@@ -457,7 +499,9 @@ impl Report {
                 query.opts.insert("target".into(), vec![target.clone()]);
             }
             let total = items.len() * (items.len() - 1) / 2;
-            let mut evidence = clearance(&mut s, &query, false, &|so_far| {
+            // Only the timeout reader, progress log and concurrent wiring check consume provisional answers.
+            let snapshots = save.is_some() || ink::progress::reporting() || wiring.is_some();
+            let tell = |so_far: J| {
                 let answered = so_far["pairs"].as_array().into_iter().flatten().any(|p| p["status"] != "unknown");
                 let mut progress = self.clone();
                 progress.checks["clearance"] = so_far;
@@ -465,7 +509,8 @@ impl Report {
                 progress.checks["clearance"].as_object_mut().unwrap().remove("all_pairs_proven_clear");
                 checkpoint(Cow::Owned(progress));
                 wiring.iter().filter(|_| answered).for_each(require::Electrical::go);
-            })?;
+            };
+            let mut evidence = clearance(&mut s, &query, false, snapshots.then_some(&tell))?;
             if let Some(before) = before {
                 s.put_back(before);
             }

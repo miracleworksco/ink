@@ -270,8 +270,8 @@ fn describe(s: &mut Session, items: &[Item], pairs: &[Pair], rows: &mut [J], acc
                 row["overlap"] = overlap;
                 let depth = ink::claims::sig_down(depth);
                 row["hint"] = json!(format!(
-                    "The parts overlap by at least {depth} mm, about as deep as the accuracy asked ({tol} mm), so they are proven neither clear nor deeper than it. \
-                     A smaller --accuracy looks finer: under {depth} the pair fails. If they are pressed together by design, declare it: (relate A B KIND) with a zone, or (contact A B ZONE)"
+                    "The check at {tol} mm was inconclusive. A follow-up at half that setting found the parts overlap by at least {depth} mm. \
+                     A smaller --accuracy looks finer. If they are pressed together by design, declare the contact with (relate A B KIND) and a zone, or (contact A B ZONE)"
                 ));
             }
             (Found::Overlap(Some(None)), Status::Holds) => row["allowed_overlap"] = json!({"depth": 0.0}),

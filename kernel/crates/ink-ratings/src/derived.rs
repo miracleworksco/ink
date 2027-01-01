@@ -59,6 +59,7 @@ impl Tool for Derived<'_> {
                 return refuse(fact, Verdict::NotAvailable(Unavailable::Outside), Some(format!("'{what}' is no number")));
             }
             if read.unit != *unit {
+                let what = if what == "four-way-load" { "radial-load" } else { what };
                 let said = |unit: &str| if unit.is_empty() { "no unit".to_string() } else { unit.to_string() };
                 let turn = match [read.unit.as_str(), unit] {
                     ["Hz", "deg/s"] => format!(". {}", ink_lang::units::FREQUENCY_AS_RATE),

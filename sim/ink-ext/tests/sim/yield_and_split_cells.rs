@@ -278,15 +278,26 @@ fn a_bar_whose_length_is_no_whole_number_of_cells_reads_its_end() {
     let c = checks(src).remove(0).1;
     let (v, e) = (measured(&c).unwrap(), grid_error(&c).unwrap_or(0.0));
     assert!((v - 0.2).abs() <= e, "{v} +- {e} against 0.2: {c:?}");
-    let src = "(def slab (move (box 10.3 4.1 3.7) 6.28 0.37 -0.41))
+    let slab = |steps: usize| {
+        let src = format!(
+            "(def slab (move (box 10.3 4.1 3.7) 6.28 0.37 -0.41))
 (study s (shape slab) (heat (k 2.5W/m/K) (density 2000kg/m3) (capacity 900J/kg/K))
   (convection hot (face slab (normal 1 0 0)) (coefficient 500W/m2/K) (ambient 100degC))
   (convection hot2 (face slab (normal -1 0 0)) (coefficient 500W/m2/K) (ambient 100degC))
-  (transient (duration 15s) (steps 60) (initial 20degC)) (res 0.7))
-(require q (max-temperature s < 67.5degC))";
-    let c = checks(src).remove(0).1;
+  (transient (duration 15s) (steps {steps}) (initial 20degC)) (res 0.7))
+(require q (max-temperature s < 67.5degC))"
+        );
+        checks(&src).remove(0).1
+    };
+    let c = slab(480);
     let (v, e) = (measured(&c).unwrap(), grid_error(&c).unwrap_or(0.0));
     assert!(c.status != ink::claims::Status::Holds && (v - 68.04).abs() <= e, "the slab's faces reach 68.04 C: {v} +- {e}: {c:?}");
+    // By the slab's series, 60 backward steps reach 67.947 C. What they miss of 68.042 is in the band, not the grids.
+    let c = slab(60);
+    let (v, e) = (measured(&c).unwrap(), grid_error(&c).unwrap_or(0.0));
+    assert!(c.status != ink::claims::Status::Holds && (v - 67.947).abs() <= e, "60 steps take the slab's faces to 67.947 C: {v} +- {e}: {c:?}");
+    let band = metric_evidence(&c).0.band.as_ref().unwrap();
+    assert!((band.low..=band.high).contains(&68.042), "the slab's faces reach 68.042 C: {band:?}");
 }
 
 #[test]

@@ -169,13 +169,17 @@ fn pair_json(p: &Pair, rows: &Rows) -> J {
 
 const PAIR_FINER: &str = "A smaller --accuracy looks finer";
 
-/// Items that `interfere::plan` is guaranteed to box as `Still` (no refused inputs, no time
+/// Fixed placements that `interfere::plan` can box as `Still` (no refused inputs, no time
 /// dependency over motion, and no speed reads that `FieldMotion::of_item` could classify as
 /// `UnboundedSpeed` even at a fixed moment).
 pub(crate) fn interfere_prefetch_items(s: &mut Session, all: &[Item]) -> Vec<Item> {
     let has_speed = s.doc.g.has_speed_reads();
     all.iter()
         .filter(|it| {
+            // The planner can sweep a local box over a slider without ever searching the placed field.
+            if it.instance.as_ref().is_some_and(|(_, at)| !s.placement_is_fixed(at)) {
+                return false;
+            }
             let (f, reads) = (s.doc.placed_field(it), s.doc.placed_reads(std::slice::from_ref(it)));
             s.refusal(&reads).is_none()
                 && (s.motion.is_none() || !ink::claims::reads_t(s, &[f]))
@@ -186,7 +190,7 @@ pub(crate) fn interfere_prefetch_items(s: &mut Session, all: &[Item]) -> Vec<Ite
 }
 
 pub(crate) fn cmd_interfere(s: &mut Session, a: &Args) -> Result<J, InkError> {
-    let mut out = clearance(s, a, true, &|_| {})?;
+    let mut out = clearance(s, a, true, None)?;
     if out["motion_at_one_pose"] == true {
         out["all_pairs_proven_clear"] = json!(false);
     }
@@ -214,7 +218,7 @@ fn shared(targets: &[&str]) -> Result<String, InkError> {
     Ok(path.join("/"))
 }
 
-pub(crate) fn clearance(s: &mut Session, a: &Args, full: bool, told: &dyn Fn(J)) -> Result<J, InkError> {
+pub(crate) fn clearance(s: &mut Session, a: &Args, full: bool, told: Option<&dyn Fn(J)>) -> Result<J, InkError> {
     let asked: Vec<&str> = ink::lang::command::targets(a).collect();
     let target = s.doc.target(&shared(&asked)?);
     s.motion_over(s.doc.spans_hull())?;
@@ -323,8 +327,11 @@ pub(crate) fn clearance(s: &mut Session, a: &Args, full: bool, told: &dyn Fn(J))
         out["motion_at_one_pose"] = json!(true);
         out["note"] = json!(note);
     }
-    told(out.clone());
-    if ink::progress::reporting() {
+    if let Some(told) = told {
+        told(out.clone());
+    }
+    let reporting = ink::progress::reporting();
+    if reporting {
         ink::claims::progress(json!({"answer": out}));
     }
     let related: Vec<ink::lang::loose::Tied> = plan.relations.iter().map(Into::into).collect();
@@ -345,12 +352,12 @@ pub(crate) fn clearance(s: &mut Session, a: &Args, full: bool, told: &dyn Fn(J))
     if plan.spring_unchecked > 0 || pairs.iter().any(|p| p.spring_motion) {
         out["spring_motion"] = json!(ink::lang::SPRING_WARNING);
     }
-    let unasked: Vec<J> = pairs.iter().map(row).collect();
+    let asked = pairs.len();
+    let snapshots = told.map(|tell| (tell, pairs.iter().map(row).collect::<Vec<_>>()));
     drop(pairs);
-    let asked = unasked.len();
     super::watched::at(format!("asking {asked} pairs of parts"));
     let mut fastened: Vec<super::fastener::Allowed> = Vec::new();
-    let mut excused = vec![false; unasked.len()];
+    let mut excused = vec![false; asked];
     let mut excuse = |s: &mut Session, rows: &mut [Option<Pair>], clashes: bool| {
         let asked: Vec<usize> =
             (0..rows.len()).filter(|&k| !excused[k] && rows[k].as_ref().is_some_and(|p| !clashes || p.overlaps() || matches!(p.answer, Answer::Open { .. }))).collect();
@@ -363,11 +370,15 @@ pub(crate) fn clearance(s: &mut Session, a: &Args, full: bool, told: &dyn Fn(J))
             rows[k] = Some(p);
         }
     };
-    let checked = plan.run_watched(s, res, &|p| Some(row(p)), &mut |s, rows, near| {
+    let overlaps = |rows: &[Option<Pair>]| rows.iter().flatten().filter(|p| p.overlaps()).count();
+    let mut found = |s: &mut Session, rows: &mut [Option<Pair>], near: &[Option<f64>]| {
         excuse(s, rows, true);
+        let done = rows.iter().flatten().filter(|p| !matches!(p.answer, Answer::NotBegun | Answer::Open { .. })).count();
+        super::watched::at(format!("{done} of {asked} pairs checked, {} overlap", overlaps(rows)));
+        let Some((told, unasked)) = &snapshots else { return };
         let mut now = out.clone();
         let near = near.iter().copied().chain(std::iter::repeat(None));
-        let so_far = rows.iter().zip(&unasked).zip(near).map(|((p, none), near)| {
+        let so_far = rows.iter().zip(unasked).zip(near).map(|((p, none), near)| {
             let mut r = p.as_ref().map_or_else(|| none.clone(), row);
             if let (true, Some(x)) = (r["status"] == "unknown", near) {
                 r["seen_apart"] = n(x);
@@ -375,10 +386,14 @@ pub(crate) fn clearance(s: &mut Session, a: &Args, full: bool, told: &dyn Fn(J))
             r
         });
         finish_pairs(&mut now, so_far.collect());
-        let done = rows.iter().flatten().filter(|p| !matches!(p.answer, Answer::NotBegun | Answer::Open { .. })).count();
-        super::watched::at(format!("{done} of {asked} pairs checked, {} overlap", now["overlapping_pairs"]));
         told(now);
-    })?;
+    };
+    let mut rechecking = |rows: &[Option<Pair>], left: usize| {
+        let n = overlaps(rows);
+        let noun = if n == 1 { "overlap" } else { "overlaps" };
+        super::watched::at(format!("rechecking motion, {left} left, {n} {noun} so far"));
+    };
+    let checked = plan.run_with_progress(s, res, &|p| reporting.then(|| row(p)), &mut found, &mut rechecking)?;
     let mut checked: Vec<Option<Pair>> = checked.into_iter().map(Some).collect();
     excuse(s, &mut checked, false);
     let checked: Vec<Pair> = checked.into_iter().flatten().collect();
@@ -561,7 +576,7 @@ fn spacing(
     }
     let accuracy = accuracy.unwrap_or_else(|| interfere::gap_accuracy(s));
     let mut out = json!({"required": n(gap), "accuracy": n(accuracy), "too_close": close, "undecided": unknown + found.estimated, "meet_by_design": meet.len(),
-        "all_pairs_proven": close + unknown + level + found.estimated == 0 && !found.incomplete});
+        "all_pairs_proven": overlap.is_empty() && close + unknown + level + found.estimated == 0 && !found.incomplete});
     if level > 0 {
         out["on_limit"] = json!(level);
         out["on_limit_note"] =
@@ -672,6 +687,32 @@ fn loose_fields(out: &mut J, s: &mut Session, items: &[ink::lang::Item], related
 
 pub(crate) fn near_depth(row: &J) -> f64 {
     row["near"]["depth"].as_f64().unwrap_or(0.)
+}
+
+/// Where a point was found that breaks a claim its accuracy let pass: the deepest of its cases, and what that leaves unsaid.
+/// Seated faces have none, and no more has a claim that Ink writes itself (a belt on its wheel): its accuracy is not the design's.
+pub(crate) fn passed_near(row: &J) -> Option<String> {
+    let given = &row["at_values_result"];
+    let cases = row["cases"].as_array().into_iter().flatten();
+    let p = std::iter::once(row).chain([given]).chain(cases).filter(|p| near_depth(p) > 0.).max_by(|a, b| near_depth(a).total_cmp(&near_depth(b)))?;
+    let claim = p["claim"].as_str().or(row["claim"].as_str()).filter(|c| c.starts_with('('))?;
+    // (A row of cases gives the loosest accuracy of them all.)
+    let accuracy = if std::ptr::eq(p, row) { given["accuracy"].as_f64() } else { None }.or(p["accuracy"].as_f64())?;
+    let near = &p["near"];
+    // To 1e-4 mm: a fifth of the least depth said, so the point as written is still past the surface.
+    let at: Vec<String> = near["at"].as_array()?.iter().filter_map(J::as_f64).map(|x| ((x * 1e4).round() / 1e4).to_string()).collect();
+    let mut when: Vec<String> = near["params"].as_object().into_iter().flatten().map(|(k, x)| format!("{k} = {x}")).collect();
+    when.extend(p.get("case").map(|case| format!("the case {case}")));
+    let when = if when.is_empty() { String::new() } else { format!(", at {}", when.join(", ")) };
+    let (at, depth) = (at.join(" "), ink::claims::sig_down(near_depth(p)));
+    let (found, passes) = match ["(disjoint ", "(touches "].iter().any(|of| claim.starts_with(of)) {
+        true => (
+            "OVERLAP FOUND",
+            format!("reads at least {depth} mm inside both shapes{when}. Points up to {accuracy} mm inside both pass, so a flat face may enter another by {} mm", 2.0 * accuracy),
+        ),
+        false => ("MISS FOUND", format!("breaks it by at least {depth} mm{when}. Points that break it by up to {accuracy} mm pass")),
+    };
+    Some(format!("{found}, within the accuracy asked: ({at}) {passes}. How far it goes in all was not measured. A smaller (accuracy x) is stricter"))
 }
 
 /// Parts seen nearer than this are said to touch, mm.

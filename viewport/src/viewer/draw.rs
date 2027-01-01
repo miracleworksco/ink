@@ -462,9 +462,6 @@ impl Model {
     }
 
     pub fn make_room(&mut self, gpu: &Gpu, pixels: u64) -> Result<bool, String> {
-        if pixels.checked_mul(VEIL_BYTES).is_none() {
-            return Err(format!("{}: {pixels} pixels exceed max_buffer_size", gpu.name()));
-        }
         self.passes.make_room(&gpu.device, &gpu.queue, pixels).map_err(|e| format!("{}: {e}", gpu.name()))
     }
 

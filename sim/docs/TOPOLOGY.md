@@ -55,8 +55,10 @@ ink topology examples/layout.ink
   (the loads times it buckle it), from the part solved as a study of its
   own (the density model runs no buckling analysis: grey cells buckle
   where no part does). Where the loads may reach it (its low end at most
-  1) the answer warns, as a study does; where it is not known, it says
-  why.
+  1) the answer warns, as a study does. If the search stops with two
+  bounds before it resolves the first mode, the factor is null and
+  `part_buckling_bounds` gives `low` and `high` on this grid. Where
+  buckling is unknown the answer says why.
 
 The layout is the field `bracket`'s shape, so it meshes, renders and
 measures like any other:

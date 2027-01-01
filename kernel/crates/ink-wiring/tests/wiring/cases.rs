@@ -2692,6 +2692,59 @@ fn contacts_share_heat_only_while_loaded_together() {
 }
 
 #[test]
+fn a_fitted_plug_shares_its_wire_pin_with_the_board_mate() {
+    let mut b = supply(24.);
+    b.w.sources[0].amps = Some(1.);
+    b.w.sources[0].trip = Some(1.5);
+    lamp(&mut b, "load", 24., 0.5);
+    b.port("plug", "wire", "");
+    b.port("plug", "face", "");
+    b.limit("plug/wire", 2.);
+    b.join("plug/wire", "plug/face", How::Copper, vec![]);
+    b.join("psu/out/+", "plug/wire", How::Copper, vec![]);
+    b.wire("red", "plug/wire", "load/in/+", &awg(24, 100.));
+    b.wire("black", "psu/out/-", "load/in/-", &awg(24, 100.));
+    let p = b.pin("plug/wire");
+    b.w.pins[p].loading = Some(std::sync::Arc::new(ContactLoading {
+        source: "PH".into(),
+        wire_port: "plug/wire".into(),
+        single: vec![],
+        at_awg: Some(WireRating { gauge: 24, thickest: 24, max_mm2: 0.22, leads: vec![] }),
+        awg: vec![],
+        loaded: vec![],
+    }));
+    b.check().open("current", "plug/wire", "Check the wire size");
+    b.w.pins[p].fitted = true;
+    let said = b.check();
+    said.fine("current", "plug/wire");
+    said.fine("protected", "plug/wire");
+    same_in_any_order(&b.w, &[]);
+    b.core("red").loose_size = Some(Size::Awg(26));
+    b.check().open("current", "plug/wire", "rating for 26 AWG");
+    b.w.loads[0].amps = Some(2.5);
+    b.check().no("current", "plug/wire", "thinner");
+    b.core("red").loose_size = Some(Size::Awg(22));
+    b.check().no("current", "plug/wire", "outside the rated range");
+    b.w.loads[0].amps = Some(0.5);
+    b.check().open("current", "plug/wire", "rating for 22 AWG");
+    b.core("red").loose_size = None;
+    b.core("red").size = None;
+    b.check().open("current", "plug/wire", "Check the wire size");
+    b.core("red").size = Some(Size::Awg(24));
+    let board = b.pin("psu/out/+");
+    b.w.pins[board].loading = b.w.pins[p].loading.clone();
+    b.check().open("current", "plug/wire", "Check the wire size");
+    b.w.pins[board].loading = None;
+    b.port("other", "contact", "");
+    b.join("other/contact", "plug/face", How::Copper, vec![]);
+    b.check().open("current", "plug/wire", "Check the wire size");
+    b.w.joins.pop();
+    // Even a second wire carrying no current makes this ambiguous.
+    b.wire("spare", "plug/wire", "open", &awg(28, 100.));
+    b.check().open("current", "plug/wire", "Check the wire size");
+}
+
+#[test]
 fn the_header_and_its_mate_use_the_board_table_and_the_cable_gauge() {
     let mut b = supply(12.);
     lamp(&mut b, "lamp", 12., 3.5);

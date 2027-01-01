@@ -230,3 +230,121 @@ fn a_wrong_lead_fails_in_whichever_assembly_it_stands() {
         assert_eq!((wrong(&[]), wrong(&["--target", "second"]), wrong(&["--target", main])), (1, 1, 0), "{file}");
     }
 }
+
+#[test]
+fn screw_motion() {
+    let s = Scratch::new("screw-motion");
+    let m = s.model(
+        "motion.ink",
+        r#"(import "std")
+        (t-span 0 1s)
+        (param rate -360)
+        (def u (/ t 1s))
+        (body rod (shape (cylinder-z 4 40)))
+        (body socket (shape (extrude-z (ring-2d 5 8) 0 8)))
+        (assembly root
+          (instance a rod (at) (turn z (* rate u)))
+          (instance b socket (at (move 0 0 (+ 10 (* 4 u)))))
+          (relate a b (lambda (fa fb sa sb) (relation lead-screw (data lead -4)))))"#,
+    );
+    for rate in [0, 360, -180, -360] {
+        let d = s.ink(["require", &m, "--param", &format!("rate={rate}")]).any();
+        let q = d["requirements"].as_array().unwrap().iter().find(|r| r["name"] == "relate:root/a~b/screw-slip").unwrap();
+        assert_eq!(q["status"], if rate == -360 { "holds" } else { "fails" }, "{d}");
+    }
+}
+
+#[test]
+fn integral_screw_without_a_declared_pair_leaves_motion_open() {
+    let s = Scratch::new("integral-screw");
+    for (name, style, rotor) in [("fixed", 1, ""), ("split", 1, "(instance spindle shaft (at (move -169 17 66)) (turn z (* -360 (/ lift 4))))"), ("plain", 0, "")] {
+        s.model(&format!("{name}.json"), &format!(r#"{{"family":"nema-stepper","geometry":{{"shaft-style":{style},"screw-lead":4}}}}"#));
+        let m = s.model(
+            &format!("{name}.ink"),
+            &format!(
+                r#"(import "std")
+          (param lift 39)
+          (def beam-z (+ 103 lift))
+          (def record (read-json "{name}.json"))
+          (body actuator (shape (min (extrude-z (rect-2d 40 40) -40 0) (cylinder-z 4 {length}))) (attr spec record))
+          (body shaft (shape (cylinder-z 4 300)))
+          (body socket (shape (cylinder-z 9 10)) (attr status "concept"))
+          (assembly root
+            (instance drive actuator (at (move -169 17 66)))
+            {rotor}
+            (instance block socket (at (move -169 17 (+ beam-z 12)))))"#,
+                length = if rotor.is_empty() { 300 } else { 1 }
+            ),
+        );
+        let proof = s.ink(["check", &m, "--stage", "proof"]).any();
+        let open = proof["not_checked"].as_array().unwrap().iter().any(|q| q["why_not"].as_str().is_some_and(|w| w.contains("root/drive") && w.contains("no declared lead-screw")));
+        assert_eq!(open, style == 1, "{proof}");
+        assert_eq!(proof["headline"].as_str().unwrap().contains("motion of 1 screw drive"), style == 1, "{proof}");
+    }
+}
+
+#[test]
+fn screw_motion_reads_only_the_relative_drive_coordinates() {
+    let s = Scratch::new("screw-coordinates");
+    for (name, mount, travel, why) in [
+        ("literal", "0", "10", "no relative screw motion"),
+        ("shared", "mount", "10", "no relative screw motion"),
+        ("riding", "u", "10", "no relative screw motion"),
+        ("pose", "mount", "lift", "no relative screw motion"),
+        ("solved", "mount", r#"(estimate-when 10 (< u 2) "travel unknown")"#, "time-dependent solve"),
+    ] {
+        let file = s.model(
+            &format!("{name}.ink"),
+            &format!(
+                r#"(import "std")
+        (param lift 10) (param mount 5) (param trim 2)
+        (t-span 0 1s) (def u (/ t 1s))
+        (body rod (shape (cylinder-z 1 20)))
+        (assembly slider (instance block rod (at (move 30 0 trim))))
+        (assembly root
+          (instance a rod (at (move 0 0 {mount})))
+          (instance b slider (at (move u 0 (+ {mount} {travel}))))
+          (relate a b (lambda (fa fb sa sb) (relation lead-screw (data lead -4)))))"#
+            ),
+        );
+        let proof = s.ink(["check", &file, "--stage", "proof"]).any();
+        assert_eq!(proof["execution_status"], "complete", "{proof}");
+        let report = proof["checks"]["requirements"]["open"].to_string();
+        assert_eq!(proof["verdict"], "incomplete", "{proof}");
+        assert!(report.contains("screw-slip"), "{proof}");
+        assert!(report.contains(why), "{proof}");
+    }
+}
+
+#[test]
+fn a_split_motor_has_one_screw_and_only_the_selected_build_needs_a_drive() {
+    let s = Scratch::new("split-motor");
+    s.model("part.json", r#"{"family":"nema-stepper","geometry":{"shaft-style":1,"screw-lead":4}}"#);
+    s.model("track.json", r#"{"geometry":{"lead":8}}"#);
+    s.model("track.ink", r#"(import "std") (def spec (read-json "track.json")) (body screw (shape (cylinder-z 2 60)))"#);
+    let file = s.model(
+        "machine.ink",
+        r#"(import "std") (import "track.ink" as p)
+        (def record (read-json "part.json"))
+        (param advance -4)
+        (body base (shape (move (box 20 20 20) 0 0 -12)) (attr spec record) (frame mount (at)))
+        (body output (shape (cylinder-z 2 60)) (attr spec record))
+        (body follower (shape (extrude-z (ring-2d 3 6) 0 5)))
+        (t-span 0 1s)
+        (assembly root (instance a base) (instance b output (at) (turn z (* -360 (/ t 1s))))
+          (instance c follower (at (move 0 0 (+ 10 (* 4 (/ t 1s))))))
+          (relate b c (lambda (fa fb sa sb) (relation lead-screw (data lead advance)))))
+        (assembly product (instance a base) (instance b output))
+        (assembly spare (instance a base) (instance b output (at (move 0 0 1))) (instance c p.screw (at (move 40 0 0))))"#,
+    );
+    let proof = |args: &[&str]| s.ink([&["check", &file, "--stage", "proof"], args].concat()).any();
+    let right = proof(&[]);
+    assert_eq!(right["checks"]["load"]["verdict"], "passed", "{right}");
+    assert!(!right["not_checked"].to_string().contains("lead-screw") && !right["blockers"].to_string().contains("screw-slip"), "{right}");
+    let wrong = proof(&["--param", "advance=-8"]);
+    assert!(wrong["checks"]["load"]["drive_fit"].to_string().contains("root/b advances 4 mm per turn"), "{wrong}");
+    let spare = proof(&["--target", "spare"]);
+    let open = spare["not_checked"].to_string();
+    assert_eq!(open.matches("no declared lead-screw").count(), 2, "{spare}");
+    assert!(open.contains("spare/b") && open.contains("spare/c"), "{spare}");
+}

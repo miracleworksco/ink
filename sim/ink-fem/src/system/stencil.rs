@@ -116,9 +116,9 @@ fn build_stencil_mat(kref: &[f64], scale: f64) -> StencilMat {
     sm
 }
 
-/// Identifies interior 3-DOF nodes surrounded by 8 identical uniform full cells (at any refinement level)
-/// with consistent 3x3x3 neighbor topology, replacing their 8-cell assembly with a 27-point nodal stencil.
-pub(super) fn build_interior_stencil(sys: &System, nodes: usize) -> Option<(InteriorStencil, Vec<bool>)> {
+/// A stencil needs one full cell in each octant, with identical material, scale and level,
+/// and all eight cells must agree on the 27 neighbor ids, even along a slit.
+fn interior_nodes<B>(sys: &System, nodes: usize, block: fn(&[f64], f64) -> B) -> Option<(Vec<B>, Vec<InteriorNode>, Vec<bool>)> {
     let mut eligible = vec![true; nodes];
     for (n, &h) in sys.hang_of.iter().enumerate() {
         if h != u32::MAX {
@@ -128,7 +128,6 @@ pub(super) fn build_interior_stencil(sys: &System, nodes: usize) -> Option<(Inte
             }
         }
     }
-    let mut touch = vec![0u8; nodes];
     let mut oct_cells = vec![[u32::MAX; 8]; nodes];
     for (ci, c) in sys.cells.iter().enumerate() {
         let uniform_full = c.cut == u32::MAX && (c.mat as usize) < sys.k_ref.len() && (c.coef * c.mult).is_finite() && !sys.hangs(c);
@@ -145,17 +144,16 @@ pub(super) fn build_interior_stencil(sys: &System, nodes: usize) -> Option<(Inte
                     eligible[nu] = false;
                 } else {
                     oct_cells[nu][corner] = ci as u32;
-                    touch[nu] = touch[nu].saturating_add(1);
                 }
             }
         }
     }
 
-    let check_node = |nu: usize| -> Option<(u32, u32, u64, [u32; 27])> {
-        if !eligible[nu] || touch[nu] != 8 {
+    let check_node = |nu: usize| -> Option<InteriorNode> {
+        if !eligible[nu] || oct_cells[nu].contains(&u32::MAX) {
             return None;
         }
-        let oct = oct_cells[nu];
+        let oct = &oct_cells[nu];
         let c0 = &sys.cells[oct[0] as usize];
         let mat = c0.mat;
         let level0 = c0.level;
@@ -178,40 +176,45 @@ pub(super) fn build_interior_stencil(sys: &System, nodes: usize) -> Option<(Inte
         if nbrs[13] != nu as u32 || nbrs.contains(&u32::MAX) {
             return None;
         }
-        Some((nu as u32, mat, s0_bits, nbrs))
+        Some(InteriorNode { node: nu as u32, mat: 0, nbrs })
     };
 
-    let raw: Vec<(u32, u32, u64, [u32; 27])> =
-        if nodes >= 4096 { (0..nodes).into_par_iter().filter_map(check_node).collect() } else { (0..nodes).filter_map(check_node).collect() };
-    if raw.len() < 32 {
+    let mut interior: Vec<_> = if nodes >= 4096 { (0..nodes).into_par_iter().filter_map(check_node).collect() } else { (0..nodes).filter_map(check_node).collect() };
+    if interior.len() < 32 {
         return None;
     }
 
+    // Assign block ids in node order, in place. A second copy of the 27 neighbors
+    // would cost more than 100 bytes per interior node.
     let mut is_interior = vec![false; nodes];
-    let mut blocks: Vec<StencilMat> = Vec::new();
-    let mut mat_keys: Vec<(u32, u64)> = Vec::new();
-    let mut interior_nodes = Vec::with_capacity(raw.len());
-    for (node, mat, s_bits, nbrs) in raw {
-        let key = (mat, s_bits);
-        let blk_id = match mat_keys.iter().position(|&k| k == key) {
+    let mut blocks = Vec::new();
+    let mut mat_keys = Vec::new();
+    interior.retain_mut(|node| {
+        let n = node.node as usize;
+        let c = &sys.cells[oct_cells[n][0] as usize];
+        let scale = c.coef * c.mult;
+        let key = (c.mat, scale.to_bits());
+        let id = match mat_keys.iter().position(|&k| k == key) {
             Some(id) => id,
             None => {
                 if mat_keys.len() >= u16::MAX as usize {
-                    continue;
+                    return false;
                 }
-                let id = mat_keys.len();
                 mat_keys.push(key);
-                blocks.push(build_stencil_mat(&sys.k_ref[mat as usize], f64::from_bits(s_bits)));
-                id
+                blocks.push(block(&sys.k_ref[c.mat as usize], scale));
+                blocks.len() - 1
             }
         };
-        is_interior[node as usize] = true;
-        interior_nodes.push(InteriorNode { node, mat: blk_id as u16, nbrs });
-    }
-    if interior_nodes.len() < 32 {
-        return None;
-    }
-    Some((InteriorStencil { blocks, nodes: interior_nodes }, is_interior))
+        node.mat = id as u16;
+        is_interior[n] = true;
+        true
+    });
+    Some((blocks, interior, is_interior))
+}
+
+pub(super) fn build_interior_stencil(sys: &System, nodes: usize) -> Option<(InteriorStencil, Vec<bool>)> {
+    let (blocks, nodes, mask) = interior_nodes(sys, nodes, build_stencil_mat)?;
+    Some((InteriorStencil { blocks, nodes }, mask))
 }
 
 pub(super) fn apply_stencil<const M: usize>(st: &InteriorStencil, x: &[&[f64]; M], yp: &[Ptr; M]) {
@@ -428,101 +431,8 @@ fn build_stencil_mat1(kref: &[f64], scale: f64) -> StencilMat1 {
     sm
 }
 
-/// Identifies interior 1-DOF (thermal) nodes surrounded by 8 identical uniform full cells
-/// with consistent 3x3x3 neighbor topology, replacing their 8-cell assembly with a 27-point scalar stencil.
 pub(super) fn build_interior_stencil1(sys: &System, nodes: usize) -> Option<(InteriorStencil1, Vec<bool>)> {
-    let mut eligible = vec![true; nodes];
-    for (n, &h) in sys.hang_of.iter().enumerate() {
-        if h != u32::MAX {
-            eligible[n] = false;
-            for &(m, _) in &sys.hang[h as usize] {
-                eligible[m as usize] = false;
-            }
-        }
-    }
-    let mut touch = vec![0u8; nodes];
-    let mut oct_cells = vec![[u32::MAX; 8]; nodes];
-    for (ci, c) in sys.cells.iter().enumerate() {
-        let uniform_full = c.cut == u32::MAX && (c.mat as usize) < sys.k_ref.len() && (c.coef * c.mult).is_finite() && !sys.hangs(c);
-        if !uniform_full {
-            for &n in &c.nodes {
-                eligible[n as usize] = false;
-            }
-            continue;
-        }
-        for (corner, &n) in c.nodes.iter().enumerate() {
-            let nu = n as usize;
-            if eligible[nu] {
-                if oct_cells[nu][corner] != u32::MAX {
-                    eligible[nu] = false;
-                } else {
-                    oct_cells[nu][corner] = ci as u32;
-                    touch[nu] = touch[nu].saturating_add(1);
-                }
-            }
-        }
-    }
-
-    let check_node = |nu: usize| -> Option<(u32, u32, u64, [u32; 27])> {
-        if !eligible[nu] || touch[nu] != 8 {
-            return None;
-        }
-        let oct = oct_cells[nu];
-        let c0 = &sys.cells[oct[0] as usize];
-        let mat = c0.mat;
-        let level0 = c0.level;
-        let s0_bits = (c0.coef * c0.mult).to_bits();
-        let mut nbrs = [u32::MAX; 27];
-        for (c_loc, &ci) in oct.iter().enumerate() {
-            let c = &sys.cells[ci as usize];
-            if c.mat != mat || c.level != level0 || (c.coef * c.mult).to_bits() != s0_bits {
-                return None;
-            }
-            for (k, &nb) in c.nodes.iter().enumerate() {
-                let seen = &mut nbrs[slot(c_loc, k)];
-                if *seen == u32::MAX {
-                    *seen = nb;
-                } else if *seen != nb {
-                    return None;
-                }
-            }
-        }
-        if nbrs[13] != nu as u32 || nbrs.contains(&u32::MAX) {
-            return None;
-        }
-        Some((nu as u32, mat, s0_bits, nbrs))
-    };
-
-    let raw: Vec<(u32, u32, u64, [u32; 27])> =
-        if nodes >= 4096 { (0..nodes).into_par_iter().filter_map(check_node).collect() } else { (0..nodes).filter_map(check_node).collect() };
-    if raw.len() < 32 {
-        return None;
-    }
-
-    let mut is_interior = vec![false; nodes];
-    let mut blocks: Vec<StencilMat1> = Vec::new();
-    let mut mat_keys: Vec<(u32, u64)> = Vec::new();
-    let mut interior_nodes = Vec::with_capacity(raw.len());
-    for (node, mat, s_bits, nbrs) in raw {
-        let key = (mat, s_bits);
-        let blk_id = match mat_keys.iter().position(|&k| k == key) {
-            Some(id) => id,
-            None => {
-                if mat_keys.len() >= u16::MAX as usize {
-                    continue;
-                }
-                let id = mat_keys.len();
-                mat_keys.push(key);
-                blocks.push(build_stencil_mat1(&sys.k_ref[mat as usize], f64::from_bits(s_bits)));
-                id
-            }
-        };
-        is_interior[node as usize] = true;
-        interior_nodes.push(InteriorNode { node, mat: blk_id as u16, nbrs });
-    }
-    if interior_nodes.len() < 32 {
-        return None;
-    }
+    let (blocks, interior_nodes, is_interior) = interior_nodes(sys, nodes, build_stencil_mat1)?;
     let total_nodes = interior_nodes.len();
     // Compress consecutive stride-1 runs into L1-friendly `StencilRun1` segments (length 4..=256).
     const MIN_RUN: usize = 4;

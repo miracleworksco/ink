@@ -13,6 +13,9 @@ pub struct Limit {
 pub const BRICK_TRIANGLES: f64 = 2.0 * (B * B) as f64;
 
 impl Limit {
+    /// As `search`: what the mesh may have missed is not sought at all. The triangles are the same,
+    /// and `Unresolved` holds only what drawing them cost.
+    pub const UNSOUGHT: f64 = f64::NEG_INFINITY;
     pub const GRID: Limit = Limit { bricks: usize::MAX, search: 0.0 };
 
     pub fn bricks_for(triangles: f64) -> usize {
@@ -44,6 +47,8 @@ pub struct Unresolved {
     pub untried: usize,
     pub whole: usize,
     pub whole_within: f64,
+    /// Nothing above but the work and `whole` was looked for (`Limit::UNSOUGHT`).
+    pub unsought: bool,
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -161,6 +166,7 @@ impl Regions {
 
 #[derive(Default)]
 pub(super) struct Ran {
+    pub(super) unsought: bool,
     pub(super) boxes: std::sync::atomic::AtomicUsize,
     pub(super) points: std::sync::atomic::AtomicUsize,
     pub(super) tapes: std::sync::atomic::AtomicUsize,

@@ -1,0 +1,20 @@
+{
+  "name": "hw-contract",
+  "summary": "One hardware-software contract from Ink CAD + tscircuit PCB: pin bindings for C, ESPHome, Rust and Python, drift check, pin-safety lint, closed-loop firmware SIL.",
+  "spec_section": "HW-Contract",
+  "spec_file": "GUIDE.md",
+  "executable": "bin/hw-contract",
+  "commands": [
+    {
+      "name": "hw",
+      "help": "Hardware-software contract: extract, generate (write hardware.json and pin bindings), diagram (export shop-floor SVG/Markdown pinout & wiring sheet), check (drift), lint (pin safety), sim (firmware in the loop). Run `ink spec --section HW-Contract` first.",
+      "read_help": "Hardware-software contract: check (drift against committed bindings), lint (pin safety), sim (firmware closed loop). Run `ink spec --section HW-Contract` first.",
+      "write_help": "Hardware-software contract: extract (write hardware.json), generate (write hardware.json and C/ESPHome/Rust/Python pin bindings), diagram (export SVG/Markdown pinout & wiring documentation).",
+      "writes": "by_action",
+      "reads_when_action": ["check", "lint", "sim", "help"],
+      "writes_when_action": ["extract", "generate", "diagram"],
+      "reads_words": true,
+      "image_fields": []
+    }
+  ]
+}

@@ -5,10 +5,10 @@ use crate::element::shape_n;
 use crate::eval::{eval_interval, eval_points};
 use crate::numerics::max_nonfinite;
 use crate::occupancy::{Classified, surface_normals};
-use crate::report::{Gather, NamedMessage, Subject, Warning};
+use crate::report::{Coverage, Gather, NamedMessage, Subject, Warning};
 use crate::solve::SolveError;
 use crate::solve::study::Study;
-use crate::surface::{CUT_DEPTH, Facet, carrier, facet_cut_tape, six_points, split_by_hold};
+use crate::surface::{CUT_DEPTH, Facet, carrier, facet_cut_tape, over_face, six_points, split_by_hold};
 use crate::tape::Tape;
 use crate::{Boundary, Fix, RegionSel, hold};
 use ink_core::hash::FxMap;
@@ -24,15 +24,8 @@ pub(super) fn film_fix(st: &Study, land: &Landing<Classified>, surf: &mut Surfac
     let fx = &s.fixes[fi];
     // `RegionSel::Face::on_surface` only inspects facet centroids and never reads `samples`:
     // skip projecting 4 samples per facet when the convection region is a named face.
-    let walls = crate::surface::WallMasks::new(s, &fx.region, ctx, h);
-    let (facets, samples) = if walls.empty {
-        (&[][..], &[][..])
-    } else if matches!(fx.region, RegionSel::Face { .. }) {
-        (surf.facets(st), &[][..])
-    } else {
-        surf.sampled(st, false)
-    };
-    let masks = walls.select(&fx.region, &s.shape, ctx, samples, h);
+    let (facets, samples) = if matches!(fx.region, RegionSel::Face { .. }) { (surf.conforming(st), &[][..]) } else { surf.conforming_sampled(st) };
+    let masks = crate::surface::FaceMasks::new(&fx.region, &s.shape, ctx, samples, h);
     let w = fx.region.surface_shares(ctx, facets, samples, h, &masks);
     // Build this fix's surface footprint gather now so `fix_footprints` never repeats `on_surface`.
     let mut gather = Gather::new();
@@ -48,7 +41,7 @@ pub(super) fn film_fix(st: &Study, land: &Landing<Classified>, surf: &mut Surfac
         }
         gather.weigh(at, share * fc.area);
         gather.area += share * fc.area;
-        cooled.push((fc, (share, at), masks.get(i).copied().unwrap_or(&fx.region)));
+        cooled.push((fc, (share, at), masks.get(i).unwrap_or(&fx.region)));
     }
     if fi < out.surface_gathers.len() {
         out.surface_gathers[fi] = Some(gather);
@@ -62,28 +55,30 @@ pub(super) fn film_fix(st: &Study, land: &Landing<Classified>, surf: &mut Surfac
     const BATCH: usize = 4096;
     const SUB_CHUNK: usize = 256;
     let mut sums: std::collections::BTreeMap<usize, ([f64; 64], Vec<f64>, Vec<f64>)> = std::collections::BTreeMap::new();
-    let mut covered = Vec::new();
+    let mut covered = Coverage::default();
     for batch in cooled.chunks(BATCH) {
-        let sub_results: Vec<(FxMap<usize, ([f64; 64], [f64; 8], [f64; 8])>, Vec<(Facet, f64)>, Vec<(usize, usize, V3)>)> = batch
+        let sub_results: Vec<(FxMap<usize, ([f64; 64], [f64; 8], [f64; 8])>, Coverage, Vec<(usize, usize, V3)>)> = batch
             .par_chunks(SUB_CHUNK)
             .map(|sub| {
                 let mut local: FxMap<usize, ([f64; 64], [f64; 8], [f64; 8])> = FxMap::default();
-                let mut cov_local = Vec::with_capacity(sub.len());
+                let mut cov_local = Coverage::default();
                 let mut fp_local = Vec::new();
                 let mut pts_buf: Vec<V3> = Vec::with_capacity(64);
                 for &(fc, (reg, q), mask) in sub {
-                    let carried = carrier(fc, &s.shape, ctx, h);
+                    let carried = crate::surface::film_carrier(fc, &s.shape, ctx, h);
                     let pieces = region_pieces(st, land, fc, reg, mask, &carried);
-                    let quad = quadrature(pieces.as_deref(), fc, reg, q);
+                    let quad = quadrature(pieces.as_ref(), fc, reg, q);
+                    let face = fc.face();
                     pts_buf.clear();
                     pts_buf.extend(quad.iter().map(|x| x.0));
                     let vals = st.values_at(fx, &pts_buf);
-                    let mut on = land.facet(fc, q);
-                    let allow_centre = pieces.is_some();
+                    // A hair is one point, where a cell may hold too little: it lands with the facet's middle.
+                    let mut on = land.facet(fc, if pieces.is_some() { q } else { fc.at });
                     for (&(p, weight), v) in quad.iter().zip(vals) {
-                        let Some((ci, xi)) = on.land(p, fc.normal, weight, allow_centre) else {
+                        let Some((ci, xi)) = on.land(p, fc.normal, weight, true) else {
                             continue;
                         };
+                        cov_local.add(&st.grid, p, face.as_ref().map_or(fc.normal, |f| f.look(p)), weight, over_face(face.as_ref(), &carried));
                         if need_film_points {
                             fp_local.push((fi, ci, p));
                         }
@@ -104,9 +99,6 @@ pub(super) fn film_fix(st: &Study, land: &Landing<Classified>, surf: &mut Surfac
                             }
                         }
                     }
-                    if let Some(c) = on.covered() {
-                        cov_local.push(c);
-                    }
                 }
                 (local, cov_local, fp_local)
             })
@@ -115,7 +107,7 @@ pub(super) fn film_fix(st: &Study, land: &Landing<Classified>, surf: &mut Surfac
             if need_film_points {
                 out.film_points.extend(fp_local);
             }
-            covered.extend(cov_local);
+            covered.merge(cov_local);
             for (ci, (lm, lg, lg_abs)) in local {
                 let (m, g, g_abs) = sums.entry(ci).or_insert_with(|| ([0.0; 64], vec![0.0; ne], vec![0.0; ne]));
                 for i in 0..8 {
@@ -194,7 +186,7 @@ pub(super) fn surface_fix(st: &Study, land: &Landing<Classified>, surf: &mut Sur
     let active = (0..facets.len()).filter(|&k| w[k].0 > 0.0).collect();
     let fix = OnSurface { st, land, fi, fx, facets, w, active, others, face_normal };
     let (mut on, covered, subsumed) = if normal { fix.contact(&mut out.notes)? } else { fix.face()? };
-    surf.measure(st, land.cells, &fx.name, "fix", Subject::Fix(fi), &covered, &fx.region);
+    surf.measure(st, land.cells, &fx.name, "fix", Subject::Fix(fi), &Coverage::facets(&st.grid, &covered), &fx.region);
     if on.is_empty() && !subsumed {
         return Err(SolveError::named(
             s,
@@ -273,7 +265,7 @@ impl OnSurface<'_> {
                     })
                     .collect();
                 // Cut at each nearby region's edge so a partly held piece keeps its free part.
-                let pieces = region_pieces(st, land, fc, reg, &fx.region, &carried).map(|mut ps| {
+                let pieces = region_pieces(st, land, fc, reg, &fx.region, &carried).map(|(mut ps, by)| {
                     for &(.., rt, iv) in &relevant {
                         if iv.hi < 0.0 {
                             continue;
@@ -287,10 +279,10 @@ impl OnSurface<'_> {
                             })
                             .collect();
                     }
-                    ps
+                    (ps, by)
                 });
                 let allow_centre = pieces.is_some();
-                let quad = quadrature(pieces.as_deref(), fc, reg, q);
+                let quad = quadrature(pieces.as_ref(), fc, reg, q);
                 let pts: Vec<V3> = quad.iter().map(|x| x.0).collect();
                 let carried_pts: Vec<V3> = if allow_centre { pts.iter().map(|&p| carried(p)).collect() } else { pts.clone() };
                 let normals_q = surface_normals(&s.shape, ctx, &pts);

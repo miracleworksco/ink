@@ -345,6 +345,31 @@ fn frc_box_tubing_opposing_mates_and_bolt_pattern_work_end_to_end() {
     }
 }
 
+#[test]
+fn a_shallow_sweep_does_not_reappear_across_its_circle() {
+    let src = r#"(import "std")
+      (fn band (r a w)
+        (let ((up (vec 0 0 1)) (arc (path-arc (vec 0 0 0) up r (vec 1 0 0) a))
+              (s (nth arc 1)) (p (path-piece-start arc)) (q (+ p (path-piece-move arc s))))
+          (path-sweep (rect-2d w 1)
+            (path (vec (path-line (- p (path-piece-tangent arc 0)) p)
+                       arc (path-line q (+ q (path-piece-tangent arc s)))) up))))
+      (body bend (shape (band 16 0.01 1)))
+      (body tiny (shape (band 0.15 0.01 0.075)))
+      (body thick (shape (band 1 0.01 1.8)))
+      (body wrap (shape (band 16 (* -1.5 pi) 1)))"#;
+    let d = Doc::load_str_in(&CORE, src, "test", Path::new("."), &[]).unwrap();
+    let at = |tape: &Tape, r: f64, a: f64| eval_point(tape, &Ctx::new(0., vec![]), [r * a.cos(), r * a.sin(), 0.]);
+    for (name, r) in [("bend", 16.), ("tiny", 0.15), ("thick", 0.12)] {
+        let band = Tape::new(&d.g, d.body(name).unwrap().shape);
+        for a in [0., 0.005, 0.01] {
+            assert!(at(&band, r, a) < 0. && at(&band, -r, a) > 0., "{name} at {a}");
+        }
+    }
+    // A turn past half a circle really does reach behind its middle radius.
+    assert!(at(&Tape::new(&d.g, d.body("wrap").unwrap().shape), 16., -0.3) < 0.);
+}
+
 /// std's standard belt profiles need no import: each closed belt rests on std's pulleys of its kind (its land
 /// on their tip circles, no point deeper than the accuracy), its teeth in their grooves (inside their tips); turned
 /// half a tooth, a pulley clashes with it.

@@ -506,32 +506,57 @@ export abstract class RendererResources {
   }
 
   protected ensureFrameBuffers(pixels: number): void {
-    const alloc = Math.max(64, this.roomPixels, Math.min(pixels, this.maxRenderPixels()));
-    const liveRoom = this.state?.live.room ?? 0;
-    if ((alloc <= this.roomPixels && liveRoom <= this.liveRoom) || !this.state) return;
-    for (const b of [this.gbuf, this.veilBuf, this.imageBuf, this.todoBuf, this.leftBuf, this.fmemBuf, this.fatomBuf]) b?.destroy();
+    if (!this.state) return;
+    const limit = this.maxRenderPixels();
+    const peak = Math.max(64, this.roomPixels, Math.min(pixels, limit));
+    const liveRoom = this.state.live.room;
+    if (peak === this.roomPixels && liveRoom <= this.liveRoom) return;
+
+    // Keep every rendering decision at the actual high-water mark, including the formula
+    // walk's box budget, the room for ghosts and which picture can seed the next.
+    this.gbufState = this.seedFrom = null;
+    this.histValid = false;
+    const lut = this.directLut;
+    const plan = (n: number) => this.hasFormulas ? formulaScratch(n, bindLimit(this.device), lut, liveRoom, this.hasFormulaBin) : null;
+    const scratch = plan(peak);
+    const capacity = this.roomPixels ? this.gbuf!.size / GBUF_BYTES : 0;
+    if (peak <= capacity && liveRoom <= this.liveRoom) {
+      this.roomPixels = peak;
+      this.liveRoom = liveRoom;
+      if (scratch) {
+        this.fcap = scratch.cap;
+        // The live cells and lookup table stay at the end of the physical buffer.
+        this.device.queue.writeBuffer(this.flayBuf, 0, scratch.flay.subarray(0, FLAY_LIVE_AT));
+      }
+      return;
+    }
+
+    // Leave room for small steps of a window drag, never at the expense of a band or box.
+    let alloc = peak;
+    let storage = scratch;
+    const growing = peak > this.roomPixels;
+    const spare = Math.min(limit, capacity + Math.floor(capacity / 16));
+    if (growing && peak > capacity && peak < spare) {
+      const larger = plan(spare);
+      if (!larger?.limited) {
+        alloc = spare;
+        storage = larger;
+      }
+    }
+    for (const b of [this.fmemBuf, this.fatomBuf]) b?.destroy();
+    // Growing the live formula table alone needn't restore a small pane to its former peak.
+    if (growing || capacity > peak) this.allocatePixels(alloc, alloc);
 
     const rw = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
-    this.gbuf = this.device.createBuffer({ label: 'gbuf', size: alloc * GBUF_BYTES, usage: rw });
-    this.veilBuf = this.device.createBuffer({ label: 'veil', size: alloc * VEIL_BYTES, usage: rw });
-    // imageBuf packs image[0..alloc] (4 B/px) + sum[alloc..alloc+4*alloc] (16 B/px)
-    this.imageBuf = this.device.createBuffer({ label: 'image+sum', size: alloc * 20, usage: rw });
-    this.todoBuf = this.device.createBuffer({ label: 'todo', size: alloc * 4, usage: rw });
-    // (A word a pixel left, up from LEFT_BYTES, and one a tile of 8 x 8 pixels the eye's pass lists for
-    // the clear walls', down from the end: lit/mod.rs `left_words`.)
-    this.leftBuf = this.device.createBuffer({ label: 'left', size: LEFT_BYTES + (alloc + Math.ceil(alloc / 8)) * 4, usage: rw });
-
-    if (this.hasFormulas) {
-      const lut = this.directLut;
-      const scratch = formulaScratch(alloc, bindLimit(this.device), lut, liveRoom, this.hasFormulaBin);
-      this.fmemLiveAt = scratch.layout.liveAt;
+    if (scratch && storage) {
+      this.fmemLiveAt = storage.layout.liveAt;
       this.fcap = scratch.cap;
-      this.fmemBuf = this.device.createBuffer({ label: 'fmem', size: scratch.layout.bytes, usage: rw });
-      this.fatomBuf = this.device.createBuffer({ label: 'fatom', size: scratch.fatomBytes, usage: rw });
+      this.fmemBuf = this.device.createBuffer({ label: 'fmem', size: storage.layout.bytes, usage: rw });
+      this.fatomBuf = this.device.createBuffer({ label: 'fatom', size: storage.fatomBytes, usage: rw });
       this.device.queue.writeBuffer(this.flayBuf, 0, scratch.flay);
       if (lut) {
-        this.fmemLutAt = scratch.layout.lutAt;
-        this.device.queue.writeBuffer(this.fmemBuf, scratch.layout.lutAt * 4, lut.words);
+        this.fmemLutAt = storage.layout.lutAt;
+        this.device.queue.writeBuffer(this.fmemBuf, storage.layout.lutAt * 4, lut.words);
         this.writeLutCount();
       }
     } else {
@@ -540,12 +565,25 @@ export abstract class RendererResources {
       this.fatomBuf = this.device.createBuffer({ label: 'fatom-empty', size: FORMULA_CTL_BYTES, usage: rw });
     }
 
-    this.roomPixels = alloc;
+    this.roomPixels = peak;
     this.liveRoom = liveRoom;
-    // (Nothing is drawn in them yet: a pick waits for a frame.)
-    this.gbufState = this.seedFrom = null;
     this.tellLive();
     this.rebindAll();
+  }
+
+  /** Frame storage, after the previous picture has supplied any guesses the next one needs. */
+  protected allocatePixels(alloc: number, peak: number): void {
+    this.gbufState = this.seedFrom = null;
+    for (const b of [this.gbuf, this.imageBuf, this.veilBuf, this.todoBuf, this.leftBuf]) b?.destroy();
+    const rw = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
+    this.gbuf = this.device.createBuffer({ label: 'gbuf', size: alloc * GBUF_BYTES, usage: rw });
+    this.veilBuf = this.device.createBuffer({ label: 'veil', size: alloc * VEIL_BYTES, usage: rw });
+    // imageBuf packs image (4 B/px) and sum (16 B/px) starting at the logical peak.
+    this.imageBuf = this.device.createBuffer({ label: 'image+sum', size: peak * 4 + alloc * 16, usage: rw });
+    this.todoBuf = this.device.createBuffer({ label: 'todo', size: alloc * 4, usage: rw });
+    // (A word a pixel left, up from LEFT_BYTES, and one a tile of 8 x 8 pixels the eye's pass lists for
+    // the clear walls', down from the end: lit/mod.rs `left_words`.)
+    this.leftBuf = this.device.createBuffer({ label: 'left', size: LEFT_BYTES + (alloc + Math.ceil(alloc / 8)) * 4, usage: rw });
   }
 
   /**
@@ -634,7 +672,8 @@ export abstract class RendererResources {
   protected async findUndrawn(bands: [number, number][], w: number, epoch: number): Promise<void> {
     const found = new Set<number>();
     const gen = this.generation;
-    const same = () => !this.stale(gen) && this.dirtyEpoch === epoch;
+    const gbuf = this.gbuf!;
+    const same = () => !this.stale(gen) && this.dirtyEpoch === epoch && this.gbuf === gbuf;
     const most = Math.max(1, Math.floor(UNDRAWN_READ_BYTES / (w * GBUF_BYTES)));
     const bytes = w * GBUF_BYTES * Math.min(most, Math.max(0, ...bands.map((b) => b[1])));
     const read = bytes > 0 ? this.device.createBuffer({ label: 'undrawn-read', size: bytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }) : null;
@@ -644,7 +683,7 @@ export abstract class RendererResources {
           if (!same()) return;
           const size = w * GBUF_BYTES * Math.min(most, y0 + rows - y);
           const enc = this.device.createCommandEncoder({ label: 'undrawn-read' });
-          enc.copyBufferToBuffer(this.gbuf!, y * w * GBUF_BYTES, read!, 0, size);
+          enc.copyBufferToBuffer(gbuf, y * w * GBUF_BYTES, read!, 0, size);
           this.device.queue.submit([enc.finish()]);
           waitsOn(await this.mapWords(read!, size), found);
         }
@@ -675,7 +714,7 @@ export abstract class RendererResources {
     });
   }
 
-  protected rebindAll(): void {
+  protected rebindAll(keepHistory = false): void {
     for (const p of allPasses(this.passes)) {
       this.bindPass(p);
     }
@@ -683,7 +722,7 @@ export abstract class RendererResources {
     this.seedGroup = null;
     this.display.unbind();
     this.arrows.unbind();
-    this.histValid = false;
+    if (!keepHistory) this.histValid = false;
   }
 
   /** Where the tables' trees, instance records and looks begin. */

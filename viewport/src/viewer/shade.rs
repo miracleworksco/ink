@@ -51,14 +51,21 @@ impl Shade {
     }
 
     pub fn bind(&mut self, device: &wgpu::Device, [cam, seen, veil, image]: [&wgpu::Buffer; 4], history_pixels: u64, buffers_changed: bool) {
-        let bytes = HISTORY_BYTES_PER_PIXEL * history_pixels;
-        let history_changed = bytes != self.history_bytes();
+        let held = self.history_bytes() / HISTORY_BYTES_PER_PIXEL;
+        let room = if history_pixels <= held / 4 { history_pixels } else { crate::lit::grow(held, history_pixels) };
+        let history_changed = room != held;
         if !buffers_changed && !history_changed && self.groups.is_some() {
             return;
         }
         if history_changed {
             self.unbind();
-            self.kept = (bytes != 0).then(|| kept_buffer(device, bytes));
+            self.kept = (room != 0).then(|| {
+                let make = |n| kept_buffer(device, n * HISTORY_BYTES_PER_PIXEL);
+                if room > history_pixels && Self::can_keep(device, room) {
+                    return crate::readback::gpu_errors(device, || Ok(make(room))).unwrap_or_else(|_| make(history_pixels));
+                }
+                make(history_pixels)
+            });
         }
         fn e(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
             wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() }

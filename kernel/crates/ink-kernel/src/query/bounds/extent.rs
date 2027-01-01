@@ -123,10 +123,19 @@ fn extent_within(tape: &Arc<Tape>, i: usize, ctx: &Ctx, window: (V3, V3), budget
                 match e {
                     Some(e) => Some(e),
                     None => match ms.iter().rev().find(|&&m| is(m, BinOp::Min)).and_then(|&u| split(u, found)) {
-                        Some(each) => union(each.into_iter(), |(s, alone)| match alone {
-                            Some(e @ (Extent::Bounded(..) | Extent::Empty)) => Some(e),
-                            _ => found_whole(tape, &s, ctx, window, budget, found),
-                        }),
+                        Some(each) => {
+                            let parts = union(each.into_iter(), |(s, alone)| match alone {
+                                Some(e @ (Extent::Bounded(..) | Extent::Empty)) => Some(e),
+                                _ => found_whole(tape, &s, ctx, window, budget, found),
+                            });
+                            // A member can become bounded while the whole's exterior is still being checked.
+                            // Keep that proof going until the split yields a bound of its own.
+                            if !bounded(&parts) && found.searches.get([i].as_slice()).is_some_and(|c| c.waiting.iter().any(Option::is_some)) {
+                                found_whole(tape, &[i], ctx, window, budget, found)
+                            } else {
+                                parts
+                            }
+                        }
                         None => found_whole(tape, &[i], ctx, window, budget, found),
                     },
                 }

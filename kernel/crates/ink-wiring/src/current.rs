@@ -496,6 +496,22 @@ fn contact_wire<'a>(world: &'a World, flows: &Flows, p: Pin, table: &'a crate::C
     if w.pins[back].port != table.wire_port {
         return None;
     }
+    if w.pins[back].fitted {
+        // The board mate and the conductor meet at the same pin. Only resolve
+        // this simple case. A second contact table needs both halves considered.
+        // Flows lists cores before joins, regardless of the order in the design.
+        let [(Edge::Core(c), _), (Edge::Join(j), _)] = flows.at[back].as_slice() else { return None };
+        let board = other(back, *j);
+        if w.pins[board].loading.is_some() {
+            return None;
+        }
+        // Flows omit idle and open branches. Count physical connections too:
+        // just the wire, the mate and the copper between the two faces.
+        if world.plan.connections[back] != 3 || world.plan.connections[face] != 1 {
+            return None;
+        }
+        return Some((Some(&w.cores[*c]), table));
+    }
     let wire = |p: Pin| {
         let [(Edge::Core(i), _)] = flows.at[p].as_slice() else { return None };
         Some(&w.cores[*i])
@@ -562,8 +578,12 @@ fn contact_limit(world: &World, flows: &Flows, p: Pin, limit: f64, from: &str, j
             return Ok(copper::Iz { amps: limit, from });
         }
         let wire = copper::size_name(size);
-        if copper::area(size) < area(gauge) {
-            let best = judge(limit, &format!("{from}. The thinner {wire} cannot raise that limit"));
+        let thinner = copper::area(size) < area(gauge);
+        // Fitting a wire too large for the plug cannot waive an overload
+        // already found at its port limit before looking up the wire.
+        if thinner || pin.fitted {
+            let why = if thinner { format!("The thinner {wire} cannot raise that limit") } else { format!("The {wire} is outside the rated range") };
+            let best = judge(limit, &format!("{from}. {why}"));
             if matches!(best.held, Some(Verdict::No | HANGS)) {
                 return Err(best);
             }

@@ -80,6 +80,7 @@ impl Search {
                 Asked::Unpowered { path: path.clone(), states: states.iter().map(|(part, state)| (stands_in(&w, part, state), state.clone())).collect() }
             }
             solved::Asked::Earthed { path } => Asked::Earthed { path: path.clone() },
+            solved::Asked::PinMap(pairs) => Asked::PinMap(pairs.clone()),
         };
         let asked = asked.iter().map(|(name, a)| ((*name).clone(), put(a))).collect();
         Some(Search { root: root.to_owned(), wiring: w, wired, asked })
@@ -323,8 +324,7 @@ impl Machine<'_> {
     /// A pin by the full path of its part, `at` its PORT/PIN there or a plain frame.
     fn pin(&mut self, end: &End, under: &str) -> usize {
         let part = if end.part.is_empty() { under.to_string() } else { format!("{under}/{}", end.part) };
-        // (A port that is one pin by its own name is that pin.)
-        let at = end.at.split_once('/').filter(|(port, pin)| port == pin).map_or(end.at.as_str(), |(port, _)| port);
+        let at = end.pin_name();
         let key = (part.clone(), at.to_string());
         if let Some(&k) = self.at.get(&key) {
             return k;
@@ -659,7 +659,11 @@ impl Machine<'_> {
             self.out.pins[pin].unused = true;
         }
         for [a, b] in &w.mates {
+            // A plug put on a port is mated at its wire end, unlike an explicit face-to-face mate.
+            let mut path_to_pin = b.part.split('/');
+            let fitted = path_to_pin.next() == Some(w.name.as_str()) && path_to_pin.next().is_some_and(|name| w.plugs.iter().any(|plug| plug.name == name && plug.on.contains(a)));
             let (a, b) = (self.pin(a, path), self.pin(b, path));
+            self.out.pins[b].fitted |= fitted;
             self.out.joins.push(Join { a, b, ..Join::default() });
         }
         for hold in &w.holds {

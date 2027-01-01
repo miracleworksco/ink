@@ -286,6 +286,8 @@ fn a_hold_and_a_tie_have_room_where_they_stand() {
     }
     for (hold, part, ties, third, says) in [
         (plain.as_str(), "(box-bounds 58 62 -5 5 5 15)", "", "", "wire 'a' would be in a part, where the hold at (60.0, 0.0, 10.0) grips it"),
+        // Only the outer wire's clearance reaches the part, beyond the hold's origin and both jackets.
+        (&format!("(hold {} 8 (seat \"a\" -1 0) (seat \"b\" 1 0))", frame(10.)), "(box-bounds 58 62 1.8 2 9 11)", "(clearance 0.4)", "", "wire 'b' would be in a part, or nearer"),
         (&mount(6., "(seat \"a\" 0 3.8) (seat \"b\" 0 6)"), far, "", "", "wire 'a' would be in the mount of the hold"),
         (&mount(4.7, ""), "(box-bounds 52 54 3 5 4 7)", "", "", "the mount of the hold at (60.0, 0.0, 4.7) would stand in a part"),
         (&mount(4.7, ""), "(box-bounds 59 61 -1 1 10.9 12)", "", "", "the tie of the hold at (60.0, 0.0, 4.7) would stand in a part"),

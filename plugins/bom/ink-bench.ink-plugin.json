@@ -1,0 +1,21 @@
+{
+  "name": "bench",
+  "summary": "The user's Shop Profile: Markdown memory of machines, stock on hand, vendors, and make/buy habits (~/.ink/profiles/<id>.md).",
+  "spec_section": "Shop",
+  "spec_file": "BENCH-GUIDE.md",
+  "executable": "ink-bench",
+  "commands": [
+    {
+      "name": "bench",
+      "now": "ink shop",
+      "help": "The old name of ink shop: the user's Shop Profile.",
+      "read_help": "Read the user's Shop Profile: read [id], list, presets.",
+      "write_help": "Update the user's Shop Profile: init <preset>, use <id>, remember <note> [--section].",
+      "writes": "by_action",
+      "reads_when_action": ["read", "show", "list", "presets", "help"],
+      "writes_when_action": ["init", "use", "remember"],
+      "reads_words": true,
+      "image_fields": []
+    }
+  ]
+}

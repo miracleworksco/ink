@@ -454,12 +454,34 @@ fn a_large_graph_copy_interns_arithmetic_identically_and_can_grow_independently(
         g.constant(i as f64);
     }
     let mut h = g.clone();
+    assert_eq!(h.nodes, g.nodes);
     assert_eq!(h.un(UnOp::Sin, x), angle);
     assert_eq!(h.add(angle, y), offset);
     let a = h.sub(angle, y);
     assert_eq!(h.nodes.len(), g.nodes.len() + 1);
     assert_eq!(g.sub(angle, y), a);
     assert_eq!(g.subst(offset, &[(Var::X, y)]), h.subst(offset, &[(Var::X, y)]));
+}
+
+#[test]
+fn copies_finish_a_block_independently_and_resume_after_its_last_node() {
+    let mut g = Graph::new();
+    for i in 0..super::save::BLOCK - 1 {
+        g.constant(i as f64);
+    }
+    let mut h = g.clone();
+    let last = g.var(Var::X);
+    assert_eq!(last, h.var(Var::Y));
+    assert_ne!(g.shape(last), h.shape(last));
+
+    let parts = g.save().unwrap();
+    let mut restored = Graph::load(&|i, into| parts.get(i).map(|bytes| into.clone_from(bytes))).unwrap();
+    let mut copy = restored.clone();
+    assert!(std::ptr::eq(&copy.shapes[last as usize], &restored.shapes[last as usize]));
+    let next = copy.var(Var::Y);
+    assert_eq!(next, restored.var(Var::Z));
+    assert_eq!(copy.shape(next), h.shape(last));
+    assert_ne!(copy.shape(next), restored.shape(next));
 }
 
 /// A formula is known by what it says, whatever was made before it: a line added to a model changes no key of the rest.
@@ -612,4 +634,37 @@ fn one_expression_but_for_its_params_reads_the_decimals_behind_its_floats() {
         g.add(x, u)
     });
     assert!(g.same_but_params(a, again, |_, _| true) && !g.same_but_params(a, again, |j, k| j == k), "its params stand for each other only where that is said");
+}
+
+/// A ball seen from a frame that moved, written there anew: a corner of it and a floor is read where the ball was, as every
+/// other step is.
+#[test]
+fn a_corner_of_a_shape_written_anew_where_it_is_seen_from_is_the_same_corner() {
+    let mut g = Graph::new();
+    let [x, y, t] = [Var::X, Var::Y, Var::T].map(|v| g.var(v));
+    let ball = |g: &mut Graph, at: NodeId| {
+        let d = g.sub(x, at);
+        let (d, h) = (g.un(UnOp::Square, d), g.un(UnOp::Square, y));
+        let s = g.add(d, h);
+        let s = g.un(UnOp::Sqrt, s);
+        let r = g.constant(1.0);
+        g.sub(s, r)
+    };
+    let (r, guard, zero) = (g.constant(0.5), g.constant(-1.0), g.constant(0.0));
+    let here = ball(&mut g, t);
+    let corner = g.corner_reach(here, y, r, guard);
+    // From what rides with it, it stands.
+    let there = ball(&mut g, zero);
+    let gone = g.add(x, t);
+    let seen = g.replace(corner, &[(x, gone), (here, there)].into());
+    let (corner, seen) = (crate::tape::Tape::new(&g, corner), crate::tape::Tape::new(&g, seen));
+    let mut filled = 0;
+    for k in 0..200 {
+        let ctx = crate::eval::Ctx::new(3.0 + 0.01 * k as f64, vec![]);
+        let p = [0.6 + 0.01 * k as f64, 0.002 * k as f64, 0.0];
+        let v = crate::eval::eval_point(&corner, &ctx, [p[0] + ctx.t, p[1], p[2]]);
+        assert!((v - crate::eval::eval_point(&seen, &ctx, p)).abs() < 1e-12, "{p:?}");
+        filled += (v > 0.0) as usize;
+    }
+    assert!(filled > 10 && filled < 190, "{filled}");
 }

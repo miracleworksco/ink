@@ -113,12 +113,13 @@ struct Inner {
     generation: u64,
     cleared: u64,
     completed: u64,
+    slow_open: Option<Key>,
     fitted: Kept<StoredFit>,
     /// What stands in for bodies not fitted yet (`fit_pass::Fitting::stand_ins`), in memory only.
     stand_ins: Kept<Fitted>,
     formula: Kept<super::Made>,
     motion: Kept<Motion>,
-    /// Paints' cells (paint.rs `paints_kept`), kept in memory only: a reload's are its open's before.
+    /// Paints' cells (`paint::paints_kept`), shared across reloads.
     paint: Kept<Option<Arc<crate::paint::Cells>>>,
     /// The latest opens' layers on disk (`begin_in`), by generation.
     layers: Vec<(u64, Arc<Layers>)>,
@@ -201,6 +202,16 @@ impl BodyCache {
         BodyCache { disk: Some(dir), ..BodyCache::default() }
     }
 
+    /// A preview can do most of the work before the model is complete enough to save.
+    /// Remember that cost across the follow-up open of the same file and settings.
+    pub(super) fn worth_keeping(&self, key: Key, seconds: f64) -> bool {
+        let mut i = self.inner.lock().unwrap();
+        if seconds >= self.worth {
+            i.slow_open = Some(key);
+        }
+        i.slow_open == Some(key)
+    }
+
     /// Where whole opens are kept (`kept`): beside the fits.
     pub(super) fn kept_dir(&self) -> Option<PathBuf> {
         Some(self.disk.as_ref()?.with_file_name("open"))
@@ -238,6 +249,7 @@ impl BodyCache {
     pub fn clear(&self) {
         let mut i = self.inner.lock().unwrap();
         i.cleared = i.generation;
+        i.slow_open = None;
         i.fitted.clear();
         i.stand_ins.clear();
         i.formula.clear();
@@ -386,6 +398,21 @@ impl BodyCache {
 
     pub(crate) fn paint(&self, k: &Key, g: u64) -> Option<Arc<Option<Arc<crate::paint::Cells>>>> {
         self.kept_or_disk(k, g, |i| &mut i.paint, PAINT, decode_paint)
+    }
+
+    /// A saved model can be shown without a subsequent full load clearing older generations.
+    /// Only the scene should retain the cells read here.
+    pub(super) fn saved_paint(&self, k: &Key, g: u64) -> Option<Arc<Option<Arc<crate::paint::Cells>>>> {
+        if let Some(tree) = self.read_layered(k, g, PAINT, decode_paint) {
+            return Some(Arc::new(tree));
+        }
+        // If the file disappeared while the source model was open, restore it
+        // from that model's tree, without retaining another generation.
+        let tree = self.inner.lock().unwrap().paint.get(k)?.1.clone();
+        if let Some(bytes) = encode_paint(&tree) {
+            self.write_layered(k, g, PAINT, &bytes);
+        }
+        Some(tree)
     }
 
     pub(crate) fn keep_paint(&self, k: Key, g: u64, cells: Arc<Option<Arc<crate::paint::Cells>>>) {

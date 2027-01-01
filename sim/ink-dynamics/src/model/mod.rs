@@ -358,6 +358,8 @@ struct Balancing {
 }
 
 pub struct Reaction {
+    /// The thread alone can bound a passive guide even when shaft torque stays open.
+    guide_thread: Option<Thread>,
     unverified_load: Option<String>,
     pub path: String,
     frame: [Num; 12],
@@ -488,9 +490,45 @@ pub struct Actuator {
     hi: Num,
     gap: Num,
     coupled: Vec<usize>,
+    holding_screw: Option<StaticScrew>,
     pub leaves_out: Vec<String>,
     pub source: String,
     command: Option<Num>,
+}
+
+const UNRESOLVED_SCREW: &str = "Static friction in a stationary screw leaves the torque and any intermediate transmission loads open. Bounding them requires known efficiency, constant inputs and a single directly driven screw.";
+
+/// A stationary screw can transmit a range of torques even with a known thrust.
+enum StaticScrew {
+    Direct(Thread),
+    Unresolved(Vec<usize>),
+}
+
+#[derive(Clone, Copy)]
+struct Thread {
+    coupling: usize,
+    pitch: f64,
+    e: f64,
+    eb: f64,
+    explicit_reverse: bool,
+}
+
+impl step_key::InputKey for StaticScrew {
+    fn put(&self, fp: &mut ink_core::graph::Fingerprint) {
+        match self {
+            Self::Direct(thread) => thread.put(fp.word(0)),
+            Self::Unresolved(cs) => cs.put(fp.word(1)),
+        }
+    }
+}
+
+impl Actuator {
+    fn locked_screw(&self) -> Option<usize> {
+        match self.holding_screw {
+            Some(StaticScrew::Direct(Thread { coupling, eb, explicit_reverse: true, .. })) if eb <= 0.0 => Some(coupling),
+            _ => None,
+        }
+    }
 }
 
 struct States {
@@ -614,6 +652,7 @@ pub struct Model {
     pub speeds: Vec<Speed>,
     springs: Option<springs::Springs>,
     moments: Mutex<HashMap<(u64, Vec<bool>), Arc<Moment>>>,
+    cache_steps: bool,
     chosen: Mutex<HashMap<(u64, u64, Option<usize>, Option<(usize, u64)>), Arc<Chosen>>>,
     swept: Mutex<HashMap<(u64, u64), Option<Arc<bounded::Swept>>>>,
     static_bodies: std::sync::OnceLock<Vec<Option<inverse::StaticBody>>>,

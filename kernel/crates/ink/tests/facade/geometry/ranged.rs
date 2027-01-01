@@ -421,6 +421,42 @@ fn an_assert_is_checked_at_its_own_res_or_the_runs_if_finer() {
 }
 
 #[test]
+fn a_density_derived_from_a_ranged_mass_keeps_its_fixed_inputs() {
+    use ink::ranged::{Cmp, Comparison, Status, value_span};
+    let mut v = default_view(doc("(param scale-factor 2) (param m 4g (tol -1g 1g))
+         (body b (shape (box 10 10 10)) (attr mass (* scale-factor m)))
+         (def rho (attr-of b density))"));
+    let rho = def_field(&v, "rho");
+    v.want(&[rho]).unwrap();
+    v.set_param_spans(&v.declared_spans().unwrap()).unwrap();
+    let tape = Tape::new(&v.doc.g, rho);
+    let mut opts = v.proof_options(None, 0.0);
+    opts.boxes = 1;
+    let r = value_span(&tape, &v.ctx, [0.; 3], Comparison::exact(Cmp::Lt, 0.007), &opts);
+    assert!(r.status == Status::Disproven && r.witness_bounds.is_some_and(|b| b.contains(0.008)), "{r:?}");
+    assert_eq!(ink::scope::read_params(&tape, &v.ctx), [v.doc.param_index("m").unwrap() as u32]);
+}
+
+#[test]
+fn a_loose_root_does_not_make_a_finite_direction_unbounded() {
+    use ink::ranged::{Cmp, Comparison, Status, value_span};
+    // h = (p - 0.3)^2 + 0.001. Its interval crosses zero until p is subdivided.
+    let v = toleranced(
+        "(def p (ranged 0 1))
+         (def xx (- p 0.9))
+         (def h (+ (- (* p p) (* 0.6 p)) 0.091))
+         (def yy (/ 0.0001 h))
+         (def f (+ (square xx) (square yy)))
+         (def dir (unit (vec xx yy)))
+         (require len (value (nth dir 0) < 2))",
+    )
+    .unwrap();
+    let tape = Tape::new(&v.doc.g, def_field(&v, "f"));
+    let r = value_span(&tape, &v.ctx, [0.0; 3], Comparison::exact(Cmp::Gt, 0.0), &v.proof_options(None, 0.0));
+    assert!(r.status == Status::Proven && r.range.0 > 0.0 && r.range.1.is_finite(), "{r:?}");
+}
+
+#[test]
 fn a_value_with_tangent_poles_reaches_an_undecided_piece() {
     use ink::lang::Cmp;
     use ink::ranged::{Comparison, Status, value_span};

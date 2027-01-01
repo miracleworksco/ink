@@ -61,7 +61,7 @@ pub struct ModelView {
     lost: HashMap<(u32, Scope), Option<String>>,
     /// The numbers a solve works by (`Doc::numbers_on`), and which may have no result at some moment of a span.
     rests: HashMap<Rests, Arc<Rested>>,
-    lacking: HashMap<(Rests, Scope), Result<Arc<Vec<u32>>, String>>,
+    lacking: HashMap<(Arc<[u32]>, Scope), Result<Vec<u32>, String>>,
     pub(crate) t_param: Option<u32>,
     pub upgrades: Vec<crate::motion::Upgrade>,
     /// Boxes placed fields are known to lie in, each over a piece of the motion (`known_reach`): set by
@@ -99,9 +99,12 @@ type Found = (&'static str, u32, Vec<u32>, Option<u64>);
 
 /// The numbers a solve works by: those that are the file's own, and those that another solve sets.
 struct Rested {
-    own: Vec<u32>,
-    solved: Vec<u32>,
-    /// What `own` reads (`ModelView::inputs_of`).
+    own: Fields,
+    solved: Fields,
+}
+
+struct Fields {
+    roots: Arc<[u32]>,
     reads: Vec<u32>,
 }
 

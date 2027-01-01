@@ -803,6 +803,56 @@ fn a_single_moment_keeps_the_allowance_and_the_curve_enclosure() {
 }
 
 #[test]
+fn a_polygon_allowance_cannot_add_to_the_reported_penetration() {
+    let src = r#"(import "std")
+        (t-span 0 1s)
+        (body slab (shape (extrude-z (polygon (vec (vec 0 0) (vec 100 0) (vec 0 100))) -5 5)))
+        (body block (shape (box-bounds 5 15 -10 1 -5 5)))
+        (assembly car (instance a slab) (instance b block (at (move (* 1mm/s t) 0 0))))
+        (assembly root (instance car car (at (move (* 10mm/s t) 0 0))))"#;
+    // Both motions are along x. At the thin end the two faces lie at
+    // y=allowance and y=1, even in the moving carriage.
+    for motion in [None, Some((0.0, 1.0))] {
+        let ask = |accuracy| {
+            let (mut v, plan) = planned_to(src, motion, Some(accuracy));
+            let plan = plan.unwrap();
+            let allowance = v.doc.allowances[0].1;
+            if motion.is_some() {
+                return (check_moving(&mut v, &plan), allowance);
+            }
+            let mut pairs = plan.run(&mut v, None, &|_| None).unwrap();
+            let Answer::Still { check, .. } = pairs.pop().unwrap().answer else { panic!("expected a static pair") };
+            (check, allowance)
+        };
+        let (check, allowance) = ask(0.001);
+        assert_eq!(check.status, Status::Fails);
+        let claims::Evidence::Empty(p) = &check.evidence else { panic!("{check:?}") };
+        let ink_kernel::query::Verdict::Disproven { witness, value, .. } = p.verdict else { panic!("{p:?}") };
+        let (point, deeper) = p.deepest.expect("a deeper point");
+        let (held, _) = ask(0.6);
+        assert_eq!(held.status, Status::Holds);
+        let Some(claims::Held::ToAccuracy { near: Some((near, Some((sample, _)))) }) = held.held else { panic!("{held:?}") };
+        for ([_, y, _], depth) in [(witness, -value), (point, -deeper), (sample, near)] {
+            assert!(depth > 0.001 && depth <= (y - allowance).min(1.0 - y), "{motion:?} at {y} reported {depth}");
+        }
+    }
+}
+
+#[test]
+fn an_unconfirmed_clash_at_the_accuracy_has_no_witness() {
+    let src = r#"(import "std")
+        (body slab (shape (extrude-z (polygon (vec (vec 0 0) (vec 6750 0) (vec 0 6750))) -5 5)))
+        (body block (shape (box-bounds 5 15 -10 0.2 -5 5)))
+        (assembly root (instance a slab) (instance b block))"#;
+    let (mut v, plan) = planned_to(src, None, Some(0.1));
+    let pairs = plan.unwrap().run(&mut v, None, &|_| None).unwrap();
+    let Answer::Still { check, .. } = &pairs[0].answer else { panic!("expected a static pair") };
+    assert_eq!(check.status, Status::Unknown);
+    let row = crate::answer::check_json(check, &[]);
+    assert!(row.get("witness").is_none() && row.get("depth").is_none(), "{row}");
+}
+
+#[test]
 fn independent_allowances_give_the_same_boxes_and_answers_together_and_alone() {
     let src = r#"(import "std")
         (param r 0.065) (param s 0.25)
@@ -864,8 +914,10 @@ fn an_allowance_still_applies_to_a_deferred_search_on_a_carrier() {
     let (items, target) = (v.doc.items("root").unwrap(), v.doc.target("root"));
     let plan = plan(&mut v, items, target.as_ref(), None, Some(0.05)).unwrap();
     assert!(plan.riding[0]);
-    let pairs = plan.run(&mut v, None, &|_| None).unwrap();
+    let mut left = Vec::new();
+    let pairs = plan.run_with_progress(&mut v, None, &|_| None, &mut |_, _, _| {}, &mut |_, n| left.push(n)).unwrap();
     assert_eq!(pairs[0].status(), Status::Unknown);
+    assert_eq!(left, [1]);
 }
 
 #[test]
@@ -902,7 +954,11 @@ fn a_turning_follower_in_a_sliding_carriage_checks_the_entire_arc() {
                     at.params[k as usize] = x;
                 }
                 assert!(at.in_scope() && (16.0..18.0).contains(&(sign * at.params[0])), "{params:?}");
-                assert!(ink_core::eval::eval_point(&ink_core::tape::Tape::new(&v.doc.g, world), &at, witness) < 0.0);
+                let tape = ink_core::tape::Tape::new(&v.doc.g, world);
+                assert!(ink_core::eval::eval_point(&tape, &at, witness) < 0.0);
+                let (point, value) = p.deepest.expect("a deeper point");
+                let actual = ink_core::eval::eval_point(&tape, &at, point);
+                assert!(actual <= value && value < 0.0, "{point:?} in world reads {actual} vs {value}");
             }
         }
     }
@@ -1856,6 +1912,94 @@ fn a_strip_with_no_known_length_can_still_miss_a_whole_box() {
     assert_eq!((plan.boxed_apart, plan.apart), (3, 2));
 }
 
+#[test]
+fn an_unknown_groove_leaves_only_the_ring_in_it_open_as_the_shaft_turns() {
+    // One groove of a turning, sliding shaft has an unknown far edge. A bearing seats on the shaft elsewhere, face to face.
+    // A ring sits in the groove, and a stop slides into where an unknown boss may stand only as the motion ends.
+    let src = |ring: &str, place: &str| {
+        format!(
+            r#"(import "std") (t-span 0 1s)
+            (def groove (max (ring-2d 4 6) (- 10 z) (tag "estimated: feature groove width" (- z 11))))
+            (body shaft (shape (subtract (min (extrude-z (circle-2d 5) 0 30) (move (box 2 2 4) 0 8 28)) groove)))
+            (body bearing (shape (extrude-z (ring-2d 5 9) 18 24)))
+            (body ring (shape (extrude-z (ring-2d {ring} 9) 10 10.9)))
+            (body post (shape (min (box 2 2 2) (max (box 2 2 40) (tag "estimated: feature boss height" (- z 5))))))
+            (body stop (shape (box 1 1 1)))
+            (assembly drive (instance shaft shaft (at {place}) (turn z (* 360deg (/ t 1s)))))
+            (assembly root (instance drive drive) (instance bearing bearing) (instance ring ring)
+              (instance post post (at (move 40 0 0)))
+              (instance stop stop (at (move (- 60 (* 20 (/ t 1s))) 0 15))))"#
+        )
+    };
+    let status = |src: &str, motion: Option<(f64, f64)>, name: &str| {
+        let (mut v, plan) = planned(src, motion);
+        let pairs = plan.unwrap().run(&mut v, None, &|_| None).unwrap();
+        let ends = |s: &String, e: &str| s.rsplit('/').next() == Some(e);
+        let (a, b) = name.split_once(' ').unwrap();
+        let Some(p) = pairs.iter().find(|p| p.items.iter().any(|s| ends(s, a)) && p.items.iter().any(|s| ends(s, b))) else { return "boxed" };
+        let (Answer::Still { check, .. } | Answer::Moving { check }) = &p.answer else { panic!("{name} was not answered") };
+        assert_eq!(check.holds_guaranteed(), check.status == Status::Holds && !p.inexact.any(), "{name}");
+        match (check.status, p.inexact.any()) {
+            (Status::Holds, false) => "proven",
+            (Status::Holds, true) => "estimated",
+            (Status::Fails, _) => "overlap",
+            (Status::Unknown, _) => "unknown",
+        }
+    };
+    let plain = src("4", "(move 0 0 0)");
+    for motion in [None, Some((0., 1.))] {
+        assert_eq!(status(&plain, motion, "shaft bearing"), "proven", "{motion:?}");
+        assert_eq!(status(&plain, motion, "shaft ring"), "estimated", "{motion:?}");
+        // A ring that goes past the groove's known root meets metal whatever the width is.
+        assert_eq!(status(&src("3.9", "(move 0 0 0)"), motion, "shaft ring"), "overlap", "{motion:?}");
+        // Where the shaft itself stands is an estimate, nothing about it is proven.
+        let guessed = src("4", r#"(move 0 0 (tag "estimated: feature shaft end" 0.0))"#);
+        assert_eq!(status(&guessed, motion, "shaft bearing"), "estimated", "{motion:?}");
+    }
+    // Turned as it stands, its round seat meets the bearing only to within rounding.
+    let turned = src("4", "(rot-z 30)");
+    assert_eq!(status(&turned, None, "shaft bearing"), "proven");
+    assert_eq!(status(&turned, None, "shaft ring"), "estimated");
+    assert_eq!(status(&plain, None, "post stop"), "boxed");
+    assert_eq!(status(&plain, Some((0., 1.)), "post stop"), "estimated");
+    assert_eq!(status(&plain, Some((0., 0.5)), "post stop"), "boxed");
+}
+
+#[test]
+fn a_part_and_its_half_turned_copy_each_turned_back_are_both_bounded() {
+    // Each is then the other placed.
+    let src = r#"(import "std")
+        (def s (max (move (box 4 4 4) 10 0 0) (tag "estimated: feature boss" (- z 1))))
+        (body a (shape s)) (body b (shape (rotate-z s 180))) (body c (shape (box 4 4 4)))
+        (assembly root (instance a a (at (rot-z 180))) (instance b b (at (rot-z 180))) (instance c c (at (move 14 0 0))))"#;
+    // And where one of them moves too: it may jump only where the part it places does.
+    let moving =
+        src.replace("(at (move 14 0 0)))", "(at (move 14 0 0))) (instance d a (at (rot-z (* 360deg (/ t 1s))) (move 0 0 9)))").replace("(assembly", "(t-span 0 1s) (assembly");
+    for (src, motion) in [(src, None), (&moving, Some((0., 1.)))] {
+        let (mut v, plan) = planned(src, motion);
+        let pairs = plan.unwrap().run(&mut v, None, &|_| None).unwrap();
+        assert!(pairs.iter().all(|p| p.status() == Status::Holds && !p.inexact.any()));
+    }
+}
+
+#[test]
+fn an_unknown_nested_forty_deep_in_quarter_turned_copies_is_bounded_once() {
+    let level = |i: usize| {
+        let (below, up) = (i - 1, 5 + 2 * i);
+        format!(
+            "(body s{i} (shape (shape-of a{below}))) (body n{i} (shape (move (box 2 2 1) 10 1 {up})))
+            (assembly a{i} (instance p s{i} (at (rot-z 90))) (instance q s{i} (at (rot-z 270))) (instance n n{i}))"
+        )
+    };
+    let nested: String = (1..=40).map(level).collect();
+    let src = format!(
+        r#"(import "std") (body s0 (shape (max (move (box 4 4 4) 10 0 0) (tag "estimated: feature boss" (- z 1))))) (assembly a0 (instance s s0))
+        {nested} (body post (shape (extrude-z (circle-2d 3) -2 3))) (assembly root (instance s s40) (instance post post))"#
+    );
+    let (mut v, plan) = planned(&src, None);
+    assert!(plan.unwrap().run(&mut v, None, &|_| None).unwrap().iter().all(|p| p.status() == Status::Holds && !p.inexact.any()));
+}
+
 /// A wire that hangs in a loop between two sockets that slide apart, with `extra` beside it.
 fn loop_with(says: &str, extra: &str, way: &str) -> String {
     format!(
@@ -2005,4 +2149,351 @@ fn a_guided_lead_answers_only_for_whole_parts_it_was_followed_past() {
     // It starts clear. On the way through the wire the post must stop the proof.
     let crosses = src.replace("45 0 -60", "50 0 (- (* 80 (/ t 1s)) 90)");
     assert_eq!(told(plan(&crosses), "root/rig/fixed"), (false, claims::Status::Unknown));
+}
+
+/// A moving wire's place is an estimate, and so is every answer of it: but its box is of the very field that is searched, and
+/// is not looked for again.
+#[test]
+fn a_moving_estimate_is_searched_where_the_plan_boxed_it_and_stays_an_estimate() {
+    let src = |post: &str| {
+        format!(
+            r#"(import "std")
+            (t-span 0 1s)
+            (body lead (shape (tag "estimated: where it hangs" (move (cylinder-z 1 10) (* 10 (/ t 1s)) 0 0))))
+            (body plate (shape (min (subtract (box 40 20 2) (box 30 3 4)) {post})))
+            (assembly root (instance lead lead) (instance plate plate))"#
+        )
+    };
+    // Along a slot, and along one with a post in it that the lead meets halfway.
+    for (post, status) in [("(move (cylinder-z 1 2) 5 9 0)", Status::Holds), ("(move (cylinder-z 0.2 2) 5 0 0)", Status::Fails)] {
+        let (mut v, plan) = planned(&src(post), Some((0., 1.)));
+        let plan = plan.unwrap();
+        assert_eq!(plan.candidates.len(), 1);
+        assert!(plan.facts[0].inexact.any());
+        // Nothing takes the box for a proof of an exact part.
+        assert!(plan.proven_box(&mut v, 0, None).is_none());
+        let Some((_, Judgement::Region(r))) = plan.judge_ahead(&mut v, 0, None) else { panic!("its box is looked for again") };
+        assert_eq!((r.lo, r.hi), plan.regions[0]);
+        let pairs = plan.run(&mut v, None, &|_| None).unwrap();
+        assert_eq!(pairs[0].status(), status);
+        let Answer::Moving { check } = &pairs[0].answer else { panic!("moving") };
+        assert!(check.inexact.any() && check.accuracy.is_none(), "{check:?}");
+    }
+}
+
+/// A wire that lies as drawn on a condition is boxed over the motion where that is shown at every moment of it, tightly
+/// enough to be apart from what stands well clear, and is not where it is not.
+#[test]
+fn a_wire_that_lies_on_a_condition_is_boxed_only_where_that_is_shown_all_along() {
+    let src = |guard: &str, at: &str| {
+        format!(
+            r#"(import "std")
+            (t-span 0 1s)
+            (def u (* 40 (/ t 1s)))
+            (def path (- (polyline-distance (vec (vec u 0 0) (vec (+ u 20) 0 10) (vec (+ u 60) 0 0) (vec (+ u 20) 0 10))) 1))
+            (body lead (shape (tag "routed-cable" (+ path (estimate-when 0 {guard} "it lies otherwise")))))
+            (body block (shape (box 2 2 2)))
+            (assembly root (instance lead lead) (instance block block (at (move {at}))))"#
+        )
+    };
+    let boxed = |guard: &str, at: &str| {
+        let (v, plan) = planned(&src(guard, at), Some((0., 1.)));
+        let plan = plan.unwrap();
+        (v, plan)
+    };
+    let (_, far) = boxed("1", "50 60 0");
+    assert!(far.unbounded_items.is_empty(), "{:?}", far.unbounded_items);
+    assert_eq!((far.candidates.len(), far.boxed_apart - far.apart), (0, 1), "apart by an estimate alone");
+    let lead = far.items.iter().position(|i| i.label.ends_with("/lead")).unwrap();
+    // All of it is in its box at each moment: its two ends and its middle.
+    for t in [0.0, 0.31, 0.5, 1.0] {
+        let (lo, hi) = far.over[lead].iter().filter(|p| p.0.0 <= t && t <= p.0.1).map(|p| p.1).reduce(ink_core::v3::box_union).unwrap();
+        let u = 40.0 * t;
+        assert!(lo[0] <= u - 1.0 && hi[0] >= u + 61.0 && lo[1] <= -1.0 && hi[1] >= 1.0 && lo[2] <= -1.0 && hi[2] >= 11.0, "{t}: {lo:?} {hi:?}");
+        assert!(hi[0] - lo[0] < 110.0 && hi[1] - lo[1] < 45.0);
+    }
+    // Shown at the pose loaded and not at another: nothing is boxed by it, or told apart.
+    let (_, open) = boxed("(- 0.5 (/ t 1s))", "50 60 0");
+    assert_eq!(open.boxed_apart, open.apart);
+    assert!(!open.unbounded_items.is_empty() || !open.unsolved_items.is_empty());
+    // What it meets on the way is still found.
+    let (mut v, hit) = boxed("1", "90 0 1");
+    assert_eq!(hit.candidates.len(), 1);
+    assert_eq!(hit.run(&mut v, None, &|_| None).unwrap()[0].status(), Status::Fails);
+}
+
+/// What a wire's condition reads within an allowance has to be shown at every value of it, at each moment too: a box or a
+/// search at the numbers written tells nothing of the part built.
+#[test]
+fn a_wire_on_a_condition_an_allowance_breaks_is_told_clear_of_nothing() {
+    for guard in ["(== mount 0)", "(* (== mount 0) (+ 1 (/ t 1s)))", "(- 1 (abs mount))"] {
+        // Far off, where boxes tell, and near, where a search does.
+        for y in ["60", "2.6", "(+ 2.6 mount)"] {
+            let src = format!(
+                r#"(import "std")
+                (t-span 0 1s)
+                (param mount 0)
+                (def u (/ t 1s))
+                (def path (- (polyline-distance (vec (vec u 0 -20) (vec u 0 19) (vec u 0 20))) 1))
+                (body lead (shape (tag "routed-cable" (+ path (estimate-when 0 {guard} "it lies otherwise")))))
+                (body block (shape (box 2 2 2)))
+                (assembly root (instance lead lead) (instance block block (at (move 0 {y} 0))))"#
+            );
+            let (mut v, _) = planned(&src, Some((0., 1.)));
+            let k = v.doc.param_index("mount").unwrap();
+            v.doc.allowances.push((k, 0.25));
+            let plan = again(&mut v);
+            let within = guard.starts_with("(-");
+            assert_eq!(plan.unbounded_items.is_empty(), within, "{guard} {y}");
+            assert_eq!(plan.boxed_apart, usize::from(within && y == "60"), "{guard} {y}");
+            let shown = |p: &Pair| matches!(&p.answer, Answer::Moving { check } if check.status == Status::Holds && check.motion.as_ref().is_some_and(|m| m.ranged));
+            assert!(plan.run(&mut v, None, &|_| None).unwrap().iter().all(|p| shown(p) == within), "{guard} {y}");
+        }
+    }
+}
+
+/// So it is of a wire that stands still, asked over a motion or as it stands.
+#[test]
+fn a_still_wire_on_a_condition_an_allowance_breaks_is_told_clear_of_nothing() {
+    for motion in [None, Some((0., 1.))] {
+        for (guard, within) in [("(== mount 0)", false), ("(+ 1 (estimate-when 0 (== mount 0) \"nor does this\"))", false), ("(- 1 (abs mount))", true)] {
+            // Apart by boxes, and only by a search.
+            for at in ["0 60 0", "1.5 1.5 0"] {
+                let src = format!(
+                    r#"(import "std")
+                    (t-span 0 1s)
+                    (param mount 0)
+                    (body lead (shape (tag "routed-cable" (+ (cylinder-z 1 40) (estimate-when 0 {guard} "it lies otherwise")))))
+                    (body post (shape (cylinder-z 1 2)))
+                    (assembly root (instance lead lead) (instance post post (at (move {at}))))"#
+                );
+                let (mut v, _) = planned(&src, motion);
+                let k = v.doc.param_index("mount").unwrap();
+                v.doc.allowances.push((k, 0.25));
+                let plan = again(&mut v);
+                assert_eq!(plan.boxed_apart, usize::from(within && at == "0 60 0"), "{motion:?} {guard} {at}");
+                let want = if within { Status::Holds } else { Status::Unknown };
+                assert!(plan.run(&mut v, None, &|_| None).unwrap().iter().all(|p| p.status() == want), "{motion:?} {guard} {at}");
+            }
+        }
+    }
+}
+
+/// A laid wire is boxed round what is drawn to an allowance beside it, whose own places are ranged; not where an end of it is
+/// placed by one.
+#[test]
+fn a_laid_wire_is_boxed_unless_its_own_end_is_placed_within_an_allowance() {
+    for (end, boxed) in [("0", true), ("(warp face 0 0 0)", false)] {
+        let src = format!(
+            r#"(import "std")
+            (t-span 0 1s)
+            (body socket (shape (box-bounds -2 2 -2 2 -4 0)) (port p (at) (pins pin) (lead 4)))
+            (def face (polygon (vec (vec 0 0) (vec 4 0) (vec 1 3))))
+            (body stop (shape (extrude-z face -2 2)))
+            (assembly root
+              (instance a socket (at (rot-y 90) (move {end} 0 0)))
+              (instance b socket (at (rot-y -90) (move (+ 100 (/ t 1s)) 0 0)))
+              (instance stop stop (at (move 500 0 0)))
+              (wiring loom (wire lead a/p b/p (fep-wire 24) (length 130))))"#
+        );
+        let (v, plan) = planned(&src, Some((0., 1.)));
+        let plan = plan.unwrap();
+        assert!(!v.doc.allowances.is_empty() && plan.unsolved_items.is_empty(), "{:?}", plan.unsolved_items);
+        assert_eq!(!plan.unbounded_items.iter().any(|l| l.ends_with("/lead")), boxed, "{end}: {:?}", plan.unbounded_items);
+    }
+}
+
+#[test]
+fn a_moving_pair_checks_between_samples_even_when_a_condition_reads_time() {
+    // The lead passes the post at t = 1/32 s, 4 mm away in x at either sample beside it.
+    for (guard, y, want) in [
+        ("(+ 1 u)", 0.44, Status::Fails),
+        // Each square can vanish, but the two cannot vanish in the same step.
+        ("(+ (square u) (square (- 1 u)))", 2.1, Status::Holds),
+        ("(- u 0.03125)", 2.1, Status::Unknown),
+    ] {
+        let src = format!(
+            r#"(import "std")
+            (t-span 0 1s)
+            (def u (/ t 1s))
+            (def cx (* 128 u))
+            (def path (- (polyline-distance (vec (vec cx 0 -5) (vec cx 0 0) (vec cx 0 5))) 1))
+            (body lead (shape (tag "routed-cable" (+ path (estimate-when 0 {guard} "lead not laid")))))
+            (body post (shape (cylinder-z 1 2)))
+            (assembly root (instance lead lead) (instance post post (at (move 4 {y} 0))))"#
+        );
+        let (mut v, plan) = planned(&src, Some((0., 1.)));
+        let reported = std::sync::Mutex::new(Vec::new());
+        let report = |p: &Pair| {
+            reported.lock().unwrap().push(p.status());
+            None
+        };
+        let pairs = plan.unwrap().run(&mut v, None, &report).unwrap();
+        assert_eq!(reported.into_inner().unwrap(), [want], "one answer in progress for {guard} at {y}");
+        let Answer::Moving { check } = &pairs[0].answer else { panic!("moving pair") };
+        assert_eq!(check.status, want, "{guard} {y}: {check:?}");
+        assert!(check.accuracy.is_none() && check.inexact.any());
+        let m = check.motion.as_ref().unwrap();
+        match want {
+            Status::Fails => assert!(m.motion.t.is_some_and(|t| (128. * t - 4.).hypot(y) < 2.)),
+            Status::Holds => assert!(m.ranged),
+            Status::Unknown => assert!(m.unsettled().is_some_and(|why| why.contains("lead not laid"))),
+        }
+    }
+}
+
+/// A wire tied down on an arm that swings through most of a turn, and led off it to a plug that stands: beside the arm's wall, a
+/// twentieth of a millimetre off, it is asked in the arm's frame, where it hardly moves.
+#[test]
+fn a_wire_that_rides_an_arm_is_shown_clear_of_it_and_never_where_it_is_not() {
+    let src = |wall: &str| {
+        format!(
+            r#"(import "std") (t-span 0 3s)
+            (def swing (* 60 (sin (* 60deg (/ t 1s)))))
+            (body plug (shape (box-bounds -2 2 -2 2 -4 0)) (port p (at) (pins pin) (lead 4)))
+            (body clip (shape (min (box-bounds -3 3 0.68 4 -3 3) {wall})) (hold grip (at) (grip 6)) (frame over (at (move 0 0 12))))
+            (assembly arm (instance clip clip) (instance end plug (at (rot-x 180) (move 25 0 50))))
+            (assembly rig (instance from plug (at (rot-x 180) (move -20 20 0))) (instance arm arm (at) (turn z swing) (limits -60 60))
+              (wiring loom (wire lead from/p arm/end/p (fep-wire 24) (stretch 60) arm/clip/grip arm/clip/over)))
+            (assembly root (instance rig rig))"#
+        )
+    };
+    // As much wall as it has already, and a lip a hair past the grip that the wire is in.
+    let (plain, lip) = ("(box-bounds -3 3 3 4 -3 3)", "(box-bounds -3 3 0.5 4 3 3.03)");
+    let (mut v, first) = planned(&src(plain), Some((0., 3.)));
+    let laid = first.unwrap();
+    // Drawn anew in the arm's frame it is the wire that is seen from there, at every moment and everywhere.
+    let field = |v: &mut ModelView, name: &str| {
+        let it = laid.items.iter().find(|i| i.label.ends_with(name)).unwrap();
+        v.doc.placed_field(it)
+    };
+    let (clip, wire) = (field(&mut v, "/clip"), laid.items.iter().filter(|i| i.label.contains("/loom/lead")).map(|i| v.doc.placed_field(i)).collect::<Vec<_>>());
+    let wire = wire.into_iter().find(|&f| !v.doc.wires_in(&[f]).is_empty()).unwrap_or_else(|| {
+        panic!("no stretch of it moves: {:?} {:?}", v.doc.bodies_not_laid(), v.doc.asserts.iter().filter(|a| a.name.contains("motion")).map(|a| &a.text).collect::<Vec<_>>())
+    });
+    let arm = v.doc.placement_of(clip).unwrap().at;
+    let over = Ctx { t: 1.5, t_span: Some((0., 3.)), ..v.ctx.clone() };
+    let back = v.doc.inverse(&arm);
+    let seen = v.doc.wire_seen(wire, &back, &over).expect("it is a moving wire");
+    let warped = v.doc.warped(wire, &back);
+    assert_ne!(seen, warped);
+    let (seen, warped) = (ink_core::tape::Tape::new(&v.doc.g, seen), ink_core::tape::Tape::new(&v.doc.g, warped));
+    for k in 0..400 {
+        let at = Ctx { t: 3. * k as f64 / 399., ..v.ctx.clone() };
+        let p = [0.618, 0.414, 0.732].map(|x| 60. * ((k as f64 * x).fract() - 0.5));
+        let (a, b) = (ink_core::eval::eval_point(&seen, &at, p), ink_core::eval::eval_point(&warped, &at, p));
+        assert!((a - b).abs() < 1e-9, "{p:?} at {}: {a} {b}", at.t);
+    }
+    // Of each stretch of the wire and the clip: the loop, and what lies still on the arm.
+    let of_clip = |mut v: ModelView, plan: Plan| -> Vec<claims::Status> {
+        let ks: Vec<usize> =
+            (0..plan.facts.len()).filter(|&k| plan.facts[k].items.iter().any(|i| i.ends_with("/clip")) && plan.facts[k].items.iter().any(|i| i.contains("/loom/lead"))).collect();
+        assert!(!ks.is_empty() && ks.iter().all(|&k| !plan.followed[k]));
+        let rows = plan.run(&mut v, None, &|_| None).unwrap();
+        ks.into_iter().map(|k| rows[k].status()).collect()
+    };
+    assert!(of_clip(v, laid).iter().all(|&s| s == claims::Status::Holds));
+    // Its clip pushed up to within a fiftieth of a millimetre of it since, and as far into it: only the one is clear.
+    for past in [-0.02, 0.02] {
+        let (mut v, _) = planned(&src(plain), Some((0., 3.)));
+        let by = 0.68 - v.doc.strung.values().next().unwrap().radius() + past;
+        let (mut items, target) = (v.doc.items("root").unwrap(), v.doc.target("root"));
+        let clip = items.iter_mut().find(|i| i.label == "root/rig/arm/clip").unwrap().instance.as_mut().unwrap();
+        let mut push = v.doc.identity();
+        push.t[1] = v.doc.g.constant(-by);
+        clip.1 = v.doc.compose(&push, &clip.1);
+        let moved = plan(&mut v, items, target.as_ref(), None, None);
+        let told = of_clip(v, moved.unwrap());
+        assert!(if past < 0. { told.iter().all(|&s| s == claims::Status::Holds) } else { told.contains(&claims::Status::Fails) }, "{past}: {told:?}");
+    }
+    let (v, plan) = planned(&src(lip), Some((0., 3.)));
+    assert!(of_clip(v, plan.unwrap()).contains(&claims::Status::Fails));
+}
+
+/// A search tells a moment, and no more: the clash is of the parts as they are drawn, asked there with all they rest on.
+#[test]
+fn a_moment_to_look_at_is_a_clash_only_where_the_parts_themselves_clash_then() {
+    // A lead of radius 1 slides 10 mm past a post of radius 0.2 beside its way.
+    let src = |post: &str, more: &str, guard: &str| {
+        format!(
+            r#"(import "std")
+            (t-span 0 1s)
+            (param wide 0 (tol -0.05 0.05))
+            (body lead (shape (+ (move (cylinder-z 1 10) (* 10 (/ t 1s)) 0 0) (estimate-when 0 {guard} "it lies otherwise"))))
+            (body post (shape {post}))
+            (assembly root (instance lead lead) (instance post post) {more})"#
+        )
+    };
+    let within = |post: &str, more: &str, guard: &str, t: f64, allowance: f64| {
+        let (mut v, _) = planned(&src(post, more, guard), Some((0., 1.)));
+        let k = v.doc.param_index("wide").unwrap();
+        v.doc.allowances.push((k, allowance));
+        let plan = again(&mut v);
+        let fields = placed_fields(&mut v, &plan.items, plan.candidates[0]);
+        let claim = claims::pair_claim(&mut v.doc.g, fields, plan.zones[0]);
+        let before = (v.ctx.t, v.motion);
+        let c = motion::clash_at(&mut v, &claim, t, (0., 1.), ClaimOptions { accuracy: Some(1e-3), beside: true, ..Default::default() });
+        assert_eq!(before, (v.ctx.t, v.motion));
+        if let Some(c) = &c {
+            assert!(c.status == Status::Fails && c.inexact.any() && c.accuracy.is_none(), "an estimate still: {c:?}");
+            assert_eq!(c.motion.as_ref().and_then(|m| m.motion.t), Some(t));
+        }
+        c.is_some()
+    };
+    let at = |post: &str, more: &str, guard: &str, t: f64| within(post, more, guard, t, 0.0);
+    let beside = |y: f64| format!("(move (cylinder-z 0.2 2) 5 {y} 0)");
+    // A hundredth in, and a hair deeper than the accuracy. No deeper than it, just touching, and barely clear.
+    for (y, clash) in [(1.19, true), (1.195, true), (1.1995, false), (1.2, false), (1.2005, false), (1.21, false)] {
+        assert_eq!(at(&beside(y), "", "1", 0.5), clash, "{y}");
+    }
+    // It is not there yet, or past it, or never is.
+    for t in [0.2, 0.8, -0.5, 1.5, f64::NAN] {
+        assert!(!at(&beside(1.0), "", "1", t), "{t}");
+    }
+    // Where they may meet by design they do not clash, and past that they do.
+    assert!(!at(&beside(1.19), "(contact lead post (move (box 4 4 12) 5 1 0))", "1", 0.5));
+    assert!(at(&beside(1.0), "(contact lead post (move (box 4 1.6 12) 5 0 0))", "1", 0.5));
+    // Drawn so on a condition: a clash only where that holds.
+    let last = |y: f64| format!("(move (cylinder-z 0.2 2) 9 {y} 0)");
+    let early = "(max 0 (- 0.7 (/ t 1s)))";
+    assert!(at(&beside(1.0), "", early, 0.5) && at(&last(1.0), "", "1", 0.9) && !at(&last(1.0), "", early, 0.9));
+    let wide = |y: f64| format!("(move (cylinder-z (+ 0.2 wide) 2) 5 {y} 0)");
+    // Asked at the size drawn, that size alone is told of. Within an allowance it is a clash only where it is one at every value.
+    for (y, clash) in [(1.1, true), (1.19, true), (1.3, false)] {
+        assert_eq!(at(&wide(y), "", "1", 0.5), clash, "{y}");
+    }
+    for (y, allowance, clash) in [(1.1, 0.05, true), (1.19, 0.005, true), (1.19, 0.05, false), (1.22, 0.05, false), (1.3, 0.05, false)] {
+        assert_eq!(within(&wide(y), "", "1", 0.5, allowance), clash, "{y} {allowance}");
+    }
+}
+
+#[test]
+fn a_shared_sweep_keeps_a_brief_crossing_and_the_full_allowance() {
+    // The quadratic terms cancel. Their ordinary intervals blur even a short piece
+    // of the travel past each post. Only one of the posts is safely out of reach.
+    // The followers sweep the same places as the slide with little blur.
+    // Both trail by 2.5, but the allowance can bring the loose one into reach.
+    let src = r#"(import "std")
+        (t-span 0 1s) (param end 0)
+        (def u (/ t 1s))
+        (def x0 (+ (* 128 u) (* 8192 (- (* u (+ u 1)) (+ u (* u u))))))
+        (body pin (shape (sphere 0.1)))
+        (body follower (shape (sphere 1)))
+        (assembly root
+          (instance slide pin (at (move x0 0 0)))
+          (instance crosses pin (at (move 42.25 (* 64 (- u 0.330078125)) 0)))
+          (instance near pin (at (move (+ 130 end) 0 0)))
+          (instance far pin (at (move 128.3 0 0)))
+          (instance follows follower (at (move (- (* 128 u) 2.5) 0 0)))
+          (instance loose follower (at (move (+ (- (* 128 u) 2.5) end) 0 0))))"#;
+    let (mut v, _) = planned(src, Some((0., 1.)));
+    v.doc.allowances.push((v.doc.param_index("end").unwrap(), 2.));
+    let plan = again(&mut v);
+    v.known = looks::known(&mut v, &plan.items, &plan.over);
+    let mut rigids = looks::Rigids::of(&v, &plan.items);
+    let pairs: Vec<_> = (0..plan.candidates.len()).filter(|&k| plan.candidates[k].0 == 0).collect();
+    assert_eq!(pairs.len(), 5);
+    assert!(plan.askable(&mut v, &pairs, &mut rigids, None).iter().all(Option::is_some));
+    let apart = rigids.by_centres(&mut v, &plan, &pairs);
+    assert_eq!(apart, [pairs[2], pairs[3]]);
 }

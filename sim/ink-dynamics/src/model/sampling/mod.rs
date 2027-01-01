@@ -417,16 +417,15 @@ impl Model {
         if let Some(&(x, y)) = self.chosen(span, None, None).unfollowed.first() {
             return Err(format!("its effort over [{x}, {y}] is not followed at the finest step (Steps: loose), so its RMS over the span is not found"));
         }
-        self.rms_read(a, span)
-    }
-
-    /// The same of the moments read, however far a loose step may stray from them: what `ink effort` shows, its motion `partial`.
-    pub(crate) fn rms_read(&self, a: usize, span: (f64, f64)) -> Result<(f64, f64), String> {
         let (rms, error) = self.rms_interval(a, span)?;
         Ok((rms, ink_core::interval::mag(error)))
     }
 
+    /// The estimate and signed allowances for the moments read, even on partial motion.
     pub(crate) fn rms_interval(&self, a: usize, span: (f64, f64)) -> Result<(f64, I), String> {
+        if matches!(self.actuators[a].holding_screw, Some(super::StaticScrew::Unresolved(_))) {
+            return Err(super::UNRESOLVED_SCREW.into());
+        }
         let steps = self.steps(span);
         if let Some(&(x, y)) = steps.unchecked.first() {
             return Err(format!("its effort over [{x}, {y}] is not measured (a coordinate's position or speed may jump there: an impulse), so its RMS over the span is not found"));
@@ -496,21 +495,6 @@ impl Model {
             Some(s) if s.0 <= t && t <= s.1 => self.over(s, t),
             _ => self.at(t),
         }
-    }
-
-    // Persist only the completed choice. Read moments anew, using the same
-    // rested rotations, loose intervals and bounds as the run that chose them.
-    pub(crate) fn kinematic_steps(&self, span: (f64, f64)) -> Steps {
-        let Some(key) = self.step_key(span) else { return self.steps(span) };
-        let (ends, unchecked, loose, strays, basis, rest, unfollowed, bounds) = ink_kernel::cache::answer(Some(key), || {
-            let c = self.chosen(span, None, None);
-            let Chosen { steps, rest, unfollowed, bounds } = &*c;
-            let Steps { ends, unchecked, loose, strays, basis } = steps.clone();
-            (ends, unchecked, loose, strays, basis, rest.clone(), unfollowed.clone(), bounds.clone())
-        });
-        let steps = Steps { ends, unchecked, loose, strays, basis };
-        self.chosen.lock().unwrap().entry((span.0.to_bits(), span.1.to_bits(), None, None)).or_insert_with(|| Arc::new(Chosen { steps: steps.clone(), rest, unfollowed, bounds }));
-        steps
     }
 
     pub fn steps(&self, span: (f64, f64)) -> Steps {
@@ -664,12 +648,29 @@ impl Model {
         drop(dropped);
     }
 
+    // An effort claim can read a single moment before asking for all the steps.
+    // Keep only the finished subdivision. Recompute the moments at its sample times.
+    fn kinematic_choice(&self, span: (f64, f64)) -> Chosen {
+        let limit = ink_kernel::stop::Limit::current();
+        let Some(key) = self.step_key(span) else { return self.choose(span, None, None) };
+        let (ends, unchecked, loose, strays, basis, rest, unfollowed, bounds) = ink_kernel::cache::answer_if(
+            Some(key),
+            || {
+                let Chosen { steps, rest, unfollowed, bounds } = self.choose(span, None, None);
+                let Steps { ends, unchecked, loose, strays, basis } = steps;
+                (ends, unchecked, loose, strays, basis, rest, unfollowed, bounds)
+            },
+            |_| !limit.reached(),
+        );
+        Chosen { steps: Steps { ends, unchecked, loose, strays, basis }, rest, unfollowed, bounds }
+    }
+
     fn chosen(&self, span: (f64, f64), serve: Option<&Serve>, eased: Option<(usize, f64)>) -> Arc<Chosen> {
         let key = (span.0.to_bits(), span.1.to_bits(), serve.map(|s| s.claim), eased.map(|(a, tol)| (a, tol.to_bits())));
         if let Some(c) = self.chosen.lock().unwrap().get(&key) {
             return c.clone();
         }
-        let c = Arc::new(self.choose(span, serve, eased));
+        let c = Arc::new(if self.cache_steps && serve.is_none() && eased.is_none() { self.kinematic_choice(span) } else { self.choose(span, serve, eased) });
         #[cfg(test)]
         self.note_peak_moments();
         let mut chosen = self.chosen.lock().unwrap();
@@ -724,7 +725,9 @@ impl Model {
         field.values.iter().any(|n| match n {
             Num::C(_) => false,
             Num::T(t) | Num::S(t, _) => {
-                let i = ink_core::eval::eval_interval(t, &over, [I::point(0.0); 3], None);
+                // Repeated reads of t can make a smooth stop look like a jump.
+                // Tighten by the rate where bounded, keeping both sides of a possible jump.
+                let i = ink_core::eval::eval_interval_scope_once(t, &over, [I::point(0.0); 3]);
                 !(ink_core::interval::sub_o(I::point(i.hi), I::point(i.lo)).hi <= JUMP * field.scale)
             }
         })
@@ -821,7 +824,7 @@ impl Model {
                     return None;
                 }
                 let m = self.moment(span_mid(s), &c.rest);
-                let ([less, more], [least, most]) = (self.wire_effect(a, &m).unwrap_or_default(), self.effort_ends(a, &m));
+                let ([less, more], [least, most]) = (self.wire_effect(a, &m).unwrap_or_default(), self.chosen_ends(a, &m));
                 let (least, most) = (least - less, most + more);
                 let dips = |e| self.rating_dip(a, s, e, tol);
                 (self.eased_margin(a, &m, tol) >= 0.0 && (dips(least) || least < most && dips(most))).then_some(s)

@@ -464,7 +464,7 @@ fn power_enters_by_the_signs_not_their_product_at_a_subnormal_rate() {
     for held in [-0.49, -0.51848037] {
         assert!(enters(held, rate) && !leaves(held, rate), "{held}");
         assert!(leaves(-held, rate) && !enters(-held, rate), "{held}");
-        let site = super::Site { held, held_roundoff: 0.0, rate, eff: 0.5, worst: 1.0, weights: vec![1.0], gain: Vec::new(), total: held, stage: 0, lin: None };
+        let site = super::Site { held, held_roundoff: 0.0, rate, holding: false, eff: 0.5, worst: 1.0, weights: vec![1.0], gain: Vec::new(), total: held, stage: 0, lin: None };
         let (x, _) = losses(&[site], &[held]).unwrap();
         assert_eq!(x[0], held, "{held}: (1 - e) / e of what enters");
     }
@@ -771,4 +771,37 @@ fn a_refused_blocks_infinite_lift_leaves_a_healthy_sites_friction_bound_finite()
     assert_eq!(held, 50.0);
     let bound = passes_bound(&[0.5], &[held], &[vec![]]);
     assert!(bound.iter().all(|x| x.is_finite() && *x > 0.0), "{bound:?}");
+}
+
+#[test]
+fn adding_or_removing_a_reverse_efficiency_changes_the_step_key() {
+    use super::step_key::InputKey;
+    let key = |reverse: &str| {
+        let src = format!(
+            r#"(import "std") (gravity 0 0 -10m/s2) (t-span 0 1s)
+            (body block (shape (box 50 50 40)) (attr mass 1kg))
+            (assembly (lift (a 0))
+              (instance m block (at) (turn z a) (effort-limits -10N*mm 10N*mm))
+              (instance n block (at (move 0 0 60)) (slide z (* 8 (/ a 360))))
+              (relate m n (lead-screw 8 0.4 {reverse} (share 1))))
+            (assembly root (instance l (lift 90)))"#
+        );
+        let doc = crate::tests::doc_in(&src, "lift.ink");
+        let m = crate::build(&doc.reloader().unwrap(), "root", [0.0, 0.0, -10.0], 0.0, &[], false).unwrap();
+        let key = if ink_kernel::cache::enabled() {
+            m.step_key((0.0, 1.0)).expect("cacheable model")
+        } else {
+            // Check the same model inputs when the test runner disables the cache.
+            let mut fp = ink_core::graph::Fingerprint::default();
+            m.put(&mut fp);
+            fp.value()
+        };
+        (key, m.at(0.0).effort[0])
+    };
+    let (estimated, torque) = key("");
+    let (given, held) = key("-0.5");
+    assert_ne!(estimated, given, "same EB, different holding balance");
+    assert!(torque > 12.0 && held.abs() < 1e-9);
+    assert_ne!(given, key("-0.4").0);
+    assert_eq!(estimated, key("").0);
 }

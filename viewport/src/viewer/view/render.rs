@@ -117,7 +117,11 @@ impl Viewer {
         let began = Instant::now();
         let gpu = self.gpu.clone();
         let (fw, fh) = self.full();
-        let buffers_changed = if let Some(model) = model.as_deref_mut() { model.make_room(&gpu, fw as u64 * fh as u64)? } else { false };
+        let buffers_changed = if let Some(model) = model.as_deref_mut() {
+            model.passes.resize(&gpu.device, &gpu.queue, fw as u64 * fh as u64).map_err(|e| format!("{}: {e}", gpu.name()))?
+        } else {
+            false
+        };
         self.dirty = false;
         let mut picture = None;
         let mut drew = None;
@@ -132,6 +136,7 @@ impl Viewer {
             let parts_moved = strung || moment.is_some_and(|m| m.2);
             // (A sample of a film is not one of the picture without it.)
             let again = !model.passes.settle_film()
+                && !buffers_changed
                 && self.samples > 0
                 && self.samples < self.rest_samples
                 && !moving

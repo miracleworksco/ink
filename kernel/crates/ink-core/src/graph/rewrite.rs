@@ -74,8 +74,11 @@ impl Graph {
         let is_spatial_var = |id: NodeId| matches!(self.nodes[id as usize], Node::Var(Var::X | Var::Y | Var::Z));
         let spatial_only = !untag && emax.is_none() && map.keys().all(|&from| is_spatial_var(from));
         let has_spatial = map.keys().any(|&from| is_spatial_var(from));
+        // A corner reads its two shapes at points of its own frame, which is moved with the coordinates: a shape written
+        // where they go to is not what is there, and the shape itself is.
+        let in_corner = |k: NodeId, v: NodeId| matches!(self.nodes[k as usize], Node::Var(_)) || !self.depends_on_spatial(v);
         let non_spatial_map: Option<HashMap<NodeId, NodeId>> =
-            (!spatial_only && has_spatial).then(|| map.iter().filter(|&(&k, _)| !is_spatial_var(k)).map(|(&k, &v)| (k, v)).collect());
+            (!spatial_only && has_spatial).then(|| map.iter().filter(|&(&k, &v)| !is_spatial_var(k) && in_corner(k, v)).map(|(&k, &v)| (k, v)).collect());
         if spatial_only && self.spatial_invariant(root) {
             return root;
         }

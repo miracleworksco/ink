@@ -136,6 +136,7 @@ export class Renderer extends RendererPlan {
       const asked = this.pickEpoch;
       const first = this.previewEpoch < 0;
       const frame = this.planFrame(this.state, isMoving, stepMovingScale);
+      this.fitPixelBuffers(frame);
       frameGen = frame.gen;
       if (!(await this.drawFrame(frame)) || this.stale(frameGen)) return null;
       // (A moving frame leaves its resting one due; the scene's first picture is whichever it was.)

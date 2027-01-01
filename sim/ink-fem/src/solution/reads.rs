@@ -555,15 +555,23 @@ impl Solution {
         Some((v, cell_scalar(self.physics, &v), self.cells[ci].frac))
     }
 
+    fn reported_mode(&self, k: usize) -> Option<&[f64]> {
+        // Keep the trial vector for warm starts, but never offer it as the first mode.
+        if self.report.buckle.as_ref().is_some_and(|b| b.stalled) {
+            return None;
+        }
+        Some(self.mode_shapes.get(k.checked_sub(1)?)?)
+    }
+
     pub fn mode_extent(&self, k: usize) -> Option<f64> {
-        let shape = self.mode_shapes.get(k.checked_sub(1)?)?;
+        let shape = self.reported_mode(k)?;
         let nd = self.physics.ndof();
         let s = spread_of((0..self.node_idx.len()).filter(|n| (n + 1) * nd <= shape.len()).map(|n| (self.node_pos(n), (0..nd).map(|d| shape[n * nd + d].powi(2)).sum::<f64>())));
         Some(s.iter().map(|v| v * v).sum::<f64>().sqrt())
     }
 
     pub fn mode(&self, k: usize) -> Option<Solution> {
-        Some(self.shaped(self.mode_shapes.get(k.checked_sub(1)?)?))
+        Some(self.shaped(self.reported_mode(k)?))
     }
 
     fn shaped(&self, shape: &[f64]) -> Solution {

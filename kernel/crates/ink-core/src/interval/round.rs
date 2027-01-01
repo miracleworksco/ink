@@ -162,8 +162,7 @@ fn mul_o_straddling(a: I, b: I) -> I {
 }
 
 // AVX-512 can round a single operation outward without changing the thread's
-// rounding mode. Keep the residual path for exceptional endpoints: it defines
-// signed zero on cancellation, 0 × infinity, and extra widening near underflow.
+// rounding mode. Keep the residual path for cancellation and near underflow.
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
 mod directed {
     use super::I;
@@ -198,13 +197,22 @@ fn extremes(x: f64, y: f64, z: f64, w: f64) -> I {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
     {
         let r = directed::products(x, y, z, w);
-        // Strictly past TINY even with directed rounding implies the nearest
-        // product is at least TINY in magnitude, so its residual is exact.
-        if r.is_finite() && r.lo.abs() > TINY && r.hi.abs() > TINY {
-            return r;
+        // Strictly past TINY, the nearest product cannot need extra widening
+        // for underflow. A zero factor gives +0 even for 0 × infinity.
+        let use_lo = r.lo.abs() > TINY;
+        let use_hi = r.hi.abs() > TINY;
+        if (use_lo || x == 0.0 || y == 0.0) && (use_hi || z == 0.0 || w == 0.0) {
+            // With an infinite factor the residual is NaN, so down(+∞) is
+            // MAX and up(−∞) is −MAX. Infinities facing outward stay infinite.
+            return I { lo: if use_lo { r.lo.min(f64::MAX) } else { 0.0 }, hi: if use_hi { r.hi.max(-f64::MAX) } else { 0.0 } };
         }
-        std::hint::cold_path();
     }
+    residual_products(x, y, z, w)
+}
+
+#[cfg_attr(all(target_arch = "x86_64", target_feature = "avx512f"), cold)]
+#[cfg_attr(not(all(target_arch = "x86_64", target_feature = "avx512f")), inline(always))]
+fn residual_products(x: f64, y: f64, z: f64, w: f64) -> I {
     let (p, ep) = prod_err(x, y);
     let (q, eq) = prod_err(z, w);
     I::new(down(p, ep), up(q, eq))

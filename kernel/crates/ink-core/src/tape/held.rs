@@ -1,25 +1,66 @@
 use super::{Ins, Op, Tape};
 use crate::eval::Ctx;
+use crate::graph::Var;
 use crate::interval::I;
 
 impl Tape {
     /// The tape with all that reads no x, y or z worked out: at a moment a number, over a scope an interval holding
     /// all it takes there. It costs only what varies in space, where a shape that moves by long formulas of t asks
-    /// them again at every point. Itself where it reads a form.
+    /// them again at every point. Itself where it reads a form (a corner's fillet, that reads two shapes of its own).
     pub fn held(&self, ctx: &Ctx) -> Tape {
         let still = ctx.t_span.is_none() && ctx.p_spans.is_empty();
+        if !self.forms.is_empty() {
+            return self.clone();
+        }
         self.with_values(&crate::eval::eval_interval_every(self, ctx, [I::point(0.0); 3]), still)
     }
 
     /// `held` for a proof: an interval at a moment too, its numbers' own rounding in it, and over a scope met with
     /// what their rates allow (`eval_interval_by_rates`): twice the work, for bounds that stay near the shape's own
-    /// movement.
+    /// movement. A form that moves is not worked out, and leaves it as it is; one that stands is read as before.
     pub fn held_in(&self, ctx: &Ctx) -> Tape {
+        if self.moving_forms(ctx) {
+            return self.clone();
+        }
         self.with_values(&crate::eval::eval_interval_by_rates(self, ctx, [I::point(0.0); 3]), false)
     }
 
+    /// Whether a form of it reads what `ctx` ranges over.
+    fn moving_forms(&self, ctx: &Ctx) -> bool {
+        fn moves(t: &Tape, ctx: &Ctx) -> bool {
+            t.forms.iter().any(|f| moves(f, ctx))
+                || t.ssa.iter().any(|i| match i.op {
+                    Op::Var(Var::T) => true,
+                    Op::Var(Var::Param(k)) => ctx.p_spans.get(k).is_some(),
+                    _ => false,
+                })
+        }
+        self.forms.iter().any(|f| moves(f, ctx))
+    }
+
+    /// Whether it says the same over all of `ctx`, once held there: no step of it reads t or a param, and no form what `ctx`
+    /// ranges over. Its steps alone do not tell: a form may be all that moves.
+    pub fn stands(&self, ctx: &Ctx) -> bool {
+        !self.moving_forms(ctx) && !self.ssa.iter().any(|i| matches!(i.op, Op::Var(Var::T | Var::Param(_))))
+    }
+
+    /// `held_in` along `var`, over m - w .. m + w, met with what a few terms of each value's series there allow: a long formula
+    /// made of steep ones that nearly cancel is bounded by how it moves itself, and not by how they do.
+    pub fn held_along(&self, ctx: &Ctx, var: Var, at: (f64, f64)) -> Tape {
+        if self.moving_forms(ctx) {
+            return self.clone();
+        }
+        let mut vals = crate::eval::eval_interval_by_rates(self, ctx, [I::point(0.0); 3]);
+        for (v, s) in vals.iter_mut().zip(crate::eval::eval_series_every(self, ctx, var, at)) {
+            if let Some(s) = s {
+                *v = crate::interval::meet(*v, s.reach(at.1));
+            }
+        }
+        self.with_values(&vals, false)
+    }
+
     fn with_values(&self, vals: &[I], still: bool) -> Tape {
-        if !self.forms.is_empty() || self.ssa.iter().any(|i| matches!(i.op, Op::Deriv(_))) {
+        if self.ssa.iter().any(|i| matches!(i.op, Op::Deriv(_))) {
             return self.clone();
         }
         let space = self.axes();
@@ -57,7 +98,7 @@ impl Tape {
         let (fixed, pmask, pread, plist) = Self::fixed_of(&ssa);
         let mut t = Self::from_ssa(ssa, outputs);
         (t.fixed, t.pmask, t.pread, t.plist) = (fixed, pmask, pread, plist);
-        (t.grids, t.opaque) = (self.grids.clone(), self.opaque.clone());
+        (t.grids, t.forms, t.opaque) = (self.grids.clone(), self.forms.clone(), self.opaque.clone());
         t
     }
 }
@@ -66,7 +107,7 @@ impl Tape {
 mod tests {
     use super::*;
     use crate::eval::{eval_interval, eval_point};
-    use crate::graph::{BinOp, Graph, UnOp, Var};
+    use crate::graph::{BinOp, Graph, UnOp};
 
     #[test]
     fn a_held_tape_is_the_tape_at_its_moment_and_bounds_it_over_a_span() {
@@ -96,5 +137,53 @@ mod tests {
                 assert!(by_rates.contains(eval_point(&tape, &ctx, p)));
             }
         }
+    }
+
+    /// A plate with a filleted corner beside something that moves: what moves is worked out, and the corner read as it is.
+    /// A corner of what moves itself is not.
+    #[test]
+    fn a_tape_that_reads_a_corner_is_held_where_the_corner_stands() {
+        let shape = |moves: bool| {
+            let mut g = Graph::new();
+            let (x, y, t) = (g.var(Var::X), g.var(Var::Y), g.var(Var::T));
+            let wave = g.un(UnOp::Sin, t);
+            let (r, guard) = (g.constant(0.4), g.constant(-1.0));
+            let side = if moves { g.sub(x, wave) } else { x };
+            let reach = g.corner_reach(side, y, r, guard);
+            let corner = g.max(side, y);
+            let lower = g.sub(corner, r);
+            let part = g.select(reach, lower, corner);
+            let off = g.sub(x, wave);
+            let both = g.max(part, off);
+            Tape::new(&g, both)
+        };
+        let over = Ctx { t_span: Some((0.2, 0.4)), ..Ctx::new(0.3, vec![]) };
+        let reads_t = |t: &Tape| t.ssa.iter().any(|i| matches!(i.op, Op::Var(Var::T)));
+        let (stands, moves) = (shape(false), shape(true));
+        assert!(!stands.forms.is_empty() && reads_t(&stands) && !reads_t(&stands.held_in(&over)) && reads_t(&moves.held_in(&over)));
+        let held = stands.held_in(&over);
+        for (i, j) in (0..9).flat_map(|i| (0..9).map(move |j| (i, j))) {
+            let p = [0.25 * i as f64 - 1.0, 0.25 * j as f64 - 1.0, 0.0];
+            let cell = [I::new(p[0], p[0] + 0.25), I::new(p[1], p[1] + 0.25), I::point(0.0)];
+            let bound = eval_interval(&held, &Ctx::new(0.3, vec![]), cell, None);
+            for k in 0..=4 {
+                let at = Ctx::new(0.2 + 0.05 * k as f64, vec![]);
+                assert!(bound.contains(eval_point(&stands, &at, [p[0] + 0.1, p[1] + 0.2, 0.0])));
+            }
+        }
+    }
+    /// A corner of a wall set by a param stands where that is one number, and moves where it is ranged.
+    #[test]
+    fn a_corner_set_by_a_param_stands_until_it_is_ranged() {
+        let mut g = Graph::new();
+        let (x, y, wide) = (g.var(Var::X), g.var(Var::Y), g.var(Var::Param(0)));
+        let (r, guard) = (g.constant(0.4), g.constant(-1.0));
+        let wall = g.sub(x, wide);
+        let reach = g.corner_reach(wall, y, r, guard);
+        let tape = Tape::new(&g, reach);
+        let over = Ctx { t_span: Some((0.0, 1.0)), ..Ctx::new(0.5, vec![0.2]) };
+        assert!(tape.held_in(&over).stands(&over));
+        let ranged = over.with_band(0, (0.1, 0.3));
+        assert!(!tape.held_in(&ranged).stands(&ranged));
     }
 }

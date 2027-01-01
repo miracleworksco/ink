@@ -1,5 +1,5 @@
 use super::cylinder;
-use crate::integral::adaptive::{Kept, integrate_within, keep, kept, out_of_reach};
+use crate::integral::adaptive::{Kept, at_moment, integrate_within, keep, kept, out_of_reach};
 use crate::integral::extrude::ExtrudePlan;
 use crate::integral::{ACCURACY, BOXES, Until, about, integrate, measured, uniform};
 use ink_core::eval::Ctx;
@@ -179,6 +179,29 @@ fn a_cylinders_and_a_balls_moments_are_proven_to_the_accuracy() {
 }
 
 #[test]
+fn finer_sampling_keeps_the_accuracy_reached_for_a_threaded_blocks_moments() {
+    let mut b = crate::test_fields::B::new();
+    let xyz = [Var::X, Var::Y, Var::Z].map(|v| b.v(v));
+    let thread = b.thread_iso(xyz, 4.0, 0.7);
+    let bore = b.un(UnOp::Neg, thread);
+    let block = b.cuboid([0.0; 3], [2.5; 3]);
+    let part = b.bin(BinOp::Max, block, bore);
+    let shape = Arc::new(b.tape(part));
+    let m = integrate(&shape, &[None], true, &Ctx::new(0.0, vec![]), [-2.75; 3], [3.75, 2.75, 2.75], Until::Moments(ACCURACY));
+    assert_moment_accuracy(&m);
+}
+
+fn assert_moment_accuracy(m: &crate::integral::Measured) {
+    assert!(m.settled && m.sampled.is_none(), "{m:?}");
+    for k in [0, 4, 5, 6] {
+        assert!(m.error(k) <= ACCURACY * m.sums[k], "{k}: {m:?}");
+    }
+    for (k, i, j) in [(1, 0, 4), (2, 0, 5), (3, 0, 6), (7, 4, 5), (8, 5, 6), (9, 6, 4)] {
+        assert!(m.error(k) <= ACCURACY * (m.sums[i] * m.sums[j]).sqrt(), "{k}: {m:?}");
+    }
+}
+
+#[test]
 fn a_finished_search_outlasts_paused_ones() {
     let (shape, lo, hi) = cylinder();
     let (ctx, gs) = (Ctx::new(0.0, vec![]), [None, None]);
@@ -278,6 +301,57 @@ fn kept_search_does_not_collide_across_param_slots() {
     let _ = measured(&td, &gs, true, &ctx_d, lo2, hi2, Until::Accuracy(a));
     let mc = measured(&tc, &gs, true, &ctx_c, lo2, hi2, Until::Moments(a));
     assert_eq!(format!("{mc:?}"), format!("{:?}", integrate(&tc, &gs, true, &ctx_c, lo2, hi2, Until::Moments(a))));
+}
+
+#[test]
+fn a_moving_shape_is_worked_out_once_and_measured_where_it_is() {
+    let mut b = crate::test_fields::B::new();
+    let (x, y, z, t) = (b.v(Var::X), b.v(Var::Y), b.v(Var::Z), b.v(Var::T));
+    let mut off = t;
+    for _ in 0..50 {
+        let s = b.un(UnOp::Sin, off);
+        off = b.bin(BinOp::Add, s, t);
+    }
+    let dx = b.bin(BinOp::Sub, x, off);
+    let [xx, yy, zz] = [dx, y, z].map(|v| b.un(UnOp::Square, v));
+    let rr = b.bin(BinOp::Add, xx, yy);
+    let rr = b.bin(BinOp::Add, rr, zz);
+    let (r, three) = (b.un(UnOp::Sqrt, rr), b.c(3.0));
+    let ball = b.bin(BinOp::Sub, r, three);
+    let moving = Arc::new(b.tape(ball));
+    let over = Ctx { t_span: Some((0.2, 0.9)), ..Ctx::new(0.2, vec![]) };
+    assert!(Arc::ptr_eq(&at_moment(&moving, &over), &moving), "over a span it still moves");
+    for t in [0.2, 0.9] {
+        let ctx = Ctx::new(t, vec![]);
+        assert!(at_moment(&moving, &ctx).len() < 20, "its formulas of t are asked again in every box");
+        let place = (0..50).fold(t, |x: f64, _| x.sin() + t);
+        let m = measured(&moving, &[None, None], true, &ctx, [-9.0; 3], [9.0; 3], Until::Moments(ACCURACY));
+        let v = 36.0 * PI;
+        assert!(m.lo[0] <= v && v <= m.hi[0] && m.settled, "{m:?}");
+        assert!(m.lo[1] <= v * place && v * place <= m.hi[1] && (m.sums[1] / m.sums[0] - place).abs() < 0.02, "{place}: {m:?}");
+    }
+}
+
+#[test]
+fn a_shape_at_its_jump_in_time_is_one_of_its_two_sides() {
+    // A block that goes 30 mm in each beat of 0.1 s and starts again: at 0.5 s, 5 beats to their rounding, the block is at
+    // one end or the other, never between.
+    let mut b = crate::test_fields::B::new();
+    let (x, y, z, t, beat, far) = (b.v(Var::X), b.v(Var::Y), b.v(Var::Z), b.v(Var::T), b.c(0.1), b.c(30.0));
+    let n = b.bin(BinOp::Div, t, beat);
+    let whole = b.un(UnOp::Floor, n);
+    let part = b.bin(BinOp::Sub, n, whole);
+    let off = b.bin(BinOp::Mul, part, far);
+    let dx = b.bin(BinOp::Sub, x, off);
+    let [sx, sy, sz] = [dx, y, z].map(|v| b.slab(v, 0.0, 5.0));
+    let block = b.max3(sx, sy, sz);
+    let block = Arc::new(b.tape(block));
+    let ctx = Ctx::new(0.5, vec![]);
+    assert!(Arc::ptr_eq(&at_moment(&block, &ctx), &block), "it is held between its sides");
+    assert!(at_moment(&block, &Ctx::new(0.43, vec![])).len() < block.len(), "clear of its jump it is worked out once");
+    let m = measured(&block, &[None], true, &ctx, [-6.0; 3], [36.0, 6.0, 6.0], Until::Accuracy(ACCURACY));
+    let centre = m.about[0] + m.sums[1] / m.sums[0];
+    assert!(centre.abs() < 0.1 || (centre - 30.0).abs() < 0.1, "{centre}: {m:?}");
 }
 
 #[test]
@@ -484,4 +558,54 @@ fn tagless_memo_and_dedup_none_match_direct_integrate() {
     assert_eq!(m_plain.sums[0], m_tagged.sums[0]);
     assert_eq!(m_tagged.sums[0], m_tagged.sums[10]);
     assert_eq!(format!("{m_tagged:?}"), format!("{direct:?}"));
+}
+
+#[test]
+fn a_known_volume_does_not_settle_unresolved_moments() {
+    let mut b = crate::test_fields::B::new();
+    let (x, y) = (b.v(Var::X), b.v(Var::Y));
+    let sum = b.bin(BinOp::Add, x, y);
+    let one = b.c(1.0);
+    let face = b.bin(BinOp::Sub, sum, one);
+    let shape = Arc::new(b.tape(face));
+    let ask = |until| integrate_within(&shape, &[None], true, &Ctx::new(0.0, vec![]), [0.; 3], [1.; 3], until, 1, None, false).0;
+    let mass = ask(Until::Accuracy(ACCURACY));
+    assert!(mass.settled && mass.error(0) <= ACCURACY * mass.sums[0], "{mass:?}");
+    let tensor = ask(Until::Moments(ACCURACY));
+    assert!(!tensor.settled && tensor.unsettled().unwrap().contains("moments"), "{tensor:?}");
+}
+
+#[test]
+fn a_density_gradient_needs_more_than_the_volume_of_a_full_box() {
+    // Integrate 2 + x on the cube [-1,1]^3. Its mass is known immediately.
+    // The box can split in x alone, leaving y and z straddling zero.
+    let mut b = crate::test_fields::B::new();
+    let full = b.c(-1.0);
+    let (x, two) = (b.v(Var::X), b.c(2.0));
+    let rho = b.bin(BinOp::Add, x, two);
+    let (t, r) = (Arc::new(b.tape(full)), b.tape(rho));
+    let m = integrate(&t, &[Some(&r)], true, &Ctx::new(0.0, vec![]), [-1.0; 3], [1.0; 3], Until::Moments(ACCURACY));
+    assert_moment_accuracy(&m);
+    let square = 16.0 / 3.0;
+    for (i, value) in [16.0, 8.0 / 3.0, 0.0, 0.0, square, square, square, 0.0, 0.0, 0.0].into_iter().enumerate() {
+        assert!(m.lo[i] <= value && value <= m.hi[i], "{i}: {m:?}");
+    }
+}
+
+#[test]
+fn a_density_gradient_on_part_of_a_box_keeps_the_clipped_moments() {
+    // A slab on -1/4 <= x <= 3/4 in [-1,1]^3 with density 2 + z/100.
+    // z and xz change sign but their density-weighted integrals are nonzero.
+    let mut b = crate::test_fields::B::new();
+    let (x, z, two, slope) = (b.v(Var::X), b.v(Var::Z), b.c(2.0), b.c(0.01));
+    let slab = b.slab(x, 0.25, 0.5);
+    let dz = b.bin(BinOp::Mul, z, slope);
+    let rho = b.bin(BinOp::Add, two, dz);
+    let (shape, density) = (Arc::new(b.tape(slab)), b.tape(rho));
+    let ctx = Ctx::new(0.0, vec![]);
+    let m = integrate_within(&shape, &[Some(&density)], true, &ctx, [-1.0; 3], [1.0; 3], Until::Moments(ACCURACY), crate::search::BATCH, None, false).0;
+    assert_moment_accuracy(&m);
+    for (i, value) in [8.0, 2.0, 0.0, 1.0 / 75.0, 7.0 / 6.0, 8.0 / 3.0, 8.0 / 3.0, 0.0, 0.0, 1.0 / 300.0].into_iter().enumerate() {
+        assert!(m.lo[i] <= value && value <= m.hi[i], "{i}: {m:?}");
+    }
 }

@@ -8,6 +8,22 @@ mod scopes;
 mod spun;
 mod stands;
 
+#[test]
+fn outer_placements_exclude_shapes_nested_in_a_corner() {
+    let mut doc = load("");
+    let at = doc.identity();
+    let g = &mut doc.g;
+    let (x, y, one) = (g.var(Var::X), g.var(Var::Y), g.constant(1.0));
+    let shared = g.add(x, y);
+    let edge = g.sub(shared, one);
+    let corner = g.corner_reach(edge, y, one, one);
+    let named = g.tag("sibling", shared);
+    let placed = |shape| (shape, crate::Placed { shape, at });
+    assert_eq!(outer_placements(g, vec![placed(shared), placed(corner)]), [placed(corner)]);
+    let all = vec![placed(shared), placed(edge), placed(corner), placed(named)];
+    assert_eq!(outer_placements(g, all), [placed(corner), placed(named)]);
+}
+
 pub(super) fn load(src: &str) -> crate::Doc {
     static CORE: crate::Registry = crate::Registry::new(&[]);
     crate::Doc::load_str_in(&CORE, src, "t", std::path::Path::new("."), &[]).unwrap()

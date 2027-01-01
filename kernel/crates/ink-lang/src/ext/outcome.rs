@@ -84,6 +84,8 @@ pub struct Samples {
 
 #[derive(Clone, Debug)]
 pub struct Measured {
+    /// For an unfinished search this is the upper endpoint. Use
+    /// `search_bounds()` to distinguish that interval from an estimate.
     pub value: Result<f64, String>,
     pub at: Option<V3>,
     pub res: Option<f64>,
@@ -120,6 +122,11 @@ pub struct ClearPeak {
 pub const NOT_CLASSIFIED: &str = "nothing has shown that it cannot grow without bound as the cells shrink";
 
 impl Measured {
+    /// Only the search's interval can be reported on this grid.
+    pub fn search_bounds(&self) -> Option<&Band> {
+        self.band.as_ref().filter(|b| self.value.is_ok() && b.parts.iter().any(|(part, _)| part == Band::SEARCH_LIMIT))
+    }
+
     pub fn none(why: String) -> Measured {
         Measured {
             value: Err(why),
@@ -174,6 +181,13 @@ pub struct Band {
 
 impl Band {
     pub(crate) const MODEL_LOADS: &'static str = "what the model gives";
+    const SEARCH_LIMIT: &'static str = "search limit";
+
+    /// A search that established two limits without resolving a point estimate.
+    pub fn search_limit(low: f64, high: f64, basis: String) -> Self {
+        Self { low, high, parts: vec![(Self::SEARCH_LIMIT.into(), 0.5 * (high - low))], basis, narrows: Vec::new() }
+    }
+
     pub fn dominant(&self) -> Option<&str> {
         self.parts.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|p| p.0.as_str())
     }

@@ -1010,13 +1010,15 @@
 ;   (path-pieces P PER REACH)  the union of (PER c i), piece i's term at its
 ;                              coordinates c, cut and bounded so; REACH is
 ;                              how far a term reaches from its piece
-;   (path-sweep-at SECTION c), (path-repeat-at R P i c) with R from
-;   (path-features F PITCH SHIFT): the two's terms, to make both (a belt's
-;   band and teeth) reading each piece once:
-;     (path-pieces P (lambda (c i) (min (path-sweep-at S c) (path-repeat-at R P i c))) reach)
+;   (path-sweep-at SECTION c [PIECE]), (path-repeat-at R P i c) with R
+;   from (path-features F PITCH SHIFT). Pass the piece to limit the seam
+;   near a bend's axis. Without it the overlap stays fixed at 0.2 mm.
+;   To make a belt's band and teeth reading each piece once:
+;     (path-pieces P (lambda (c i) (min (path-sweep-at S c (nth (nth P 0) i)) (path-repeat-at R P i c))) reach)
 ; Piece i's (vec s n w out) at here, out <= 0 in its region. An open path's
-; first and last lines are not clipped at its ends.
-(fn path-piece-coords (P i)
+; first and last lines are not clipped at its ends. Use pad = 1 for a
+; region that will be grown past the ends, as in path-pieces.
+(fn path-piece-coords (P i pad ...)
   (let ((p (nth (nth P 0) i)) (up (nth P 1)) (s0 (nth (nth P 3) i))
         (open (== (nth P 2) 0)) (n (len (nth P 0))))
     (if (== (nth p 0) 0)
@@ -1029,17 +1031,20 @@
             (side (cross u mid))
             ; the angle about u from the arc's middle; atan2's cut is opposite
             (a (atan2 (dot q side) (dot q mid)))
-            ; past the radial lines through its ends: a wedge, reflex past pi
             (h1 (+ (* (neg (sin h)) (dot q mid)) (* (cos h) (dot q side))))
-            (h2 (- (* (neg (sin h)) (dot q mid)) (* (cos h) (dot q side)))))
+            (h2 (- (* (neg (sin h)) (dot q mid)) (* (cos h) (dot q side))))
+            ; A short arc lies ahead of the centre. Growing just the end
+            ; planes can reach the far side. Unpadded ribbons need no guard.
+            (short (max h1 h2))
+            (grow (if (== (len pad) 0) 0 (nth pad 0))))
         (vec (+ s0 (* (nth p 7) (+ h (* sense a))))
              (* sense (dot u up) (- (nth p 4) (len2 (dot q mid) (dot q side))))
              (dot q up)
-             (select (- h (* 0.5 pi)) (max h1 h2) (min h1 h2)))))))
+             (select (- h (* 0.5 pi)) (if grow (max (neg (dot q mid)) short) short) (min h1 h2)))))))
 (fn path-pieces (P per reach)
   (let ((pieces (nth P 0)) (n (len pieces)) (open (== (nth P 2) 0)))
     (reduce min (map (lambda (i)
-      (let ((p (nth pieces i)) (c (path-piece-coords P i))
+      (let ((p (nth pieces i)) (c (path-piece-coords P i 1))
             (ends (if (== (nth p 0) 0) (vec (nth p 2) (nth p 3)) (vec (- (nth p 2) (nth p 4)) (+ (nth p 2) (nth p 4)))))
             (lo (- (map min (nth ends 0) (nth ends 1)) reach)) (hi (+ (map max (nth ends 0) (nth ends 1)) reach)))
         (max (per c i) (reduce max (concat (- lo here) (- here hi)))
@@ -1049,8 +1054,18 @@
 ; A section's term, clipped to its piece's region grown 0.2 mm so no crack
 ; shows where pieces join (a line parts from its tangent arc there by
 ; 0.2^2 / 2 r: microns).
-(fn path-sweep-at (section c) (max (warp section (nth c 1) (nth c 2) z) (- (nth c 3) 0.2)))
-(fn path-sweep (section P) (path-pieces P (lambda (c i) (path-sweep-at section c)) (profile-reach section)))
+; On an arc the overlap must stay local even where the section runs
+; close to the axis. Limit it to half the distance from the axis, so it
+; reaches at most 30 degrees past either end. Divide by the sum of the
+; slopes to keep a distance bound. A line needs only the flat cut.
+(fn path-sweep-at (S c p ...)
+  (let ((out (nth c 3)) (cut (- out 0.2)))
+    (max (warp S (nth c 1) (nth c 2) z)
+         (if (== (len p) 0) cut
+           (let ((piece (nth p 0)))
+             (if (== (nth piece 0) 0) cut
+               (max cut (/ (- (* 2 out) (norm (cross (nth piece 3) (- here (nth piece 2))))) 3))))))))
+(fn path-sweep (S P) (path-pieces P (lambda (c i) (path-sweep-at S c (nth (nth P 0) i))) (profile-reach S)))
 ; Each piece places the features whose stations lie on it, turned with the
 ; path, unbent, and owns them out to the midpoints to their neighbours (an
 ; open path's end pieces to its ends, where features are cut). So a feature
@@ -1226,7 +1241,7 @@
                         (vec (nth R 0) q (+ (nth (nth P 3) i) (* (/ q p) (- (+ shift (* 0.5 p)) (nth u0 i)))) (nth R 3) (nth R 4))))
                     (range (len pitches)))))
     ; each piece's band and teeth from its coordinates c, read once
-    (path-pieces P (lambda (c i) (min (tag belt-back (path-sweep-at band c))
+    (path-pieces P (lambda (c i) (min (tag belt-back (path-sweep-at band c (nth (nth P 0) i)))
                                       (tag belt-teeth (max (path-repeat-cuts (nth teeth i) P i c (cuts i)) (- (abs (nth c 2)) (* 0.5 width))))))
                  (max (profile-reach band) (profile-reach tooth)))))
 ; The same belt as a std carried profile, for (attr carried ...) beside its
@@ -4684,7 +4699,8 @@
 ; eta), back-driven F lead eta' / (2 pi) (Rexroth, screw assemblies, eq. 9
 ; and 10). eta' defaults to 2 - 1 / eta, the thread's friction to first
 ; order. At or below 0 the screw self-locks (Ewellix's "not
-; backdriving"): lowering a load, the motor drives it down.
+; backdriving"): lowering a load, the motor drives it down. The estimate
+; alone cannot establish that the thread will hold a stationary load.
 (fn lead-screw (lead more ...)
   (lambda (fa fb sa sb)
     (let ((o (get fa "origin")) (axis (get fa "z")) (h (/ lead (* 2 pi)))
@@ -4709,7 +4725,7 @@
         (for once (range known)
           (claim on-thread (nth room 0) 0 (nth room 1) (accuracy 1e-6))
           (claim nut-skew (nth room 2) 0 0 (accuracy 1e-6)))
-        (data lead lead)))))
+        (data lead lead explicit-reverse (== (len nums) 2))))))
 ; A shaft coupling (a jaw, bellows or disc coupling) from A's shaft to B's
 ; on one axis: a torque-only line each way about A's z, through its
 ; origin, so it passes torque and no force, and each part's joint carries

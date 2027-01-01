@@ -230,7 +230,7 @@ impl TreeBuilder<'_> {
         n.inner_row.set(NO_ROW);
         let orow = p.outer_row.get();
         if orow != NO_ROW && p.step_idx == STEP_NONE {
-            let values = self.l.outer.borrow()[orow as usize];
+            let values = self.l.outer.borrow()[orow as usize].0;
             self.keep_outer(&n, values.map(|v| -v));
         }
         self.neg_of(pp, &n, 0.0)

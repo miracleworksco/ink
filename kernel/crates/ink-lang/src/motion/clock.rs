@@ -35,6 +35,23 @@ pub(super) fn required_drives(doc: &crate::Doc, roots: Vec<(u32, Space, Vec<Side
     drives
 }
 
+pub(crate) fn speed_params(doc: &crate::Doc, f: u32) -> impl Iterator<Item = u32> + '_ {
+    doc.g.motion_reads(f).iter().filter_map(|r| match *r {
+        MotionRead::Param(k) => doc.g.var_node(Var::Param(k)),
+        _ => None,
+    })
+}
+
+/// Inputs a speed check can ask for, including drives reached through an
+/// estimate's condition. A folded derivative may no longer read them itself.
+pub(crate) fn drive_inputs(doc: &crate::Doc, roots: &[u32]) -> Vec<u32> {
+    if !doc.g.has_speed_reads() {
+        return Vec::new();
+    }
+    let fields = roots.iter().map(|&f| (f, [interval::I::ENTIRE; 3], Vec::new())).collect();
+    required_drives(doc, fields, false).into_iter().flat_map(|(d, ..)| std::iter::once(d.field).chain(d.at.into_iter().flatten())).collect()
+}
+
 pub(crate) fn needs_speed(doc: &crate::Doc, f: u32) -> bool {
     doc.g.has_speed_reads() && !doc.g.motion_reads(f).is_empty() && !required_drives(doc, vec![(f, [interval::I::ENTIRE; 3], Vec::new())], false).is_empty()
 }

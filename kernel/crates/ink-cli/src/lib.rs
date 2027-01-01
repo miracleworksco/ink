@@ -30,7 +30,7 @@ pub(crate) use help::option;
 pub use help::{COMMANDS, MODEL_OPTIONS, NO_FILE, OPTION_HELP, commands, no_file, words};
 use help::{check, help_asked, usage, usage_of};
 pub use ink::lang::brake::is_finding as is_brake_finding;
-pub use mcp::registry::{ActionSpec, option_names, set_action_specs};
+pub use mcp::registry::{ActionSpec, option_names, set_action_specs, set_output_formats};
 pub use mcp::{REFUSED, STOPPED};
 pub use plugin::give_default_ink_path;
 
@@ -107,6 +107,12 @@ fn run_inner(raw: Vec<String>, standalone: bool) -> i32 {
         out(&format!("{}\n", version()));
         return 0;
     }
+    // Check only the supplied snapshot. Never evaluate it or fetch missing parts.
+    if raw == ["--project-imports"] {
+        let (Ok(root), Ok(files)) = (std::env::current_dir(), serde_json::from_reader(std::io::stdin().lock())) else { return 2 };
+        out(&json!({"problem": ink::lang::project_import_problem(&root, &files)}).to_string());
+        return 0;
+    }
     if raw.first().is_some_and(|c| c == "capabilities") {
         return cli::capabilities::run(&raw[1..]);
     }
@@ -136,7 +142,7 @@ fn run_inner(raw: Vec<String>, standalone: bool) -> i32 {
     if a.cmd == "interfere" || a.cmd == "check" && a.get("stage").is_some() {
         watched::begin(&a.cmd);
     }
-    if standalone && matches!(a.cmd.as_str(), "check" | "require" | "mass" | "inspect") {
+    if standalone && matches!(a.cmd.as_str(), "check" | "require" | "mass" | "inspect" | "render") {
         ink::lang::single_command(matches!(a.cmd.as_str(), "check" | "require") && a.get("load").is_none());
     }
     let (text, code) = respond(&a, t0, standalone);
@@ -504,7 +510,7 @@ pub fn ask(s: &mut Session, a: &Args) -> Result<J, InkError> {
         _ => run_command(s, a)?,
     };
     let mut items: Vec<Item> = match a.cmd.as_str() {
-        "eval" | "bounds" | "slice" | "mesh" | "components" | "render" | "print-check" | "ray" | "mass" => ink::lang::command::items(s, a).unwrap_or_default(),
+        "eval" | "bounds" | "slice" | "mesh" | "components" | "render" | "print-check" | "ray" | "mass" | "describe" => ink::lang::command::items(s, a).unwrap_or_default(),
         "distance" => distance_targets(a)?.iter().filter_map(|t| s.doc.items(t).ok()).flatten().collect(),
         _ => vec![],
     };
@@ -575,6 +581,7 @@ fn run_command(s: &mut Session, a: &Args) -> Result<J, InkError> {
     match a.cmd.as_str() {
         "check" => cmd_check(s, a),
         "inspect" => cli::inspect::run(s, a),
+        "describe" => cmd_describe(s, a),
         "eval" => cmd_eval(s, a),
         "bounds" => cmd_bounds(s, a),
         "slice" => cmd_slice(s, a),

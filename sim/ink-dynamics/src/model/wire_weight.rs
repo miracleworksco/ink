@@ -93,7 +93,7 @@ impl Model {
     /// asymmetric limits, e.g. a lift can brake harder than it can pull.
     pub(crate) fn wire_margin(&self, a: usize, m: &Moment, tol: f64) -> Option<(f64, f64)> {
         let [less, more] = self.wire_effect(a, m)?;
-        let (base, [least, most]) = (self.effort_band(a, m), self.effort_ends(a, m));
+        let (base, [least, most]) = (self.effort_band(a, m), self.chosen_ends(a, m));
         let lo = super::refusal::eased_margin(least, m.lo[a], f64::INFINITY, tol) - base;
         let hi = super::refusal::eased_margin(most, f64::NEG_INFINITY, m.hi[a], tol) - base;
         Some(if !less.is_finite() || lo - less < hi - more { (lo, less) } else { (hi, more) })

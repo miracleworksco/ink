@@ -59,8 +59,12 @@ pub struct FastenerSpec {
     pub has_planar_seat: bool,
     /// Whether a nut has a nylon insert (`nylon-insert` tag or lock-nut family).
     pub has_nylon_insert: bool,
+    /// Whether a screw's record calls it thread-forming or self-tapping.
+    pub is_self_tapping: bool,
     /// The strength class its record states ("8.8", "A2-70"), where every offer it lists is of that one.
     pub property_class: Option<String>,
+    /// Whether its record calls it a set screw: one that holds by pressing with its tip, and is not made for tension.
+    pub is_set_screw: bool,
 }
 
 /// A z-aligned disk (`r_in == 0`) or hollow annulus, in a fastener's frame.
@@ -165,6 +169,10 @@ const FAMILIES: &[&str] = &[
     "sae-washer",
     "uss-washer",
     "oversized-washer",
+    "iso4026",
+    "iso4027",
+    "iso4028",
+    "iso4029",
     "iso4762",
     "iso7380",
     "iso10642",
@@ -301,7 +309,9 @@ pub fn extract_fastener_spec(rec: &Data, source_file: Option<&str>, (lo, hi): (V
             underhead_fillet_mm: 0.0,
             has_planar_seat: true,
             has_nylon_insert: false,
+            is_self_tapping: false,
             property_class: None,
+            is_set_screw: false,
         });
     }
     let (d, p) = (d?, p?);
@@ -323,7 +333,9 @@ pub fn extract_fastener_spec(rec: &Data, source_file: Option<&str>, (lo, hi): (V
             underhead_fillet_mm: 0.0,
             has_planar_seat: has_seat_frame || lo[2].abs() <= 0.05,
             has_nylon_insert: has_nylon_tag || fam.contains("nylon") || fam.contains("lock-nut") || any(&["iso7040", "din985"]) || src.contains("-nln-") || name.contains("nylon"),
+            is_self_tapping: false,
             property_class: None,
+            is_set_screw: false,
         });
     }
     if lo[2] >= -0.5 {
@@ -337,6 +349,7 @@ pub fn extract_fastener_spec(rec: &Data, source_file: Option<&str>, (lo, hi): (V
         Some(b) => b.min(length),
         None => length,
     };
+    let kind = lower("kind");
     Some(FastenerSpec {
         kind: FastenerKind::Screw,
         thread_diameter_mm: Some(d),
@@ -347,7 +360,11 @@ pub fn extract_fastener_spec(rec: &Data, source_file: Option<&str>, (lo, hi): (V
         underhead_fillet_mm: if flush { 0.0 } else { dim(&["underhead-radius", "r"]).unwrap_or((0.05 * d).clamp(0.12, 0.35)) },
         has_planar_seat: !flush,
         has_nylon_insert: false,
+        is_self_tapping: ["thread-forming", "thread forming", "self-tapping", "self tapping", "thread-cutting", "thread cutting"]
+            .iter()
+            .any(|k| fam.contains(k) || name.contains(k) || kind.contains(k)),
         property_class,
+        is_set_screw: kind == "set screw" || fam.contains("set-screw"),
     })
 }
 

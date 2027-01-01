@@ -15,7 +15,7 @@
 | ink-dynamics, with ink-carried | Gravity, actuator effort along a motion, reactions, modes, forward simulation; `ink effort` | [DYNAMICS.md](docs/DYNAMICS.md), [validation](docs/DYNAMICS-VALIDATION.md) |
 | ink-effort | Dynamics as a tool for `(require ...)`: each actuator's peak torque or force, and its torque and speed across sampled moments of the motion so speed-dependent ratings are checked along it | [its crate docs](ink-effort/src/lib.rs) |
 | ink-study | Studies as a tool for `(require ...)`: a part's peak stress and deflection under its loads, each with the band three grids give | [its crate docs](ink-study/src/lib.rs) |
-| ink-ext | `ink`: the kernel's command line and MCP server with all of the above. No parts catalog: `ink parts` belongs to a distribution that ships one. | `ink spec` |
+| ink-ext | `ink`: the kernel's command line and MCP server with all of the above. For `ink parts` and the full set of engineering tools, build the [Ink runtime](../runtime/README.md). | `ink spec` |
 
 `ink require` answers a file's `(require ...)`s cheapest source first:
 what the design states, then its parts' tables and formulas, then

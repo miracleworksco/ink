@@ -1,6 +1,28 @@
 use super::*;
 
 #[test]
+fn describe_is_read_only_over_default_mcp_and_never_invents_a_pass() {
+    let s = Scratch::new("mcp-describe");
+    let file = s.model(
+        "part.ink",
+        r#"(import "std")
+        (body rod (shape (min (max (thread-iso 6 1) (slab-z -4 4)) (cylinder-z 4 10))))
+        (body flat (shape (min (max (thread-iso 12 1.75) (box 2 2 8)) (move (box 14 16 12) -5 0 0))))"#,
+    );
+    let mut srv = Server::start_with_args(ROOT, &s, &[], &[]);
+    let (err, c) = srv.call_on(1, "ink_run", json!({"operation":"describe","input":{"file":file,"contacts":true}}));
+    assert!(!err && c.len() == 1, "{}", text(&c));
+    let row: Value = serde_json::from_str(text(&c)).unwrap();
+    assert_eq!(row["require"]["verdict"], "nothing_to_check");
+    let bodies = row["bodies"].as_array().unwrap();
+    assert_eq!(bodies.len(), 2);
+    assert!(bodies.iter().all(|b| b["features"] == json!([])), "buried helix: {row}");
+    assert_eq!(row["contacts"][0]["overlapping"], true, "{row}");
+    assert!(row["contacts"][0]["overlap"]["depth"].as_f64().is_some_and(|d| d > 0.), "{row}");
+    assert!(srv.close().success());
+}
+
+#[test]
 fn mcp_a_call_is_the_command_lines_answer() {
     let s = Scratch::new("mcp-calls");
     let shelf = fixture("shelf.ink");

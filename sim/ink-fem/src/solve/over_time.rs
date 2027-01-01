@@ -419,6 +419,7 @@ pub(super) fn transient(
             facets: surf.facets.clone(),
             samples: surf.samples.clone(),
             fix_samples: surf.fix_samples.clone(),
+            conforming: surf.conforming.clone(),
         };
         let mut holds = hold_fixes(st, model.cells, &mut again)?;
         let mut held = held_cells(st, model.cells, &mut holds)?;

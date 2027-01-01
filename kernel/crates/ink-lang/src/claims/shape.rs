@@ -143,7 +143,9 @@ pub(super) fn touches(v: &mut ModelView, a: u32, b: u32, tol: f64, res: Option<f
         return Check { evidence: Evidence::Touches { overlap, gap: Box::new(Evidence::Unexamined) }, ..over };
     }
     let gap = contact(v, a, b, tol, res);
-    let mut c = Check { note: gap.note, ..checked(gap.status, Evidence::Touches { overlap, gap: Box::new(gap.evidence) }) };
+    // What overlap the accuracy let pass. That they meet is shown only to the accuracy, so never outright.
+    let held = over.held.filter(|h| *h != Held::Outright);
+    let mut c = Check { note: gap.note, held, ..checked(gap.status, Evidence::Touches { overlap, gap: Box::new(gap.evidence) }) };
     if c.status == Status::Fails {
         c.note = Some(NOT_TOUCHING);
     }

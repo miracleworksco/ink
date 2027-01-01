@@ -1,6 +1,21 @@
 use super::*;
 
 #[test]
+fn a_film_that_counts_part_of_a_ledge_twice_is_unresolved() {
+    let grid = crate::octree::Grid::new([0.0; 3], 1.0);
+    let patch = crate::surface::Patch { lines: [0.0, 0.0, 3.0], rim: [0.0, 0.0, 0.05], ..Default::default() };
+    let film = |area| {
+        let mut covered = Coverage::default();
+        covered.add(&grid, [0.5; 3], [0.0, 0.0, 1.0], area, |p| p);
+        SurfaceMeasure::of("air", "convection", None, &covered, vec![([0; 3], patch)])
+    };
+    assert!(film(3.02).unseen().is_none());
+    let over = film(3.75);
+    assert!((over.excess - 0.7).abs() < 1e-12 && over.shortfall == 0.0, "{over:?}");
+    assert!(over.unseen().unwrap().contains("counted 0.7000 mm2 more than the line survey allows"));
+}
+
+#[test]
 fn report_name_replaces_every_load_and_fix_name() {
     let unseen_load = SurfaceMeasure {
         name: "old_press".into(),

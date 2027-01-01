@@ -37,6 +37,8 @@ const LEAST: f64 = 0.1;
 const HAIR: f64 = 5e-7;
 /// How far about its way a wire is looked for one, in its bend radius.
 const ABOUT_BENDS: f64 = 5.;
+/// The most of a bend's radius followed straight out of a lead before finding a way.
+const OUT: f64 = 1.2;
 /// Times they are settled, proven and settled again; the steps of each.
 const ROUNDS: usize = 24;
 /// Those the first of several cuts has to itself.
@@ -593,14 +595,22 @@ struct Close {
 struct Cells {
     side: f64,
     reach: f64,
-    near: HashMap<[i32; 3], Vec<u32>>,
-    // At a new pose most settles only ask about their initial runs.
-    // Keep the original grid for the first query into its margin.
-    deferred: Option<Vec<[I; 3]>>,
+    // The padded grid in partition order. A lookup into the margin
+    // must go through the same boxes as one in the initial runs.
+    order: Box<[[i32; 3]]>,
+    index: HashMap<[i32; 3], u32>,
+    // None until a run asks for the cell. Some(empty) means proven clear.
+    near: Vec<Option<Vec<u32>>>,
+    /// Last path of each wire proven clear of the parts on this grid.
+    cleared: Vec<Vec<Piece>>,
 }
 
 /// Cells kept beyond the runs of wire they are gathered for, so that they last while those move.
 const ABOUT: i32 = 2;
+
+fn cell_extent(cells: &[[i32; 3]]) -> [(i32, i32); 3] {
+    std::array::from_fn(|i| cells.iter().fold((i32::MAX, i32::MIN), |(l, h), c| (l.min(c[i]), h.max(c[i]))))
+}
 
 impl Cells {
     /// The region tested for material in these cells, including the reach past their faces.
@@ -608,7 +618,7 @@ impl Cells {
         span.map(|(l, h)| I::new(side * l as f64 - reach, side * (h + 1) as f64 + reach))
     }
 
-    fn new(router: &Router, runs: &[[I; 3]], reach: f64, defer: bool) -> Option<Self> {
+    fn new(router: &Router, runs: &[[I; 3]], reach: f64) -> Option<Self> {
         let side = 2. * reach;
         let spans: Vec<[(i32, i32); 3]> = runs.iter().map(|b| Self::span(side, *b)).collect::<Option<_>>()?;
         let wide = |(l, h): (i32, i32)| (h - l + 1 + 2 * ABOUT) as f64;
@@ -616,30 +626,15 @@ impl Cells {
             return None;
         }
         let mut cells = Vec::new();
-        let mut near = HashMap::new();
-        for [x, y, z] in spans {
-            let out = |(l, h): (i32, i32)| l - ABOUT..=h + ABOUT;
-            cells.extend(out(z).flat_map(|z| out(y).flat_map(move |y| out(x).map(move |x| [x, y, z]))));
-            if defer {
-                for z in z.0..=z.1 {
-                    for y in y.0..=y.1 {
-                        for x in x.0..=x.1 {
-                            near.insert([x, y, z], Vec::new());
-                        }
-                    }
-                }
-            }
+        for span in spans {
+            cells.extend(Self::keys(span.map(|(l, h)| (l - ABOUT, h + ABOUT))));
         }
         cells.sort_unstable();
         cells.dedup();
-        // Partition once for all obstacles. Even when omitting unused
-        // leaves, test exactly the same boxes on the way to each cell.
-        fn extent(cells: &[[i32; 3]]) -> [(i32, i32); 3] {
-            std::array::from_fn(|i| cells.iter().fold((i32::MAX, i32::MIN), |(l, h), c| (l.min(c[i]), h.max(c[i]))))
-        }
-        fn split(cells: &mut [[i32; 3]]) -> [(i32, i32); 3] {
-            let ends = extent(cells);
+        // Partition once for all obstacles, including the unused margin.
+        fn split(cells: &mut [[i32; 3]]) {
             if cells.len() > 1 {
+                let ends = cell_extent(cells);
                 let k = (0..3).max_by_key(|&i| ends[i].1 - ends[i].0).unwrap();
                 let half = cells.len() / 2;
                 cells.select_nth_unstable_by_key(half, |c| c[k]);
@@ -647,50 +642,66 @@ impl Cells {
                 split(a);
                 split(b);
             }
-            ends
         }
-        let whole = if router.fields.is_empty() { extent(&cells) } else { split(&mut cells) };
-        let active: Vec<_> = if defer { cells.iter().enumerate().filter_map(|(i, c)| near.contains_key(c).then_some(i)).collect() } else { vec![] };
-        let hits: Vec<Vec<[i32; 3]>> = (router.fields.par_iter())
+        if !router.fields.is_empty() {
+            split(&mut cells);
+        }
+        let index = cells.iter().enumerate().map(|(i, &c)| (c, i as u32)).collect();
+        let near = vec![None; cells.len()];
+        Some(Self { side, reach, order: cells.into_boxed_slice(), index, near, cleared: Vec::new() })
+    }
+
+    /// Test only the new cells on each pass. A box that leaves the grid
+    /// gets no answer, so stop at its first missing cell.
+    fn cover<'a>(&mut self, router: &Router, runs: impl IntoIterator<Item = &'a [I; 3]>) {
+        let mut active = Vec::new();
+        for b in runs {
+            let Some(span) = Self::span(self.side, *b) else { continue };
+            for &i in Self::keys(span).map_while(|c| self.index.get(&c)) {
+                let i = i as usize;
+                if self.near[i].is_none() {
+                    self.near[i] = Some(Vec::new());
+                    active.push(i);
+                }
+            }
+        }
+        if active.is_empty() || router.fields.is_empty() {
+            return;
+        }
+        active.sort_unstable();
+        // Split the requests along the original partition. Even an
+        // obstacle's plain interval on a parent can decide a lookup.
+        let cells = &self.order;
+        let whole = cell_extent(cells);
+        let hits: Vec<Vec<usize>> = (router.fields.par_iter())
             .map(|f| {
                 let (mut out, mut slots) = (Vec::new(), Vec::new());
-                let mut open = vec![(0, cells.len())];
-                while let Some((from, to)) = open.pop() {
-                    if defer && active.get(active.partition_point(|&i| i < from)).is_none_or(|&i| i >= to) {
+                let mut open = vec![(0, cells.len(), active.as_slice())];
+                while let Some((from, to, wanted)) = open.pop() {
+                    if wanted.is_empty() {
                         continue;
                     }
                     let here = &cells[from..to];
-                    let ends = if here.len() == cells.len() { whole } else { extent(here) };
-                    let at = Self::region(side, reach, ends);
-                    if here.is_empty() || eval::eval_interval_plain_in(f, &router.ctx, at, None, &mut slots).lo > 0. {
+                    let ends = if here.len() == cells.len() { whole } else { cell_extent(here) };
+                    let at = Self::region(self.side, self.reach, ends);
+                    if eval::eval_interval_plain_in(f, &router.ctx, at, None, &mut slots).lo > 0. {
                         continue;
                     }
-                    if let [cell] = here {
-                        out.push(*cell);
+                    if here.len() == 1 {
+                        out.push(from);
                         continue;
                     }
-                    let half = here.len() / 2;
-                    open.extend([(from, from + half), (from + half, to)]);
+                    let mid = (from + to) / 2;
+                    let (a, b) = wanted.split_at(wanted.partition_point(|&i| i < mid));
+                    open.extend([(from, mid, a), (mid, to, b)]);
                 }
                 out
             })
             .collect();
-        if !defer {
-            near = cells.into_iter().map(|c| (c, Vec::new())).collect();
-        }
         for (k, cells) in hits.into_iter().enumerate() {
             for c in cells {
-                near.get_mut(&c).expect("one of the cells").push(k as u32);
+                self.near[c].as_mut().unwrap().push(k as u32);
             }
-        }
-        Some(Self { side, reach, near, deferred: defer.then(|| runs.to_vec()) })
-    }
-
-    /// Restore the original padded grid before looking outside the
-    /// initial runs. Only a query outside that grid can start a new one.
-    fn fill(&mut self, router: &Router) {
-        if let Some(runs) = self.deferred.take() {
-            *self = Self::new(router, &runs, self.reach, false).expect("same spans and cell count");
         }
     }
 
@@ -700,19 +711,19 @@ impl Cells {
         ends.iter().all(|(l, h)| l.abs() < 1e9 && h.abs() < 1e9).then(|| ends.map(|(l, h)| (l as i32, h as i32)))
     }
 
+    fn keys([x, y, z]: [(i32, i32); 3]) -> impl Iterator<Item = [i32; 3]> {
+        (z.0..=z.1).flat_map(move |z| (y.0..=y.1).flat_map(move |y| (x.0..=x.1).map(move |x| [x, y, z])))
+    }
+
     /// The obstacles near a box, in order; none said where it leaves the cells.
     fn about(&self, b: [I; 3], looked: &mut [I; 3]) -> Option<Vec<u32>> {
-        let [x, y, z] = Self::span(self.side, b)?;
+        let span = Self::span(self.side, b)?;
         let mut out = Vec::new();
-        for z in z.0..=z.1 {
-            for y in y.0..=y.1 {
-                for x in x.0..=x.1 {
-                    out.extend_from_slice(self.near.get(&[x, y, z])?);
-                }
-            }
+        for c in Self::keys(span) {
+            out.extend_from_slice(self.near[*self.index.get(&c)? as usize].as_ref()?);
         }
         // A refusal only needs another try if a missing obstacle could have entered a lookup.
-        *looked = over(*looked, Self::region(self.side, self.reach, [x, y, z]), 0.);
+        *looked = over(*looked, Self::region(self.side, self.reach, span), 0.);
         out.sort_unstable();
         out.dedup();
         Some(out)
@@ -725,6 +736,9 @@ struct Space {
     lo: V3,
     step: f64,
     n: [usize; 3],
+    /// Layers omitted on each side, and how far in the distances are complete.
+    trim: usize,
+    margin: i64,
     /// How far each node is from material and of which obstacle: the square of the steps, over 16 bits of it.
     clear: Vec<u32>,
     /// Nodes a wire laid before passes.
@@ -739,9 +753,16 @@ const THROUGH: f64 = 2000.;
 /// A wire is laid with this much room about it, in its radius, where there is.
 const SNUGLY: f64 = 1.4;
 
+/// Only a lookup beyond the window can be retried. A stop ends the search even if asked just once.
+#[derive(Debug)]
+enum Miss {
+    Outside,
+    Stopped,
+}
+
 impl Space {
     /// None if it was stopped.
-    fn new(router: &Router, wires: &[&Loose], room: [I; 3], stop: StopAsked) -> Option<Self> {
+    fn new(router: &Router, wires: &[&Loose], room: [I; 3], stop: StopAsked, narrow: bool) -> Option<Self> {
         let (lo, hi) = (room.map(|r| r.lo), room.map(|r| r.hi));
         let size = sub(hi, lo);
         let (thin, thick) = wires.iter().map(|w| w.kind.radius).fold((f64::INFINITY, 0f64), |(a, b), r| (a.min(r), b.max(r)));
@@ -750,15 +771,24 @@ impl Space {
         let step = least * libm::exp2((8. * libm::log2(more.max(1.))).ceil() / 8.);
         // The nodes stand still in space, so that a wire's end moved a little finds the same way.
         let lo = lo.map(|l| (l / step).floor() * step);
-        let n: [usize; 3] = std::array::from_fn(|a| ((hi[a] - lo[a]) / step) as usize + 1);
+        let full: [usize; 3] = std::array::from_fn(|a| ((hi[a] - lo[a]) / step) as usize + 1);
+        let wide = ((WIDE * thick / step).round() as i64).clamp(5, 181);
+        // A single wire usually looks no farther than the turns out of its leads. Keep that much of the original lattice,
+        // with a margin for the distance passes. Split and sample whole blocks exactly as on the full lattice.
+        let trim = if narrow { (((ABOUT_BENDS - OUT) * wires[0].kind.bend / step) as usize).saturating_sub(wide as usize) } else { 0 };
+        let trim = trim.min((full.into_iter().min().unwrap() - 1) / 2);
+        let n = full.map(|s| s - 2 * trim);
         // Obstacle by obstacle, halving the lattice until a block has none or is small.
         let blocks: Vec<Vec<usize>> = (router.fields.par_iter())
             .map(|f| {
                 let (mut out, mut slots) = (Vec::new(), Vec::new());
-                let mut open = vec![([0; 3], n)];
+                let mut open = vec![([0; 3], full)];
                 while let Some((a, b)) = open.pop() {
                     if stop() {
                         return None;
+                    }
+                    if (0..3).any(|i| b[i] <= trim || a[i] >= full[i] - trim) {
+                        continue;
                     }
                     let at: [I; 3] = std::array::from_fn(|i| I::new(lo[i] + step * a[i] as f64, lo[i] + step * (b[i] - 1) as f64));
                     let mut choices = vec![tape::BOTH; if b.iter().zip(a).all(|(b, a)| b - a <= 16) { f.len() } else { 0 }];
@@ -771,7 +801,13 @@ impl Space {
                         let points: Vec<V3> = nodes.iter().map(|p| std::array::from_fn(|i| lo[i] + step * p[i] as f64)).collect();
                         let mut read = Vec::with_capacity(points.len());
                         eval::eval_points(&f.simplify(&choices), &router.ctx, &points, &mut read);
-                        out.extend(nodes.iter().zip(read).filter(|(_, v)| *v < 0.).map(|(p, _)| p[0] + n[0] * (p[1] + n[1] * p[2])));
+                        out.extend(nodes.into_iter().zip(read).filter_map(|(p, v)| {
+                            if !(v < 0.) || (0..3).any(|i| p[i] < trim || p[i] >= full[i] - trim) {
+                                return None;
+                            }
+                            let [x, y, z] = p.map(|i| i - trim);
+                            Some(x + n[0] * (y + n[1] * z))
+                        }));
                         continue;
                     }
                     let k = (0..3).max_by_key(|&i| b[i] - a[i]).unwrap();
@@ -785,7 +821,6 @@ impl Space {
             .collect::<Option<_>>()?;
         let all = n[0] * n[1] * n[2];
         const NONE: u32 = u16::MAX as u32;
-        let wide = ((WIDE * thick / step).round() as i64).clamp(5, 181);
         let far = ((wide * wide) as u32) << 16 | NONE;
         let mut clear = vec![far; all];
         for (k, nodes) in blocks.into_iter().enumerate() {
@@ -815,23 +850,24 @@ impl Space {
                 }
             });
         }
-        Some(Self { lo, step, n, clear, used: vec![false; all] })
+        let margin = if trim == 0 { 0 } else { trim as i64 + wide };
+        Some(Self { lo, step, n: full, trim, margin, clear, used: vec![false; all] })
     }
 
     fn node(&self, p: V3) -> [i64; 3] {
         std::array::from_fn(|i| (((p[i] - self.lo[i]) / self.step).round() as i64).clamp(0, self.n[i] as i64 - 1))
     }
 
-    fn index(&self, p: [i64; 3]) -> usize {
-        p[0] as usize + self.n[0] * (p[1] as usize + self.n[1] * p[2] as usize)
+    /// A distance reads up to `wide` nodes in each direction, including ties.
+    fn index(&self, p: [i64; 3]) -> Result<usize, Miss> {
+        if self.trim > 0 && (0..3).any(|i| p[i] < self.margin || p[i] >= self.n[i] as i64 - self.margin) {
+            return Err(Miss::Outside);
+        }
+        let [x, y, z] = p.map(|i| i as usize - self.trim);
+        Ok(x + (self.n[0] - 2 * self.trim) * (y + (self.n[1] - 2 * self.trim) * z))
     }
 
     /// How much room there is about a point for wire w, in its radius: none counts by what it comes out of there.
-    fn room(&self, w: &Loose, p: V3) -> f64 {
-        self.room_at(w, self.index(self.node(p)), || p)
-    }
-
-    /// As `room`, by the node nearest the point.
     fn room_at(&self, w: &Loose, node: usize, p: impl Fn() -> V3) -> f64 {
         let clear = self.clear[node];
         let room = ((clear >> 16) as f32).sqrt() as f64 * self.step / w.kind.radius;
@@ -846,15 +882,21 @@ impl Space {
     }
 
     /// Whether a wire is stopped on the straight from a to b.
-    fn blocks(&self, w: &Loose, a: V3, b: V3, room: f64) -> bool {
+    fn blocks(&self, w: &Loose, a: V3, b: V3, room: f64) -> Result<bool, Miss> {
         let far = norm(sub(b, a));
         let m = (far / self.step).ceil().max(1.) as usize;
-        (0..=m).map(|k| add(a, scale(sub(b, a), k as f64 / m as f64))).any(|p| self.room(w, p) < room)
+        for k in 0..=m {
+            let p = add(a, scale(sub(b, a), k as f64 / m as f64));
+            if self.room_at(w, self.index(self.node(p))?, || p) < room {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The shortest way from a to b clear for a wire this thick, keeping off
-    /// walls where it can and beside, not in, the wires before it. None if it was stopped.
-    fn way(&self, w: &Loose, a: V3, b: V3, stop: StopAsked) -> Option<Vec<V3>> {
+    /// walls where it can and beside, not in, the wires before it.
+    fn way(&self, w: &Loose, a: V3, b: V3, stop: StopAsked) -> Result<Vec<V3>, Miss> {
         use std::cmp::Reverse;
         const HOP: i64 = 2;
         let (from, to) = (self.node(a), self.node(b));
@@ -881,7 +923,7 @@ impl Space {
             // (There are millions, where it is far: seconds.)
             read += 1;
             if read % 4096 == 0 && stop() {
-                return None;
+                return Err(Miss::Stopped);
             }
             let so_far = best[at(p)].0;
             if p == to {
@@ -897,8 +939,9 @@ impl Space {
                     continue;
                 }
                 // A hop goes over a node: a thin wall may stand there.
-                let room = |p: [i64; 3]| self.room_at(w, self.index(p), || place(p));
-                let room = room(q).min(room(std::array::from_fn(|i| (p[i] + q[i]) / 2)));
+                let mid = std::array::from_fn(|i| (p[i] + q[i]) / 2);
+                let node = self.index(q)?;
+                let room = self.room_at(w, node, || place(q)).min(self.room_at(w, self.index(mid)?, || place(mid)));
                 // A crack no wider than the wire is no way to lay it, though it would go.
                 let price = if room < 1. {
                     THROUGH
@@ -906,7 +949,7 @@ impl Space {
                     0.01 * THROUGH
                 } else {
                     1. + 8. * (2. - room).max(0.).powi(2)
-                } + if self.used[self.index(q)] { 1. } else { 0. };
+                } + if self.used[node] { 1. } else { 0. };
                 let cost = so_far + (((t[0] * t[0] + t[1] * t[1] + t[2] * t[2]) as f64).sqrt() * price) as f32;
                 if cost < best[at(q)].0 {
                     best[at(q)] = (cost, d as u8);
@@ -923,18 +966,22 @@ impl Space {
         }
         way.reverse();
         way[0] = a;
-        Some(way)
+        Ok(way)
     }
 
     /// A way pulled tight: each stretch as far on as is in plain sight.
-    fn taut(&self, w: &Loose, way: Vec<V3>) -> Vec<V3> {
+    fn taut(&self, w: &Loose, way: Vec<V3>) -> Result<Vec<V3>, Miss> {
         let mut line = vec![way[0]];
         let mut i = 0;
         while i + 1 < way.len() {
-            i = (i + 2..way.len()).take_while(|&j| !self.blocks(w, way[i], way[j], SNUGLY)).last().unwrap_or(i + 1);
+            let from = way[i];
+            i += 1;
+            while i + 1 < way.len() && !self.blocks(w, from, way[i + 1], SNUGLY)? {
+                i += 1;
+            }
             line.push(way[i]);
         }
-        line
+        Ok(line)
     }
 
     /// Note where a wire is laid, for those after it.
@@ -945,7 +992,7 @@ impl Space {
             for d in 0..(2 * m + 1).pow(3) {
                 let q = [c[0] + d % (2 * m + 1) - m, c[1] + d / (2 * m + 1) % (2 * m + 1) - m, c[2] + d / (2 * m + 1).pow(2) - m];
                 if (0..3).all(|i| (0..self.n[i] as i64).contains(&q[i])) {
-                    let i = self.index(q);
+                    let i = self.index(q).expect("several wires have the full lattice");
                     self.used[i] = true;
                 }
             }
@@ -1219,7 +1266,7 @@ impl<'a> Loom<'a> {
         let near = (1. + SOFT + SKIN) * widest + gap;
         let runs = stretches(&strands, &x).1;
         let looked = runs.iter().fold(NOWHERE, |all, b| over(all, *b, near));
-        let cells = Cells::new(router, &runs, near, moves && last.is_some()).ok_or(Trouble::Many)?;
+        let cells = Cells::new(router, &runs, near).ok_or(Trouble::Many)?;
         Ok(Self {
             pushed: vec![0.; x.len()],
             router,
@@ -1278,17 +1325,15 @@ impl<'a> Loom<'a> {
     fn gather(&mut self) -> Result<(), Trouble> {
         let mut old: HashMap<(usize, usize, usize), Close> = self.closes.drain(..).map(|c| ((c.field, c.wire, c.seg), c)).collect();
         let (runs, boxes) = stretches(&self.strands, &self.x);
-        let mut about = |cells: &Cells| boxes.iter().map(|b| cells.about(*b, &mut self.looked)).collect::<Option<Vec<_>>>();
-        let mut near = about(&self.cells);
-        if near.is_none() && self.cells.deferred.is_some() {
-            self.cells.fill(self.router);
-            near = about(&self.cells);
-        }
-        let near = match near {
+        let mut about = |cells: &mut Cells| {
+            cells.cover(self.router, &boxes);
+            boxes.iter().map(|b| cells.about(*b, &mut self.looked)).collect::<Option<Vec<_>>>()
+        };
+        let near = match about(&mut self.cells) {
             Some(near) => near,
             None => {
-                self.cells = Cells::new(self.router, &boxes, self.cells.reach, false).ok_or(Trouble::Many)?;
-                about(&self.cells).ok_or(Trouble::Many)?
+                self.cells = Cells::new(self.router, &boxes, self.cells.reach).ok_or(Trouble::Many)?;
+                about(&mut self.cells).ok_or(Trouble::Many)?
             }
         };
         for (&(wire, seg, n), near) in runs.iter().zip(near) {
@@ -2365,8 +2410,15 @@ impl<'a> Loom<'a> {
 
     /// What is wrong with these arcs, and where a wire came too near a part.
     fn faults(&mut self, paths: &[Vec<Piece>], quick: bool) -> (Vec<Trouble>, Vec<(usize, V3)>) {
-        self.cells.fill(self.router);
+        // While the others settle, a wire can keep its exact arcs.
+        // Its checks against the parts (and where they looked) still
+        // hold on the same grid. Always check the other wires again.
+        let reuse = !quick && paths.len() > 1 && !self.router.fields.is_empty();
+        if reuse {
+            self.cells.cleared.resize_with(paths.len(), Vec::new);
+        }
         let bounds: Vec<Vec<[I; 3]>> = paths.iter().map(|p| p.iter().map(|q| q.bounds(0.)).collect()).collect();
+        self.cells.cover(self.router, bounds.iter().flatten());
         let mut looked = vec![NOWHERE; paths.len()];
         let found: Vec<(Vec<Trouble>, Vec<(usize, V3)>)> = looked
             .par_iter_mut()
@@ -2391,9 +2443,12 @@ impl<'a> Loom<'a> {
                     let meet = path.iter().zip(&bounds[w]).find(|(p, b)| paths[v].iter().zip(&bounds[v]).any(|(q, c)| near(b, c) && !apart(**p, *q, gap, 0., 30)));
                     out.extend(meet.map(|(p, _)| Trouble::Wires(w, v, p.a)));
                 }
+                if reuse && same_path(path, &self.cells.cleared[w]) {
+                    return (out, pins);
+                }
                 let reach = radius + self.gap;
                 let (mut slots, mut choices, mut at) = (Vec::new(), Vec::new(), 0.);
-                for p in path {
+                for (p, &b) in path.iter().zip(&bounds[w]) {
                     // Enough to go on with: it is not at its place yet.
                     if pins.len() >= 12 {
                         break;
@@ -2401,12 +2456,13 @@ impl<'a> Loom<'a> {
                     if quick && (self.stop)() {
                         return (vec![Trouble::Stopped], pins);
                     }
-                    let near = self.cells.about(p.bounds(0.), seen).unwrap_or_else(|| (0..self.router.fields.len() as u32).collect());
+                    let near = self.cells.about(b, seen).unwrap_or_else(|| (0..self.router.fields.len() as u32).collect());
+                    let padded = p.bounds(reach);
                     for k in near.into_iter().map(|k| k as usize) {
                         let field = &*self.router.fields[k];
                         choices.clear();
                         choices.resize(field.len(), tape::BOTH);
-                        if eval::eval_interval_plain_in(field, &router.ctx, p.bounds(reach), Some(choices.as_mut_slice()), &mut slots).lo > 0. {
+                        if eval::eval_interval_plain_in(field, &router.ctx, padded, Some(choices.as_mut_slice()), &mut slots).lo > 0. {
                             continue;
                         }
                         // During a drag, a box we cannot separate at once
@@ -2414,9 +2470,9 @@ impl<'a> Loom<'a> {
                         if quick {
                             return (vec![Trouble::Stopped], pins);
                         }
-                        let field = field.simplify(&choices);
                         let [first, last] = wire.socket(k);
                         if let Some(q) = inside(*p, first - at, self.lengths[w] - last - at) {
+                            let field = field.simplify(&choices);
                             // Looked at first, which finds most of what is wrong; proven where that finds nothing.
                             let spots = dotted(&[q], 0.5 * radius);
                             let seen = surfaces(&field, &router.ctx, &spots, 1.2 * reach, radius).0;
@@ -2440,7 +2496,10 @@ impl<'a> Loom<'a> {
             })
             .collect();
         let (mut out, mut pins) = (Vec::new(), Vec::new());
-        for ((t, p), seen) in found.into_iter().zip(looked) {
+        for (w, ((t, p), seen)) in found.into_iter().zip(looked).enumerate() {
+            if reuse && p.is_empty() {
+                self.cells.cleared[w].clone_from(&paths[w]);
+            }
             self.looked = over(self.looked, seen, 0.);
             out.extend(t);
             pins.extend(p);
@@ -2641,6 +2700,15 @@ pub fn in_line(a: Port, b: Port) -> bool {
     dot(a.exit, along) >= 1. - 1e-9 && dot(b.exit, along) <= 1e-9 - 1.
 }
 
+/// The very same arcs, down to the sign of a zero.
+fn same_path(a: &[Piece], b: &[Piece]) -> bool {
+    let bits = |&Piece { a, b, arc }: &Piece| {
+        let bend = arc.map(|(c, n, r, t)| (c.map(f64::to_bits), n.map(f64::to_bits), r.to_bits(), t.to_bits()));
+        (a.map(f64::to_bits), b.map(f64::to_bits), bend)
+    };
+    a.len() == b.len() && a.iter().map(bits).eq(b.iter().map(bits))
+}
+
 /// What stops a piece, of what is not shown to be clear of it. A taut wire is one piece from end to end, and each has only so
 /// many cells to be shown clear by: so it is taken in lengths.
 fn barred(router: &Router, field: &Tape, p: Piece, reach: f64) -> Option<V3> {
@@ -2662,13 +2730,10 @@ fn goes_straight(router: &Router, w: &Loose) -> bool {
     })
 }
 
-/// Where each wire is laid before it is let go. The space about them is looked
-/// at where they are, wires that come near each other together.
-fn lay_out(router: &Router, wires: &[Loose], down: V3, stop: StopAsked) -> Result<Vec<Vec<V3>>, Trouble> {
-    let mut rooms: Vec<(Vec<usize>, [I; 3])> = Vec::new();
+/// None is longer than the solver draws, nor the way it is to go.
+fn sized(wires: &[Loose]) -> Result<(), Trouble> {
     for (i, w) in wires.iter().enumerate() {
-        let through = w.through();
-        let way = through.windows(2).map(|p| norm(sub(p[1], p[0]))).sum::<f64>();
+        let way = w.through().windows(2).map(|p| norm(sub(p[1], p[0]))).sum::<f64>();
         // (Its way is looked for in steps as fine as its bend: first, or one of 500 m takes all the memory there is.)
         let (length, most) = (w.cut(way), LONGEST * w.kind.bend);
         w.drawable(i, length)?;
@@ -2678,7 +2743,17 @@ fn lay_out(router: &Router, wires: &[Loose], down: V3, stop: StopAsked) -> Resul
             let needs = w.a.lead + norm(sub(end, start)) + w.b.lead;
             return Err(if length < needs { Trouble::Short(i, needs, length) } else { Trouble::Far { wire: i, way, most } });
         }
-        let mut room = (vec![i], bounds(&through).map(|b| I::new(b.lo - ABOUT_BENDS * w.kind.bend, b.hi + ABOUT_BENDS * w.kind.bend)));
+    }
+    Ok(())
+}
+
+/// Where each wire is laid before it is let go. The space about them is looked
+/// at where they are, wires that come near each other together.
+fn lay_out(router: &Router, wires: &[Loose], down: V3, stop: StopAsked) -> Result<Vec<Vec<V3>>, Trouble> {
+    sized(wires)?;
+    let mut rooms: Vec<(Vec<usize>, [I; 3])> = Vec::new();
+    for (i, w) in wires.iter().enumerate() {
+        let mut room = (vec![i], bounds(&w.through()).map(|b| I::new(b.lo - ABOUT_BENDS * w.kind.bend, b.hi + ABOUT_BENDS * w.kind.bend)));
         // Take in every room this one meets, till it meets none.
         while let Some(k) = rooms.iter().position(|(_, b)| (0..3).all(|a| b[a].lo <= room.1[a].hi && room.1[a].lo <= b[a].hi)) {
             let (also, b) = rooms.remove(k);
@@ -2691,16 +2766,29 @@ fn lay_out(router: &Router, wires: &[Loose], down: V3, stop: StopAsked) -> Resul
     for (mut on, room) in rooms {
         on.sort_unstable();
         let all: Vec<&Loose> = on.iter().map(|&w| &wires[w]).collect();
-        let mut space = if router.fields.is_empty() { None } else { Some(Space::new(router, &all, room, stop).ok_or(Trouble::Stopped)?) };
+        let build = |narrow| Space::new(router, &all, room, stop, narrow).ok_or(Trouble::Stopped);
+        let mut space = if router.fields.is_empty() { None } else { Some(build(on.len() == 1)?) };
         for w in on {
-            out[w] = laid(&wires[w], down, space.as_mut().map(|space| (router, space)), stop).ok_or(Trouble::Stopped)?;
+            let lay = |space: &Option<Space>| laid(&wires[w], down, space.as_ref().map(|space| (router, space)), stop);
+            out[w] = loop {
+                match lay(&space) {
+                    Ok(path) => break path,
+                    Err(Miss::Stopped) => return Err(Trouble::Stopped),
+                    Err(Miss::Outside) => {
+                        drop(space.take());
+                        space = Some(build(false)?);
+                    }
+                }
+            };
             if let Some(space) = &mut space {
                 let r = wires[w].kind.radius;
                 // A detour along a large bend can dwarf the distance between ends.
                 if out[w].windows(2).any(|s| norm(sub(s[1], s[0])) / r > POINTS) {
                     return Err(Trouble::Many);
                 }
-                space.use_up(&out[w], r);
+                if all.len() > 1 {
+                    space.use_up(&out[w], r);
+                }
             }
         }
     }
@@ -2710,7 +2798,7 @@ fn lay_out(router: &Router, wires: &[Loose], down: V3, stop: StopAsked) -> Resul
 /// Where a wire is laid before it is let go: from lead to lead through its
 /// stops. With none, one sweep between the leads, bowed a little the way its weight pulls. What of that a part stops goes the
 /// shortest way round it.
-fn laid(w: &Loose, down: V3, space: Option<(&Router, &mut Space)>, stop: StopAsked) -> Option<Vec<V3>> {
+fn laid(w: &Loose, down: V3, space: Option<(&Router, &Space)>, stop: StopAsked) -> Result<Vec<V3>, Miss> {
     let [start, end] = w.ends();
     let free = if let Cut::To(l) = w.length { l - w.a.lead - w.b.lead } else { 1.1 * norm(sub(end, start)) };
     let mut line = vec![start];
@@ -2735,18 +2823,36 @@ fn laid(w: &Loose, down: V3, space: Option<(&Router, &mut Space)>, stop: StopAsk
     }
     line.push(end);
     if let Some((router, space)) = space {
-        let stopped = |line: &[V3]| line.windows(2).any(|s| space.blocks(w, s[0], s[1], SNUGLY));
-        if w.stops.is_empty() && stopped(&line) {
-            line = vec![start, end];
+        if w.stops.is_empty() {
+            for s in line.windows(2) {
+                if space.blocks(w, s[0], s[1], SNUGLY)? {
+                    line = vec![start, end];
+                    break;
+                }
+            }
         }
         // A way is looked for from where the wire has come clear of its lead: its end faces that way.
-        let from = |e: V3, d: V3| (1..=4).map(|k| add(e, scale(d, 0.3 * k as f64 * w.kind.bend))).take_while(|p| !space.blocks(w, e, *p, SNUGLY)).last().unwrap_or(e);
+        let from = |e: V3, d: V3| -> Result<V3, Miss> {
+            let mut last = e;
+            for k in 1..=4 {
+                let p = add(e, scale(d, (OUT / 4.) * k as f64 * w.kind.bend));
+                if space.blocks(w, e, p, SNUGLY)? {
+                    break;
+                }
+                last = p;
+            }
+            Ok(last)
+        };
         if w.stops.is_empty() && line.len() == 2 {
-            line = vec![start, from(start, w.a.exit), from(end, w.b.exit), end];
+            line = vec![start, from(start, w.a.exit)?, from(end, w.b.exit)?, end];
         }
         let mut whole = vec![start];
         for s in line.windows(2) {
-            if w.stops.is_empty() && line.len() > 4 || !stopped(s) { whole.push(s[1]) } else { whole.extend(space.taut(w, space.way(w, s[0], s[1], stop)?).into_iter().skip(1)) }
+            if w.stops.is_empty() && line.len() > 4 || !space.blocks(w, s[0], s[1], SNUGLY)? {
+                whole.push(s[1]);
+            } else {
+                whole.extend(space.taut(w, space.way(w, s[0], s[1], stop)?)?.into_iter().skip(1));
+            }
         }
         line = whole;
         // Snug places are kept out of, and a way round one may be longer than the wire is, or than it is to be. Where the
@@ -2759,7 +2865,7 @@ fn laid(w: &Loose, down: V3, space: Option<(&Router, &mut Space)>, stop: StopAsk
             line = vec![start, end];
         }
     }
-    Some(line)
+    Ok(line)
 }
 
 /// The part's nearest material by each point, as a plane, and the least it is
@@ -3379,7 +3485,18 @@ pub(super) fn settle(
         no.looked = Some([b.map(|b| b.lo), b.map(|b| b.hi)]);
         no
     };
-    let layout = lay_out(router, &wires, down, stop).map_err(|no| all_looked(no.into()))?;
+    let no = |trouble: Trouble| all_looked(trouble.into());
+    sized(&wires).map_err(no)?;
+    // Whether one of a given length can turn is by its ends alone, however it is laid: asked before the space is looked at, which is
+    // most of the work. (As far as the first whose length is by its way: of several, the first is told.)
+    for (i, w) in wires.iter().enumerate() {
+        match w.length {
+            Cut::To(long) if !unsaid(i) && !ruled::turns(w, long) => return Err(no(Trouble::Turn(i, long))),
+            Cut::To(_) if !unsaid(i) => {}
+            _ => break,
+        }
+    }
+    let layout = lay_out(router, &wires, down, stop).map_err(no)?;
     let cut = |round: usize, longer: &[(usize, f64)]| {
         let mut wires = wires.clone();
         if round > 0 {
@@ -3750,16 +3867,22 @@ mod tests {
     fn deferred_cells_give_the_same_obstacles_in_order_even_in_the_margin() {
         let router = open(vec![block([-1.; 3], [1.; 3], 1.), block([4.; 3], [5.; 3], 1.), block([0.; 3], [6.; 3], 1.)]);
         let runs = [[I::new(-1., 1.); 3], [I::new(2., 3.); 3]];
-        let full = Cells::new(&router, &runs, 1., false).unwrap();
-        let mut cells = Cells::new(&router, &runs, 1., true).unwrap();
+        let mut full = Cells::new(&router, &runs, 1.).unwrap();
+        let all: Vec<_> = full.order.iter().map(|c| c.map(|i| I::point(2. * i as f64 + 1.))).collect();
+        full.cover(&router, &all);
+        let mut cells = Cells::new(&router, &runs, 1.).unwrap();
+        cells.cover(&router, &runs);
         let mut seen = NOWHERE;
         for b in runs {
             assert_eq!(cells.about(b, &mut seen), full.about(b, &mut seen));
         }
         let margin = [I::point(4.5); 3];
         assert!(cells.about(margin, &mut seen).is_none());
-        cells.fill(&router);
+        let outside = [I::point(-100.); 3];
+        cells.cover(&router, &[outside, margin, margin]);
+        assert!(cells.about(outside, &mut seen).is_none());
         assert_eq!(cells.about(margin, &mut seen), Some(vec![1, 2]));
+        cells.cover(&router, &all);
         assert_eq!(cells.near, full.near);
     }
 
@@ -3768,14 +3891,17 @@ mod tests {
         // Two cells across zero, each 2 mm wide. The grid also holds unused cells on either side.
         let run = [I::new(-0.1, 0.1), I::point(1.), I::point(1.)];
         let mut seen = NOWHERE;
-        let cells = Cells::new(&open(vec![]), &[run], 1., false).unwrap();
+        let empty = open(vec![]);
+        let mut cells = Cells::new(&empty, &[run], 1.).unwrap();
+        cells.cover(&empty, &[run]);
         assert!(cells.about(run, &mut seen).unwrap().is_empty());
         // Moving a part into the reach of either cell must invalidate the old search.
         for x in [-3.5, -2.5, 2.5, 3.5] {
             let part = block([x - 0.1, 0., 0.], [x + 0.1, 1., 1.], 1.);
             let router = open(vec![part.clone()]);
             let again = eval::eval_interval_plain_in(&part, &router.ctx, seen, None, &mut Vec::new()).lo <= 0.;
-            let moved = Cells::new(&router, &[run], 1., false).unwrap();
+            let mut moved = Cells::new(&router, &[run], 1.).unwrap();
+            moved.cover(&router, &[run]);
             assert_eq!(again, !moved.about(run, &mut seen).unwrap().is_empty());
             assert_eq!(again, x.abs() < 3.);
         }
@@ -3788,6 +3914,21 @@ mod tests {
     /// Between clamps this far apart, facing, level, with leads of 4.
     fn level(y: f64, far: f64, kind: Kind, length: f64) -> Loose {
         Loose { a: port([-4., y, 0.], [1., 0., 0.], 4.), b: port([far + 4., y, 0.], [-1., 0., 0.], 4.), kind, length: Cut::To(length), stops: vec![], enters: vec![] }
+    }
+
+    // The top wire swings from hanging clear to crossing the taut one
+    // and hitting the wall. The taut wire has not changed at all.
+    #[test]
+    fn a_wire_clear_of_the_parts_can_still_meet_its_neighbour() {
+        let wires = [level(0., 32., F24, 40.), level(3., 32., F24, 43.)];
+        let router = open(vec![block([10., -7., -1.], [22., -1., 1.], 1.)]);
+        let mut loom = Loom::new(&router, &wires, &[], DOWN, 0., &|| false).unwrap();
+        let hang = |down| settle(&open(vec![]), &wires[1..], &[], down, 0.).unwrap().paths.remove(0);
+        let mut paths = [alone(wires[0].clone(), vec![]).unwrap(), hang(DOWN)];
+        assert!(loom.faults(&paths, false).0.is_empty());
+        paths[1] = hang([0., -1., 0.]);
+        let (faults, pins) = loom.faults(&paths, false);
+        assert!(matches!(faults[..], [Trouble::Wires(0, 1, _), Trouble::Part(1, at, 0, true), ..] if pins[0] == (1, at)), "{faults:?}");
     }
 
     /// Of two wires that cannot be drawn the first is named, though the other fails sooner: it is the one laid first then.
@@ -4274,6 +4415,42 @@ mod tests {
         assert!(matches!(lay_out(&router, &apart, DOWN, &|| panic!("a way is looked for")), Err(Trouble::Short(0, 50008., 100.))));
         let many: Vec<Loose> = (0..400).map(|i| level(3. * i as f64, 1000., F24, 1100.)).collect();
         assert!(matches!(settle(&router, &many, &[], DOWN, 0.).map(|_| ()), Err(Trouble::Many)));
+    }
+
+    /// The same obstacle and distance at every node we use, including ties and obstacles in the margin.
+    /// A detour beyond those nodes starts again on the full lattice.
+    #[test]
+    fn a_window_of_the_lattice_gives_the_same_way() {
+        let wire = level(0., 20., F24, 44.);
+        let room = bounds(&wire.through()).map(|b| I::new(b.lo - ABOUT_BENDS * F24.bend, b.hi + ABOUT_BENDS * F24.bend));
+        let router = open(vec![block([9., -8., -8.], [11., 8., 8.], 1.), block([5., 5., -1.], [10., 6., 1.], 1.)]);
+        let build = |narrow| Space::new(&router, &[&wire], room, &|| false, narrow).unwrap();
+        let (part, full) = (build(true), build(false));
+        assert!(part.clear.len() < full.clear.len());
+        let [x, y, z] = part.n.map(|n| part.margin..n as i64 - part.margin);
+        assert!(part.index(part.node([0.; 3])).is_ok());
+        for i in x {
+            for j in y.clone() {
+                for k in z.clone() {
+                    let p = [i, j, k];
+                    assert_eq!(part.clear[part.index(p).unwrap()], full.clear[full.index(p).unwrap()]);
+                }
+            }
+        }
+        let way = |space| laid(&wire, DOWN, Some((&router, space)), &|| false);
+        assert!(matches!(way(&part), Err(Miss::Outside)));
+        assert_eq!(lay_out(&router, std::slice::from_ref(&wire), DOWN, &|| false).unwrap()[0], way(&full).unwrap());
+    }
+
+    /// One of a given length that no curve within its bend is, among parts: told by its ends, and no way is looked for.
+    #[test]
+    fn one_that_cannot_turn_looks_for_no_way() {
+        let router = open(vec![block([-20., -20., -30.], [80., 20., -10.], 1.)]);
+        let aside = |length| Loose { b: port([30., 20., 0.], [-1., 0., 0.], 4.), kind: Kind { bend: 17.5, ..F24 }, ..level(0., 0., F24, length) };
+        let refused =
+            |wires: &[Loose]| super::settle(&router, wires, &[], DOWN, 0., &|| panic!("a way is looked for"), 1, |_, _| {}, |_| false, false).map(|_| ()).unwrap_err().trouble;
+        assert!(matches!(refused(&[aside(45.)]), Trouble::Turn(0, 45.)));
+        assert!(matches!(refused(&[level(9., 72., F24, 90.), aside(45.)]), Trouble::Turn(1, 45.)));
     }
 
     /// A lead of no length still says which way a taut wire leaves; and what a

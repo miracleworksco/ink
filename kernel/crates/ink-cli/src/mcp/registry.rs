@@ -30,8 +30,15 @@ fn direct(id: &str) -> String {
 }
 
 impl Operation {
+    // The manifest describes files. For these actions only the normalized options settle
+    // which tool may run a call (call::goes_live).
+    fn on_tool(&self, write: bool) -> bool {
+        self.write == write || (write && matches!(self.id.as_str(), "pcb.check" | "pcb.search"))
+    }
+
     fn tool(&self) -> String {
-        if self.write {
+        // With no sources, pcb.search includes JLCPCB.
+        if self.write || self.id == "pcb.search" {
             WRITE.into()
         } else if FRONT.contains(&self.id.as_str()) {
             direct(&self.id)
@@ -71,8 +78,11 @@ impl Operation {
             }
             "interfere" => json!({"verification_scope":"object","all_pairs_proven_clear":"boolean"}),
             "require" => json!({"all_yes":"boolean","requirements":"array"}),
+            "describe" => json!({"bbox":"enclosure and slack in mm","volume":"sum of body volumes in mm³","bodies":"placed feature hints and sampled topology",
+                "unresolved_regions":"unresolved mesh regions across placements","require":"file claims with evidence and warnings",
+                "contacts":"optional pairwise distances and overlap evidence"}),
             "spec" | "std" | "help" => json!({"content":"text"}),
-            "render" => json!({"content":"image","warnings":"array","left_out":"array"}),
+            "render" => json!({"content":"image","warnings":"array","left_out":"array","not_checked":"checks omitted in picture-only mode"}),
             "drawing" => json!({
                 "passed":"Check even when files exist. A sheet can omit hole callouts.",
                 "files":"For one sheet open files.pdf and, with dpi, files.png. Check projection and size_mm against the revision.",
@@ -82,9 +92,13 @@ impl Operation {
             _ => json!({"content":"object"}),
         };
         let example = if matches!(self.tool().as_str(), RUN | WRITE) { json!({"operation":self.id,"input":self.example}) } else { self.example.clone() };
-        json!({"id":self.id,"cli_path":path,"mcp_tool":self.tool(),"summary":self.summary,
+        let mut description = json!({"id":self.id,"cli_path":path,"mcp_tool":self.tool(),"summary":self.summary,
             "effect":if self.network {"network"} else if self.write {"write"} else {"read"},
-            "writes":self.write,"available":true,"flags":flags,"input_schema":self.input,"result":result,"examples":[example]})
+            "writes":self.write,"available":true,"flags":flags,"input_schema":self.input,"result":result,"examples":[example]});
+        if let Some(formats) = OUTPUT_FORMATS.get().and_then(|formats| formats(&self.id)) {
+            description["output_formats"] = formats;
+        }
+        description
     }
 
     fn call(&self, input: &J) -> Result<J, String> {
@@ -143,7 +157,9 @@ impl Operation {
                     words.push(extra);
                 }
                 if !words.is_empty() {
-                    call["query"] = json!(words.join(" "));
+                    // A STEP action takes paths, each already one argument.
+                    // Keep their spaces intact all the way to the exporter.
+                    call["query"] = if self.cmd == "step" { json!(words) } else { json!(words.join(" ")) };
                 }
             }
             _ => {}
@@ -208,11 +224,16 @@ fn native(cmd: &'static str, write: bool) -> Operation {
         }
         "parts" if !write => {
             summary = "Search by keywords, units and fields (bore=5). Use import paths for batch info.";
-            for key in ["strict", "family", "limit", "offset"] {
-                props.insert(key.into(), ops::schema(cmd, key));
+            // Native search inherits its read options. Older external catalogs have no option table.
+            if opts.is_empty() {
+                props.retain(|k, _| matches!(k.as_str(), "require_proven" | "timeout_s"));
+                for key in ["strict", "family", "limit", "offset", "with"] {
+                    props.insert(key.into(), ops::schema(cmd, key));
+                }
             }
             props.insert("query".into(), json!({"type":"string"}));
-            props.retain(|k, _| matches!(k.as_str(), "query" | "require_proven" | "strict" | "family" | "limit" | "offset" | "timeout_s"));
+            props.remove("help");
+            props.remove("fields");
             input["required"] = json!([]);
             example = json!({"query":"608 bearing","strict":true});
         }
@@ -282,7 +303,7 @@ fn registry() -> Vec<Operation> {
                     "timeout_s":{"type":"number","exclusiveMinimum":0}}),
                     &["paths"],
                 ),
-                example: json!({"paths":["parts/fastener/ISO4762-M3x8.ink"]}),
+                example: json!({"paths":["parts/FAMILY/NAME.ink"]}),
             });
         }
     }
@@ -349,13 +370,13 @@ pub fn defaults() -> Vec<J> {
         .collect();
     for write in [false, true] {
         let summary = if write {
-            "Export files or change state. Get the operation and input schema from ink_help."
+            "Export files or change state. Get explicit approval before contacting suppliers. Get the operation and input schema from ink_help."
         } else {
             "Run a specialist read. Get the operation and input schema from ink_help."
         };
-        let ids: Vec<_> = all().iter().filter(|o| o.write == write && (write || !FRONT.contains(&o.id.as_str()))).map(|o| &o.id).collect();
+        let ids: Vec<_> = all().iter().filter(|o| o.on_tool(write) && (write || !FRONT.contains(&o.id.as_str()))).map(|o| &o.id).collect();
         let schema = object(json!({"operation":{"type":"string","enum":ids},"input":{"type":"object"}}), &["operation", "input"]);
-        tools.push(declaration(if write { WRITE } else { RUN }, summary, schema, write, all().iter().any(|o| o.write == write && o.network)));
+        tools.push(declaration(if write { WRITE } else { RUN }, summary, schema, write, all().iter().any(|o| o.on_tool(write) && o.network)));
     }
     tools
 }
@@ -373,7 +394,7 @@ pub fn route(name: &str, args: &J) -> Option<Result<(J, Option<bool>), String>> 
         }
         let id = args["operation"].as_str().unwrap_or_default();
         let Some(op) = find(id) else { return Some(Err(format!("Unknown operation '{id}'. Use ink_help for available operations."))) };
-        if op.write != write {
+        if !op.on_tool(write) {
             return Some(Err(format!("Use {} for {id}.", op.tool())));
         }
         (op, &args["input"])
@@ -381,6 +402,12 @@ pub fn route(name: &str, args: &J) -> Option<Result<(J, Option<bool>), String>> 
         (FRONT.iter().find(|id| direct(id) == name).and_then(|id| find(id))?, args)
     };
     Some(op.call(input).map(|a| (a, Some(write))))
+}
+
+/// File formats from the linked exporters, computed only when describing the operation.
+static OUTPUT_FORMATS: OnceLock<fn(&str) -> Option<J>> = OnceLock::new();
+pub fn set_output_formats(formats: fn(&str) -> Option<J>) {
+    let _ = OUTPUT_FORMATS.set(formats);
 }
 
 /// Plugin metadata supplied by distributions which link the action parser.
@@ -429,7 +456,7 @@ fn specialist_from(specs: &[ActionSpec], cmd: &'static str, action: Option<&'sta
     let has_file = match cmd {
         "verify" => !matches!(a, "doctor" | "help"),
         "step" => !matches!(a, "guide" | "help"),
-        "print" => matches!(a, "fit" | "slice" | "submit"),
+        "print" => matches!(a, "fit" | "slice" | "nest" | "submit"),
         "drawing" => true,
         "bom" => a != "help",
         "buy" => matches!(a, "plan" | "export"),
@@ -471,13 +498,16 @@ fn specialist_from(specs: &[ActionSpec], cmd: &'static str, action: Option<&'sta
             ("buy", "export") => ("out target bench", "no-bench auto-pcb skip-volume live live-catalog"),
             ("buy", "vendors") => ("", ""),
             ("buy", "preflight" | "quote") => ("vendor dir manifest sku material dims qty color thickness-mm bends", ""),
-            ("print", "fit") => ("machine target", ""),
+            ("pcb", "search") => ("args sources limit", "verbose"),
+            ("pcb", "import") => ("args dir out root", "tscircuit"),
+            ("pcb", "check" | "build" | "export") => ("file args contract root", "parts-engine no-parts-engine"),
+            ("print", "fit") => ("machine target param", ""),
             ("print", "slice") => ("machine material intent target gcode gcode-3mf plan report preview-html preview-svg preview-layer", "supports adaptive arachne"),
             ("print", "submit") => ("printer", "supports"),
             ("print", "queue" | "status") => ("printer", ""),
             ("print", _) => ("", ""),
             ("drawing", _) => ("target section out sheet scale projection png dpi thread datum gdt profile-z dxf", ""),
-            ("step", "export") => ("args target param t threads schema backend tol vol-tol samples", "freeform no-verify allow-unverified"),
+            ("step", "export") => ("args out target param t threads schema backend tol vol-tol samples", "freeform no-verify allow-unverified"),
             ("step", "import") => ("args solid tol backend vol-tol samples attr", "assembly no-frames no-verify no-keep-step"),
             ("step", "verify") => ("args solid target param t tol vol-tol samples per-face-min res mass-res seed threads backend", "require-analytic freeform allow-untessellated"),
             ("step", "inspect") => ("deflection backend", ""),
@@ -494,13 +524,13 @@ fn specialist_from(specs: &[ActionSpec], cmd: &'static str, action: Option<&'sta
             match key {
                 "param" | "part" | "ignore" | "setups" | "add-capability" | "remove-capability" | "sliding" | "ignore-pair" | "keepout-box" | "keepout-cyl" | "group"
                 | "prefer" | "thread" | "datum" | "gdt" => json!({"type":["string","array"],"items":{"type":"string"}}),
-                "note" | "fit" if cmd == "drawing" => json!({"type":["string","array"],"items":{"type":"string"}}),
+                "note" | "fit" | "revision" if cmd == "drawing" => json!({"type":["string","array"],"items":{"type":"string"}}),
                 // A firmware command's words, and each command, init message or switch event a sim schedules.
                 "firmware" | "command" | "init" | "switch" if cmd == "hw" => json!({"type":["string","array"],"items":{"type":"string"}}),
                 "process" if cmd == "verify" => json!({"type":"string","enum":ink::lang::fabrication::Process::names().collect::<Vec<_>>()}),
                 "schema" if cmd == "step" => json!({"type":"string","enum":["AP203","AP214IS","AP242DIS"]}),
                 "threads" if cmd == "step" => json!({"type":"string","enum":["refuse","tap-drill","nominal"]}),
-                "backend" if cmd == "step" => json!({"type":"string","enum":["solidcore","occt"]}),
+                "backend" if cmd == "step" => json!({"type":"string","enum":["solidcore"]}),
                 "vol-tol" => json!({"type":["number","string"],"x-unit":"%"}),
                 "solid" | "seed" | "bends" => json!({"type":"integer","minimum":0}),
                 "mass-res" | "res" | "deflection" | "thickness-mm" | "profile-z" | "tol" | "min-clearance" | "max-dist" | "min-wall" | "nozzle" | "min-bend-radius"
@@ -514,6 +544,7 @@ fn specialist_from(specs: &[ActionSpec], cmd: &'static str, action: Option<&'sta
                 "projection" if cmd == "drawing" => json!({"type":"string","description":"Use first for the top view below the front or third (default) for above."}),
                 "decimal" if cmd == "drawing" => json!({"type":"string","description":"Use comma for ISO 129-1 or point (default)."}),
                 "dpi" => json!({"type":["number","string"]}),
+                "args" if cmd == "step" => json!({"type":"string","description":"One path after the input file."}),
                 "args" => json!({"type":"string","description":"Positional words after the file."}),
                 _ => json!({"type":"string"}),
             }
@@ -538,7 +569,7 @@ fn specialist_from(specs: &[ActionSpec], cmd: &'static str, action: Option<&'sta
         ("buy", "export") => &[("out", "orders")],
         ("buy", "quote" | "preflight") => &[("vendor", "wcp")],
         ("step", "verify") => &[("args", "model.step")],
-        ("step", "export") => &[("args", "model.step")],
+        ("step", "export") => &[("out", "model.step")],
         ("step", "import") => &[("args", "model.ink")],
         ("print", "submit" | "queue" | "status") => &[("printer", "bench")],
         ("drawing", _) => &[("out", "drawings")],
@@ -557,6 +588,7 @@ fn specialist_from(specs: &[ActionSpec], cmd: &'static str, action: Option<&'sta
     // carts; an output folder, a package folder, every part's package, or a named DXF (all a cut
     // profile writes). Each set alone is enough.
     let alternatives: Option<(&str, &[&[&str]])> = match (cmd, a) {
+        ("step", "export") => Some(("oneOf", &[&["out"], &["args"]])),
         ("buy", "plan" | "export") if props.get("bom").is_some() => Some(("oneOf", &[&["file"], &["bom"]])),
         ("bom", "export") if props.get("vendor-csv").is_some() => Some(("anyOf", &[&["out"], &["vendor-csv"]])),
         ("drawing", _) if props.get("package").is_some() => Some(("anyOf", &[&["out"], &["package"], &["all-parts"], &["dxf"]])),
@@ -567,10 +599,9 @@ fn specialist_from(specs: &[ActionSpec], cmd: &'static str, action: Option<&'sta
     }
     if matches!(id.as_str(), "buy.quote" | "buy.preflight") {
         example["sku"] = json!("WCP-0995");
-        // (Without --live nothing leaves the machine, and over MCP there is no --live.)
         summary = match a {
-            "quote" => "What does one vendor charge for this part or SKU? Runs offline. On the command line, --live may upload your file.",
-            _ => "Would one vendor make this part as it is? Runs offline. On the command line, --live may upload your file.",
+            "quote" => "Check available pricing for a part or SKU without contacting the vendor. A live quote may still be needed.",
+            _ => "Check a part against known vendor limits without contacting the vendor. The vendor may require a live check.",
         };
     }
     if id == "print.slice" {
@@ -583,7 +614,21 @@ fn specialist_from(specs: &[ActionSpec], cmd: &'static str, action: Option<&'sta
     if id == "step.export" && spec.is_none() {
         summary = "Export certified STEP. Pass freeform=true for twisted ribbons or non-elementary surfaces; threads=nominal|tap-drill for screws.";
     }
-    let network = matches!(id.as_str(), "buy.export" | "print.discover" | "print.status");
+    if cmd == "pcb" {
+        match a {
+            "search" => {
+                props["sources"]["description"] = json!("Comma-separated. Use ink_run for tscircuit, kicad or datasheets alone. Otherwise get approval and use ink_write.");
+                example["args"] = json!("USB-C");
+            }
+            "check" | "build" | "export" => {
+                props["parts-engine"]["description"] = json!("Off by default. Get approval and use ink_write to send part details to JLCPCB through your Ink account.");
+                example["file"] = json!("board.tsx");
+            }
+            "import" => example["args"] = json!("registry:package"),
+            _ => {}
+        }
+    }
+    let network = matches!(id.as_str(), "buy.export" | "print.discover" | "print.status" | "pcb.search" | "pcb.check" | "pcb.build" | "pcb.export" | "pcb.import");
     let mut input = object(props, &required);
     if let Some((keyword, sets)) = alternatives {
         input[keyword] = sets.iter().map(|s| json!({"required": s})).collect();

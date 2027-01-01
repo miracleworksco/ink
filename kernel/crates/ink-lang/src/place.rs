@@ -291,7 +291,7 @@ impl Doc {
         let Some(head) = e.list().and_then(|l| l.first()) else { return err };
         let call = head.sym().is_some_and(|h| match self.function(h) {
             Some(f) => &*f.file == "std",
-            None => self.def(h).is_none() && !SPECIAL.contains(&h) && builtin(h).is_none() && !COMPARISONS.contains(&h),
+            None => self.def(h).is_none() && !SPECIAL.contains(&h) && builtin(h).is_none(),
         });
         if call && err.hint.is_none() && err.file == *self.file && [e, head].iter().any(|s| (s.line, s.col) == (err.line, err.col)) {
             err.hint = Some(how.into());

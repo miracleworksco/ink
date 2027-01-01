@@ -194,6 +194,14 @@ impl Held {
         Held::ToAccuracy { near: Some(Held::near(depth, deepest.map(|d| d.1))) }
     }
 
+    /// The full shape may have supplied the point. Only report what is inside
+    /// the original field even at the other end of its allowances.
+    pub(super) fn confirm_near(&mut self, g: &ink_core::graph::Graph, f: u32, over: &Ctx) {
+        if let Held::ToAccuracy { near: Some((_, Some(point))) } = self {
+            *self = Held::confirmed_at(false, [point.clone()], &Tape::new(g, f), over);
+        }
+    }
+
     pub fn near(depth: f64, at: Option<(V3, At)>) -> (f64, Option<(V3, At)>) {
         // To 1e-6 mm and no more than was found; under half of 1e-3 mm it is none.
         let depth = if depth < 5e-4 { 0.0 } else { (depth * 1e6).floor() / 1e6 };
@@ -274,6 +282,8 @@ pub struct ClaimOptions {
     pub level_gap: LevelGap,
     /// A node every read of t passes through, to try as the drive before any found.
     pub through: Option<u32>,
+    /// A simulated screw must move at least once for its slip to be informative.
+    pub simulated_screw_rate: Option<u32>,
     /// It is asked on the way to a claim already shown not to jump, over the same motion: what holds here at every moment
     /// makes that hold at each, so whether this may jump is not asked. A piece of a belt does, where the belt does not.
     pub goes_on: bool,

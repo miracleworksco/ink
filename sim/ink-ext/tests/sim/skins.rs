@@ -79,7 +79,9 @@ fn material_past_a_seen_faces_band_is_found_and_a_plain_parts_faces_are_not() {
 }
 
 /// Every skin at each face's height, or (everyday) the thinnest and thickest of each form at the first.
-fn joined_skins(every: bool) {
+#[test]
+fn a_joined_skin_past_the_band_is_not_decided_as_the_bare_beam() {
+    let every = cfg!(feature = "slow");
     let beam = |u: f64, extra: &str| format!("(min (move (box 4 2 4.5) -2 1 {c}) (move (box 20 2 0.5) 10 1 {c}) (move (box 0.5 2 1.6) 19.75 1 {}) {extra})", u - 0.3, c = u + 0.25);
     let skin = |steep: bool, u: f64, t: f64| {
         let b = format!("(move (box 20.4 1.9 {t}) 9.7 1 {})", u - t / 2.0);
@@ -109,19 +111,10 @@ fn joined_skins(every: bool) {
     assert!(on_beam(&beam(0.1, &skin(false, 0.1, 0.007))), "a sample's centre held at 0: not found");
 }
 
-#[test]
-fn a_joined_skin_past_the_band_is_not_decided_as_the_bare_beam() {
-    joined_skins(false);
-}
-
-#[test]
-#[cfg_attr(not(feature = "slow"), ignore = "slow: ./cpu-test.sh --slow")]
-fn a_joined_skin_past_the_band_is_not_decided_as_the_bare_beam_at_every_thickness_and_height() {
-    joined_skins(true);
-}
-
 /// Every bar and skin, or (everyday) a bar of each width, under the thinner plain skin and the thicker steep one.
-fn narrow_face_skins(every: bool) {
+#[test]
+fn a_skin_under_a_narrow_face_is_not_decided_as_the_bare_bar() {
+    let every = cfg!(feature = "slow");
     let src = "(def bar (min (move (box 20 0.25 0.5) 10 0.25 0.25) (sqrt (max 0 (move (box 19.8 0.25 0.02) 10 0.25 -0.01)))))
 (study s (shape bar) (elastic (E 200000MPa) (nu 0))
   (fix root (- x 0.1)) (load tip (force 10N 0 0) (region (- 19.9 x))) (res 0.25))
@@ -148,17 +141,6 @@ fn narrow_face_skins(every: bool) {
     let on_beam = |shape: &str| missed_on(0.25, shape, "(- x -3.99)", "(- 19.9 x)");
     assert!(on_beam(&beam("(* 1000 (move (box 19 0.0115 0.5) 9.75 -0.00575 0.25))")), "a skin on a beam's side: not found");
     assert!(!on_beam(&beam("")), "the beam: found");
-}
-
-#[test]
-fn a_skin_under_a_narrow_face_is_not_decided_as_the_bare_bar() {
-    narrow_face_skins(false);
-}
-
-#[test]
-#[cfg_attr(not(feature = "slow"), ignore = "slow: ./cpu-test.sh --slow")]
-fn a_skin_under_a_narrow_face_is_not_decided_as_the_bare_bar_at_every_width_place_and_thickness() {
-    narrow_face_skins(true);
 }
 
 #[test]

@@ -473,6 +473,34 @@ fn a_deadline_during_frame_cancellation_stops_before_the_next_node() {
 }
 
 #[test]
+fn a_closed_motion_is_rejected_before_expansion_unless_coefficients_can_widen() {
+    let mut g = Graph::new();
+    let (a, b, t) = (g.constant(2f64.powi(-600)), g.constant(2f64.powi(-480)), g.var(Var::T));
+    let ctx = Ctx { t_span: Some((0., 1.)), ..Ctx::new(0.5, vec![]) };
+    // Both powers go from zero to one. Their difference moves in between.
+    let u = (0..6).fold(t, |n, _| g.un(UnOp::Square, n));
+    let v = g.un(UnOp::Square, u);
+    let path = g.sub(u, v);
+    let mut read = Reading::new(&g, &ctx);
+    let mut values = HashMap::new();
+    for n in g.reachable(&[path]) {
+        values.insert(n, read.probe(n, true, &values));
+    }
+    assert!(values[&path].varies());
+
+    // Scaled by 2^-1080, both coefficients are enclosed by bands touching
+    // zero. Keep the original rewrite with those bands, including its time read.
+    let mut scale = |n| {
+        let x = g.mul(n, a);
+        g.mul(x, b)
+    };
+    let (u, v) = (scale(u), scale(v));
+    let path = g.sub(u, v);
+    let same = cancelled(&mut g, &[path], &ctx, &|v| v == Var::T);
+    assert!(g.depends_on_t(same[&path]));
+}
+
+#[test]
 fn what_rides_together_is_cancelled_and_nothing_else_is_rewritten() {
     let mut g = Graph::new();
     let (x, y, t) = (g.var(Var::X), g.var(Var::Y), g.var(Var::T));

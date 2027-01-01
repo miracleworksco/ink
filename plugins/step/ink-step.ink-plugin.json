@@ -1,0 +1,19 @@
+{
+  "name": "step",
+  "summary": "STEP (ISO 10303) import, analytic and fitted export, B-rep inspection, and geometric verification with Rust SolidCore.",
+  "spec_section": "STEP",
+  "spec_file": "GUIDE.md",
+  "executable": "step/bin/ink-step",
+  "commands": [
+    {
+      "name": "step",
+      "help": "STEP interop (SolidCore): verify, inspect, import, export. Run `ink spec --section STEP` first.",
+      "read_help": "STEP interop (SolidCore): verify, inspect, guide. Run `ink spec --section STEP` first.",
+      "write_help": "STEP interop (SolidCore): import (STEP -> .ink), export (analytic or --freeform B-spline STEP). Always self-certified.",
+      "writes": "by_action",
+      "reads_when_action": ["verify", "inspect", "guide", "help"],
+      "writes_when_action": ["import", "export"],
+      "reads_words": true
+    }
+  ]
+}

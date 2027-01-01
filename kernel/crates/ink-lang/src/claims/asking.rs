@@ -97,6 +97,16 @@ fn ask_in(
     })
 }
 
+/// A speed check can still read a parameter that folded out of the value.
+pub(crate) fn solve_inputs(doc: &crate::Doc, claim: &Claim, original_bound: Option<u32>) -> Vec<u32> {
+    let mut roots: Vec<u32> = doc.claim_roots(claim).into_iter().chain(original_bound).collect();
+    let mut parameters: Vec<_> = roots.iter().filter(|&&f| crate::motion::needs_speed(doc, f)).flat_map(|&f| crate::motion::speed_params(doc, f)).collect();
+    parameters.sort_unstable();
+    parameters.dedup();
+    roots.extend(parameters);
+    roots
+}
+
 fn ask_once(
     v: &mut ModelView,
     claim: Claim,
@@ -111,19 +121,7 @@ fn ask_once(
         (Claim::Value(f, cmp, _), Some(b)) => (Claim::Value(v.doc.g.bin_real(ink_core::graph::BinOp::Sub, *f, b), *cmp, 0.0), None, true),
         _ => (claim, bound, false),
     };
-    let mut roots: Vec<u32> = v.doc.claim_roots(&claim).into_iter().chain(original_bound).collect();
-    let mut parameters: Vec<_> = roots
-        .iter()
-        .filter(|&&f| crate::motion::needs_speed(&v.doc, f))
-        .flat_map(|&f| v.doc.g.motion_reads(f))
-        .filter_map(|r| match *r {
-            ink_core::graph::MotionRead::Param(k) => v.doc.g.var_node(Var::Param(k)),
-            _ => None,
-        })
-        .collect();
-    parameters.sort_unstable();
-    parameters.dedup();
-    roots.extend(parameters);
+    let roots = solve_inputs(&v.doc, &claim, original_bound);
     if let Err(e) = v.want_for(&roots, v.motion.is_some() && v.ctx.p_spans.is_empty()) {
         // A solve that found nothing for want of a number says which number, not how it stopped.
         let scope = judged_scope(v, &roots, v.motion).0;
@@ -426,11 +424,18 @@ impl Prepared {
 
     /// Whether what a search found breaks the one claim at every value of the allowances, not only at the one it was
     /// found at.
-    pub(crate) fn at_every_value(&self, g: &ink_core::graph::Graph, found: &Verdict) -> bool {
-        let (Some((f, over)), Verdict::Disproven { witness, t, params, .. }) = (&self.inside, found) else { return false };
-        let ranged = params.iter().filter(|(k, _)| over.p_spans.get(*k).is_some() && !over.p_spans.is_derived(*k));
-        let at = ranged.fold(Ctx { t: *t, t_span: None, ..over.clone() }, |at, &(k, x)| at.with_param(k, (x, x)));
-        contains_ball(&Arc::new(Tape::new(g, *f)), &at, *witness, self.tol)
+    pub(crate) fn at_every_value(&self, g: &ink_core::graph::Graph, found: &mut Proof) -> bool {
+        let Some((f, over)) = &self.inside else { return false };
+        let at = |t, params: &[(u32, f64)]| {
+            let ranged = params.iter().filter(|(k, _)| over.p_spans.get(*k).is_some() && !over.p_spans.is_derived(*k));
+            ranged.fold(Ctx { t, t_span: None, ..over.clone() }, |at, &(k, x)| at.with_param(k, (x, x)))
+        };
+        ball::confirm_penetration(g, *f, at, self.tol, found)
+    }
+
+    /// Confirm candidates on the original field when the search used a fuller shape.
+    pub(crate) fn original(&self) -> Option<(u32, &Ctx)> {
+        self.inside.as_ref().filter(|_| !self.ends.is_empty()).map(|(f, over)| (*f, over))
     }
 
     pub(crate) fn thinnest(&self) -> Option<&Claim> {
@@ -466,7 +471,10 @@ impl Prepared {
     }
 
     /// What a search found, as the answer: it rests on every field of every claim.
-    pub(crate) fn finish(&self, v: &ModelView, c: Check) -> Check {
+    pub(crate) fn finish(&self, v: &ModelView, mut c: Check) -> Check {
+        if let (Some((f, over)), Some(held)) = (self.original(), &mut c.held) {
+            held.confirm_near(&v.doc.g, f, over);
+        }
         finished(v, &self.claims[0], &self.roots, c, self.tol, v.inexact(&self.roots, &v.certified()))
     }
 }

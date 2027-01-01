@@ -64,6 +64,24 @@ use spun::as_spun;
 pub(crate) use spun::{ROUNDING, round_within};
 use turning::*;
 
+/// Placements on one side of a claim, counting a placed name and what it names once.
+fn outer_on(doc: &crate::Doc, side: u32) -> Vec<(u32, crate::Placed)> {
+    let reached = doc.g.reachable(&[side]);
+    let placed = doc.placements().into_iter().filter(|(w, _)| reached.binary_search(w).is_ok()).collect();
+    outer_placements(&doc.g, placed)
+}
+
+/// A placement is inside another exactly when it is reachable from a child of any placement:
+/// the graph is acyclic. Walk all those children together, including a corner's two shapes.
+fn outer_placements(g: &ink_core::graph::Graph, mut placed: Vec<(u32, crate::Placed)>) -> Vec<(u32, crate::Placed)> {
+    if placed.len() > 1 {
+        let children: Vec<u32> = placed.iter().flat_map(|&(w, _)| node_reads(g, w)).collect();
+        let inner = g.reachable(&children);
+        placed.retain(|(w, _)| inner.binary_search(w).is_err());
+    }
+    placed
+}
+
 /// A claim held outright over the whole span, by a proof made with t ranged.
 fn proven(span: (f64, f64), note: &'static str) -> Check {
     let m = Motion::none(ink_kernel::ranged::Status::Proven, span);

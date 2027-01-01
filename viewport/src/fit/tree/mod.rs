@@ -319,6 +319,25 @@ mod tests {
     }
 
     #[test]
+    fn a_full_product_can_take_a_constant_but_keeps_factor_order_on_overflow() {
+        let mut b = TreeBuilder::new(&[], [0.; 3], [1.; 3], 0.);
+        let mut out = Piece::default();
+        out.f.jet = true;
+        let mut base = Piece::default();
+        let mut id = [0];
+        b.factors_into(&base, 0, &mut id).unwrap();
+        base.own = false;
+        (base.fac_off, base.fac_len) = b.l.push_facs(&[id[0]; 64]);
+        let scale = Piece { own: false, coef: 2., ..Piece::default() };
+        let times = Step { op: 17, ..Step::default() };
+        b.factor(&Pp::default(), &times, 0, &base, 1, &scale, 2, &mut out);
+        assert_eq!((out.own, out.fac_len, out.coef), (false, 64, 2.));
+        b.factor(&Pp::default(), &times, 0, &base, 1, &Piece::default(), 3, &mut out);
+        assert!(out.own);
+        assert_eq!(b.l.facs[1].idx, 3);
+    }
+
+    #[test]
     fn factor_caps_deep_square_chain_without_exponential_blowup() {
         // 30 chained squarings on a non-algebraic (jet) base would double `p.fac` 30 times
         // (2^30 = 1B entries, 4 GB) without the factor-length cap in `TreeBuilder::factor`.

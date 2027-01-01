@@ -102,11 +102,6 @@ impl Key {
     }
 }
 
-/// Whether a file with this stamp was last changed well before `now`: changed after, it would have another.
-fn stamp_old_enough(stamp: &Stamp, now: std::time::SystemTime) -> bool {
-    [stamp.modified, stamp.changed].iter().all(|t| now.duration_since(*t).is_ok_and(|d| d.as_secs() >= 2))
-}
-
 ink_core::saved! {
 /// How far a copy's load had come, and what it had read: what a load that starts from it must have in common.
 struct Past {
@@ -267,7 +262,7 @@ fn reads_of(d: &Doc) -> Vec<Seen> {
     with_real
         .into_par_iter()
         .map(|(path, real, content)| {
-            let stamp = content.and_then(|_| load::stamp(&path).ok().flatten()).filter(|s| stamp_old_enough(s, began));
+            let stamp = content.and_then(|_| load::stamp(&path, began).ok().flatten());
             Seen { path, real, content, stamp }
         })
         .collect()
@@ -282,9 +277,7 @@ fn unchanged(Seen { path, real: was_real, content: key, stamp: saved_stamp }: &S
     match key {
         Some(_) => {
             if let Some(saved) = saved_stamp
-                && let Some(now_stamp) = load::stamp(path).ok().flatten()
-                && now_stamp == *saved
-                && stamp_old_enough(&now_stamp, std::time::SystemTime::now())
+                && load::stamp(path, std::time::SystemTime::now()).ok().flatten() == Some(*saved)
             {
                 return real(path) == *was_real;
             }
@@ -366,7 +359,7 @@ impl Doc {
         if COLD.get() {
             return None;
         }
-        (origin.from_file && origin.member.is_none() && ink_kernel::cache::enabled()).then(|| Key {
+        (origin.from_file && origin.member.is_none() && origin.until.is_none() && ink_kernel::cache::enabled()).then(|| Key {
             registry: self.registry as *const Registry as usize,
             path: origin.path.clone(),
             real: real(&origin.path),

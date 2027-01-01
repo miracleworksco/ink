@@ -1,0 +1,162 @@
+# The unified `ink`: one binary holding the full engineering runtime (the kernel's packages,
+# the simulation packages, `ink parts` and `ink share`, as ../platform/ink-hosted builds them),
+# the live 3D engine (`ink engine`) and the built-in engineering tools (`ink verify`, `bom`,
+# `bench`, `buy`, `drawing`, `print`, and `step` with `--features step`).
+# Each plugin crate keeps its own standalone binary and tests; this links their libraries, and
+# answers to their old names too when run as `ink-verify`, `ink-engine`, ... (argv[0]).
+[workspace]
+members = ["."]
+resolver = "3"
+
+[package]
+name = "ink-runtime"
+version = "0.3.13"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+publish = false
+description = "The unified ink binary: kernel, simulation, live engine, and built-in engineering tools in one."
+
+[lib]
+name = "ink_runtime"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ink"
+path = "src/main.rs"
+doc = false
+test = false # main only forwards to the library. tests/ exercise the binary.
+
+[features]
+default = []
+# The STEP capability (SolidCore, fetched by git): the released binary builds with it.
+step = ["dep:ink-step"]
+
+[dependencies]
+ink-bom-schema = { path = "../plugins/bom/crates/ink-bom-schema" }
+serde_json = "1"
+ink = { path = "../kernel/crates/ink" }
+ink-cli = { path = "../kernel/crates/ink-cli" }
+ink-ext = { path = "../sim/ink-ext" }
+# The registry and spec: kernel + sim + `ink parts` + `ink share`, exactly the hosted service's.
+ink-hosted = { path = "../platform/ink-hosted" }
+ink-share = { path = "../platform/ink-share" }
+ink-engine = { path = "../app/crates/ink-engine" }
+ink-verify = { path = "../plugins/verify/crates/ink-verify" }
+ink-verify-cli = { path = "../plugins/verify/crates/ink-verify-cli" }
+ink-bom = { path = "../plugins/bom/crates/ink-bom" }
+ink-bom-cli = { path = "../plugins/bom/crates/ink-bom-cli" }
+ink-buy = { path = "../plugins/buy/crates/ink-buy" }
+ink-buy-cli = { path = "../plugins/buy/crates/ink-buy-cli" }
+ink-drawings = { path = "../plugins/drawings" }
+ink-slicer = { path = "../plugins/slicer/ink-slicer" }
+ink-step = { path = "../plugins/step/ink-step", optional = true }
+
+# `ink print-server` and `ink print-bridge`, which drive printers: Linux and macOS only, and they
+# alone need TLS and SQLite.
+[target.'cfg(unix)'.dependencies]
+ink-slicer = { path = "../plugins/slicer/ink-slicer", features = ["print-server"] }
+
+[build-dependencies]
+serde_json = "1"
+
+[lints.clippy]
+neg_cmp_op_on_partial_ord = "allow"
+needless_range_loop = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+large_enum_variant = "allow"
+result_large_err = "allow"
+
+# Profiles match ../kernel/Cargo.toml so builds share compiled crates; the
+# released binary is stripped by its packager (CARGO_PROFILE_RELEASE_STRIP).
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+overflow-checks = true
+
+# Aligned with ../sim/Cargo.toml for shared CARGO_TARGET_DIR and sccache reuse.
+[profile.test]
+opt-level = 0
+debug = false
+codegen-units = 16
+incremental = true
+debug-assertions = false
+overflow-checks = true
+
+[profile.test.package."*"]
+opt-level = 2
+
+[profile.test.package.ink-core]
+opt-level = 3
+
+[profile.test.package.ink-kernel]
+opt-level = 3
+
+[profile.test.package.ink-mma]
+opt-level = 3
+
+[profile.test.package.ink-fem]
+opt-level = 3
+
+[profile.test.package.ink-dynamics]
+opt-level = 3
+
+[profile.test.package.ink-effort]
+opt-level = 3
+
+[profile.test.package.ink-study]
+opt-level = 3
+
+[profile.test.package.ink-topology]
+opt-level = 3
+
+[profile.test.package.ink-gpu-readback]
+opt-level = 3
+
+[profile.test.package.ink-lbm]
+opt-level = 3
+
+[profile.test.package.ink-flow]
+opt-level = 3
+
+# Unoptimized, its recursive evaluator overflows a test thread's stack.
+[profile.test.package.ink-step]
+opt-level = 3
+
+[profile.test.package.ink-lang]
+opt-level = 1
+
+[profile.test.package.ink-io]
+opt-level = 3
+
+[profile.test.package.ink-cli]
+opt-level = 0
+
+[profile.test.package.ink-claims]
+opt-level = 0
+
+[profile.test.package.ink-formula]
+opt-level = 0
+
+[profile.test.package.ink-ratings]
+opt-level = 0
+
+[profile.test.package.ink-carried]
+opt-level = 0
+
+[profile.test.package.ink-ext]
+opt-level = 0
+
+[profile.test.package.ink-sim]
+opt-level = 0
+
+[profile.test.package.ink-viewport]
+opt-level = 0

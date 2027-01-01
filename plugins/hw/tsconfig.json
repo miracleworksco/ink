@@ -1,0 +1,14 @@
+{
+  "compilerOptions": {
+    "strict": true,
+    "noEmit": true,
+    "target": "ESNext",
+    "module": "Preserve",
+    "allowImportingTsExtensions": true,
+    "paths": { "@electronics/*": ["../electronics/src/*", "../../electronics/src/*"] },
+    "typeRoots": ["../electronics/node_modules", "../../electronics/node_modules"],
+    "types": ["bun-types"],
+    "skipLibCheck": true
+  },
+  "include": ["src/**/*.ts", "tests/**/*.ts"]
+}

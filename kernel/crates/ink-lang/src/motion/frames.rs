@@ -34,8 +34,8 @@ pub(super) fn exact_moving_frame(v: &mut ModelView, claim: &Claim, span: (f64, f
                 2 => xf.preserves_distances(&v.doc.g, &over),
                 _ => Isometry::over(&v.doc.g, &xf.r, &xf.t, &over).is_some(),
             };
-            if usable {
-                frames.push(xf);
+            if let Some(at) = if usable { Some(xf) } else { carrier(v, &xf, &placements, &over) } {
+                frames.push(at);
                 break;
             }
         }
@@ -65,7 +65,7 @@ pub(super) fn exact_moving_frame(v: &mut ModelView, claim: &Claim, span: (f64, f
     }
     let placed = placed_sides(v, &placements, [a, b], &over)?;
     frames.push(id);
-    let (own, static_own) = own_reads(&v.doc.g, &placed);
+    let (own, static_own) = own_reads(&v.doc, &placed);
     let empty_hints = Hints::new();
     let axle = if world == 1 { axle_frame(&mut v.doc.g, &frames[0], &over) } else { None };
     // Normally avoid setting more sides in motion. What stands still in the
@@ -107,6 +107,19 @@ pub(super) fn exact_moving_frame(v: &mut ModelView, claim: &Claim, span: (f64, f
     best.map(|(m, _, _)| m)
 }
 
+/// Where what is placed by `xf` stands still, by the placement of something else that is a true turn and move: a tie round a wire
+/// is put on the arm it rides by numbers, whose rounding makes its own no such frame.
+fn carrier(v: &mut ModelView, xf: &Xf, placements: &[(u32, crate::Placed)], over: &Ctx) -> Option<Xf> {
+    let mut asked: HashSet<Xf> = HashSet::from([*xf]);
+    placements.iter().map(|(_, p)| p.at).find(|at| {
+        moving(&v.doc.g, at) && asked.insert(*at) && Isometry::over(&v.doc.g, &at.r, &at.t, over).is_some() && {
+            let (Xf { r, t }, _) = relative_pose(&mut v.doc.g, *at, *xf);
+            let entries: Vec<u32> = r.iter().flatten().copied().chain(t).collect();
+            ink_kernel::rigid::simplified(&mut v.doc.g, &entries, over).is_some_and(|e| !e.iter().any(|&n| v.doc.g.depends_on_t(n)))
+        }
+    })
+}
+
 /// Follow the translation without wrapping a stationary neighbour around
 /// the axle. Two proper rotations with the same third column differ by a
 /// local z turn. The initial orientation only chooses a basis. The search
@@ -134,7 +147,7 @@ pub(super) fn moving_frame(v: &mut ModelView, claim: &Claim, span: (f64, f64), t
     if !candidates.iter().any(|(fa, _, _)| *fa == identity) {
         candidates.push((identity, HashMap::new(), false));
     }
-    let (own, static_own) = own_reads(&v.doc.g, &placed);
+    let (own, static_own) = own_reads(&v.doc, &placed);
     let world_score = motion_travel(&v.doc.g, &[a, b], &over);
     let mut best: Option<(Framed, (usize, f64))> = None;
     for (i, (fa, hints, exact_full)) in candidates.into_iter().enumerate() {
@@ -236,9 +249,10 @@ fn placed_sides(v: &mut ModelView, placements: &[(u32, crate::Placed)], sides: [
     Some(placed)
 }
 
-/// Whether a shape placed reads t of its own, and whether one placed still does.
-fn own_reads(g: &ink_core::graph::Graph, placed: &[((u32, Xf), u32)]) -> (bool, bool) {
-    (placed.iter().any(|((f, _), _)| g.depends_on_t(*f)), placed.iter().any(|((f, xf), _)| g.depends_on_t(*f) && !moving(g, xf)))
+/// Whether a shape placed reads t of its own, and whether one placed still does: but a wire, that is drawn anew in any frame.
+fn own_reads(doc: &crate::Doc, placed: &[((u32, Xf), u32)]) -> (bool, bool) {
+    let g = &doc.g;
+    (placed.iter().any(|((f, _), _)| g.depends_on_t(*f)), placed.iter().any(|((f, xf), _)| g.depends_on_t(*f) && !moving(g, xf) && doc.wires_in(&[*f]).is_empty()))
 }
 
 /// A frame whose turn sweeps over a quarter of its range across the span.
@@ -380,6 +394,27 @@ fn in_frame(
     let over = over.clone();
     let moves = |v: &ModelView, xf: &Xf| moving(&v.doc.g, xf);
     let about_z = |v: &ModelView, rel: &Xf| Isometry::over(&v.doc.g, &rel.r, &rel.t, &over).filter(|_| ink_kernel::rigid::constant_over(&v.doc.g, rel.r[2][2], &over) == Some(1.0));
+    // A wire is drawn anew where it is seen from, and takes no part in what follows.
+    let mut map: HashMap<u32, u32> = HashMap::new();
+    for (w, f, rel, _) in &rels {
+        if let Some(rel) = rel.filter(|rel| moves(v, rel))
+            && let Some(wire) = v.doc.wire_seen(*f, &rel, &over)
+        {
+            map.insert(*w, wire);
+        }
+    }
+    let rels: Vec<Rel> = rels.into_iter().filter(|r| !map.contains_key(&r.0)).collect();
+    // One beside what is placed, in what a contact leaves of the two, stands as the world does.
+    let id = v.doc.identity();
+    let (world, _) = relative_pose(&mut v.doc.g, fa, id);
+    if moves(v, &world) {
+        let read = v.doc.claim_roots(claim);
+        for w in v.doc.wires_in(&read) {
+            if let (false, Some(wire)) = (map.contains_key(&w), v.doc.wire_seen(w, &world, &over)) {
+                map.insert(w, wire);
+            }
+        }
+    }
     let mut seen: HashMap<u32, (Axes, u32, Xf, Xf)> = HashMap::new();
     for (w, f, rel, _) in &rels {
         let Some(rel) = rel.filter(|rel| moves(v, rel)) else { continue };
@@ -486,7 +521,6 @@ fn in_frame(
             }
         })
     };
-    let mut map = HashMap::new();
     let mut split_hit = false;
     for (w, f, rel, _) in rels {
         let to = match rel {

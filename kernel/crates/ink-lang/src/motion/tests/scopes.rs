@@ -94,6 +94,38 @@ fn moving_items_are_boxed_alike_side_by_side_and_alone() {
 }
 
 #[test]
+fn a_link_rotating_over_a_slider_range_stays_near_its_pivot() {
+    let src = "(import \"std\")\n(param slide 0)\n(param angle 0 (limits -360 360))\n(param pivot 211)\n(param width 3)\n\
+               (body link (shape (move (box 17 width 14) 8.5 0 0)))\n\
+               (assembly root (instance arm link (at (rot-y angle) (move -300 (+ pivot slide) -140)))\n\
+                 (instance tilted link (at (rot-y angle) (rot 1 1 1 120) (move 300 0 0))))";
+    let mut v = view(src, (0.0, 0.0));
+    v.set_param_spans(&[(0, (-1.0, 1.0)), (1, (0.0, 180.0))]).unwrap();
+    let items = v.doc.items("root").unwrap();
+    let (_, corner, cell) = v.bounds(items[0].shape).unwrap();
+    let radius = 17.0_f64.hypot(7.0);
+    for (shift, extra_width) in [(0.0, 0.0), (3.0, 1.0)] {
+        if shift > 0.0 {
+            v.doc.allowances.push((v.doc.param_index("pivot").unwrap(), shift));
+            v.doc.allowances.push((v.doc.param_index("width").unwrap(), extra_width));
+        }
+        let mut boxes = item_boxes(&mut v, &items);
+        let (b, whole, pieces) = boxes.remove(0);
+        assert!(whole && pieces.is_empty());
+        let (lo, hi, _) = b.unwrap();
+        // The outer corners sweep all the way to both sides and below the pivot.
+        assert!(lo[0] <= -300.0 - radius && hi[0] >= -300.0 + radius && lo[2] <= -140.0 - radius, "{lo:?} {hi:?}");
+        let reach = 1.0 + shift + (3.0 + extra_width) / 2.0;
+        assert!(lo[1] <= 211.0 - reach && hi[1] >= 211.0 + reach, "{lo:?} {hi:?}");
+        // The slide comes first but cannot change the radius. Allow one cell beyond the local box's corner.
+        assert!(hi[0] + 300.0 <= corner[0].hypot(corner[2]) + cell, "{hi:?} {corner:?} {cell}");
+        // The tilted mount cycles X onto Y. Rounding in that turn must neither lose the tip nor send it far away.
+        let (lo, hi, _) = boxes[0].0.unwrap();
+        assert!(lo[1] <= -17.0 && hi[1] >= 17.0 && hi[1] - lo[1] < 40.0, "{lo:?} {hi:?}");
+    }
+}
+
+#[test]
 fn a_turn_the_algebra_does_not_read_is_swept() {
     // One under another about a tilted axis, one whose axis tips over as it goes, and a part held by one frame and then another.
     let tilted = "(import \"std\")\n(t-span 0 1s)\n(body roller (shape (move (box 6 2 2) 3 0 0)))\n\
@@ -429,6 +461,7 @@ fn clearance_refines_a_short_excursion_and_keeps_its_witness() {
         assert!(good.holds_guaranteed() && good.accuracy == Some(0.01), "{distance}: {good:?}");
         let m = good.motion.as_ref().unwrap();
         assert!(m.ranged && m.motion.span == (0.0, 10.0) && m.motion.steps > 1 && good.ranged.iter().any(|r| r.1 == m.motion.span), "{good:?}");
+        assert_eq!(bad.ranged, good.ranged, "the failing step and the proven gap answer the same time range");
     }
 }
 

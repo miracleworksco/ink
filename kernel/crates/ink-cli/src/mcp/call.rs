@@ -50,11 +50,15 @@ pub fn call(args: &J, write: Option<bool>, structured: bool, id: &str, running: 
     if let Some((_, c)) = plugged {
         // A plugin's own command line: its words, then the file they act on. Its first word
         // picks the tool, so no word may be a flag the plugin could read as something else.
-        let query = args["query"].as_str();
-        if query.is_some() && !c.reads_words {
+        let query = &args["query"];
+        if !query.is_null() && !c.reads_words {
             return fail(format!("'{cmd}' takes no query: it reads a file, and its options go in options (help: {{\"command\": \"help\"}})"));
         }
-        let words: Vec<String> = query.into_iter().flat_map(str::split_whitespace).chain(args["file"].as_str()).map(str::to_string).collect();
+        let mut words: Vec<String> = match query {
+            J::Array(paths) if cmd == "step" && paths.iter().all(J::is_string) => paths.iter().map(|p| p.as_str().unwrap().to_owned()).collect(),
+            _ => query.as_str().into_iter().flat_map(str::split_whitespace).map(str::to_owned).collect(),
+        };
+        words.extend(args["file"].as_str().map(str::to_owned));
         if let Some(w) = words.iter().find(|w| w.starts_with('-')) {
             return fail(format!("'{w}' in query or file starts with '-': a plugin's flags go in options ({{\"options\": {{\"name\": value}}}}), never among its words"));
         }
@@ -138,11 +142,23 @@ pub fn call(args: &J, write: Option<bool>, structured: bool, id: &str, running: 
         },
     };
     let live = goes_live(cmd, &a);
+    let action = a.file.as_deref().unwrap_or_default();
+    if live && cmd == "pcb" && write != Some(true) {
+        let instead = match action {
+            "search" => "For a public search, set sources to tscircuit, kicad or datasheets. The default includes JLCPCB.",
+            "import" => "Use registry:PACKAGE for a public tscircuit import.",
+            _ => "Omit parts-engine to keep the board's parts local.",
+        };
+        return fail(format!("Supplier lookups need an Ink account and explicit approval to send the query or part details. Use {WRITE} after approval. {instead}"));
+    }
     if live && write == Some(false) {
         return fail(format!("Live vendor calls require explicit approval and {WRITE}."));
     }
     match (writes || live, write) {
         (true, Some(false)) => return fail(format!("ink {cmd} writes a file here: call the `{WRITE}` {REFUSED}")),
+        (false, Some(true)) if cmd == "pcb" && matches!(action, "check" | "search") => {
+            return fail(format!("Use ink_run for pcb.{action} without supplier lookups, or `{READ}` with command and query."));
+        }
         (false, Some(true)) => return fail(format!("ink {cmd} writes no file here: call the `{READ}` {REFUSED}")),
         _ => {}
     }
@@ -152,7 +168,17 @@ pub fn call(args: &J, write: Option<bool>, structured: bool, id: &str, running: 
     }
     // A plugin's executable takes its words, then its options; ink itself `cmd [options] -- words`.
     let (exe, argv) = match plugged {
-        Some((p, c)) => (plugin::process(p, c), [pos, argv.split_off(1)].concat()),
+        Some((p, c)) => {
+            let argv = [pos, argv.split_off(1)].concat();
+            let mut process = match plugin::process(p, c, &argv) {
+                Ok(process) => process,
+                Err(e) => return fail(e.into()),
+            };
+            if cmd == "pcb" && !live {
+                process.env_remove("INK_CLOUD_API_KEY");
+            }
+            (process, argv)
+        }
         None => {
             argv.push("--".into());
             argv.extend(pos);
@@ -504,10 +530,32 @@ fn base64(b: &[u8]) -> String {
     s
 }
 
-/// A live buy request may upload a design even when the plugin produces no local files: `--live`,
-/// `--live-catalog`, `--live-vendor NAME` (CAD uploads to that vendor) and any later `--live-*`.
+/// Check the flags that will reach the plugin, including repeated options and underscore aliases.
+/// A supplier lookup can send data even when the plugin writes no files.
 fn goes_live(cmd: &str, a: &Args) -> bool {
-    cmd == "buy" && a.opts.keys().any(|k| k == "live" || k.starts_with("live-"))
+    // Electronics' cli.ts takes the last switch value and combines all comma-separated sources.
+    let enabled = |key| a.get(key).is_some_and(|v| !matches!(v, "" | "false" | "0"));
+    match (cmd, a.file.as_deref()) {
+        ("buy", _) => a.opts.keys().any(|k| k == "live" || k.starts_with("live-")),
+        ("pcb", _) if a.get("help").is_some_and(|v| !v.is_empty()) => false,
+        ("pcb", Some("check" | "build" | "export")) => enabled("parts-engine") && !enabled("no-parts-engine"),
+        ("pcb", Some("search")) => {
+            let mut sources = a.opts.get("sources").into_iter().flatten().flat_map(|s| s.split(',')).map(str::trim).filter(|s| !s.is_empty()).peekable();
+            // An empty list also selects the default, JLCPCB and tscircuit.
+            sources.peek().is_none() || sources.any(|s| !matches!(s, "tscircuit" | "kicad" | "datasheets"))
+        }
+        ("pcb", Some("import")) => {
+            // An explicit source wins over --tscircuit (parts.ts parsePartQuery).
+            let part = a.extra.join(" ");
+            let part = part.trim();
+            if let Some((prefix, query)) = part.split_once(':') {
+                !query.trim().is_empty() && (prefix.eq_ignore_ascii_case("lcsc") || prefix.eq_ignore_ascii_case("jlcpcb"))
+            } else {
+                !enabled("tscircuit") && part.strip_prefix(['C', 'c']).is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+            }
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]

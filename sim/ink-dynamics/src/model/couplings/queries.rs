@@ -1,7 +1,7 @@
 use super::validate::{CouplingGeom, on_span, on_wrap};
 use super::{Felt, Friction, Reach, times, times_up};
 use crate::model::line::Line;
-use crate::model::{Model, Moment, Rides, V3};
+use crate::model::{Model, Moment, Rides, StaticScrew, Thread, V3};
 #[cfg(test)]
 use crate::model::{Num, mul, mv, split, tr, vee};
 use ink_core::eval::Ctx;
@@ -9,9 +9,59 @@ use ink_core::interval::add_up;
 use ink_core::v3::{add, cross, dot, norm, scale};
 
 impl Model {
+    /// A fixed nut load allows a continuum of transmitted torques, regardless of which
+    /// balance we use to check that a motor can hold it. Relative to that balance the
+    /// whole change is an axial moment, equal and opposite on screw and guide.
+    pub(in crate::model) fn thread_shift(&self, a: usize, m: &Moment) -> ink_core::interval::I {
+        let Some(StaticScrew::Direct(thread)) = self.actuators[a].holding_screw else { return ink_core::interval::I::ENTIRE };
+        self.static_shift(thread, m, self.actuators[a].locked_screw().is_some())
+    }
+
+    pub(in crate::model) fn static_shift(&self, thread: Thread, m: &Moment, locked: bool) -> ink_core::interval::I {
+        use ink_core::interval::{I, add_o, div_o, mul_o, sub_o};
+        let Thread { coupling: k, pitch, e, eb, .. } = thread;
+        let c = &self.couplings[k];
+        // Only validated efficiencies reach here. A failed balance at this
+        // moment provides no thrust from which to compute the endpoints.
+        let Some(tensions) = m.tensions.get(c.line_range()) else { return I::ENTIRE };
+        if self.tension_refusal(m, k).is_some() {
+            return I::ENTIRE;
+        }
+        let bands = self.line_bands(m, k);
+        let pull = |i: usize| add_o(I::point(tensions[i]), I::new(-bands[i], bands[i]));
+        let w = mul_o(sub_o(pull(0), pull(1)), I::point(pitch));
+        let range = I::new(eb, div_o(I::point(1.0), I::point(e)).hi);
+        let chosen = if locked { 0.0 } else { 1.0 };
+        mul_o(w, sub_o(range, I::point(chosen)))
+    }
+
+    pub(crate) fn screws_on(&self, r: usize) -> impl Iterator<Item = usize> {
+        let reaches = move |k: usize| self.couplings[k].side[r] != 0;
+        (0..self.actuators.len()).filter(move |&a| match &self.actuators[a].holding_screw {
+            Some(StaticScrew::Direct(thread)) => reaches(thread.coupling),
+            Some(StaticScrew::Unresolved(cs)) => cs.iter().any(|&k| self.trains.iter().enumerate().any(|(d, &train)| train == self.trains[k] && reaches(d))),
+            None => false,
+        })
+    }
+
+    /// A screw's own axial thrust can be known at rest even when the torque
+    /// at an intervening shaft, or the pull in a belt or gear, is unknown.
+    pub(in crate::model) fn thread_changes_line(&self, d: usize) -> bool {
+        self.actuators.iter().any(|a| {
+            let Some(StaticScrew::Unresolved(cs)) = &a.holding_screw else { return false };
+            cs.iter().any(|&k| k != d && self.trains[k] == self.trains[d])
+        })
+    }
+
+    pub(in crate::model) fn thread_changes_force(&self, r: usize) -> bool {
+        self.couplings.iter().enumerate().any(|(d, c)| !c.torque && c.side[r] != 0 && self.thread_changes_line(d))
+    }
+
     /// The lines whose tensions are not found, each with whether it pushes as it pulls.
     fn open_lines(&self, m: &Moment) -> Vec<(usize, bool)> {
-        let refused = |c: usize| m.tensions.is_empty() || self.tension_refusal(m, c).is_some();
+        // The chosen frictionless balance has tensions even if other static
+        // balances can put different torques on the same lines.
+        let refused = |c: usize| m.tensions.is_empty() || self.tension_refusal_in(m, &[self.trains[c]]).is_some();
         self.couplings.iter().enumerate().filter(|(c, _)| refused(*c)).flat_map(|(_, c)| c.line_range().map(move |l| (l, c.link))).collect()
     }
 

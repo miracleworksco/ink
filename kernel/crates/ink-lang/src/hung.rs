@@ -463,7 +463,12 @@ impl Doc {
             round.push(all);
         }
         let right = match &told {
-            Downs::Known(known, _) => *known == stands,
+            Downs::Known(known, _) => match (known.as_slice(), stands.as_slice()) {
+                // A lone moving loom has no other placement to clear and never uses lie_as_well.
+                // We searched its full new reach above. Only what it found can change the lay.
+                ([was], [now]) if places.len() == 1 && self.has_moving_wires(&now.name) => *was == Stands { reach: was.reach, ..now.clone() },
+                _ => *known == stands,
+            },
             // Only the root's own wires were laid.
             Downs::Unasked => round.iter().all(|r| r.parts.is_empty()) && stands.iter().all(|s| s.down == DOWN && s.turn.is_none()),
             Downs::Finding => false,

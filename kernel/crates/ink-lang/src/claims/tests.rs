@@ -90,6 +90,18 @@ fn a_three_is_refused_for_its_cells_alone_and_judged_by_its_values_alone() {
 }
 
 #[test]
+fn trial_upper_limits_cannot_establish_grid_convergence() {
+    // 100, 120, 200 would give an error of 25. The last grid could be
+    // 125 instead, in which case the last change grew from 5 to 20.
+    for (xs, i) in [([100., 120., 200.], 2), ([125., 130., 150.], 0), ([140., 160., 220.], 1)] {
+        let mut g = resolved(xs, None, None, 0.0);
+        assert!(super::grids_error(&g.iter().collect::<Vec<_>>(), 2.0).unwrap().0.is_finite());
+        g[i].band = Some(crate::Band::search_limit(100., xs[i], "trial displacement".into()));
+        assert_eq!(super::grids_error(&g.iter().collect::<Vec<_>>(), 2.0).unwrap().0, f64::INFINITY);
+    }
+}
+
+#[test]
 fn three_grids_converging_keep_roaches_factor_on_their_last_change() {
     let g = resolved([0.1860121, 0.1860232, 0.1860565], None, None, 0.0);
     let (e, how) = super::grids_error(&g.iter().collect::<Vec<_>>(), 2.0).unwrap();

@@ -92,7 +92,7 @@ pub(crate) enum Detail {
     Full,
     /// For a page to download: no more than about the paint again.
     Shared,
-    /// For a model drawn until more of it is ready: a tenth of the time to cut (a printer's 0.05 s for 0.48).
+    /// For a model drawn only until more of it is ready.
     /// Those cut in full are taken where they are kept; these are not kept.
     First,
 }
@@ -103,12 +103,12 @@ pub type Source = (Changing, [i32; 6], [f32; 3], [f32; 3], Vec<Step>);
 
 /// Paints, those alike made once: a paint's cells shared by every part with its steps and box.
 pub fn paints(each: Vec<Option<Source>>) -> Vec<Option<Paint>> {
-    paints_kept(each, None, Detail::Full).0
+    paints_kept(each, None, Detail::Full, |_| false).0
 }
 
 /// `paints`, a paint's cells taken from `cache` where an open before (of generation `g`'s cache)
 /// made them; with each paint's key (`key`), where there is a cache.
-pub(crate) fn paints_kept(each: Vec<Option<Source>>, cache: Option<(&BodyCache, u64)>, to: Detail) -> (Vec<Option<Paint>>, Vec<Option<Key>>) {
+pub(crate) fn paints_kept(each: Vec<Option<Source>>, cache: Option<(&BodyCache, u64)>, to: Detail, clear: impl Fn(usize) -> bool) -> (Vec<Option<Paint>>, Vec<Option<Key>>) {
     // Alike: identical paint steps, roots, bounds, shape steps, and grid identity.
     // Hash with Fx and verify exact equality so distinct shapes inside the same
     // bounding box never share a surface-pruned kd-tree.
@@ -133,6 +133,7 @@ pub(crate) fn paints_kept(each: Vec<Option<Source>>, cache: Option<(&BodyCache, 
     };
     let mut first: HashMap<u64, Vec<usize>, ink_core::hash::MixHash> = HashMap::default();
     let mut of = vec![usize::MAX; each.len()];
+    let mut layered = vec![false; each.len()];
     for (i, p) in each.iter().enumerate() {
         if let Some(src) = p {
             let h = hash_source(src);
@@ -142,6 +143,10 @@ pub(crate) fn paints_kept(each: Vec<Option<Source>>, cache: Option<(&BodyCache, 
             } else {
                 bucket.push(i);
                 of[i] = i;
+            }
+            // A clear and a solid part can share this paint in either order.
+            if to == Detail::First && clear(i) {
+                layered[of[i]] = true;
             }
         }
     }
@@ -160,7 +165,7 @@ pub(crate) fn paints_kept(each: Vec<Option<Source>>, cache: Option<(&BodyCache, 
             }
             // (What is drawn is not the full cut's model: it is replaced, not kept as the same.)
             let (cache, key) = if to == Detail::First { (None, None) } else { (cache, key) };
-            let cells = split(f, roots, *lo, *hi, shape, to).0.map(Arc::new);
+            let cells = split(f, roots, *lo, *hi, shape, to, layered[i]).0.map(Arc::new);
             if let (Some((c, g)), Some(k)) = (cache, key) {
                 c.keep_paint(k, g, Arc::new(cells.clone()));
             }
@@ -215,7 +220,7 @@ struct Cell {
 /// `NEAR` of the box's diagonal no picture's point is, unless the
 /// shape's fit is that far off: there a cell is not split, its paint its
 /// parent's, which holds there too.)
-fn split(f: &Changing, roots: &[i32; 6], lo: [f32; 3], hi: [f32; 3], shape: &[Step], to: Detail) -> (Option<Cells>, usize) {
+fn split(f: &Changing, roots: &[i32; 6], lo: [f32; 3], hi: [f32; 3], shape: &[Step], to: Detail, layered: bool) -> (Option<Cells>, usize) {
     let whole = f.paint_steps();
     if f.kinds.contains(&1) || whole <= LEAF_STEPS || shape.is_empty() {
         return (None, 0);
@@ -259,7 +264,13 @@ fn split(f: &Changing, roots: &[i32; 6], lo: [f32; 3], hi: [f32; 3], shape: &[St
     // Every split duplicates the undecided part of the paint program. For
     // download keep roughly one program's worth of instructions plus room
     // for small paints. An unsplit leaf still evaluates the same expression.
-    let budget = if to == Detail::Full { BUDGET * whole + BASE } else { whole + 1024 };
+    // A clear part runs the paint on every face along the ray. In a preview spend
+    // up to one more copy on cutting it, bounded to leave room for later geometry.
+    let budget = match to {
+        Detail::Full => BUDGET * whole + BASE,
+        Detail::First if layered => whole + 1024 + whole.min(2 * BASE),
+        _ => whole + 1024,
+    };
     let splits = |c: &Cell| c.near && c.depth < DEPTH && c.paint.1 > LEAF_STEPS && c.prunable && c.stall < STALL;
     // (Most steps times area first, of cells the surface may cross.)
     let weigh = |c: &Cell| {

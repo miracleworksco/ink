@@ -1,6 +1,6 @@
 use super::blob::BuiltBody;
 use super::body::build_body_aligned;
-use super::pack::{encode_surf, ops_blob, relocated_compact};
+use super::pack::{Surfaces, ops_blob, relocated_compact};
 use super::{Anchor, Body, Built, COMPILED, Cell, Dump, GeoPatch, MOST_PLACED, Placing, Program, REFUSED, Scene};
 use bytemuck::Zeroable;
 use ink_core::hash::MixHash;
@@ -10,11 +10,17 @@ use std::collections::HashMap;
 /// Limit one edit. The engine also rebuilds after a quarter of the original scene has accumulated.
 const MOST_PATCHED: f64 = 0.25;
 
+enum Limit {
+    Edit { share: f64, most: usize },
+    Preview { most: usize },
+}
+
 /// Bodies (each built from its store, in its box) as words to append at word `tail` of `s`'s words
 /// (`[meta | tree | surf]`): `[progs | aidx | ops | tree | surf]`, each reference in them to its
 /// section as the shader reads it (a leaf's program from word 0, a surface from the surf section,
-/// ...). Returns the patch and each body's placing.
-fn patch_words(bodies: &[(&Built, &Dump, Body)], s: &Scene, tail: usize) -> Result<(GeoPatch, Vec<Placing>), String> {
+/// ...). `of` maps each change to its distinct body, in first-used order. For
+/// a preview, trim it to the prefix packed. Empty means nothing fit.
+fn patch_words(bodies: &[(&Built, &Dump, Body)], s: &Scene, tail: usize, of: &mut Vec<usize>, most: usize) -> Result<(GeoPatch, Vec<Placing>), String> {
     // A record's word that names a surface, an aidx slice or an ops blob of the patch: moved to
     // its section once the sections are laid out.
     #[derive(Clone, Copy)]
@@ -25,8 +31,7 @@ fn patch_words(bodies: &[(&Built, &Dump, Body)], s: &Scene, tail: usize) -> Resu
     }
     let total_progs: usize = bodies.iter().map(|(b, _, _)| b.progs.len()).sum();
     let total_tree: usize = bodies.iter().map(|(b, _, _)| b.tree.len()).sum();
-    let mut surf: Vec<u32> = Vec::new();
-    let mut surf_at: HashMap<(u32, [u32; 16]), u32, MixHash> = HashMap::default();
+    let mut surfaces = Surfaces::default();
     let mut ops: Vec<u8> = Vec::new();
     let mut ops_at: HashMap<&[u8], u32, MixHash> = HashMap::default();
     let mut blobs = Vec::new();
@@ -35,22 +40,19 @@ fn patch_words(bodies: &[(&Built, &Dump, Body)], s: &Scene, tail: usize) -> Resu
     let mut progs: Vec<u32> = Vec::with_capacity(total_progs * 3);
     let mut prog_at: HashMap<[u32; 4], u32, MixHash> = HashMap::with_capacity_and_hasher(total_progs, MixHash::default());
     let mut moves: Vec<(usize, To)> = Vec::with_capacity(total_progs * 2);
+    struct End {
+        programs: usize,
+        indices: usize,
+        ops: usize,
+        surfaces: usize,
+        moves: usize,
+        blobs: usize,
+    }
+    let mut ends = Vec::with_capacity(bodies.len());
     let mut maps: Vec<Vec<u32>> = Vec::with_capacity(bodies.len());
     let mut slice_buf: Vec<u32> = Vec::with_capacity(32);
-    let mut local: HashMap<u32, u32, MixHash> = HashMap::default();
     for &(b, d, _) in bodies {
-        local.clear();
-        let mut surface = |r: u32| -> u32 {
-            *local.entry(r).or_insert_with(|| {
-                let (kind, words, len) = encode_surf(&b.surf_f64, r);
-                let off = *surf_at.entry((kind, words)).or_insert_with(|| {
-                    let at = surf.len() as u32;
-                    surf.extend_from_slice(&words[..len]);
-                    at
-                });
-                kind << 30 | off
-            })
-        };
+        let mut surface = surfaces.of(b);
         let mut map = Vec::with_capacity(b.progs.len());
         for p in &b.progs {
             if p[0] == REFUSED {
@@ -138,24 +140,50 @@ fn patch_words(bodies: &[(&Built, &Dump, Body)], s: &Scene, tail: usize) -> Resu
             });
             map.push(at);
         }
+        drop(surface);
+        // These sections only grow. Once they fill the buffer, even before the tree,
+        // no later body can fit. Every shorter prefix keeps its own offsets.
+        if tail + progs.len() + aidx.len() + ops.len() / 4 + surfaces.words.len() >= most {
+            break;
+        }
+        ends.push(End { programs: progs.len(), indices: aidx.len(), ops: ops.len(), surfaces: surfaces.words.len(), moves: moves.len(), blobs: blobs.len() });
         maps.push(map);
     }
-    if !ops.is_empty() {
-        ops.resize(ops.len().div_ceil(4) * 4 + 4, 0);
-    }
-    let aidx_at = tail + progs.len();
-    let ops_at = aidx_at + aidx.len();
-    let tree_at = ops_at + ops.len() / 4;
-    if tree_at >= 1 << 28 {
-        return Err(format!("{tree_at} program words: more than a leaf's 28 bits"));
-    }
-    let mut tree: Vec<u32> = Vec::with_capacity(total_tree);
-    let mut dedup: HashMap<u64, (u32, u8), MixHash> = HashMap::default();
-    let placings: Vec<Placing> = bodies
-        .iter()
-        .zip(&maps)
-        .map(|(&(b, _, body), map)| relocated_compact(b, &mut tree, (tree_at - s.meta.len()) as u32, &mut dedup, |i| tail as u32 + map[i as usize], (body.lo, body.hi)))
-        .collect();
+    let mut surf = surfaces.words;
+    // Halve in change order, since the last change kept can be a copy.
+    // Only tree compaction needs the actual base of each try.
+    let mut tree = Vec::with_capacity(total_tree);
+    let (aidx_at, ops_at, tree_at, placings) = loop {
+        let Some(&last) = of.iter().max() else {
+            return Ok((GeoPatch::default(), Vec::new()));
+        };
+        if let Some(end) = ends.get(last) {
+            let aidx_at = tail + end.programs;
+            let ops_at = aidx_at + end.indices;
+            let tree_at = ops_at + end.ops.div_ceil(4) + usize::from(end.ops != 0);
+            if tree_at >= 1 << 28 {
+                return Err(format!("{tree_at} program words: more than a leaf's 28 bits"));
+            }
+            tree.clear();
+            let mut dedup = HashMap::default();
+            let placings: Vec<_> = bodies[..=last]
+                .iter()
+                .zip(&maps)
+                .map(|(&(b, _, body), map)| relocated_compact(b, &mut tree, (tree_at - s.meta.len()) as u32, &mut dedup, |i| tail as u32 + map[i as usize], (body.lo, body.hi)))
+                .collect();
+            if tree_at + tree.len() + end.surfaces < most {
+                progs.truncate(end.programs);
+                aidx.truncate(end.indices);
+                ops.truncate(end.ops);
+                ops.resize((tree_at - ops_at) * 4, 0);
+                surf.truncate(end.surfaces);
+                moves.truncate(end.moves);
+                blobs.truncate(end.blobs);
+                break (aidx_at, ops_at, tree_at, placings);
+            }
+        }
+        of.truncate(of.len() / 2);
+    };
     let surf_from = tree_at + tree.len() - (s.meta.len() + s.tree.len());
     if surf_from + surf.len() >= 1 << 30 {
         return Err("more surface numbers than a reference's 30 bits".into());
@@ -192,6 +220,23 @@ impl Scene {
 
     /// `patch`, its words at most `share` of those the scene has, and `most` with them.
     pub fn patch_within(&mut self, d: &Dump, stores: &[Option<&Dump>], changed: &[usize], anchor: Anchor, (share, most): (f64, usize)) -> Result<GeoPatch, String> {
+        self.patch_bodies(d, stores, changed, anchor, Limit::Edit { share, most }).map(|(patch, _)| patch)
+    }
+
+    /// Fill a preview with the first changes that fit, halving the count on
+    /// failure. Invalid bodies can still leave a valid shorter prefix.
+    pub(crate) fn patch_prefix(&mut self, d: &Dump, stores: &[Option<&Dump>], mut changed: &[usize], anchor: Anchor, most: usize) -> Option<(GeoPatch, usize)> {
+        while !changed.is_empty() {
+            match self.patch_bodies(d, stores, changed, anchor, Limit::Preview { most }) {
+                Ok((_, 0)) => return None,
+                Ok(update) => return Some(update),
+                Err(_) => changed = &changed[..changed.len() / 2],
+            }
+        }
+        None
+    }
+
+    fn patch_bodies(&mut self, d: &Dump, stores: &[Option<&Dump>], changed: &[usize], anchor: Anchor, limit: Limit) -> Result<(GeoPatch, usize), String> {
         if stores.len() != d.bodies.len() || d.bodies.len() != self.shown.len() {
             return Err(format!("{} bodies, the scene's {}", d.bodies.len(), self.shown.len()));
         }
@@ -204,7 +249,12 @@ impl Scene {
         let tail = self.meta.len() + self.tree.len() + self.surf.len();
         if changed.is_empty() {
             self.place_dump(d);
-            return Ok(GeoPatch { at: tail as u32, words: Vec::new(), ops: Vec::new() });
+            return Ok((GeoPatch { at: tail as u32, words: Vec::new(), ops: Vec::new() }, 0));
+        }
+        if let Limit::Preview { most } = limit
+            && tail >= most
+        {
+            return Ok((GeoPatch::default(), 0));
         }
         // Bodies alike (one store, one box) built once, as `build` does.
         let mut first: HashMap<(*const Dump, [u32; 3], [u32; 3]), usize, MixHash> = HashMap::default();
@@ -228,9 +278,19 @@ impl Scene {
             return Err(format!("a changed body with {} refused boxes", b.marched + b.refused));
         }
         let bodies: Vec<_> = built.iter().zip(&uniq).map(|(b, &(k, body))| (b, stores[k].unwrap(), body)).collect();
-        let (patch, placings) = patch_words(&bodies, self, tail)?;
-        let grown = tail + patch.words.len();
-        if !patch.words.is_empty() && (grown >= most || patch.words.len() as f64 > share * tail as f64) {
+        let cap = match limit {
+            Limit::Edit { .. } => usize::MAX,
+            Limit::Preview { most } => most,
+        };
+        let (patch, placings) = patch_words(&bodies, self, tail, &mut of, cap)?;
+        if of.is_empty() {
+            return Ok((patch, 0));
+        }
+        let changed = &changed[..of.len()];
+        if let Limit::Edit { share, most } = limit
+            && !patch.words.is_empty()
+            && (tail + patch.words.len() >= most || patch.words.len() as f64 > share * tail as f64)
+        {
             return Err(format!("{} words patched onto {tail}", patch.words.len()));
         }
         // Boxes no body before reads any more are no longer the scene's.
@@ -243,7 +303,7 @@ impl Scene {
         for (p, _) in self.placing.iter().zip(&is_changed).filter(|(_, c)| !**c) {
             gone.remove(&p.root);
         }
-        self.boxes = self.boxes.saturating_sub(gone.values().sum()) + built.iter().map(|b| b.boxes).sum::<usize>();
+        self.boxes = self.boxes.saturating_sub(gone.values().sum()) + placings.iter().map(|p| p.boxes).sum::<usize>();
         for (&k, &at) in changed.iter().zip(&of) {
             self.placing[k] = placings[at];
         }
@@ -251,7 +311,7 @@ impl Scene {
         self.surf.extend(patch.words.iter().map(|&w| f32::from_bits(w)));
         self.patch_ops.extend_from_slice(&patch.ops);
         self.place_dump(d);
-        Ok(patch)
+        Ok((patch, changed.len()))
     }
 
     /// `d`'s bounds, cell and instances (as `build` takes them).

@@ -244,7 +244,7 @@ fn estimated(m: &model::Model, a: usize, tol: f64, span: (f64, f64), s: &mut Ste
             let at = [ink_core::eval::span_mid((w[0], w[1]))].into_iter().chain((i == 0).then_some(span.0)).chain((i + 2 == s.ends.len()).then_some(span.1));
             let read = |t| {
                 let r = m.read(t);
-                let ([least, most], margin) = (m.effort_ends(a, &r), m.eased_margin(a, &r, tol));
+                let ([least, most], margin) = (m.chosen_ends(a, &r), m.eased_margin(a, &r, tol));
                 let spare = match m.wire_margin(a, &r, tol) {
                     Some((left, extra)) if margin >= 0.0 => (left - extra).max(0.0),
                     _ => margin,
@@ -384,6 +384,7 @@ impl ParamProvider for Rmsing {
         let Some(Ok((model, index))) = self.shared.model.get() else { return Some(method) };
         let drive = &model.actuators[index[self.actuator]];
         let mut notes = vec![method];
+        notes.extend(model.screw_note(index[self.actuator]));
         if !drive.estimated_inputs.is_empty() {
             notes.push(format!("Estimated inputs include {}.", drive.estimated_inputs.join(", ")));
         }
@@ -407,7 +408,7 @@ impl Rmsing {
         }
         Some(
             "RMS is estimated by integrating the square of the curve through each step's middle sample and its two neighbours, using only the middle sample on loose steps. \
-             A direct upper limit must accommodate the whole estimate (ink effort's rms + rms_band)."
+             A direct upper limit must accommodate the high end of the estimated RMS range."
                 .into(),
         )
     }

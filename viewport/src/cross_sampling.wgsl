@@ -2,6 +2,8 @@ const CROSS_THIN: f32 = 1e-4;
 const CROSS_GRAIN: f32 = 1.0 / 1048576.0;
 const CROSS_OVER: f32 = 1.6;
 const CROSS_PROBE: f32 = 0.008;
+// The bracket halves at least every other turn. Twenty halvings reach CROSS_GRAIN.
+const CROSS_CLOSE_RUNS: u32 = 2u * 20u;
 fn changing_units(steps: u32, points: u32) -> u32 {
   return (steps * points + 255u) / 256u;
 }
@@ -29,6 +31,7 @@ const CROSS_OVER_TRY: u32 = 1u;
 const CROSS_PROBE_TRY: u32 = 2u;
 const CROSS_CLOSE: u32 = 3u;
 fn changing_cross(rec: u32, p: vec3f, md: vec3f, span: f32, entered: bool, far: f32) -> f32 {
+  changing_unsure = false;
   cross_started_in = false;
   let r = rec;
   let k = geo_word(r + 1u) & 0x7fffffffu;
@@ -38,7 +41,7 @@ fn changing_cross(rec: u32, p: vec3f, md: vec3f, span: f32, entered: bool, far: 
   let md_len = length(md);
   let bounded = lip > 0.0 && lip < 3.0e38;
   let reach = lip * md_len;
-  let sphere_ok = bounded && reach > 0.0 && span > 0.0;
+  var sphere_ok = bounded && reach > 0.0 && reach < 3.0e38 && span > 0.0;
   let stop = max(max(select(select(CROSS_THIN, 2e-3, cross_fast), 1e-3, cross_any), span * CROSS_GRAIN), cross_film);
   let probe = max(CROSS_PROBE, stop);
   let over_from = select(CROSS_OVER, 1.75, cross_fast);
@@ -52,8 +55,12 @@ fn changing_cross(rec: u32, p: vec3f, md: vec3f, span: f32, entered: bool, far: 
   let plain = span * md_len / CROSS_STEP;
   let finer = select(clamp(CROSS_FINE_STEPS / max(f32(steps) * plain, 1.0), 1.0, CROSS_FINER), 1.0, bounded || cross_any);
   let step = CROSS_STEP / finer;
-  let points = clamp(u32(ceil(span * md_len / step)) + 1u, 4u, 1024u);
-  let last = f32(points - 1u);
+  // Near a wall, let eye rays take steps as short as the probe. A
+  // coarser minimum can skip a grazing edge even when the samples
+  // are closing in on it. Keep room for the endpoint and closing in.
+  let intervals = max(span * md_len / step, select(span / probe, 0.0, cross_any));
+  let points = clamp(u32(ceil(intervals)) + 1u, 4u, min(1024u, max_runs - CROSS_CLOSE_RUNS - 1u));
+  let min_step = max(span / f32(points - 1u), stop);
   var mode = CROSS_SAMPLE;
   var x = 0.0;      // where the formula is run next
   var q = 0u;       // sample index (0 = first eval; >0 = uniform index when !sphere_ok)
@@ -145,10 +152,21 @@ fn changing_cross(rec: u32, p: vec3f, md: vec3f, span: f32, entered: bool, far: 
         mode = CROSS_SAMPLE;
         advance = true;
       } else {
-        ahead_after = x;
-        over = 1.0;
+        // A loose box bound can spend every run near the entry, leaving
+        // a wall unseen. Use the same sampler as for an unbounded box
+        // from tp only if the observed slope would allow both the probe
+        // and the sampler's minimum step from either end. Keep the fine
+        // steps on a graze.
+        obs_reach = max(obs_reach, 2.0 * abs(f - fp) / (x - tp));
         mode = CROSS_SAMPLE;
-        x = min(tp + max(0.98 * abs(fp) / reach, stop), step_end);
+        if min(abs(fp), abs(f)) > obs_reach * max(probe, min_step) {
+          sphere_ok = false;
+          advance = true;
+        } else {
+          ahead_after = x;
+          over = 1.0;
+          x = min(tp + max(0.98 * abs(fp) / reach, stop), step_end);
+        }
       }
     } else {
       if f == 0.0 {
@@ -186,7 +204,6 @@ fn changing_cross(rec: u32, p: vec3f, md: vec3f, span: f32, entered: bool, far: 
         if tp >= limit {
           return 2.0;
         }
-        let min_step = max(span / last, stop);
         if q == 0u {
           // Take one fine step first so `obs_reach` measures the local slope before jumping.
           q = 1u;
@@ -223,6 +240,7 @@ fn changing_cross(rec: u32, p: vec3f, md: vec3f, span: f32, entered: bool, far: 
     }
   }
   if mode != CROSS_CLOSE {
+    changing_unsure = true;
     return 2.0;
   }
   return cross_found(lo + (hi - lo) * abs(flo) / max(abs(flo) + abs(fhi), 1e-30), span);

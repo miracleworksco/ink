@@ -470,8 +470,8 @@ pub(super) fn place(doc: &ink::lang::Doc, placed: &[(u32, Option<ink::lang::Xf>)
         }
         tuples.push(tuple);
     }
-    // A scalar's tape gives both its initial value and its part of the motion key.
-    // Keep just the answers so a cache hit never needs all the tapes in memory together.
+    // A motion key needs a separate program per scalar. Otherwise compile shared placement
+    // expressions together, in batches so a large pattern needs no assembly-sized tape.
     let g = &doc.g;
     let keyed = cache.is_some() && !moving.is_empty();
     let (const_vals, node_keys): (Vec<_>, Vec<_>) = if keyed {
@@ -483,7 +483,15 @@ pub(super) fn place(doc: &ink::lang::Doc, placed: &[(u32, Option<ink::lang::Xf>)
             })
             .unzip()
     } else {
-        (nodes.iter().map(|&n| eval_point(&Tape::new(g, n), ctx0, [0.; 3])).collect(), Vec::new())
+        let values = nodes
+            .par_chunks(1024)
+            .flat_map_iter(|batch| {
+                let mut row = Vec::new();
+                eval_points_many(&Tape::from_roots(g, batch), ctx0, &[[0.; 3]], &mut row);
+                row
+            })
+            .collect();
+        (values, Vec::new())
     };
     let instances = placed
         .iter()

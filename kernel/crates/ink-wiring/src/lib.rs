@@ -1,5 +1,5 @@
-//! What is wrong with a machine's wiring: `power`, `signal`, `unwired`, `colours`, `current`, `protected`, `insulated`, and the `(unpowered ...)` and
-//! `(earthed ...)` a design asks for.
+//! What is wrong with a machine's wiring: `power`, `signal`, `unwired`, `colours`, `current`, `protected`, `insulated`, and the `(unpowered ...)`,
+//! `(earthed ...)` and `(pin-map ...)` a design asks for.
 //!
 //! **It finds faults. It never says that a wiring is safe, and it is no safety certificate.** An answer is `no`, with the
 //! wire, the pins, the numbers and what to change, where a fault is shown in a state the machine can reach; `not available` where a
@@ -127,6 +127,8 @@ pub struct PinAt {
     pub limits: Vec<Contact>,
     /// How neighbouring contacts heat one another in this housing.
     pub loading: Option<std::sync::Arc<ContactLoading>>,
+    /// A plug fitted by the wiring records its mate at the wire pin itself.
+    pub fitted: bool,
     pub pack_role: PackRole,
     /// Published charge setpoint, separate from both the discharge voltage and the current limit.
     pub charge_volts: Option<f64>,
@@ -478,6 +480,8 @@ pub enum Asked {
     Unpowered { path: String, states: Vec<(String, String)> },
     /// `(earthed PATH)`: PATH has no protective bond to where the building's earth comes in, or something live is on it.
     Earthed { path: String },
+    /// Each pair shares a fixed connection. Different pairs must stay on separate nets.
+    PinMap(Vec<(String, String)>),
 }
 
 /// `answers` for a reader: what one fuse or supply lets burn is one finding, not one for each wire behind it.
@@ -523,6 +527,7 @@ pub fn answers(w: &Wiring, asked: &[Asked]) -> (Vec<Fact>, Vec<Fact>) {
 fn answer(w: &Wiring, machines: &Machines, asked: &Asked) -> Fact {
     let of = |own: Wiring| one(&own, Some(asked)).1.expect("it was asked");
     match asked {
+        Asked::PinMap(pairs) => return pin_map(w, pairs),
         Asked::Unpowered { path, states } => {
             let loads = w.loads.iter().filter(|l| l.pins.iter().all(|&p| under(w.name(p), path)));
             let parts: Vec<&str> = states.iter().map(|s| &*s.0).collect();
@@ -540,6 +545,40 @@ fn answer(w: &Wiring, machines: &Machines, asked: &Asked) -> Fact {
         }
     }
     .unwrap_or_else(|| of(Wiring::default()))
+}
+
+/// Only declared wiring, independent of power and switch state. Include even a long resistive wire,
+/// but never infer a connection through a load, a resistor, a switch or a fuse.
+fn pin_map(w: &Wiring, pairs: &[(String, String)]) -> Fact {
+    use flow::Edge;
+    let cores = w.cores.iter().enumerate().filter_map(|(i, c)| Some((Edge::Core(i), c.ends[0]?, c.ends[1]?)));
+    let joins = w.joins.iter().enumerate().filter(|(_, j)| j.when.is_empty() && j.how == How::Copper).map(|(i, j)| (Edge::Join(i), j.a, j.b));
+    let fixed = world::Copper::of(w.pins.len(), cores.chain(joins).collect(), vec![]);
+    let mut seen = BTreeMap::new();
+    let pin = |path: &str| w.pins.iter().position(|p| p.name == path);
+    let answer = |held, says: String| fact("pin-map", "fixed connections", held, says);
+    if pairs.is_empty() {
+        return answer(NOT_SAID, "no pin pairs specified".into());
+    }
+    for (a, b) in pairs {
+        // Even a valid pin on a part definition can be absent from the assembled circuit.
+        let (Some(i), Some(j)) = (pin(a), pin(b)) else {
+            let path = if pin(a).is_none() { a } else { b };
+            return answer(Verdict::No, format!("{path} is not a pin of this machine"));
+        };
+        if i == j {
+            return answer(Verdict::No, format!("{a} names the same pin twice"));
+        }
+        if !fixed.same(i, j) {
+            let other = pairs.iter().find(|(_, name)| pin(name).is_some_and(|p| fixed.same(i, p)));
+            let instead = other.map_or(String::new(), |(_, name)| format!(". It reaches {name} instead"));
+            return answer(Verdict::No, format!("{a} has no fixed connection to {b}{instead}"));
+        }
+        if let Some(first) = seen.insert(fixed.net(i), a) {
+            return answer(Verdict::No, format!("{first} and {a} share a net but belong to different pairs"));
+        }
+    }
+    answer(NO_FAULT, "the listed pairs match on distinct nets in the drawing. Check contact and isolation on the real harness".into())
 }
 
 /// Of one machine, said in its order: all that is claimed, or what is asked alone.
@@ -607,6 +646,7 @@ fn run(plan: &states::Plan, asked: Option<&Asked>, by: Unsaid) -> Run {
             return Run { fixed: vec![], found: vec![], looked, so, asked: true, short: true };
         }
         let f = match asked {
+            Asked::PinMap(_) => unreachable!("pin maps concern fixed connections across the whole design"),
             Asked::Unpowered { path, states } => power::unpowered(plan, &tried, path, states, &mut |then| {
                 either &= then.either();
                 looked = looked.and(then.looked());

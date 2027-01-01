@@ -266,9 +266,7 @@ fn combined_over(v: &mut ModelView, claim: &Claim, span: (f64, f64), tol: f64, b
         if !own_field_moves(v, field) {
             continue;
         }
-        let reached: std::collections::HashSet<u32> = v.doc.g.reachable(&[side]).into_iter().collect();
-        let placed: Vec<(u32, crate::Placed)> = v.doc.placements().into_iter().filter(|(w, _)| reached.contains(w)).collect();
-        let outer: Vec<(u32, crate::Placed)> = placed.iter().filter(|(w, _)| !placed.iter().any(|(o, _)| o != w && v.doc.g.reachable(&[*o]).contains(w))).copied().collect();
+        let outer = outer_on(&v.doc, side);
         let [(w, p)] = outer[..] else { continue };
         // The side is the instance alone (under names): nothing else of it stays where it was.
         let mut bare = side;

@@ -355,7 +355,7 @@ impl ParamSpans {
                 continue;
             }
             if let Some(d) = self.derive.0.iter().find(|d| d.owns().contains(&k)) {
-                todo.extend(d.reads().iter().copied());
+                todo.extend(d.reads().iter().copied().filter(|&r| self.get(r).is_some()));
             }
         }
         out.sort_unstable();

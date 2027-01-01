@@ -382,13 +382,14 @@ fn fast_rounding_and_straddling_mul_are_bit_exact() {
         for &b in &edge_vals {
             // Hardware-directed endpoints must agree with the residual, even
             // at cancellation, overflow and the product underflow cutoff.
-            if !r.is_nan() && !b.is_nan() && r != 0.0 && b != 0.0 {
+            if !r.is_nan() && !b.is_nan() {
                 let bits = |i: I| [i.lo.to_bits(), i.hi.to_bits()];
                 let (x, y) = (I::point(r), I::point(b));
-                assert_eq!(bits(add_o(x, y)), bits(I::new(add_dir(r, b, false), add_dir(r, b, true))), "{r} + {b}");
-                if r != 1.0 {
-                    assert_eq!(bits(mul_o(x, y)), bits(I::new(mul_dir(r, b, false), mul_dir(r, b, true))), "{r} * {b}");
+                if r != 0.0 && b != 0.0 {
+                    assert_eq!(bits(add_o(x, y)), bits(I::new(add_dir(r, b, false), add_dir(r, b, true))), "{r} + {b}");
                 }
+                let expected = if r == 1.0 { y } else { I::new(mul_dir(r, b, false), mul_dir(r, b, true)) };
+                assert_eq!(bits(mul_o(x, y)), bits(expected), "{r} * {b}");
             }
             let ref_add = if r == 0.0 || b == 0.0 { r + b } else { (r + b).next_up() };
             let got_add = add_up(r, b);
@@ -403,6 +404,12 @@ fn fast_rounding_and_straddling_mul_are_bit_exact() {
                 assert_eq!(got_mul.to_bits(), ref_mul.to_bits(), "mul_up mismatch for ({r:?}, {b:?})");
             }
         }
+    }
+    // Only one endpoint is zero. A tiny nonzero product still needs the residual.
+    for (lo, hi, c) in [(0.0, 2.0, 3.0), (-2.0, -0.0, 3.0), (0.0, f64::INFINITY, 2.0), (0.0, 1e-200, 1e-200)] {
+        let got = mul_o(I::new(lo, hi), I::point(c));
+        assert_eq!(got.lo.to_bits(), mul_dir(lo, c, false).to_bits());
+        assert_eq!(got.hi.to_bits(), mul_dir(hi, c, true).to_bits());
     }
     // Straddling mul_o matches 4-corner reference bit-for-bit.
     let straddles = [

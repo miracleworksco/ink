@@ -46,6 +46,127 @@ fn deadline(secs: f64) -> String {
 }
 
 #[test]
+fn describe_reports_placed_geometry_and_file_claims_in_one_answer() {
+    let sc = Scratch::new("describe");
+    let file = sc.model(
+        "plate.ink",
+        r#"(import "std")
+        (param step 20)
+        (def mounting (min (move (cylinder-z 1 8) -3 0 0) (move (cylinder-z 1 8) 3 0 0)))
+        (body plate (shape (subtract (box 12 8 4) mounting (move (cylinder-z 2 10) 50 0 0))))
+        (assembly root (instance a plate) (instance b plate (at (rot-y 90) (move step 0 0))))
+        (require spacing (value step >= 15))"#,
+    );
+    let out = sc.ink(["describe", &file, "--contacts", "--res", "0.2"]).ok();
+    assert_eq!(out["require"]["verdict"], "passed", "{out}");
+    assert_eq!(out["require"]["counts"]["yes"], 1);
+    let bodies = by(&out["bodies"], "path");
+    let b = &bodies["root/b"];
+    assert_eq!(b["body"], "plate");
+    assert_eq!(b["mesh"]["genus"], 2);
+    assert_eq!(b["features"].as_array().unwrap().len(), 1, "{b}");
+    let holes = &b["features"][0];
+    assert_eq!(holes["name"], "mounting");
+    assert_eq!(holes["axis"], "x");
+    assert_eq!(holes["count"], 2);
+    assert_eq!(holes["through"], true);
+    assert!(holes["centres"].as_array().unwrap().iter().all(|p| n(&p[0]) == 20. && n(&p[2]).abs() == 3.));
+    assert_eq!(n(&out["unresolved_regions"]), bodies.values().map(|b| n(&b["mesh"]["unresolved_regions"])).sum::<f64>());
+    let volume = 2. * (12. * 8. * 4. - 2. * std::f64::consts::PI * 4.);
+    let bounds = &out["volume"]["bounds"];
+    assert!(n(&bounds[0]) <= volume && volume <= n(&bounds[1]));
+    assert!((n(&out["bbox"]["size"][0]) - 28.).abs() < 1e-6);
+    assert!(out["contacts"][0]["witness"]["on_a"].is_array());
+    assert_eq!(out["contacts"][0]["overlapping"], false);
+    let bad = sc.ink(["describe", &file, "--target", "root/a", "--param", "step=10"]).ok();
+    assert_eq!(bad["bodies"].as_array().unwrap().len(), 1);
+    assert_eq!(bad["require"]["verdict"], "failed", "{bad}");
+    assert_eq!(bad["require"]["requirements"][0]["name"], "spacing");
+    assert_eq!(bad["require"]["requirements"][0]["verdict"], "no");
+    assert!(bad.get("contacts").is_none());
+}
+
+#[test]
+fn describe_distinguishes_a_counterbore_from_a_slightly_smaller_through_hole() {
+    let sc = Scratch::new("describe-step");
+    let file = sc.model(
+        "step.ink",
+        r#"(import "std")
+        (body stepped (shape (subtract (box 20 20 10) (move (cylinder-z 5 8) 0 0 3) (cylinder-z 4.9 20) (cylinder-z 4.9 18) (move (cylinder-z 4.9 20) 0 0 4))))
+        (body touching (shape (move (max (box 4 4 4) (move (box 4 4 4) 4 0 0)) 500 0 0)))
+        (body empty (shape (max (box 3 3 2) (move (box 5 2 2) 10 0 0))))"#,
+    );
+    let out = sc.ink(["describe", &file, "--contacts"]).ok();
+    let bodies = by(&out["bodies"], "path");
+    assert_eq!(bodies["empty"]["empty"], true);
+    assert_eq!(bodies["touching"]["empty"], true);
+    assert!((n(&out["bbox"]["size"][0]) - 20.).abs() < 1e-6);
+    assert_eq!(out["contacts"], json!([]));
+    let cuts = bodies["stepped"]["features"].as_array().unwrap();
+    assert_eq!(cuts.len(), 2, "{out}");
+    for cut in cuts {
+        assert_eq!(cut["count"], 1, "{cut}");
+        assert_eq!(cut["through"] == true, cut["diameter"] == 9.8, "{cut}");
+    }
+}
+
+#[test]
+fn describe_keeps_edge_cuts_and_buried_voids_distinct_from_holes_and_pockets() {
+    let sc = Scratch::new("describe-openings");
+    let file = sc.model(
+        "cuts.ink",
+        r#"(import "std")
+        (body edge (shape (subtract (box 20 20 10) (move (cylinder-z 2 12) 9 0 0))))
+        (body diagonal (shape (subtract (rotate-z (box 20 20 10) 45) (move (cylinder-z 2 12) 6 6 0))))
+        (body sealed (shape (subtract (box 20 20 10) (box 5 5 4) (move (cylinder-z 2 4) 6 0 0))))
+        (body open (shape (subtract (box 20 20 10) (move (cylinder-z 2 6) 6 0 4) (move (box 5 5 6) -6 0 4))))"#,
+    );
+    let out = sc.ink(["describe", &file]).ok();
+    let bodies = by(&out["bodies"], "path");
+    let kinds = |path: &str| {
+        let cuts = bodies[path]["features"].as_array().unwrap();
+        assert!(cuts.iter().all(|cut| cut["through"] != true), "{cuts:?}");
+        let mut kinds = cuts.iter().map(|cut| cut["kind"].as_str().unwrap()).collect::<Vec<_>>();
+        kinds.sort_unstable();
+        kinds
+    };
+    assert_eq!(kinds("edge"), ["cylindrical_cut"]);
+    assert_eq!(kinds("diagonal"), ["cylindrical_cut"]);
+    assert_eq!(kinds("sealed"), ["cylindrical_cut", "rectangular_cut"]);
+    assert_eq!(kinds("open"), ["bore", "pocket"]);
+}
+
+#[test]
+fn describe_follows_a_thread_through_a_slot_but_ignores_a_plain_flat() {
+    let sc = Scratch::new("describe-slotted");
+    let file = sc.model(
+        "slot.ink",
+        r#"(import "std")
+        (body shaft (shape (min (max (thread-iso 6 1) (box 2 2 8)) (max (cylinder-z 3 8) (- (neg x) 2.4587341)))))
+        (body nut (shape (subtract (box 12 12 8) (thread-iso 6 1) (move (box 10 1 40) 5 0 0))))"#,
+    );
+    let out = sc.ink(["describe", &file]).ok();
+    let bodies = by(&out["bodies"], "path");
+    assert_eq!(bodies["shaft"]["features"], json!([]));
+    assert!(bodies["nut"]["features"].as_array().unwrap().iter().any(|f| f["kind"] == "thread" && f["internal"] == true && f["major"] == 6.));
+}
+
+#[test]
+fn describe_checks_the_requested_pose_even_when_zero_is_invalid() {
+    let sc = Scratch::new("describe-pose");
+    let file = sc.model(
+        "pose.ink",
+        r#"(import "std")
+        (def pose (unit (vec (/ t 1s) 0 0)))
+        (body block (shape (move (box 4 4 4) (nth pose 0) 0 0)))
+        (require forward (value (nth pose 0) > 0))"#,
+    );
+    let out = sc.ink(["describe", &file, "--t", "1"]).ok();
+    assert_eq!(out["require"]["verdict"], "passed", "{out}");
+    assert!((n(&out["bbox"]["max"][0]) - 3.).abs() < 1e-6);
+}
+
+#[test]
 fn a_hub_cut_beyond_the_face_does_not_cost_the_exact_width() {
     let sc = Scratch::new("hub-run");
     // SS6-46 section with the hub welded across the 60 mm end plane.
@@ -1218,6 +1339,7 @@ fn staged_inspect_batches_placed_frames_and_bounds_and_isolates_bad_paths() {
     assert_eq!(rows[1]["ok"], false);
     assert!(rows[1]["error"]["message"].is_string());
     assert_eq!(rows[2]["frames"]["end"]["world"], tip["world"]);
+    assert_eq!(rows[2]["union"], b["union"], "the missing target does not open the next target's bounds");
     assert_eq!(rows[3]["instances"][0]["frames"]["tip"]["world"], tip["local"]);
     assert_eq!(result["not_available"][0]["target"], "missing");
     // A star names each placement it matches, the highest there is.

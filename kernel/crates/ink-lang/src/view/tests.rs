@@ -138,6 +138,109 @@ fn a_proof_found_ahead_that_panics_is_raised_by_the_view() {
 }
 
 #[test]
+fn a_check_on_a_solved_placement_follows_its_inputs_and_span() {
+    let mut v = view(
+        r#"(import "std") (param edge 0.5)
+        (def offset (estimate-when 1 1 "offset"))
+        (body b (shape (box 1 1 1)))
+        (assembly root (instance part b (at (move (+ offset (sqrt (- edge (/ t 1s)))) 0 0))))"#,
+    );
+    let root = Rests::At("root".into());
+    let mut c = v.ctx.clone();
+    c.t_span = Some((0., 0.25));
+    assert_eq!(v.no_result(&root, &c), None);
+    assert!(!v.rests[&root].solved.roots.is_empty());
+    c.t_span = Some((0., 1.));
+    assert!(v.no_result(&root, &c).unwrap().contains("sqrt"));
+    c.params[v.doc.param_index("edge").unwrap()] = 2.;
+    assert_eq!(v.no_result(&root, &c), None);
+}
+
+#[test]
+fn a_shape_open_for_only_part_of_the_motion_still_finds_a_short_gap() {
+    let v = view(
+        r#"(def s (/ t 1s))
+        (def gap (max 0 (- (abs (- s 0.5)) 0.0005)))
+        (def bad (+ z (/ 1 gap)))
+        (def early (select (- s 0.001) (+ x y) bad))
+        (def late (select (- s 0.999) bad (+ x y)))
+        (def positive (+ (+ (abs x) (abs y)) (/ 1 gap)))"#,
+    );
+    // Spreading the same probes over the whole span misses the gap.
+    for name in ["early", "late", "positive"] {
+        let Some(Value::Field(f, _)) = v.doc.def(name) else { panic!() };
+        let result = crate::validity::no_result_for_a_while(&v.doc, &v.ctx, (0., 1.), &[*f]);
+        assert!(matches!(&result, Err(why) if why.contains("division by zero")), "{name}: {result:?}");
+    }
+}
+
+#[test]
+fn an_undefined_crossing_is_checked_at_the_instant() {
+    // Adding the offset rounds several adjacent moments to the same value.
+    // Neither an isolated switch nor an isolated zero divisor lasts for a span.
+    let switch = "(select (neg (abs d)) 1 (/ 1 zero))";
+    let shifted = "(- (+ (/ t 1s) offset) (+ 0.5 offset))";
+    for (d, x) in [("(- (/ t 1s) 0.5)", switch), (shifted, switch), (shifted, "(/ d d)")] {
+        let mut v = view(&format!(
+            r#"(import "std") (param zero 0) (param offset 10)
+            (body b (shape (box 1 1 1)))
+            (def d {d})
+            (assembly root (instance part b (at (move {x} 0 0))))"#
+        ));
+        let root = Rests::At("root".into());
+        let mut c = v.ctx.clone();
+        c.t_span = Some((0., 1.));
+        assert_eq!(v.no_result(&root, &c), None);
+        c.t_span = None;
+        c.t = 0.5;
+        assert!(v.no_result(&root, &c).unwrap().contains("division by zero"));
+    }
+}
+
+#[test]
+fn a_zero_plateau_or_two_invalid_arms_leave_no_result_over_a_motion() {
+    let v = view(
+        r#"(import "std") (param edge 0.9) (param zero 0)
+        (def s (/ t 1s))
+        (def d (- (max edge s) edge))
+        (def bad (sqrt (- zero 1)))
+        (def ratio (/ (square d) d))
+        (def plateau (select (neg d) d bad))
+        (def unclear (- (+ (square (sin s)) (square (cos s))) 1))
+        (def neither (select unclear (+ 1 bad) (sqrt (- zero 2))))
+        (def safe (select d neither 1))"#,
+    );
+    let check = |name| {
+        let Some(Value::Field(root, _)) = v.doc.def(name) else { panic!() };
+        crate::validity::no_result_for_a_while(&v.doc, &v.ctx, (0., 1.), &[*root])
+    };
+    assert!(check("ratio").unwrap_err().contains("division by zero"));
+    for name in ["plateau", "neither"] {
+        assert!(check(name).unwrap_err().contains("sqrt"), "{name}");
+    }
+    assert!(check("safe").is_ok());
+}
+
+#[test]
+fn a_varying_decay_can_change_a_choice_angle_or_floor() {
+    let v = view(
+        r#"(import "std") (param zero 0)
+        (def s (/ t 1s))
+        (def tiny (exp (- s 800)))
+        (def branch (select (neg tiny) 50 1))
+        (def angle (atan2 tiny tiny))
+        (def down (floor (neg tiny)))
+        (def gap (sqrt (- (abs (- s 0.61123)) 1e-10)))
+        (def mixed (+ (select (neg tiny) (* zero s) 0) gap))"#,
+    );
+    for (name, why) in [("branch", "underflow"), ("angle", "underflow"), ("down", "underflow"), ("mixed", "sqrt")] {
+        let Some(Value::Field(root, _)) = v.doc.def(name) else { panic!() };
+        let err = crate::validity::no_result_for_a_while(&v.doc, &v.ctx, (0., 1.), &[*root]).unwrap_err();
+        assert!(err.contains(why), "{name}: {err}");
+    }
+}
+
+#[test]
 fn a_fact_reading_a_solved_param_is_refused() {
     let v = view("(def e (estimate-when 2 (> 1 0) \"why\"))\n(def n (+ 2 3))");
     let of = |name: &str| {

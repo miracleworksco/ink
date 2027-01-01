@@ -56,6 +56,19 @@ fn a_four_bars_torque_pin_forces_and_reactions_are_its_free_bodies() {
     }
 }
 
+/// The clamp's load ramps up over the last 15 degrees of a quintic stroke.
+/// Rounding near the final angle leaves the clamp's branch undecided, yet
+/// the force along the rocker's tangent settles smoothly to 180 N.
+#[test]
+fn a_four_bars_clamping_force_settles_at_the_end_of_its_stroke() {
+    let angle = "(let ((u (/ t 0.6s))) (* 110 u u u (+ 10 (* u (- (* 6 u) 15)))))";
+    let force = "(let ((r (clamp (/ (- p 95) 15) 0 1))) (* 180N r r (- 3 (* 2 r))))";
+    let close = format!("{PINNED} (load clamp rocker (force (* {force} (sin (th4 p))) (* (neg {force}) (cos (th4 p))) 0) (at (frame-of rocker pin)))");
+    let src = fourbar([40.0, 135.0, 95.0, 140.0], "0 -9.81m/s2 0", "", angle, &close, "");
+    let steps = model(&src).steps((0.0, 0.6));
+    assert!(steps.loose.is_empty() && steps.unchecked.is_empty(), "{:?} {:?}", steps.loose, steps.unchecked);
+}
+
 /// The same linkage tilted in space (its assembly turned about x and moved), gravity askew: the pin's lines and the joints are
 /// read in the world, and what the loop's plane does not hold (the weight across it) is each tree joint's.
 #[test]

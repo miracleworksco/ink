@@ -137,6 +137,8 @@ impl Viewer {
         self.clock.finish_read(&self.gpu, &[], 0.0);
         (self.drawn, self.show_was, self.kept) = (None, None, None);
         self.samples = 0;
+        // The sizing trial may have failed after replacing the model's buffers.
+        self.unbind_passes();
         self.gpu.check_loss_after_failure();
         self.dirty = self.gpu.loss().is_none();
         self.leapt = true;

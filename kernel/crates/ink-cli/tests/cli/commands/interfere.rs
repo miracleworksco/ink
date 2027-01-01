@@ -138,7 +138,9 @@ fn a_row_says_how_deep_a_contact_hides_an_overlap_and_what_parts_one() {
     let sunk = pairs(&run("sunk", "(instance a slab) (instance b slab (at (move 0 0 9.5)))", &[]))[0].clone();
     assert!(near(&sunk["depth"], 0.25) && near(&sunk["parted_by"]["by"], 0.5) && sunk["parted_by"]["along"] == json!([0.0, 0.0, 1.0]), "{}", pretty(&sunk));
     let tie = pairs(&run("tie", "(instance a boss) (instance b plug)", &["--accuracy", "0.1"]))[0].clone();
-    assert!(verdict(&tie) == "unknown" && near(&tie["overlap"]["depth"], 0.1) && tie["hint"].as_str().unwrap().contains("overlap by at least 0.09999 mm"), "{}", pretty(&tie));
+    let hint = tie["hint"].as_str().unwrap();
+    assert!(verdict(&tie) == "unknown" && near(&tie["overlap"]["depth"], 0.1) && hint.contains("overlap by at least 0.09999 mm"), "{}", pretty(&tie));
+    assert!(hint.contains("0.1 mm was inconclusive") && hint.contains("half that setting") && !hint.contains("the pair fails"), "{hint}");
     let pin = pairs(&run("pin", "(instance a boss) (instance b plug)", &["--accuracy", "0.05"]))[0].clone();
     assert!(verdict(&pin) == "fails" && pin["parted_by"].is_null(), "no side step clears a plug from its hole: {}", pretty(&pin));
 }

@@ -250,6 +250,11 @@ pub(super) fn row(node: &Node, placement_said: &str) -> J {
         _ if !node.terms.is_empty() => r["terms"] = J::Object(node.terms.iter().map(|(k, x)| (k.clone(), n(*x))).collect()),
         _ => {}
     }
+    if fact.held == Some(Verdict::Yes)
+        && let Some(note) = passed_near(&r)
+    {
+        r["near_note"] = json!(note);
+    }
     if let Some((detail, on_inputs, _)) = counterexample(&r) {
         r["detail"] = json!(detail);
         r["witness_on_inputs"] = json!(on_inputs);
@@ -353,6 +358,9 @@ pub(super) fn words(text: &mut String, node: &Node, depth: usize, said: &mut std
         }
     }
     *text += &format!("{line}\n");
+    if let Some(note) = node.proof.as_ref().filter(|_| fact.held == Some(Verdict::Yes)).and_then(passed_near) {
+        *text += &format!("{pad}  {note}\n");
+    }
     if let Some(setup) = node.proof.as_ref().and_then(|p| p["setup"].as_str()) {
         for part in setup.lines() {
             *text += &format!("{pad}  {part}\n");

@@ -244,6 +244,166 @@ impl Rigids {
         Rigids { placed, over, seen: HashMap::new(), drums: HashMap::new(), carriers: HashMap::new(), turns: HashMap::new(), own: HashMap::new(), repeats: HashMap::new() }
     }
 
+    /// A rigid part stays inside the ball about its origin through every turn. Where the first
+    /// sweep blurred a part far beyond that diameter, bound the origin more closely. The long
+    /// formulas that place an articulated chain share most of their steps across its links.
+    fn ball(&self, v: &mut ModelView, it: &Item, pieces: &[Piece], companion: bool) -> Option<([u32; 3], f64)> {
+        if pieces.len() < 2 {
+            return None;
+        }
+        let p = self.placed.get(&v.doc.placed_field(it))?;
+        let (lo, hi) = (*self.own.get(&p.shape)?)?;
+        let r = ink_core::interval::norm(std::array::from_fn(|k| lo[k].abs().max(hi[k].abs())));
+        if !(r > 0.0 && r.is_finite() && (companion || pieces.iter().any(|(_, b)| (0..3).any(|k| b.1[k] - b.0[k] > 4.0 * r)))) {
+            return None;
+        }
+        let g = &v.doc.g;
+        let at = &p.at;
+        if g.depends_on_t(p.shape) || !at.t.iter().any(|&n| g.depends_on_t(n)) || at.entries().iter().any(|&n| g.depends_on_spatial(n)) {
+            return None;
+        }
+        ink_kernel::rigid::Isometry::over(g, &at.r, &at.t, &self.over)?;
+        Some((at.t, r))
+    }
+
+    /// A pair can meet only if its enclosing balls do. With just one ball, it has to
+    /// reach the pair's original region of possible overlap. Evaluate the centres once
+    /// per stretch of time. Only pairs still in doubt need the two shorter stretches.
+    pub(super) fn by_centres(&self, v: &mut ModelView, plan: &Plan, pending: &[usize]) -> Vec<usize> {
+        let mut budget = [STEPS_BRIEF; 64];
+        let (mut clear, left) = self.sweep(v, plan, pending, &mut budget, false);
+        // A part with little blur can still travel with the other. Bound both centres
+        // on the remaining pairs, spending only what each strip has left. Unlike a
+        // fixed region, the second centre's box can shrink with every subdivision.
+        if !left.is_empty() && !reached() {
+            clear.extend(self.sweep(v, plan, &left, &mut budget, true).0);
+        }
+        clear
+    }
+
+    fn sweep(&self, v: &mut ModelView, plan: &Plan, pending: &[usize], budget: &mut [usize], both: bool) -> (Vec<usize>, Vec<usize>) {
+        use ink_core::eval::{eval_interval_by_rates, span_mid};
+        use ink_core::graph::UnOp;
+        use ink_core::interval::{add_o, mul_up, sub_o, un};
+        use rayon::prelude::*;
+        let Some(span) = v.motion else { return Default::default() };
+        let mut balls = HashMap::new();
+        let mut jobs = Vec::new();
+        let mut entries = Vec::new();
+        let mut included = std::collections::HashSet::new();
+        for &k in pending {
+            if reached() {
+                return Default::default();
+            }
+            let (i, j) = plan.candidates[k];
+            let [first, second] = [i, j].map(|n| *balls.entry(n).or_insert_with(|| self.ball(v, &plan.items[n], &plan.over[n], both)));
+            let Some((a, r)) = first.or(second) else { continue };
+            let b = first.and(second);
+            if both && b.is_none() {
+                continue;
+            }
+            for (at, _) in [first, second].into_iter().flatten() {
+                if included.insert(at) {
+                    entries.extend(at);
+                }
+            }
+            let sum = add_up(r, b.map_or(0., |(_, r)| r));
+            jobs.push((k, a, b.map(|p| p.0), mul_up(sum, sum)));
+        }
+        if jobs.is_empty() {
+            return Default::default();
+        }
+        let (tape, nodes) = Tape::with_nodes(&v.doc.g, &entries);
+        let slot: HashMap<_, _> = nodes.into_iter().enumerate().map(|(i, n)| (n, i)).collect();
+        let slots = |at: [u32; 3]| at.map(|n| slot[&n]);
+        let jobs: Vec<_> = jobs.into_iter().map(|(k, a, b, d)| (k, slots(a), b.map(slots), d)).collect();
+        let distance = |p: usize, values: &[I]| {
+            let (k, a, b, _) = jobs[p];
+            let (lo, hi) = plan.regions[k];
+            (0..3).fold(I::point(0.), |d, j| {
+                let other = b.map_or_else(|| I::new(lo[j], hi[j]), |at| values[at[j]]);
+                add_o(d, un(UnOp::Square, sub_o(values[a[j]], other)))
+            })
+        };
+
+        // Give each strip a fixed budget. On a stop, only pairs still waiting on a
+        // piece of the strip have to give up their proofs.
+        // Stop after a mantissa of halvings even near zero, where representable
+        // midpoints could otherwise keep the waiting list growing for 1,000 levels.
+        let depth_limit = if both { f64::MANTISSA_DIGITS } else { 16 };
+        let strips = budget.len();
+        let cut = |n: usize| if n == strips { span.1 } else { span.0 + (span.1 - span.0) * n as f64 / strips as f64 };
+        let limit = ink_kernel::stop::Limit::current();
+        let strip = |(n, budget): (usize, &mut usize)| {
+            // Charge only the evaluations we make. Most pieces settle without
+            // a midpoint check and leave their share for harder neighbours.
+            let mut read = |ctx: &Ctx, count: usize| {
+                if limit.reached() {
+                    return None;
+                }
+                *budget = budget.checked_sub(tape.len() + count)?;
+                Some(eval_interval_by_rates(&tape, ctx, [I::point(0.0); 3]))
+            };
+            let mut clear = vec![true; jobs.len()];
+            let mut todo = vec![((cut(n), cut(n + 1)), 0, (0..jobs.len()).collect::<Vec<_>>())];
+            while let Some((s, depth, mut pairs)) = todo.pop() {
+                pairs.retain(|&p| clear[p]);
+                if pairs.is_empty() {
+                    continue;
+                }
+                let m = span_mid(s);
+                let ctx = Ctx { t: m, t_span: Some(s), ..self.over.clone() };
+                let Some(values) = read(&ctx, pairs.len()) else {
+                    todo.push((s, depth, pairs));
+                    break;
+                };
+                pairs.retain(|&p| {
+                    let square = jobs[p].3;
+                    let d = distance(p, &values);
+                    if d.lo > square {
+                        return false;
+                    }
+                    if d.hi <= square || depth == depth_limit || !(s.0 < m && m < s.1) {
+                        clear[p] = false;
+                        return false;
+                    }
+                    true
+                });
+                // Splitting time cannot resolve uncertainty that remains at an instant,
+                // for example from an allowance. Only an interval can prove separation.
+                if both && !pairs.is_empty() {
+                    let Some(at) = read(&Ctx { t_span: None, ..ctx }, pairs.len()) else {
+                        todo.push((s, depth, pairs));
+                        break;
+                    };
+                    pairs.retain(|&p| {
+                        clear[p] = distance(p, &at).lo > jobs[p].3;
+                        clear[p]
+                    });
+                }
+                if !pairs.is_empty() {
+                    todo.extend([((m, s.1), depth + 1, pairs.clone()), ((s.0, m), depth + 1, pairs)]);
+                }
+            }
+            for (_, _, pairs) in todo {
+                for p in pairs {
+                    clear[p] = false;
+                }
+            }
+            clear
+        };
+        let all: Vec<_> = budget.par_iter_mut().enumerate().map(strip).collect();
+        let (mut clear, mut left) = (Vec::new(), Vec::new());
+        for (i, job) in jobs.iter().enumerate() {
+            if all.iter().all(|strip| strip[i]) {
+                clear.push(job.0);
+            } else if !both {
+                left.push(job.0);
+            }
+        }
+        (clear, left)
+    }
+
     fn get(&mut self, v: &mut ModelView, f: u32, at: crate::Xf, links: &[crate::Link]) -> Option<Rigid> {
         if let Some(r) = self.seen.get(&(f, at)) {
             return *r;

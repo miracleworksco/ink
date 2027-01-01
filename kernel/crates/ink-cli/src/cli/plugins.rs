@@ -211,7 +211,7 @@ fn list(r: &Req) -> Result<(J, String), String> {
             r if r == beside.as_ref() => "beside ink",
             _ => "INK_PLUGINS",
         };
-        let manifest = p.root.join(manifest_file(p).unwrap_or_default());
+        let manifest = p.manifest.as_deref().expect("external plugin");
         let (status, fix) = health(p);
         let commands: Vec<&str> = p.commands.iter().map(|c| c.name.as_str()).collect();
         rows.push(json!({
@@ -244,12 +244,6 @@ fn list(r: &Req) -> Result<(J, String), String> {
         "install_dir": installed, "search_dirs": scan.search_dirs,
     });
     Ok((v, text))
-}
-
-/// The manifest file a found plugin came from, by its name and root: the plugin keeps no path to it.
-fn manifest_file(p: &plugin::Plugin) -> Option<String> {
-    let files = plugin::manifests_in(std::slice::from_ref(&p.root));
-    files.into_iter().find(|f| loose(f).is_some_and(|m| m["name"] == p.name.as_str())).and_then(|f| f.file_name().map(|n| n.to_string_lossy().into_owned()))
 }
 
 fn loose(manifest: &Path) -> Option<J> {
@@ -573,6 +567,9 @@ fn stage_copy(p: &plugin::Plugin, name: &str, root: &Path, rel_exe: &Path, stage
             let mut args = vec!["install", "--production"];
             if locked {
                 args.push("--frozen-lockfile");
+            }
+            if std::env::var("INK_OFFLINE").is_ok_and(|v| matches!(v.trim(), "1" | "true")) {
+                args.push("--offline");
             }
             let status = std::process::Command::new(&bun)
                 .args(&args)

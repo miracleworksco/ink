@@ -92,7 +92,7 @@ impl Model {
             let slope = (0..n)
                 .map(|j| {
                     if sites[j].rate == 0.0 {
-                        return 0.0;
+                        return if sites[j].holding { 1.0 } else { 0.0 };
                     }
                     let (e, g) = (sites[j].eff, own(j));
                     let lost = sub_o(I::point(1.0), I::point(e));
@@ -254,7 +254,7 @@ impl Model {
         }
         let unknown: Vec<usize> = (0..self.balances.len()).filter(|&b| inf_balances[b]).collect();
         let off = |v: f64, by: f64| v.abs() > add_up(by, times_up(ROUNDING, add_up(1.0, v.abs())));
-        let on = |j: usize| enters(sites[j].total, sites[j].rate);
+        let on = |j: usize| sites[j].holding || enters(sites[j].total, sites[j].rate);
         let band = |kinks: &[bool], held: &[f64]| -> Vec<f64> {
             let (slope, gains) = bounds_of(kinks);
             let slip = slip_of(kinks);

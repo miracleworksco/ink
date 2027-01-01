@@ -219,7 +219,7 @@ impl Doc {
         self.frame_in(child, name).is_ok() || matches!(self.old_frame(child, name), Some((_, Old::At(..))))
     }
 
-    /// The frame `name` where 0.3.10 had it, if it is lost or stands elsewhere now, and else as `frame_in` finds it. Said once a name.
+    /// Keep a retired frame or warn about a corrected one, once per name.
     pub(super) fn named_frame(&mut self, child: &str, name: &str) -> Result<Xf, String> {
         let now = self.frame_in(child, name);
         let Some((part, old)) = self.old_frame(child, name) else { return now };
@@ -232,8 +232,8 @@ impl Doc {
             Old::Fault(from) => {
                 let f = now?;
                 let mm = away(self, &f, &from);
-                let far = if mm < 0.01 { "turned from how".to_string() } else { format!("{} mm from where", (mm * 100.0).round() / 100.0) };
-                self.warn_once(format!("'{name}' of {part} stands {far} 0.3.10 had it: that was wrong, and is corrected"));
+                let change = if mm < 0.01 { "has a corrected orientation".to_string() } else { format!("stands {} mm from its previous position", (mm * 100.0).round() / 100.0) };
+                self.warn_once(format!("'{name}' of {part} {change} after a catalog correction. Check the fit of parts placed on this frame."));
                 Ok(f)
             }
             Old::At(at, among) => {

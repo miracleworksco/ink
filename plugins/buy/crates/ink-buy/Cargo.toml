@@ -1,0 +1,24 @@
+[package]
+name = "ink-buy"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+description = "External Vendor Layer: 4-rung procurement, preflight, quoting, and cart handoff engine for Ink assemblies."
+workspace = "../../../../runtime"
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+base64 = "0.22"
+ink-bom-schema = { path = "../../../bom/crates/ink-bom-schema" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.10"
+csv = "1.4"
+zip = { version = "4", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[lints]
+clippy = { neg_cmp_op_on_partial_ord = "allow", needless_range_loop = "allow", too_many_arguments = "allow", type_complexity = "allow", large_enum_variant = "allow", result_large_err = "allow" }

@@ -155,7 +155,7 @@ impl Passes {
         self.round_flags.set(0);
         self.round(queue, Set::Rows { from: 0, rows: u32::MAX }, &Ladder::NONE);
         let mut pre = self.pre.borrow_mut();
-        let (cam, grown) = pre.set(queue, eye, cam, light, self.moving.get(), s.inst.len());
+        let (cam, grown) = pre.set(queue, eye, cam, light, self.moving.get(), s.inst.len(), self.room);
         if grown {
             pre.bind(&self.cam, &self.gbuf);
             self.bind_seeds(&self.device, &pre);
@@ -315,7 +315,7 @@ impl Passes {
             }
             return;
         }
-        self.pre.borrow_mut().encode(enc, pixels, clock);
+        self.pre.borrow_mut().encode(enc, &self.cam, pixels, clock);
         let split = std::env::var_os("WFH_FORMULA_SPLIT").is_some();
         // (A moving picture's: its rows a ray a 2x2 quad for the lamp.)
         let fast = match pixels {

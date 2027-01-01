@@ -135,10 +135,12 @@ deg/s or mm/s.
   what it gives at stall (a gearbox's rating above that says nothing of
   heat). Stall is its record's figure, or what its limits give at rest,
   or, of limits written for one speed alone, what they give there. A
-  stepper's heat is its driver's current, and is not asked. At rest,
-  what the couplings' friction may hold of a load is not known: limits
-  the load would pass with no friction are not settled where creeping
-  one way or the other would keep them, and fail where neither would.
+  stepper's heat is its driver's current, and is not asked. At a
+  prescribed fixed pose a screw can hold the nut's load without motor
+  torque if its explicitly stated reverse efficiency permits it (Efficiency below).
+  Otherwise Ink counts no coupling friction at zero speed. Where the
+  stated effort exceeds a limit at rest, Ink leaves the limit open
+  if the range between creeping each way could meet it.
   Where nothing says how motors split a load (`(share WEIGHT)`), their
   limits are not settled, but fail where all of them together, losing
   nothing, cannot give it. Every other joint supplies no effort. LO and
@@ -1077,11 +1079,58 @@ evaluated with finite values.
 
 **Efficiency.** E is the share of the power A gives that B receives, EB
 of what B gives that A receives (default E). A screw's EB is by default
-2 − 1/E (its thread's friction to first order); at or below 0 it
-self-locks, and lowering a load the motor drives it down. What leaves is
+2 − 1/E, a first-order approximation. With EB at or below zero the model
+self-locks. With EB negative the motor drives a load down. What leaves is
 that share of what enters, whichever end is written first (E where power
 enters by A, EB by B): a screw's drive torque is F lead / (2 pi E) and
 back-driven F lead EB / (2 pi) (Rexroth, screw assemblies, eq. 9 and 10).
+
+**Verify locking with the screw supplier** before relying on it. Forward
+efficiency alone cannot establish that a real screw locks. For example,
+at E = 0.45 the default gives EB = −0.222, while a square thread with
+8 mm lead and 7 mm pitch diameter can give EB ≈ +0.049. Give the reverse
+efficiency explicitly with `(lead-screw LEAD E EB)` when known. With
+only E, Ink reports the frictionless holding effort and leaves a motor
+limit that needs the estimated locking effect undecided. A motor that
+can hold without that help can still pass.
+
+At a prescribed fixed pose, let W be the signed torque F lead / (2 pi).
+This calculation requires a thread without preload. Opposing preloads
+can cancel in the net thrust F while both contacts contribute friction.
+Static friction permits any torque between EB W and W / E. For EB at
+or below zero this includes zero for either sign of W. Ink checks
+`effort-limits` using that balance when the author gives such an EB
+and one motor directly turns one screw with its nut on a passive slide.
+The thread carries the full thrust. The motor still supplies any separate
+shaft torque. If this balance exceeds a limit, the limit stays open
+unless every balance exceeds it.
+
+This requires a fixed drive and constant inputs, including loads and
+efficiency. Another axis can move independently. A momentary stop
+during travel, shared drives and trains with several stages receive no
+such credit. A holding effort alone establishes no operating motion.
+
+The reported peak, RMS and joint reactions use the balance in `assumes`.
+Actual static torque depends on how the mechanism came to rest. The
+motor's `loss_open.effort` gives the range. RMS and torque ratings and
+reaction checks allow for that range, even when zero motor torque can
+hold the load. For example, 300 N on an 8 mm lead at E = 0.4 and
+EB = −0.5 allows about −191 to +955 N mm of thread torque. A guide
+rated for 100 N mm therefore remains undecided.
+
+With a separate shaft coupling the motor and shaft torques stay open.
+The passive slide can still give a guide load. At a fixed pose with
+constant inputs, if only the screw acts across the slide and a single
+coaxial coupling transmits torque alone, the nut's thrust sets the
+range of thread torque above. Ink allows for the whole range when it
+shares the load among the guide blocks. The shafts and nut may ride
+the same translating stages. The result is an estimate, including when
+Ink infers EB from E.
+
+Missing efficiency, changing inputs, shared thrust or other transmission
+stages can leave the guide torque open. A belt or gear can also leave
+the line tension and bearing forces undecided. The screw's axial thrust
+can still be known.
 
 The loss is friction where something turns in the lines: a wheel, a drum,
 a pinion or a screw. A part the lines are clamped or tied to (a carriage
@@ -1390,8 +1439,11 @@ them (after anything the design states):
   joint's reaction across and along its own axis (Reactions), on any
   frame of the part, however it turns; `moment-x`,
   `moment-y` and `moment-z` (N mm), that reaction's moment about each
-  axis of the instance the joint moves (a rail's carriage: its roll,
-  pitch and yaw, by its part's frame).
+  axis of the instance the joint moves. On a guide carriage placed on
+  a slide, Ink reads the forces and roll, pitch and yaw at the carriage's
+  `load` frame. Mounting by another frame leaves that point and those
+  axes on the carriage. The load frame must be fixed on the part with x
+  parallel to travel, or the loads are unknown.
 - On a coupling's part (an end of one, or a part within an end):
   `tension` (N), the tightest of its couplings' lines there, as the
   balances give them (Tensions): a screw's thrust on its nut, a belt's
@@ -1401,6 +1453,15 @@ them (after anything the design states):
   across and along its load frame's z (a guide's carriage: across its
   x, its travel, with `moment-x`, `moment-y`, `moment-z` about its
   axes); `speed`, PATH's own.
+- A guide on a slide or named as its support also offers `four-way-load`
+  (N) for ratings that use |Fy| + |Fz| in the guide's fixed `load` frame.
+  Ink adds a support's signed shares before taking the two magnitudes.
+  A stated `radial-load` on such a guide supplies the radial component
+  for a manual check. In motion its size is held against the sum. Leave
+  it out to use the reaction alone. The separate measured `radial-load`
+  remains the length of the transverse force vector. A carriage that
+  also supports another slide needs its own reaction accounted for in
+  the split. Otherwise its load stays open.
 - `speed` on the part of any joint, an actuator or not: the rate of its
   drive as written, which the design's formulas fix (an idler a belt
   turns, a carriage it pulls). So a speed typed under it is held beside
@@ -1512,9 +1573,12 @@ examples/slider-loads.ink and Ratings above).
 To compare a motor's RMS effort with a continuous rating, use
 `(effort-rms PATH)` over the file's `(t-span A B)`. For the same span,
 `ink effort` reports the nominal estimate `rms` and its estimated
-half-width `rms_band`, both in N or N mm. A direct upper limit that
-holds reports the high end, `rms + rms_band`. A definite failure
-reports the nominal value. Overlap leaves the answer open. A separate
+half-width `rms_band`, both in N or N mm. When the allowances differ
+above and below the estimate, `rms_band` gives the larger one and
+`rms_bounds` gives the estimated range as [low, high]. A direct
+upper limit that holds reports the high end
+of the estimated range. A definite failure reports the nominal value.
+Overlap leaves the answer open. A separate
 motor rating can include an additional allowance between samples.
 
 For rigid motion, Ink integrates the square of the curve through each
@@ -1613,10 +1677,12 @@ time, below). `--modes` (Modes) gives its own answer.
   `leaves_out`; the couplings whose loss it leaves out for want of an
   efficiency (`loss_unknown`) and the bound on the error in coupling
   losses (`loss_bound`). If a belt or cord on a turning arm can share
-  loss in several ways, `loss_open.effort` gives the lowest and highest
+  loss in several ways or a stationary screw can transmit different
+  torques, `loss_open.effort` gives the lowest and highest
   effort across the sampled moments. A null bound means Ink cannot
   bound the effort. The reported `margin`, `peak` and `rms` use the
-  nominal split. Add `rms_band` to `rms` for the upper estimate. A refused
+  nominal split. Use the high end of `rms_bounds` when present. Otherwise
+  add `rms_band` to `rms` for the upper estimate. A refused
   claim gives a reason in `refused` and no rating margin. If Ink cannot
   establish the effort itself, `effort` is null. The partial result
   in `effort_incomplete` omits the contributions listed in `refused`.
@@ -1638,8 +1704,8 @@ time, below). `--modes` (Modes) gives its own answer.
 - `reactions`: root's (the world's axes about its origin: its support's)
   and each joint's under it (in its joint's frame): `path`, `force` (N),
   `moment` (N mm); the bodies it carries `without_mass` or `unbounded`, or
-  whose shape moves (`leaves_out`); `moves_with`; that a turning arm's
-  belt or cord may lose elsewhere than read (`loss_open`: Couplings);
+  whose shape moves (`leaves_out`), `moves_with`, and any ambiguity in
+  a turning arm's belt loss or a stationary screw's torque (`loss_open`),
   where its claims would be refused, force and moment null and `refused`
   saying why.
 - `couplings`: each relation's `tensions` (a shaft coupling's `torques`,

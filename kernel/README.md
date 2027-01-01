@@ -33,7 +33,7 @@
 
 <img src="docs/media/electronics-pcb.webp" alt="LOLIN S2 Mini with USB-C and side buttons" width="49%"> <img src="docs/media/electronics-enclosure.webp" alt="The same board on standoffs in a cutaway enclosure" width="49%">
 
-Electronics tools run on [inkbuild.com](https://inkbuild.com/) separately from the MIT-licensed kernel.
+Install the optional [PCB plugin](../electronics/README.md) to build and check boards locally. Live supplier lookups need an Ink account.
 
 ## Try it
 
@@ -58,12 +58,18 @@ codex mcp add ink --url https://ink.build/mcp
 https://ink.build/mcp
 ```
 
+For a local Windows x64 binary or headless drawing and STEP export, see
+[Run locally](https://github.com/miracleworksco/ink#run-locally).
+The [guide](docs/GUIDE.md#2-look) covers model measurements with
+`ink describe` and local MCP.
+
 ## Build from source
 
 Requires Rust 1.95 or newer.
 
 | Workspace | Includes |
 |---|---|
+| [runtime](../runtime/README.md) | Full Ink CLI and MCP server with simulation, drawings, verification, purchasing and STEP |
 | [kernel](.) | CAD kernel, `.ink` language, standard library, CLI and MCP server |
 | [sim/](../sim/) | Everything in the kernel plus [simulation](../sim/README.md) |
 

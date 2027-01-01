@@ -65,13 +65,11 @@ fn in_place(v: &mut ModelView, side: u32, w: u32, at: &Xf, part: u32) -> Option<
 
 /// The one placed shape `side` is made of, where a larger one in its place makes `side` no smaller.
 fn placed_alone(v: &mut ModelView, side: u32) -> Option<(u32, crate::Placed)> {
-    let reached: std::collections::HashSet<u32> = v.doc.g.reachable(&[side]).into_iter().collect();
-    let placed: Vec<(u32, crate::Placed)> = v.doc.placements().into_iter().filter(|(w, _)| reached.contains(w)).collect();
+    let outer = outer_on(&v.doc, side);
     // (One at the origin is not said to be placed.)
-    if placed.is_empty() && !v.doc.g.depends_on_t(side) {
+    if outer.is_empty() && !v.doc.g.depends_on_t(side) {
         return Some((side, crate::Placed { shape: side, at: v.doc.identity() }));
     }
-    let outer: Vec<(u32, crate::Placed)> = placed.iter().filter(|(w, _)| !placed.iter().any(|(o, _)| o != w && v.doc.g.reachable(&[*o]).contains(w))).copied().collect();
     let [(w, p)] = outer[..] else { return None };
     // What it is cut from would shrink instead.
     read_through(&v.doc.g, &[side], w, |n| matches!(n, Node::Bin(BinOp::Min | BinOp::Max, ..) | Node::Tag(..))).then_some((w, p))

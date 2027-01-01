@@ -366,6 +366,9 @@ impl Model {
             }
             let total = |j: usize| loss.sites[j].gain.iter().fold(held[j], |t, &(k, g)| t.add(x[k].times(g)));
             let may = |j: usize, read: &dyn Fn(Over) -> I| {
+                if loss.sites[j].holding {
+                    return enters(j);
+                }
                 let p = mul_o(read(total(j)), read(rates[j]));
                 if enters(j) { p.lo < 0.0 } else { p.hi >= 0.0 }
             };

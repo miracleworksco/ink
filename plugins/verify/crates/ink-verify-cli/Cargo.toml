@@ -1,0 +1,22 @@
+[package]
+name = "ink-verify-cli"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+description = "Agent-ergonomic CLI for exact-SDF Ink assembly verification, DFA, and DFM, plus the plumbing ink-manual shares."
+workspace = "../../../../runtime"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+ink-cli = { path = "../../../../kernel/crates/ink-cli" }
+ink-lang = { path = "../../../../kernel/crates/ink-lang" }
+ink-verify = { path = "../ink-verify" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+clippy = { neg_cmp_op_on_partial_ord = "allow", needless_range_loop = "allow", too_many_arguments = "allow", type_complexity = "allow", large_enum_variant = "allow", result_large_err = "allow" }

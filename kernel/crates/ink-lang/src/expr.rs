@@ -332,7 +332,7 @@ impl Doc {
         if let Some(kind) = self.body(&o).map(|_| "body").or(self.assembly(&o).map(|_| "assembly")) {
             return Err(self.err_hint(at, format!("'{s}' is {} {kind}, not a value", if kind == "body" { "a" } else { "an" }), Some(format!("its field is (shape-of {s})"))));
         }
-        if builtin(s).is_some() || is_comparison(s) || FORM_FUNCTIONS.contains(&s) {
+        if builtin(s).is_some() || FORM_FUNCTIONS.contains(&s) {
             return Ok(Value::Fn(Callable::Builtin(s.to_string())));
         }
         if is_special(s) {
@@ -453,7 +453,7 @@ impl Doc {
         self.spend(1, at)?;
         match f {
             Callable::Builtin(name) if FORM_FUNCTIONS.contains(&name.as_str()) => self.call_form(name, args, at),
-            Callable::Builtin(name) => self.apply_builtin(name, args, at),
+            Callable::Builtin(name) => self.apply_builtin(name, &args, at),
             Callable::User(name, d) => self.call_user_fn(name, d, args, at),
             Callable::Closure(c) => {
                 self.env_copied(&c.env, at)?;
@@ -876,17 +876,10 @@ impl Doc {
             self.lists.back(held, &r);
             return r;
         }
-        if !shadowed {
-            if let Some(b) = builtin(name) {
-                let r = self.eval_builtin_fast(name, b, args, e, env);
-                self.lists.back(held, &r);
-                return r;
-            }
-            if is_comparison(name) {
-                let r = self.eval_cmp_fast(name, args, e, env);
-                self.lists.back(held, &r);
-                return r;
-            }
+        if !shadowed && let Some(b) = builtin(name) {
+            let r = self.eval_builtin(name, b, args, e, env);
+            self.lists.back(held, &r);
+            return r;
         }
         if let Some((p, h)) = self.registry.value(name) {
             self.load_reads.note([Read::Other]);
@@ -981,8 +974,7 @@ impl Doc {
 
     fn unknown_function_hint(&self, name: &str) -> Option<String> {
         let mut names: Vec<String> = self.fns.keys().cloned().collect();
-        names.extend(SPECIAL.iter().map(|s| s.to_string()));
-        names.extend(BUILTINS.iter().map(|(n, _)| n.to_string()));
+        names.extend(SPECIAL.iter().chain(BUILTINS).map(|s| s.to_string()));
         names.sort();
         unknown_function_hint(name, &names, self.std_imported)
     }

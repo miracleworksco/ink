@@ -72,8 +72,8 @@ impl Doc {
     }
 
     /// A conductor that moves as std's moving-path has it: its length and roll, its pieces as any path's, its bows, and
-    /// its tightest bend and how fast its row turns.
-    pub(crate) fn route_moved(&mut self, cable: &moving::Followed, c: &moving::Conductor) -> Value {
+    /// its tightest bend and how fast its row turns (`fit`: that length, bend and turn).
+    pub(crate) fn route_moved(&mut self, fit: [f64; 3], c: &moving::Conductor) -> Value {
         let lead = |me: &mut Self, (long, [a, b]): (f64, [[NodeId; 3]; 2])| Value::list(vec![me.route_one(0.), me.route_one(long), three(a), three(b)]);
         let mut pieces = vec![lead(self, c.leads[0])];
         for moving::Bowed { arc: a, .. } in &c.bows {
@@ -85,7 +85,7 @@ impl Doc {
             Value::list([a, t, b.curve, to, u].into_iter().chain(b.row.into_iter().flatten()).map(three).collect())
         };
         let bows = c.bows.iter().map(bow).collect();
-        let [length, bend, turn] = [cable.length, cable.bend, cable.turn].map(|x| self.route_one(x));
+        let [length, bend, turn] = fit.map(|x| self.route_one(x));
         Value::list(vec![Value::list(vec![length, one(c.roll)]), Value::list(pieces), Value::list(bows), Value::list(vec![bend, turn])])
     }
 

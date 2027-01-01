@@ -1,0 +1,22 @@
+{
+  "name": "electronics",
+  "version": "0.3.10",
+  "supplier_protocol": "ink-account-v1",
+  "summary": "Custom PCBs, schematics, autorouting, real parts, and fab exports (powered by tscircuit).",
+  "spec_section": "Electronics",
+  "spec_file": "../GUIDE.md",
+  "executable": "ink-electronics",
+  "commands": [
+    {
+      "name": "pcb",
+      "help": "Custom PCBs (powered by tscircuit) and breadboard toppers: search, check, erc, simulate, build, import, inspect, export, contract, topper, catalog-board. Run `ink spec --section Electronics` first.",
+      "read_help": "Custom PCBs (powered by tscircuit): search with sources set to tscircuit, kicad or datasheets, check without parts-engine, erc, simulate. Default search includes JLCPCB and requires approval on ink_write.",
+      "write_help": "Custom PCBs (powered by tscircuit) and breadboard toppers: build, import, inspect, export, contract, topper, catalog-board. Get explicit approval before using an Ink account for supplier searches (including default search), JLCPCB/LCSC imports or parts-engine on check, build or export.",
+      "writes": "by_action",
+      "reads_when_action": ["search", "check", "erc", "simulate", "guide", "help"],
+      "writes_when_action": ["build", "import", "inspect", "export", "contract", "topper", "catalog-board"],
+      "reads_words": true,
+      "image_fields": ["files.3d.png", "files.pcb.png"]
+    }
+  ]
+}

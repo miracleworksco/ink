@@ -263,11 +263,11 @@ fn a_model_of_paint_alone_makes_no_formula_pass() {
     let passes = Passes::new_for(&device, &queue, &s, &tables, 64 * 64, false, crate::shapes::March::Sampling).unwrap();
     assert!(!passes.formula_pass(), "no formula pass for a model of paint alone");
     assert_eq!((passes.formula_groups(), passes.march(), passes.most_pixels()), (0, None, None));
-    // (The eye's, the lamp's and the moving eye's; the two shades' and the picture's. Nothing is clear, so the clear walls'
-    // waits for a ghost.)
-    assert_eq!((passes.passes_made(), passes.walk[0].1.sheets.get().is_none()), (3 + 3, true));
+    // OpenGL compiles the clear walls in sequence with the six other passes. Other backends wait for a ghost.
+    let gl = device.adapter_info().backend == wgpu::Backend::Gl;
+    assert_eq!((passes.passes_made(), passes.walk[0].1.sheets.get().is_some()), (6 + usize::from(gl), gl));
     passes.make_sheets();
-    assert!(passes.walk[0].1.sheets.get().is_some());
+    assert_eq!((passes.passes_made(), passes.walk[0].1.sheets.get().is_some()), (7, true));
 }
 
 #[test]

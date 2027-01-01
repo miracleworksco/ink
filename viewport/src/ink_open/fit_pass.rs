@@ -157,17 +157,12 @@ impl Batch<'_> {
             changed.push(*i);
         }
         let bounds = (scene.lo, scene.hi);
-        while !changed.is_empty() {
-            if let Ok(patch) = scene.patch_within(self.layout, &stores, &changed, Anchor::Block(3), (f64::INFINITY, MOST_FILLED)) {
-                (scene.lo, scene.hi) = bounds;
-                for (i, key, _) in &ready[..changed.len()] {
-                    keys.bodies[*i] = Some((*key, true));
-                }
-                return Some(patch);
-            }
-            changed.truncate(changed.len() / 2);
+        let (patch, count) = scene.patch_prefix(self.layout, &stores, &changed, Anchor::Block(3), MOST_FILLED)?;
+        (scene.lo, scene.hi) = bounds;
+        for (i, key, _) in &ready[..count] {
+            keys.bodies[*i] = Some((*key, true));
         }
-        None
+        Some(patch)
     }
 }
 
@@ -175,8 +170,8 @@ type ShowPass<'a> = dyn FnMut(&[Source], FitPassResult) -> Result<(), String> + 
 
 /// Where a fit that goes on after the first picture hands over what it has so far.
 pub(super) enum Updates<'a> {
-    /// An app's scene, patched: the bodies just fitted (`Batch`), in the scene laid out so.
-    Patches(&'a Dump, &'a mut super::ShowFrame<'a>),
+    /// The scene shown, the bodies it still lacks, and who receives its patches.
+    Patches(&'a Dump, &'a [usize], &'a mut super::ShowFrame<'a>),
     /// The viewer's: the model as it stands, what is left drawn by its stand-ins.
     Models(&'a mut ShowPass<'a>),
 }
@@ -556,7 +551,15 @@ pub(super) fn fit_bodies(
         }
         // An app's picture lacks these: what is not fitted by its first update is then given its shape roughly, what
         // shows most of it first. (One of no boxes, a shape the kernel cannot bound, waits for its fit.)
-        let mut lacking = if patches { order.clone() } else { Vec::new() };
+        let mut missing = Vec::new();
+        let mut lacking = Vec::new();
+        if let Some(Updates::Patches(_, first, _)) = &updates {
+            missing.resize(bodies.len(), false);
+            for &k in *first {
+                missing[k] = true;
+            }
+            lacking.extend(order.iter().copied().filter(|&i| misses[i].1.iter().any(|&k| missing[k])));
+        }
         let left = Mutex::new(order);
         // The heaviest left, one at a time beside those: last and alone, it would hold up the whole.
         let heavy = Mutex::new(None);
@@ -651,7 +654,6 @@ pub(super) fn fit_bodies(
                 .map_err(|e| format!("a thread to fit on: {e}"))?;
             let mut fresh: Vec<(usize, Arc<Fitted>)> = Vec::new();
             let (mut wait, mut since) = (first_update(), Instant::now());
-            let mut exact = vec![false; if patches { bodies.len() } else { 0 }];
             // (Patches are cheap: an app is given one for every so many bodies too.)
             let many = if matches!(updates, Some(Updates::Patches(..))) { misses.len().div_ceil(8).max(32) } else { usize::MAX };
             loop {
@@ -659,17 +661,18 @@ pub(super) fn fit_bodies(
                     Some(_) => rx.recv_timeout((since + wait).saturating_duration_since(Instant::now())),
                     None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
                 };
-                let ended = matches!(got, Err(mpsc::RecvTimeoutError::Disconnected));
+                let disconnected = matches!(got, Err(mpsc::RecvTimeoutError::Disconnected));
                 if let Ok((i, f)) = got {
                     waiting.remove(&i);
                     for &k in &misses[i].1 {
                         (fitted[k], fit_keys[k], rough[k]) = (Some(f.clone()), Some(misses[i].0), false);
                     }
                     fresh.push((i, f));
-                    if fresh.len() < many || waiting.is_empty() {
+                    if fresh.len() < many && !waiting.is_empty() {
                         continue;
                     }
                 }
+                let ended = disconnected || waiting.is_empty();
                 // The last is the caller's to show, and an app's too: its paints may take far longer than the shapes did.
                 if ended && (!patches || fresh.is_empty()) {
                     return Ok(());
@@ -677,7 +680,7 @@ pub(super) fn fit_bodies(
                 let began = Instant::now();
                 if !fresh.is_empty() && !cx.stopped() {
                     let sent = match updates.as_mut().unwrap() {
-                        Updates::Patches(layout, publish) => {
+                        Updates::Patches(layout, _, publish) => {
                             // (A refused box wants its formula, which a patch has no room for: till the last it is drawn as the
                             // body's stand-in is there. One with no stand-in to speak of waits for the last.)
                             let gaps: Vec<usize> = fresh.iter().filter(|(_, f)| f.refused > 0).map(|(i, _)| *i).collect();
@@ -688,7 +691,7 @@ pub(super) fn fit_bodies(
                             };
                             let ready: Vec<(usize, cache::Key, Arc<Fitted>)> = fresh.par_drain(..).filter_map(whole).collect();
                             let ready: Vec<_> = ready.into_iter().flat_map(|(i, key, f)| misses[i].1.iter().map(move |&k| (k, key, f.clone()))).collect();
-                            ready.iter().for_each(|r| exact[r.0] = true);
+                            ready.iter().for_each(|r| missing[r.0] = false);
                             if ready.is_empty() { Ok(()) } else { publish(PreviewFrame::Fitted(Batch { layout, ready })) }
                         }
                         Updates::Models(publish) => publish(
@@ -717,17 +720,19 @@ pub(super) fn fit_bodies(
                 if ended {
                     return Ok(());
                 }
-                while let (Some(Updates::Patches(layout, publish)), false, false) = (&mut updates, lacking.is_empty(), cx.stopped()) {
+                while let (Some(Updates::Patches(layout, _, publish)), false, false) = (&mut updates, lacking.is_empty(), cx.stopped()) {
                     let some = lacking.split_off(lacking.len().saturating_sub(misses.len().div_ceil(4).max(64)));
-                    let some: Vec<usize> = some.into_iter().filter(|&i| misses[i].1.iter().any(|&k| !exact[k])).collect();
-                    let made = fitting.stand_ins(&some);
-                    let ready = made.map(|m| {
-                        m.into_iter()
+                    let some: Vec<usize> = some.into_iter().filter(|&i| misses[i].1.iter().any(|&k| missing[k])).collect();
+                    let sent = fitting.stand_ins(&some).and_then(|m| {
+                        let ready: Vec<_> = m
+                            .into_iter()
                             .filter(|(.., f)| f.boxes > 0)
-                            .flat_map(|(i, key, f)| misses[i].1.iter().filter(|&&k| !exact[k]).map(|&k| (k, key, f.clone())).collect::<Vec<_>>())
-                            .collect()
+                            .flat_map(|(i, key, f)| misses[i].1.iter().filter(|&&k| missing[k]).map(|&k| (k, key, f.clone())).collect::<Vec<_>>())
+                            .collect();
+                        // Every body in this group may already have arrived in the exact batch.
+                        if ready.is_empty() { Ok(()) } else { publish(PreviewFrame::Fitted(Batch { layout, ready })) }
                     });
-                    if let Err(e) = ready.and_then(|ready| publish(PreviewFrame::Fitted(Batch { layout, ready }))) {
+                    if let Err(e) = sent {
                         late.stop();
                         return Err(e);
                     }

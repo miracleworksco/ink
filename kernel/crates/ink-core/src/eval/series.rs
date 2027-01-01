@@ -234,8 +234,14 @@ impl Series {
 
 /// Each instruction of `tape` along t over m - w .. m + w, at every value of the ranged params: None where one that `wanted`
 /// reads jumps there, or may, or reads space.
-pub fn eval_series(tape: &Tape, ctx: &Ctx, (m, w): (f64, f64), wanted: &[usize]) -> Option<Vec<Series>> {
-    let still = Ctx { t: m, t_span: None, ..ctx.clone() };
+pub fn eval_series(tape: &Tape, ctx: &Ctx, at: (f64, f64), wanted: &[usize]) -> Option<Vec<Series>> {
+    let out = eval_series_every(tape, ctx, Var::T, at);
+    wanted.iter().map(|&i| out[i]).collect()
+}
+
+/// `eval_series` of every instruction, along t or a ranged param: None of each that jumps there, or may, or reads space.
+pub fn eval_series_every(tape: &Tape, ctx: &Ctx, along: Var, (m, w): (f64, f64)) -> Vec<Option<Series>> {
+    let still = if along == Var::T { Ctx { t: m, t_span: None, ..ctx.clone() } } else { ctx.clone() };
     let mut out: Vec<Option<Series>> = Vec::with_capacity(tape.ssa.len());
     let mut floats: Vec<f64> = vec![f64::NAN; tape.ssa.len()];
     for (i, ins) in tape.ssa.iter().enumerate() {
@@ -244,13 +250,14 @@ pub fn eval_series(tape: &Tape, ctx: &Ctx, (m, w): (f64, f64), wanted: &[usize])
             floats[i].is_finite().then(|| Series::constant(I::point(floats[i])))
         } else {
             match ins.op {
-                Op::Var(Var::T) => {
+                Op::Var(v) if v == along => {
                     let mut s = Series::constant(I::point(m));
                     s.over[0] = I::new(interval::add_dir(m, -w, false), interval::add_dir(m, w, true));
                     (s.at[1], s.over[1]) = (I::point(1.0), I::point(1.0));
                     Some(s)
                 }
                 Op::Var(Var::Param(k)) if !ctx.p_spans.is_derived(k) => ctx.p_spans.get(k).map(|(lo, hi)| Series::constant(I::new(lo, hi))),
+                Op::Var(Var::T) if ctx.t_span.is_none() => Some(Series::constant(I::point(ctx.t))),
                 Op::Var(_) => None,
                 op => {
                     let (args, n) = ins.args();
@@ -261,7 +268,7 @@ pub fn eval_series(tape: &Tape, ctx: &Ctx, (m, w): (f64, f64), wanted: &[usize])
         };
         out.push(s);
     }
-    wanted.iter().map(|&i| out[i].filter(|s| s.turns == Turns::None)).collect()
+    out.into_iter().map(|s| s.filter(|s| s.turns == Turns::None)).collect()
 }
 
 #[cfg(test)]

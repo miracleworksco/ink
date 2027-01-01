@@ -94,11 +94,12 @@ impl ModelView {
     /// the claims context only after the check has released its copy.
     pub fn claims_snapshot(&self) -> impl FnOnce() -> Result<ModelView, InkError> + use<> {
         let path = self.path.clone();
+        let t = self.ctx.t;
         let mut doc = self.doc.clone();
         move || {
             let path = path.ok_or_else(|| InkError::msg("claims need a file"))?;
             doc.claim_materials = true;
-            Self::loaded(doc, &path, 0.)
+            Self::loaded(doc, &path, t)
         }
     }
 

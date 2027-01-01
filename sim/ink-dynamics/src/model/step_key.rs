@@ -117,13 +117,14 @@ fields!(End { path, on, dt, dt2, dq, input, outside, carriers, meets });
 fields!(Meets { at, along });
 fields!(Input { joint, frame, axis, turn, rate, partial_t, along });
 fields!(Balancing { reaction, axis, turn, rate });
-fields!(Reaction { unverified_load, path, frame, carries, without_mass, unbounded, leaves_out, coords, moves_with, moved_by_t, belts });
+fields!(Thread { coupling, pitch, e, eb, explicit_reverse });
+fields!(Reaction { guide_thread, unverified_load, path, frame, carries, without_mass, unbounded, leaves_out, coords, moves_with, moved_by_t, belts });
 fields!(MadeRound { body, first, second });
 fields!(SpinCentre { body, within, of });
 fields!(Strip { label, mass, err, shift, length, closed, total, starts, lengths, sweeps, pieces, ends, on, of, apart });
 fields!(Point { pos, acc, dq });
 fields!(Coordinate { unverified_load, name, q, dq, ddq, dddq, d4q, moves });
-fields!(Actuator { accuracy, path, unavailable, unverified_load, turn, along, drive, rate, lo, hi, gap, coupled, leaves_out, command; source, rms_refusal, estimated_join, estimated_inputs, estimated_motion });
+fields!(Actuator { accuracy, path, unavailable, unverified_load, turn, along, drive, rate, lo, hi, gap, coupled, holding_screw, leaves_out, command; source, rms_refusal, estimated_join, estimated_inputs, estimated_motion });
 fields!(Speed { path, rate, lo, hi });
 fields!(Turn { link, axis, frame, dt, dt2, dq, angle, rate, acc, along });
 fields!(Group { turn, members, effort });
@@ -132,7 +133,7 @@ fields!(Model {
     gravity, coords, actuators, bodies, strips, loads, reactions, couplings, balances, drives, joints, unseparated, trains, tracked, groups, reads, reads_carried, span, params,
     driven_by_nothing, held_by_nothing, unlinked, made_round, spin_centres, deforming, left_out, carried, measured, published, spin_inertia, res, unsettled,
     unsettled_carried, massless, sets, solves, simulated, leaves, speeds, reads_moment;
-    load_stops, estimated_inputs, wires, wires_off, rubs, follow, states, roots, springs, moments, chosen, swept, static_bodies, twin
+    load_stops, estimated_inputs, wires, wires_off, rubs, follow, states, roots, springs, moments, cache_steps, chosen, swept, static_bodies, twin
 });
 
 impl Model {
@@ -149,7 +150,7 @@ impl Model {
         if self.span.is_none() && !self.drives.is_empty() {
             return None;
         }
-        cache::ask(cache::program()?, "kinematic steps", |fp| {
+        cache::ask(crate::code(), "kinematic steps", |fp| {
             rayon::current_num_threads().put(fp);
             span.put(fp);
             self.put(fp);

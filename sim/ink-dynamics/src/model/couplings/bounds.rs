@@ -46,6 +46,11 @@ pub fn losses(sites: &[Site], held: &[f64]) -> Result<(Vec<f64>, Vec<f64>), Stri
     let n = sites.len();
     let own = |j: usize| sites[j].gain.iter().find(|g| g.0 == j).map_or(0.0, |g| g.1);
     let share = |j: usize| {
+        // EB <= 0 puts zero transmitted torque between EB W and W/E for either
+        // sign of W. Cancel exactly the nut's load, leaving any shaft load alone.
+        if sites[j].holding {
+            return 1.0;
+        }
         let (e, g) = (sites[j].eff, own(j));
         let d = e - (1.0 - e) * g;
         // Self-locking with its lines set elsewhere: no gain settles it.
@@ -61,7 +66,7 @@ pub fn losses(sites: &[Site], held: &[f64]) -> Result<(Vec<f64>, Vec<f64>), Stri
     let mut idle = 0.0;
     loop {
         let total: Vec<f64> = (0..n).map(|j| others(j, &x)).collect();
-        let on: Vec<bool> = total.iter().enumerate().map(|(j, &t)| enters_at(j, t) && (t * sites[j].rate).abs() >= idle).collect();
+        let on: Vec<bool> = total.iter().enumerate().map(|(j, &t)| sites[j].holding || enters_at(j, t) && (t * sites[j].rate).abs() >= idle).collect();
         if tried.last() == Some(&on) {
             return Ok((x, total));
         }

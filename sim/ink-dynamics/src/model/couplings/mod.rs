@@ -34,6 +34,8 @@ pub struct Site {
     /// EPSILON-scaled roundoff of the summed products; `held` is off by at most HELD_ROUNDING of it.
     pub held_roundoff: f64,
     pub rate: f64,
+    /// Static friction balances the full load at this end, of either sign.
+    pub(super) holding: bool,
     pub eff: f64,
     pub worst: f64,
     pub weights: Vec<f64>,

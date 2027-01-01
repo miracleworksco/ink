@@ -72,6 +72,9 @@ pub struct MeshHow {
     pub paint_transmission_only: bool,
     /// Only read the first vertex's colour (legend / uniform base when the renderer samples per pixel).
     pub first_color_only: bool,
+    /// A picture alone: what its meshes may miss is sought only where that decides which are made finer,
+    /// so its triangles are those of a view that reports it (`Unresolved::unsought` says which were not).
+    pub picture: bool,
     /// Exporting STL: verify placed float32 triangles and re-simplify any placement whose
     /// world-placed float32 rounding folds triangles.
     pub stl: bool,
@@ -90,6 +93,7 @@ impl MeshHow {
         paint_color_only: false,
         paint_transmission_only: false,
         first_color_only: false,
+        picture: false,
         stl: false,
     };
 
@@ -433,7 +437,7 @@ pub fn make_meshes(s: &mut Session, a: &Args, plan: Plan, how: &MeshHow) -> Resu
         bend: boxes[j].3,
         export: !how.seen || a.cmd == "mesh",
     };
-    let mesh = |j: usize, h: f64, cap: f64, blank: bool| {
+    let mesh = |j: usize, h: f64, cap: f64, blank: bool, sought: bool| {
         let (lo, hi, _, _) = boxes[j];
         if !how.seen
             && !how.measure
@@ -449,7 +453,15 @@ pub fn make_meshes(s: &mut Session, a: &Args, plan: Plan, how: &MeshHow) -> Resu
         let origin = if blank && how.by_area { sheet_origin(&tapes[j], ctx, lo, hi, &mut options) } else { lo };
         let want_normals = how.seen;
         let want_paint_at = how.seen || !paints[j].is_empty();
-        let (v, dev) = drawn_with(&tapes[j], &paints[j], ctx, origin, hi, options, labels[j], want_normals, want_paint_at, how.measure);
+        let (v, dev) = match sought {
+            true => drawn_with(&tapes[j], &paints[j], ctx, origin, hi, options, labels[j], want_normals, want_paint_at, how.measure),
+            false => {
+                let t = Instant::now();
+                let v = ink::seen::mesh_unsought(&tapes[j], &paints[j], ctx, origin, hi, options);
+                reported(&format!("{} at res {}", labels[j], measured(h)), v.cached, t);
+                (v, None)
+            }
+        };
         let cost = work(&v);
         let mut m = viewed(v, (lo, hi));
         if how.measure {
@@ -457,6 +469,10 @@ pub fn make_meshes(s: &mut Session, a: &Args, plan: Plan, how: &MeshHow) -> Resu
         }
         (m, cost)
     };
+    // If the first pass uses little of the budget, we have to sample most meshes twice to decide what to refine.
+    // Skip the extra pass for small plans. The estimate can still overshoot, e.g. for the cable wrist.
+    let planned: f64 = at_1.iter().zip(&boxes).map(|(a, b)| a / (b.2 * b.2)).sum();
+    let picture = how.picture && planned > how.budget / 3.0;
     let mut total = REPORTED.load(std::sync::atomic::Ordering::Relaxed) + jobs.len();
     if how.seen {
         ink::claims::progress(json!({"total": total, "of": "meshes", "kept": true}));
@@ -469,16 +485,42 @@ pub fn make_meshes(s: &mut Session, a: &Args, plan: Plan, how: &MeshHow) -> Resu
         let wb = (at_1[b] / (boxes[b].2 * boxes[b].2)) * (tapes[b].len().max(1) as f64);
         wb.total_cmp(&wa).then(a.cmp(&b))
     });
-    let ordered: Vec<(usize, (Made, f64))> = order.into_par_iter().map(|j| (j, mesh(j, boxes[j].2, f64::INFINITY, false))).collect();
+    let ordered: Vec<(usize, (Made, f64))> = order.par_iter().map(|&j| (j, mesh(j, boxes[j].2, f64::INFINITY, false, !picture))).collect();
     let mut slots: Vec<Option<(Made, f64)>> = (0..jobs.len()).map(|_| None).collect();
     for (j, res) in ordered {
         slots[j] = Some(res);
     }
     let first: Vec<_> = slots.into_iter().map(Option::unwrap).collect();
-    let mut spent: f64 = first.iter().map(|m| m.1).sum();
-    let spent_first = spent;
     let mut own: Vec<f64> = first.iter().map(|m| m.1).collect();
     let mut made: Vec<Made> = first.into_iter().map(|m| m.0).collect();
+    if picture {
+        // What a mesh missed can make it finer, and the work of finding out counts toward the budget that pays
+        // for it. So it is sought a few meshes at a time, those that read most for each triangle first (the most
+        // work for the least drawn again), until that budget is spent or no mesh is left that could be made
+        // finer: seeking the rest would change no triangle. A blank mesh may be drawn past the budget, and the
+        // picture names it, so each of those is sought.
+        let (mut ask, mut rest): (Vec<usize>, Vec<usize>) = order.iter().partition(|&&j| made[j].0.tris.is_empty());
+        let each = |j: usize| own[j] / made[j].2.uniform_triangles as f64;
+        rest.sort_by(|&a, &b| each(b).total_cmp(&each(a)).then(a.cmp(&b)));
+        loop {
+            total += ask.len();
+            ink::claims::progress(json!({"total": total, "of": "meshes", "kept": true}));
+            let sought: Vec<_> = ask.par_iter().map(|&j| (j, mesh(j, boxes[j].2, f64::INFINITY, false, true))).collect();
+            for (j, (m, cost)) in sought {
+                (made[j], own[j]) = (m, cost);
+            }
+            let finer = |j: usize| {
+                let (q, blank) = (&made[j].2, made[j].0.tris.is_empty());
+                free(j) && (blank || how.finest < q.res && q.unresolved.refused == 0.0 && (q.unresolved.unsought || q.unresolved.thinnest > 0.0))
+            };
+            if rest.is_empty() || own.iter().sum::<f64>() >= how.budget || !(0..jobs.len()).any(finer) {
+                break;
+            }
+            ask = rest.drain(..rest.len().min(4)).collect();
+        }
+    }
+    let mut spent: f64 = own.iter().sum();
+    let spent_first = spent;
     // A mesh that drew nothing leaves its body off the picture: when the view's budget is spent (the
     // first meshes of a big assembly can spend it several times over), it may still spend up to one more.
     let mut rescue = Rescue::new(how.budget);
@@ -559,7 +601,7 @@ pub fn make_meshes(s: &mut Session, a: &Args, plan: Plan, how: &MeshHow) -> Resu
             }
             total += again.len();
             ink::claims::progress(json!({"total": total, "of": "meshes", "kept": true}));
-            let finer: Vec<_> = again.par_iter().map(|r| (r, mesh(r.job, r.res, r.cap, r.blank))).collect();
+            let finer: Vec<_> = again.par_iter().map(|r| (r, mesh(r.job, r.res, r.cap, r.blank, true))).collect();
             for (r, (m, c)) in finer {
                 spent += c;
                 if r.rescued {

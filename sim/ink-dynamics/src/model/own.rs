@@ -588,8 +588,58 @@ impl Model {
         d.motors.contains(&a) && (0..self.couplings.len()).any(|c| self.couplings[c].share.is_some() && self.reaches(c, self.joint(a).0))
     }
 
-    /// What effort `a`'s reading takes for granted, where other motors read its coordinates.
+    /// The holding balance used for this motor and the source of its torque range.
+    pub fn screw_note(&self, a: usize) -> Option<String> {
+        let super::StaticScrew::Direct(super::Thread { coupling, eb, .. }) = self.actuators[a].holding_screw.as_ref()? else {
+            return Some(super::UNRESOLVED_SCREW.into());
+        };
+        let name = &self.couplings[*coupling].name;
+        Some(if self.actuators[a].locked_screw().is_some() {
+            format!(
+                "{name} is self-locking under the stated reverse efficiency ({eb:.6}). In this balance static friction holds the nut's load. \
+                 The motor supplies any separate shaft torque. Other static balances can change motor and guide torque. Verify locking with the screw supplier."
+            )
+        } else if *eb <= 0.0 {
+            format!(
+                "{name}'s reverse efficiency ({eb:.6}) is a first-order estimate. Motor and guide torque are shown without static friction. \
+                 The range includes possible locking. To rely on it, check with the screw supplier and give EB in (lead-screw LEAD E EB)."
+            )
+        } else {
+            format!("{name} is stationary. Static friction can change motor and guide torque from the frictionless values shown.")
+        })
+    }
+
+    /// Why a reaction's range includes more than numerical uncertainty.
+    pub fn reaction_screw_note(&self, r: usize, includes_moment: bool) -> Option<String> {
+        if !includes_moment && !self.thread_changes_force(r) {
+            return None;
+        }
+        if let Some(thread) = self.reactions[r].guide_thread {
+            let name = &self.couplings[thread.coupling].name;
+            let source = if thread.explicit_reverse { "stated" } else { "estimated from forward efficiency" };
+            return Some(format!(
+                "{name} is stationary. The guide load includes the range of static thread torque at the nut (reverse efficiency {:.6}, {source}). The shaft and motor torques remain open.",
+                thread.eb
+            ));
+        }
+        let mut notes = Vec::new();
+        for note in self.screws_on(r).filter_map(|a| self.screw_note(a)) {
+            if !notes.contains(&note) {
+                notes.push(note);
+            }
+        }
+        (!notes.is_empty()).then(|| notes.join(" "))
+    }
+
+    /// What effort `a`'s reading takes for granted.
     pub fn assumes(&self, a: usize) -> Option<String> {
+        match (self.screw_note(a), self.sharing_note(a)) {
+            (Some(screw), Some(sharing)) => Some(format!("{screw} {sharing}")),
+            (screw, sharing) => screw.or(sharing),
+        }
+    }
+
+    fn sharing_note(&self, a: usize) -> Option<String> {
         let d = self.drives_of(a)?;
         let names = |of: &[usize]| self.named(of);
         let on = self.on(d);

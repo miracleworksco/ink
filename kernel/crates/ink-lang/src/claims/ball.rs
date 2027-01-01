@@ -7,6 +7,27 @@ fn cube(p: V3, radius: f64) -> [I; 3] {
     p.map(|x| I::new((x - radius).next_down(), (x + radius).next_up()))
 }
 
+/// A search at one end of an allowance only proposes points. Check the ball at the
+/// witness, then bound both readings on the original field over the whole band.
+pub(super) fn confirm_penetration(g: &ink_core::graph::Graph, f: u32, at: impl FnOnce(f64, &[(u32, f64)]) -> Ctx, tol: f64, p: &mut Proof) -> bool {
+    let Verdict::Disproven { witness, t, params, value } = &mut p.verdict else { return false };
+    let at = at(*t, params);
+    let tape = Arc::new(Tape::new(g, f));
+    if !contains_ball(&tape, &at, *witness, tol) {
+        return false;
+    }
+    (*value, p.deepest) = bound_depth(&tape, &at, *witness, p.deepest.map(|d| d.0));
+    true
+}
+
+/// The proof puts the witness inside. Bound its field and keep a second point
+/// only if it gives a better bound at the same pose on the same field.
+pub(crate) fn bound_depth(tape: &Tape, at: &Ctx, witness: V3, deeper: Option<V3>) -> (f64, Option<(V3, f64)>) {
+    let upper = |point: V3| eval_interval(tape, at, point.map(I::point), None).hi;
+    let value = upper(witness).min(-0.0);
+    (value, deeper.map(|p| (p, upper(p))).filter(|&(_, v)| v < value))
+}
+
 /// A diagonal clash can hold a ball of the requested radius but no axis-aligned
 /// cube of that half-width. Only emptiness claims can use this witness. A
 /// positive overlaps claim requires the cube itself.

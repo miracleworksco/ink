@@ -628,12 +628,59 @@ fn insert_ratings_read_the_hole_in_the_host() {
 (body part (shape (extrude-z (ring-2d 1.5 2.3) 0 5.7))
   (attr spec spec) (attr ratings (get spec "ratings")) (frame insertion (at (rot-x 180))))"#,
     );
-    for insert in with_catalog(sleeve, "insert/RX-M3x5.7.ink") {
-        check_insert_ratings(&s, &insert);
+    for insert in with_catalog(sleeve.clone(), "insert/RX-M3x5.7.ink") {
+        // Ruthex labels its L + 1 mm "blind or through hole". The made-up sleeve asks it of a blind hole only.
+        check_insert_ratings(&s, &insert, insert != sleeve);
     }
 }
 
-fn check_insert_ratings(s: &Scratch, insert: &str) {
+/// CNC Kitchen lets a plate be as thin as its insert is long. McMaster gives a thickness for any hole.
+#[test]
+fn a_through_hole_is_held_to_what_its_maker_asks_of_one() {
+    let s = Scratch::new("insert-plates");
+    for (part, radius, length, min) in [("CNCK-M2x3", 1.6, 3., 3.), ("RX-M3Sx4", 2., 4., 5.), ("94459A130", 2., 4.3, 5.1)] {
+        for insert in with_catalog(String::new(), &format!("insert/{part}.ink")).into_iter().skip(1) {
+            let check = |plate: f64, cut: &str, stated: &str| {
+                let m = s.model(
+                    "plate.ink",
+                    &format!(
+                        r#"(import "std")
+(import "{insert}" as i)
+(body plate (shape (subtract (box-bounds -9 9 -9 9 -{plate} 0) (extrude-z (circle-2d {radius}) -20 1) {cut})) (attr material "pla") (attr process "fdm"))
+(assembly root (instance plate plate) (instance i i.part (at (move 0 0 -{length})) {stated}) (relate i plate (heat-set i.spec)))
+(require rated (within-ratings root))"#
+                    ),
+                );
+                s.ink(["require", &m, "--plain"]).run().stdout
+            };
+            let ask = |plate, cut: &str| check(plate, cut, "");
+            for plate in [min, min + 0.0001, min + 1.] {
+                let said = ask(plate, "");
+                assert!(said.contains("rated: YES"), "{part} {plate}: {said}");
+            }
+            let short = ask(length - 0.1, "");
+            assert!(short.contains("rated: NO"), "{part}: {short}");
+            if part == "94459A130" {
+                // Adding an exit cut to a thin plate must not bring a stated thickness back into use.
+                for cut in ["", "(box-bounds 0 11 -1 1 -9 -4.2)", "(cone-z 2.7 2 -4.8 -4.1)"] {
+                    let said = check(4.8, cut, "(fact material-thickness insertion 6mm)");
+                    assert!(said.contains("rated: not settled") && said.contains("material-thickness on root/i insertion: not settled"), "{cut}: {said}");
+                }
+            }
+            if min > length {
+                for plate in [length, min - 0.5, min - 0.0001] {
+                    let said = ask(plate, "");
+                    assert!(said.contains("rated: not settled") && said.contains("The plate is too thin."), "{part} {plate}: {said}");
+                }
+                // The plate is thick enough. Only its bore is short.
+                let eased = ask(min, &format!("(cone-z {} {radius} -{min} -{})", radius + 0.2, min - 0.2));
+                assert!(eased.contains("rated: not settled") && eased.contains("shortens the bore") && !eased.contains("too thin"), "{part}: {eased}");
+            }
+        }
+    }
+}
+
+fn check_insert_ratings(s: &Scratch, insert: &str, plate_needs_depth: bool) {
     let model = format!(
         r#"(import "std")
 (import "{insert}" as i)
@@ -660,8 +707,54 @@ fn check_insert_ratings(s: &Scratch, insert: &str) {
     assert!(thin.contains("rated: NO") && thin.contains("Through hole in 5."), "{thin}");
     for t in [5.7, 6.2] {
         let ok = ask(&through(t));
+        if plate_needs_depth {
+            assert!(ok.contains("rated: not settled") && ok.contains("at least 6.700 mm. The plate is too thin."), "{ok}");
+            continue;
+        }
         assert!(ok.contains("rated: YES") && ok.contains("Through hole"), "{ok}");
     }
+    for t in [6.7, 7.2] {
+        let ok = ask(&through(t));
+        assert!(ok.contains("rated: YES") && ok.contains("Through hole"), "{ok}");
+    }
+    // A socket below ends the hole where it first breaks the bore's edge. The
+    // opposite wall must not make it a through hole, which asks for less.
+    let socket = |cut: String| ask(&model.replace("-10 0)", "-20 0)").replace("-8 1)))", &format!("-8 1) {cut}))")));
+    for depth in [6.2, 6.7] {
+        for cut in [
+            format!("(box-bounds -4 4 -9 9 -18 -{depth})"),
+            format!("(rotate-z (move (extrude-y (circle-2d 4) -9 9) 0 0 -{}) 7.5)", depth + 4.),
+            format!("(rotate-z (move (rotate-y (box-bounds -6 6 -6 6 -5 0) 20) 0 0 -{}) 7.5)", depth + 2. * 20f64.to_radians().tan()),
+        ] {
+            let said = socket(cut);
+            let verdict = if depth < 6.7 { "rated: not settled" } else { "rated: YES" };
+            assert!(said.contains(verdict) && said.contains(&format!("Full diameter for {depth:.6} mm")), "{said}");
+        }
+    }
+    let hangs = socket("(box-bounds -4 4 -9 9 -18 -5.6)".into());
+    assert!(hangs.contains("rated: NO") && hangs.contains("Full diameter for 5.600000 mm"), "{hangs}");
+    let peak = "(rotate-z (move (extrude-x (polygon (vec (vec 0 0) (vec -1 -1) (vec 1 -1))) 0 20) 0 0 -6.5) 127.5)";
+    for (bottom, cut, depth) in [
+        // A deburred exit or a small vent shortens the wall of a plate that is thick enough.
+        ("-5.7", "(cone-z 2.1 2 -5.7 -5.6)", "5.600000"),
+        ("-7", "(rotate-z (move (extrude-x (circle-2d 0.275) 0 20) 0 0 -5.405) 7.5)", "5.130000"),
+        // A cavity a little wider than the wall that is read still has a floor.
+        ("-50", "(extrude-z (circle-2d 3.2) -40 -6.2)", "6.200000"),
+        // The lower of two exits, though a ray meets the higher one first.
+        ("-20", &format!("(box-bounds 0 20 -0.6 0.6 -9 -6.72) {peak}"), "6.500000"),
+    ] {
+        let said = ask(&model.replace("-10 0)", &format!("{bottom} 0)")).replace("-8 1)))", &format!("-8 1) {cut}))")));
+        assert!(said.contains("rated: not settled") && said.contains(&format!("Full diameter for {depth} mm")), "{said}");
+    }
+    // The second exit lies past the end of a flat one.
+    let beside = socket(format!("(box-bounds 0 20 -0.6 0.6 -9 -6.72) {}", peak.replace("127.5", "-22.5")));
+    assert!(beside.contains("rated: not settled") && beside.contains("Full diameter for 6.500000 mm"), "{beside}");
+    // A boss standing on a plate is solid across the face they share.
+    let boss = ask(&model.replace("(box-bounds -8 8 -8 8 -10 0)", "(min (extrude-z (circle-2d 5) -5.7 0) (box-bounds -8 8 -8 8 -10 -5.7))"));
+    assert!(boss.contains("rated: YES") && !boss.contains("opens"), "{boss}");
+    // A thin sleeve below a plate does not make the plate thick enough.
+    let sleeve = ask(&model.replace("(box-bounds -8 8 -8 8 -10 0)", "(min (box-bounds -8 8 -8 8 -5 0) (extrude-z (circle-2d 2.5) -7 -0.5))"));
+    assert!(sleeve.contains("rated: NO") && sleeve.contains("Through hole in 5."), "{sleeve}");
     let stated = ask(&model.replace("circle-2d 2", "circle-2d 2.3").replace("-5.7)))", "-5.7)) (fact hole-diameter insertion 4mm))"));
     assert!(stated.contains("rated: NO") && stated.contains("nothing to grip"), "{stated}");
     let typed = model
@@ -686,5 +779,59 @@ fn check_insert_ratings(s: &Scratch, insert: &str) {
     {
         let open = ask(&model.replace(edit, replacement));
         assert!(open.contains("rated: not settled") && open.contains(detail), "{open}");
+    }
+}
+
+#[test]
+fn an_overlap_found_within_the_accuracy_is_said_where_a_yes_is_read() {
+    let s = Scratch::new("require-near");
+    // A shaft 0.01 mm over its bore's radius, which is no placed part, and a lid seated on the same block.
+    let fit = "(import \"std\")\n(def shaft (extrude-z (circle-2d 4.01) -6 6))\n(def lid (move (box 20 20 4) 0 0 7))\n\
+        (body host (shape (subtract (box 20 20 10) (extrude-z (circle-2d 4) -6 6))))\n(assembly root (instance part host))\n\
+        (require fits (disjoint (shape-of root/part) shaft))\n(require meets (touches (shape-of root/part) shaft))\n\
+        (require seated (touches (shape-of root/part) lid))\n(require apart (disjoint (shape-of root/part) lid))\n";
+    let m = s.model("fit.ink", fit);
+    let d = ink(["require", &m]);
+    let rows = d["requirements"].as_array().unwrap();
+    let said: Vec<bool> = rows.iter().map(|r| r["verdict"] == "yes" && r["near_note"].is_string()).collect();
+    assert_eq!(said, [true, true, false, false], "{}", pretty(&d));
+    let description = ink(["describe", &m]);
+    assert_eq!(description["require"]["ok"], true);
+    let described = description["require"]["requirements"].as_array().unwrap();
+    assert_eq!(described.len(), rows.len());
+    for (actual, expected) in described.iter().zip(rows) {
+        for field in ["name", "verdict", "proven", "accuracy", "near", "near_note"] {
+            assert_eq!(actual[field], expected[field], "{field}");
+        }
+    }
+    let at = |k: usize| rows[0]["near"]["at"][k].as_f64().unwrap();
+    let (r, depth) = (at(0).hypot(at(1)), rows[0]["near"]["depth"].as_f64().unwrap());
+    assert!(0.0 < depth && depth <= (r - 4.0).min(4.01 - r) + 1e-9, "no deeper than the point is in both: {}", pretty(&rows[0]));
+    let plain = Ink::new(["require", &m, "--plain"]).run().stdout;
+    assert_eq!(plain.matches("OVERLAP FOUND").count(), 2, "{plain}");
+    let proof = Ink::new(["check", &m, "--stage", "proof"]).any();
+    let asked = proof["not_checked"].as_array().unwrap().iter().any(|q| q["why_not"].as_str().is_some_and(|w| w.starts_with("fits: OVERLAP FOUND") && w.contains("Also meets")));
+    assert!(asked && proof["headline"].as_str().unwrap().contains("(fits, meets)"), "{}", pretty(&proof));
+    let tight = Ink::new(["require", &s.model("tight.ink", &fit.replace(" shaft))", " shaft) (accuracy 0.001))")), "--plain"]).run().stdout;
+    assert!(tight.contains("fits: NO") && tight.contains("meets: NO") && !tight.contains("FOUND"), "{tight}");
+}
+
+#[test]
+fn a_contact_found_by_angle_does_not_report_the_angle_as_a_time() {
+    let s = Scratch::new("contact-angle");
+    let m = s.model(
+        "wheel.ink",
+        r#"(import "std")
+        (t-span 0s 4s)
+        (body wheel (shape (min (cylinder-z 20 4) (move (box 2 6 4) 0 22.02 0))))
+        (body fixed (shape (min (move (box 60 60 4) 0 0 -4) (move (box 4 10 4) 27 0 0))))
+        (assembly root (instance w wheel (at (rot-z (* 720 (square (/ t 4s)))))) (instance f fixed))
+        (require on (touches (shape-of root/w) (shape-of root/f)))"#,
+    );
+    let d = ink(["require", &m]);
+    let on = &d["requirements"][0];
+    assert_eq!(on["verdict"], "yes", "{}", pretty(&d));
+    if let Some(t) = on["near"]["params"]["t"].as_f64() {
+        assert!((0.0..=4.0).contains(&t), "{}", pretty(on));
     }
 }

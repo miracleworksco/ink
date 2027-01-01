@@ -447,6 +447,9 @@ pub(crate) mod words {
             found.extend(r.get("unavailable").map(|w| format!("none: {}", any(w))));
             found.extend(r.get("min_safety_factor").and_then(|f| f.get("unavailable")).map(|w| format!("no least safety factor: {}", any(w))));
             let _ = writeln!(s, "results: {}", found.join("; "));
+            if r["buckling"]["high"].is_number() {
+                let _ = writeln!(s, "{}", any(&r["buckling"]["note"]));
+            }
             if let Some(imbalance) = out.get("equilibrium_imbalance") {
                 let _ = writeln!(s, "equilibrium imbalance {}", any(imbalance));
             }

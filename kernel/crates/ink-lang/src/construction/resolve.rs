@@ -26,6 +26,7 @@ struct Scalars<'a> {
     cache: FxMap<NodeId, (f64, Option<&'static str>)>,
     warnings: Vec<String>,
     has_threads: bool,
+    feature_names: Option<FxMap<RecipeId, &'a str>>,
 }
 
 impl<'a> Scalars<'a> {
@@ -43,7 +44,7 @@ impl<'a> Scalars<'a> {
     }
 
     fn new(pose: &'a Ctx) -> Self {
-        Self { pose, cache: FxMap::default(), warnings: Vec::new(), has_threads: false }
+        Self { pose, cache: FxMap::default(), warnings: Vec::new(), has_threads: false, feature_names: None }
     }
 }
 
@@ -523,7 +524,7 @@ fn resolve_shape_node(doc: &Doc, rec: &Recorder, id: RecipeId, ctx: &mut Scalars
     if depth > MAX_RESOLVE_DEPTH {
         return opaque("shape nesting depth exceeded");
     }
-    match &rec.nodes[id.0 as usize] {
+    let shape = match &rec.nodes[id.0 as usize] {
         RawNode::Box { size, center } => {
             let (sz, c) = (eval_vec3(doc, *size, ctx), eval_vec3(doc, *center, ctx));
             if all_finite(&sz) && all_finite(&c) && sz.iter().all(|&v| v >= 0.0) { ShapeNode::Box { size: sz, center: c } } else { opaque("degenerate box") }
@@ -853,6 +854,16 @@ fn resolve_shape_node(doc: &Doc, rec: &Recorder, id: RecipeId, ctx: &mut Scalars
         | RawNode::Hexagon2d { .. }
         | RawNode::Slot2d { .. }
         | RawNode::Polygon { .. } => ShapeNode::InfinitePrism { profile: resolve_profile_2d(doc, rec, id, ctx, depth + 1) },
+    };
+    // Only the feature reader requests names. Keep the public construction
+    // tree faithful to explicit tags and leave the graph itself untouched.
+    if depth > 0
+        && let Some(names) = &ctx.feature_names
+        && let Some(name) = names.get(&id)
+    {
+        ShapeNode::Tag { name: (*name).to_owned(), opaque: false, child: Box::new(shape) }
+    } else {
+        shape
     }
 }
 
@@ -987,6 +998,24 @@ impl Doc {
     /// Returns `ShapeNode::OpaqueField` if recording was not enabled or if the field is custom math.
     pub fn shape_construction(&self, node_id: NodeId, ctx: &Ctx) -> ShapeNode {
         self.resolve_shape(node_id, &mut Scalars::new(ctx))
+    }
+
+    /// Feature hints include the nearest named definition (or explicit tag).
+    /// Suppress aliases: the same graph node can have several local names.
+    pub fn shape_features(&self, node: NodeId, ctx: &Ctx, placement: ink_kernel::rigid::Rigid) -> Vec<super::Feature> {
+        let mut scalars = Scalars::new(ctx);
+        let Some(rec) = &self.construction else { return Vec::new() };
+        let mut names = FxMap::default();
+        for (name, value) in &self.defs {
+            if let Value::Field(id, _) = value
+                && let Some(&recipe) = rec.by_node.get(id)
+            {
+                names.entry(recipe).and_modify(|n| *n = "").or_insert(name.as_str());
+            }
+        }
+        names.retain(|_, name| !name.is_empty());
+        scalars.feature_names = Some(names);
+        self.resolve_shape(node, &mut scalars).features(placement)
     }
 
     fn resolve_shape(&self, node_id: NodeId, ctx: &mut Scalars) -> ShapeNode {

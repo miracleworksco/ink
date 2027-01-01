@@ -42,6 +42,11 @@ pub const COMMANDS: &[(&str, &str, &[Opt])] = &[
         ],
     ),
     (
+        "describe",
+        "Measure placed bodies and check file claims. Features are hints and topology is sampled. --target selects geometry only. Use render for a picture and check --stage proof for the assembly.",
+        &[Opt::reads("target"), Opt::reads("res"), Opt::reads("contacts")],
+    ),
+    (
         "eval",
         "The field's value, inside or not, gradient, and rates of change with t and each param that moves it (d_dparams; zeros with --all-params), at points. Attributes where keys names them (attrs.spec).",
         &[Opt::reads("target"), Opt::reads("points"), Opt::reads("keys"), Opt::reads("all-params")],
@@ -121,6 +126,7 @@ pub const COMMANDS: &[(&str, &str, &[Opt])] = &[
             Opt::reads("verbose"),
             Opt::reads("clean"),
             Opt::reads("load-pose"),
+            Opt::reads("picture-only"),
             Opt::reads("no-labels"),
             Opt::reads("no-note"),
             Opt::reads("show-unresolved"),
@@ -171,6 +177,7 @@ pub const OPTION_HELP: &[(&str, &str, &str)] = &[
     ("ports", "true", "inspect: include each part's ports, where every pin is, and what the pins do."),
     ("world", "true", "Include world frames alongside local frames."),
     ("bounds", "true", "Include placed outer bounds in mm, as for ink bounds."),
+    ("contacts", "true", "Measure gaps and overlaps for every pair of selected parts at this pose. Cost grows with the number of pairs."),
     ("construction", "true", "inspect: include structured shape construction IR (primitives, profiles, transforms, booleans, cables, threads, materials), and the files read."),
     ("fingerprint", "true", "inspect: include what each placed part is, as one number: its shape, its place, and this ink. The same number, the same part, whatever it is called."),
     ("t", "1.5", "The moment, s (default 0)."),
@@ -251,6 +258,11 @@ pub const OPTION_HELP: &[(&str, &str, &str)] = &[
         "render: leave off the strip under the picture that names what is not shown in it or is only a guess, for a film. not_available and warnings still say so.",
     ),
     ("load-pose", "true", "render: a still at t = 0. Settle wires there without following them through the motion or sampling playback."),
+    (
+        "picture-only",
+        "true",
+        "render: skip the report on details the mesh may miss. Can speed up complex views. Returns not_checked instead of unresolved and left_out. Incompatible with --verbose, --show-unresolved and --diagnostics.",
+    ),
     ("no-labels", "true", "render: leave the views' names off the picture, for a preview or a cover image."),
     (
         "show-unresolved",
@@ -488,6 +500,9 @@ fn pointer_with(cmd: &str, names: &[&str], hint: impl Fn(&str) -> Option<&'stati
     let lacks = |c: &str| PLUGINS.iter().find(|p| p.1.contains(&c) && !p.1.iter().any(|c| names.contains(c)));
     let missing = |name: &str, plugin: &str| match hint(plugin) {
         Some(how) => format!("`ink {name}` is the {plugin} plugin, which this ink lacks.\n{how}"),
+        None if matches!(plugin, "drawings" | "step") => format!(
+            "`ink {name}` needs the {plugin} plugin. Use the CLI bundled with the desktop download at https://inkbuild.com/download. It runs offline with the app closed. Look for resources/ink/bin/ink.exe on Windows, Contents/Resources/ink/bin/ink on macOS or resources/ink/bin/ink on Linux."
+        ),
         None => format!("`ink {name}` requires the {plugin} plugin, available at https://inkbuild.com."),
     };
     if let Some((tool, action)) = cmd.split_once('.')
@@ -716,7 +731,14 @@ mod tests {
         let with_step: Vec<&str> = names.iter().copied().chain(["step"]).collect();
         let export = pointer("export", &with_step).unwrap();
         assert!(export.contains("ink help step (STEP)") && !export.contains("install step"), "{export}");
-        assert_eq!(pointer("step", &names).unwrap(), "`ink step` requires the step plugin, available at https://inkbuild.com.");
+        for (cmd, plugin) in [("step", "step"), ("drawing", "drawings")] {
+            assert_eq!(
+                pointer(cmd, &names).unwrap(),
+                format!(
+                    "`ink {cmd}` needs the {plugin} plugin. Use the CLI bundled with the desktop download at https://inkbuild.com/download. It runs offline with the app closed. Look for resources/ink/bin/ink.exe on Windows, Contents/Resources/ink/bin/ink on macOS or resources/ink/bin/ink on Linux."
+                )
+            );
+        }
         // A distribution with its own word on STEP: that, and never an install that cannot work.
         let said = |n: &str| (n == "step").then_some("Build it in: HOW");
         assert_eq!(pointer_with("step", &names, said).unwrap(), "`ink step` is the step plugin, which this ink lacks.\nBuild it in: HOW");

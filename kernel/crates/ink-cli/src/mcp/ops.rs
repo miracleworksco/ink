@@ -50,6 +50,7 @@ pub(super) fn schema(cmd: &str, k: &str) -> J {
         ("parts", "limit") => (json!({"type":["integer","string"],"minimum":1,"default":10}), "Maximum matches."),
         ("parts", "offset") => (json!({"type":["integer","string"],"minimum":0,"default":0}), "Skip this many matches."),
         ("parts", "family") => (json!({"type":"string"}), "Restrict to this catalog family."),
+        ("parts", "with") => (json!({"type":"string","enum":["port","hold"]}), "Require a wire port or a wire hold."),
         ("parts", "export") => (json!({"type":"string"}), "Write the catalog to this file."),
         ("parts", "help") => (json!({"type":"boolean"}), "Show catalog help."),
         ("parts", "fields") => (json!({"type":"string","enum":["compact","full"],"default":"compact"}), "Part detail level."),
@@ -123,6 +124,7 @@ pub(super) fn schema(cmd: &str, k: &str) -> J {
             | "verbose"
             | "clean"
             | "load-pose"
+            | "picture-only"
             | "no-labels"
             | "no-note"
             | "no-contact-zones"
@@ -133,6 +135,7 @@ pub(super) fn schema(cmd: &str, k: &str) -> J {
             | "all"
             | "json",
         )
+        | ("describe", "contacts")
         | ("mesh", "strict")
         | ("require", "plain") => (json!({"type":"boolean"}), help),
         _ => (json!({"type":"string"}), help),
@@ -211,10 +214,11 @@ pub fn full_tool(cmd: &'static str) -> J {
         t["annotations"]["destructiveHint"] = json!(false);
         t["description"] = json!("Search the catalog. Use the write tool for export.");
     }
-    for p in t["inputSchema"]["properties"].as_object_mut().unwrap().values_mut() {
+    // The server instructions explain shared options once for the whole list.
+    for (key, p) in t["inputSchema"]["properties"].as_object_mut().unwrap() {
         p.as_object_mut().unwrap().remove("x-unit");
         p.as_object_mut().unwrap().remove("default");
-        if p["description"].as_str().is_some_and(|d| d.len() > 48) {
+        if matches!(key.as_str(), "t" | "require_proven") || p["description"].as_str().is_some_and(|d| d.len() > 48) {
             p.as_object_mut().unwrap().remove("description");
         }
     }

@@ -1,6 +1,7 @@
 use crate::load::{Stamp, canonical, stamp};
 use ink_core::save::{Loader, Save, Saver};
 use serde_json::{Map, Value as J};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
@@ -126,6 +127,29 @@ pub fn in_dir(dir: &Path) -> Result<Option<(Arc<Families>, u128)>, String> {
     read_full_index(dir).map_err(|(message, _)| message)
 }
 
+/// Just the requested records, in request order within each family. Use the
+/// same index as imports, even for a batch immediately after an edit.
+pub fn selected_in_dir<'a>(dir: &Path, names: impl IntoIterator<Item = &'a str>) -> Result<Option<Families>, String> {
+    let Some((index, _)) = read_index(dir).map_err(|(message, _)| message)? else { return Ok(None) };
+    let mut out = Families::default();
+    let mut families = HashMap::new();
+    for name in names {
+        if out.at.contains_key(name) {
+            continue;
+        }
+        let Some((stem, record)) = index.member(name) else { continue };
+        let i = *families.entry(stem).or_insert_with(|| {
+            out.list.push((stem.to_string(), Members::default()));
+            out.list.len() - 1
+        });
+        out.at.insert(name.to_string(), i);
+        let members = &mut out.list[i].1;
+        members.at.insert(name.to_string(), members.list.len());
+        members.list.push((name.to_string(), record.into_owned()));
+    }
+    Ok(Some(out))
+}
+
 type Failed = (String, Option<u128>);
 /// Each index file's last read, by its real path: its stamp, content key and parse, and the lock its readers take in turn.
 type Kept<T> = Mutex<Option<HashMap<PathBuf, (Option<(Option<Stamp>, u128, Arc<T>)>, Arc<Mutex<()>>)>>>;
@@ -137,7 +161,7 @@ type Kept<T> = Mutex<Option<HashMap<PathBuf, (Option<(Option<Stamp>, u128, Arc<T
 /// repair for the bytes that failed.
 fn read_kept<T>(all: &Kept<T>, dir: &Path, parse: impl FnOnce(Vec<u8>, &dyn Fn(String) -> Failed, &Path) -> Result<T, Failed>) -> Result<Option<(Arc<T>, u128)>, Failed> {
     let path = dir.join(INDEX);
-    let now = match stamp(&path) {
+    let now = match stamp(&path, std::time::SystemTime::now()) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Ok(None) if !path.is_file() => return Ok(None),
         now => now.map_err(|e| (format!("cannot read {}: {e}", crate::shown(&path)), None))?,
@@ -168,14 +192,14 @@ fn read_kept<T>(all: &Kept<T>, dir: &Path, parse: impl FnOnce(Vec<u8>, &dyn Fn(S
     Ok(Some((parsed, key)))
 }
 
-fn parse_families(bytes: &[u8], failed: &dyn Fn(String) -> Failed, path: &Path) -> Result<Families, Failed> {
-    let j: J = serde_json::from_slice(bytes).map_err(|e| failed(format!("invalid JSON in {}: {e}", crate::shown(path))))?;
-    families(&j).map_err(|e| failed(format!("{}: {e}", crate::shown(path))))
+fn parse_families(bytes: &[u8], path: &Path) -> Result<Families, String> {
+    let j: J = serde_json::from_slice(bytes).map_err(|e| format!("invalid JSON in {}: {e}", crate::shown(path)))?;
+    families(&j).map_err(|e| format!("{}: {e}", crate::shown(path)))
 }
 
 fn read_full_index(dir: &Path) -> Result<Option<(Arc<Families>, u128)>, Failed> {
     static KEPT: Kept<Families> = Mutex::new(None);
-    read_kept(&KEPT, dir, |bytes, failed, path| parse_families(&bytes, failed, path))
+    read_kept(&KEPT, dir, |bytes, failed, path| parse_families(&bytes, path).map_err(failed))
 }
 
 static EMPTY_OBJ: LazyLock<J> = LazyLock::new(|| J::Object(Map::new()));
@@ -193,7 +217,8 @@ struct MemberEntry {
     span: (usize, usize),
 }
 
-pub(crate) struct LazyFamilies {
+/// The validated table and the position of each member within it.
+pub struct LazyFamilies {
     bytes: Vec<u8>,
     stems: Vec<String>,
     /// First member index in `members` for each family stem (if non-empty).
@@ -633,12 +658,29 @@ impl<'a> JsonScanner<'a> {
     }
 }
 
-pub(crate) enum FamilyIndex {
+/// A family table read on demand, or materialized for selected members and the full JSON fallback.
+pub enum FamilyIndex {
     Lazy(LazyFamilies),
     Full(Families),
 }
 
 impl FamilyIndex {
+    /// Parse the supplied table without keeping it between calls. A catalog scan
+    /// can visit members one at a time and drop each table when it finishes.
+    pub fn parse(bytes: Vec<u8>, path: &Path) -> Result<Self, String> {
+        match LazyFamilies::parse(bytes) {
+            Ok(lazy) => Ok(Self::Lazy(lazy)),
+            Err(bytes) => parse_families(&bytes, path).map(Self::Full),
+        }
+    }
+
+    pub fn stems(&self) -> Vec<&str> {
+        match self {
+            Self::Lazy(l) => l.stems.iter().map(String::as_str).collect(),
+            Self::Full(f) => f.list.iter().map(|(s, _)| s.as_str()).collect(),
+        }
+    }
+
     pub(crate) fn contains_member(&self, name: &str) -> bool {
         match self {
             Self::Lazy(l) => l.at.contains_key(name),
@@ -646,10 +688,13 @@ impl FamilyIndex {
         }
     }
 
-    pub(crate) fn member(&self, name: &str) -> Option<(&str, J)> {
+    pub fn member(&self, name: &str) -> Option<(&str, Cow<'_, J>)> {
         match self {
-            Self::Lazy(l) => l.at.get(name).map(|&idx| l.materialize(idx)),
-            Self::Full(f) => f.member(name).map(|(s, j)| (s, j.clone())),
+            Self::Lazy(l) => {
+                let (stem, record) = l.materialize(*l.at.get(name)?);
+                Some((stem, Cow::Owned(record)))
+            }
+            Self::Full(f) => f.member(name).map(|(s, j)| (s, Cow::Borrowed(j))),
         }
     }
 
@@ -665,7 +710,7 @@ impl FamilyIndex {
         }
     }
 
-    pub(crate) fn names(&self) -> Vec<&str> {
+    pub fn names(&self) -> Vec<&str> {
         match self {
             Self::Lazy(l) => l.members.iter().map(|m| m.name.as_str()).collect(),
             Self::Full(f) => f.names().collect(),
@@ -675,10 +720,7 @@ impl FamilyIndex {
 
 pub(crate) fn read_index(dir: &Path) -> Result<Option<(Arc<FamilyIndex>, u128)>, Failed> {
     static KEPT: Kept<FamilyIndex> = Mutex::new(None);
-    read_kept(&KEPT, dir, |bytes, failed, path| match LazyFamilies::parse(bytes) {
-        Ok(lazy) => Ok(FamilyIndex::Lazy(lazy)),
-        Err(bytes) => parse_families(&bytes, failed, path).map(FamilyIndex::Full),
-    })
+    read_kept(&KEPT, dir, |bytes, failed, path| FamilyIndex::parse(bytes, path).map_err(failed))
 }
 
 /// Whether the file draws a family, and by itself the first part of it.
@@ -755,7 +797,7 @@ pub(crate) fn lookup(path: &Path, mut probes: Option<&mut Vec<(PathBuf, Option<u
             crate::shown(&index)
         ));
     }
-    Ok(Some(Member { family: dir.join(format!("{family}.ink")), name: name.to_string(), index, content, record }))
+    Ok(Some(Member { family: dir.join(format!("{family}.ink")), name: name.to_string(), index, content, record: record.into_owned() }))
 }
 
 #[cfg(test)]

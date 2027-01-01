@@ -384,6 +384,11 @@ impl Doc {
             let own = format!("{whole}/{}", ["link", "link-in-turn"][k]);
             let mut attrs: Vec<(String, Value)> = body.attrs.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
             attrs.push(("drive".into(), data.clone()));
+            // What its part was made with, for whoever draws the link from its part's source.
+            if let Some(rec) = &mut self.construction {
+                let arguments = rec.arguments.get(&body.name).cloned().unwrap_or_default();
+                rec.arguments.insert(own.clone(), arguments);
+            }
             let of = body.of.clone().unwrap_or_else(|| body.name.clone());
             let shape = self.drive_marked(body.shape);
             self.made_kept(Body { name: own.clone(), shape, of: Some(of), attrs: Attrs::new(attrs), ..body });

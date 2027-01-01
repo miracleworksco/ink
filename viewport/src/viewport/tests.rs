@@ -338,6 +338,11 @@ fn loose_wires_are_a_guess_until_they_settle() {
         )
     };
     std::fs::write(&file, text(spare)).unwrap();
+    // The raw guess goes through the floor. The viewer hides it until the wire is laid.
+    let guess = ink::lang::Doc::load_guess(ink::registry(), &file, &[], &[], None, None, None, false).unwrap();
+    let wire = Arc::new(ink::tape::Tape::new(&guess.g, guess.body("wire").unwrap().shape));
+    let (lo, _, _) = ink::query::bounds(&wire, &ink::eval::Ctx::new(0., vec![]), [-20.; 3], [80.; 3]).unwrap();
+    assert!(guess.guessed() == 1 && lo[2] < -12., "unsettled wire at {lo:?}");
     let open = |background: bool| {
         let mut vp = Viewport::new_in_memory(gpu.clone(), wgpu::TextureFormat::Rgba8Unorm, (64, 64), 1.0);
         vp.cache = Arc::new(ink_open::BodyCache::with_disk(dir.join("cache").join("fit-v2")));
@@ -347,6 +352,7 @@ fn loose_wires_are_a_guess_until_they_settle() {
     };
     let (mut vp, first) = open(true);
     assert!(first.guessed == 1 && first.checking && vp.refining() && vp.v.provisional.is_some(), "{first:?}");
+    assert!(matches!(&first.parts[..], [floor] if floor.path == "root/b"), "{:?}", first.parts);
     assert!(vp.snapshot(1).is_err());
     let mut last = first.clone();
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -358,14 +364,13 @@ fn loose_wires_are_a_guess_until_they_settle() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(last.whole() && last.guessed == 0 && vp.v.provisional.is_none() && vp.snapshot(1).is_ok(), "{last:?}");
-    let low = |i: &ModelInfo| i.parts[0].lo[2];
-    // (A part's box is an outer one, and a wire's a little more than the wire.)
-    assert!(low(&last) > -7. && low(&first) < -12., "through the floor as a guess, on it when settled: {} {}", low(&first), low(&last));
+    let low = |i: &ModelInfo| i.parts.iter().find(|p| p.path == "root/a").expect("settled wire").lo[2];
+    assert!(low(&last) > -7., "settled wire on the floor: {}", low(&last));
     // (Settled once, there is nothing to guess; and who waits for the model never is given one.)
     std::fs::write(&file, text(spare + 1.)).unwrap();
     let (_, waited) = open(false);
     let (_, again) = open(true);
-    assert!(waited.guessed == 0 && again.guessed == 0 && low(&waited) > -7.);
+    assert!(waited.guessed == 0 && again.guessed == 0 && low(&waited) > -7. && low(&again) > -7.);
     // Wires that cannot be laid are a failure, as they were with no picture to show: here through a wall.
     std::fs::write(&file, text(spare).replace("(box-bounds -20 80 -20 20 -8 -5)))\n(body wire", "(box-bounds 28 32 -900 900 -900 900)))\n(body wire")).unwrap();
     let (mut vp, first) = open(true);

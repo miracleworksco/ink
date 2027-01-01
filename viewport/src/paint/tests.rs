@@ -27,16 +27,16 @@ impl Code {
 
 /// Two balls, at the origin and at x = 10, each its colour and metal,
 /// `paint`'s way (std.ink: the nearer's); on the first a label, a
-/// twelve-sided polygon's half-planes, its own colour. And the balls'
+/// polygon's half-planes, its own colour. And the balls'
 /// union.
-fn two_balls(t: bool) -> (Changing, [i32; 6], Vec<Step>) {
+fn two_balls(t: bool, sides: u32) -> (Changing, [i32; 6], Vec<Step>) {
     let mut c = Code(Vec::new());
     let p = [c.at(1, 0, 0, 0, 0.0), c.at(2, 0, 0, 0, 0.0), c.at(if t { 4 } else { 3 }, 0, 0, 0, 0.0)];
     let a = c.ball(p, [0.0; 3], 1.0);
     let b = c.ball(p, [10.0, 0.0, 0.0], 1.0);
     let mut label = u32::MAX;
-    for i in 0..12 {
-        let w = i as f64 * std::f64::consts::TAU / 12.0;
+    for i in 0..sides {
+        let w = i as f64 * std::f64::consts::TAU / f64::from(sides);
         let (kx, ky, k0) = (c.k(w.cos()), c.k(w.sin()), c.k(-0.4));
         let (x, y) = (c.at(17, p[0], kx, 0, 0.0), c.at(17, p[1], ky, 0, 0.0));
         let h = c.at(15, x, y, 0, 0.0);
@@ -56,7 +56,7 @@ fn two_balls(t: bool) -> (Changing, [i32; 6], Vec<Step>) {
 
 #[test]
 fn a_split_paint_gives_the_whole_paints_numbers() {
-    let (f, roots, shape) = two_balls(false);
+    let (f, roots, shape) = two_balls(false, 12);
     let (lo, hi) = ([-1.5f32, -1.5, -1.5], [11.5f32, 1.5, 1.5]);
     let p = paints(vec![Some((f.clone(), roots, lo, hi, shape))]).pop().unwrap().unwrap();
     let cells = p.cells.as_ref().expect("split");
@@ -84,36 +84,57 @@ fn a_split_paint_gives_the_whole_paints_numbers() {
 
 #[test]
 fn a_share_keeps_its_own_paint_cells_with_the_same_colours() {
-    let (f, roots, shape) = two_balls(false);
+    let (f, roots, shape) = two_balls(false, 12);
     let (lo, hi) = ([-1.5f32; 3], [11.5f32, 1.5, 1.5]);
     let cache = BodyCache::new();
     let source = (f, roots, lo, hi, shape);
-    let make = |to| paints_kept(vec![Some(source.clone())], Some((&cache, 1)), to).0.pop().unwrap().unwrap();
+    let make = |to| paints_kept(vec![Some(source.clone())], Some((&cache, 1)), to, |_| false).0.pop().unwrap().unwrap();
     let (full, share) = (make(Detail::Full), make(Detail::Shared));
     assert!(!Arc::ptr_eq(full.cells.as_ref().unwrap(), share.cells.as_ref().unwrap()));
     assert!(Arc::ptr_eq(share.cells.as_ref().unwrap(), make(Detail::Shared).cells.as_ref().unwrap()));
     assert_exact_parity(&share, lo, hi, 100);
     // A first picture's: the same colours too, but never kept, for the model it stands for is cut in full.
     let empty = BodyCache::new();
-    let (first, keys) = paints_kept(vec![Some(source.clone())], Some((&empty, 1)), Detail::First);
+    let (first, keys) = paints_kept(vec![Some(source.clone())], Some((&empty, 1)), Detail::First, |_| false);
     assert!(keys == [None] && first[0].as_ref().unwrap().cells.is_some());
     assert_exact_parity(first[0].as_ref().unwrap(), lo, hi, 100);
 }
 
 #[test]
+fn a_clear_part_gets_the_same_preview_paint_even_if_a_solid_copy_comes_first() {
+    // A large label that needs more than the ordinary preview budget.
+    let (f, roots, shape) = two_balls(false, 192);
+    let (lo, hi) = ([-1.5f32; 3], [11.5f32, 1.5, 1.5]);
+    let source = (f, roots, lo, hi, shape);
+    let empty = BodyCache::new();
+    let pair = |clear: Option<usize>| {
+        let (p, keys) = paints_kept(vec![Some(source.clone()); 2], Some((&empty, 1)), Detail::First, |i| Some(i) == clear);
+        assert_eq!(keys, [None, None]);
+        let [a, b] = [0, 1].map(|i| p[i].as_ref().unwrap());
+        assert_exact_parity(a, lo, hi, 100);
+        let cells = a.cells.as_ref().unwrap();
+        assert!(Arc::ptr_eq(cells, b.cells.as_ref().unwrap()));
+        cells.clone()
+    };
+    let clear = pair(Some(0));
+    assert_eq!(clear.nodes, pair(Some(1)).nodes);
+    assert!(clear.nodes.len() > pair(None).nodes.len());
+}
+
+#[test]
 fn alike_paints_share_their_cells_and_a_timed_paint_is_whole() {
-    let (f, roots, shape) = two_balls(false);
+    let (f, roots, shape) = two_balls(false, 12);
     let (lo, hi) = ([-1.5f32; 3], [11.5f32, 1.5, 1.5]);
     let ps = paints(vec![Some((f.clone(), roots, lo, hi, shape.clone())), None, Some((f, roots, lo, hi, shape))]);
     let (a, b) = (ps[0].as_ref().unwrap(), ps[2].as_ref().unwrap());
     assert!(Arc::ptr_eq(a.cells.as_ref().unwrap(), b.cells.as_ref().unwrap()));
-    let (f, roots, shape) = two_balls(true);
+    let (f, roots, shape) = two_balls(true, 12);
     assert!(paints(vec![Some((f, roots, lo, hi, shape))])[0].as_ref().unwrap().cells.is_none());
 }
 
 #[test]
 fn distinct_shapes_in_same_box_do_not_share_paint_cells() {
-    let (f, roots, shape_a) = two_balls(false);
+    let (f, roots, shape_a) = two_balls(false, 12);
     // Build a second shape whose surface sits only around x = 10 while keeping the exact same
     // paint formula, roots, and bounding box: its surface-pruned kd-tree must not alias `shape_a`.
     let mut c = Code(Vec::new());
@@ -219,7 +240,7 @@ fn spill_ink_and_wide_paint_stop_without_splitting_and_preserve_exact_color() {
         let cells = paint.cells.as_ref().expect("unprunable large paint still builds 1-leaf Cells");
         assert_eq!(cells.nodes.len(), 1, "{name}: unprunable paint must not split into extra nodes");
         assert_eq!(cells.leaves.len(), 1, "{name}: unprunable paint must fold to 1 leaf");
-        let (rebuilt, built) = split(&paint.f, &paint.roots, part.lo, part.hi, &part.formula.code, Detail::Full);
+        let (rebuilt, built) = split(&paint.f, &paint.roots, part.lo, part.hi, &part.formula.code, Detail::Full, false);
         assert_eq!(built, 1, "{name}: provably unprunable paint must build exactly 1 cell, got {built}");
         assert_eq!(rebuilt.unwrap().nodes.len(), 1);
         assert_exact_parity(paint, part.lo, part.hi, 3_000);
@@ -261,7 +282,7 @@ fn finite_error_unsimplifiable_paint_stops_early_and_preserves_exact_color() {
     assert!(f.paint_steps() > MOST, "test formula should exceed MOST ({MOST}), got {}", f.paint_steps());
     let roots = [colour as i32, -1, -1, -1, -1, -1];
     let (lo, hi) = ([-4.5f32; 3], [4.5f32; 3]);
-    let (cells, built) = split(&f, &roots, lo, hi, &shape, Detail::Full);
+    let (cells, built) = split(&f, &roots, lo, hi, &shape, Detail::Full, false);
     let cells = cells.expect("cells");
     assert!(built <= (1 << STALL), "unsimplifiable branch should stop at stall limit, built {built} cells");
     assert_eq!(cells.nodes.len(), 1, "unsimplifiable branch should fold back to 1 leaf");
@@ -490,7 +511,7 @@ fn tiny_periodic_prunes_cannot_restart_the_entire_split_budget() {
     let f = Changing::new(c.0);
     let shape = [Step { op: 0, a: 0, b: 0, c: 0, v: 0.0 }];
     let roots = [out as i32, -1, -1, -1, -1, -1];
-    let (cells, built) = split(&f, &roots, [-1.0; 3], [1.0; 3], &shape, Detail::Full);
+    let (cells, built) = split(&f, &roots, [-1.0; 3], [1.0; 3], &shape, Detail::Full, false);
     assert!(built <= 1 << STALL, "built {built} cells for a single leaf");
     assert_eq!(cells.unwrap().nodes.len(), 1);
 }

@@ -494,6 +494,246 @@ fn convection_on_a_curved_wall_preserves_trims_between_samples() {
 }
 
 #[test]
+fn a_narrow_band_at_a_rim_takes_its_whole_load() {
+    // A quarter of a bore's last 0.08 mm, narrower than the facets that end there: in a drilled hole,
+    // in the same hole drawn as an offset wall, and under a factor that hides its wall.
+    let within = |r: f64, floor: f64| format!("(max (- (len2 x y) {r}) (- {floor} z) (neg x) (neg y))");
+    for shape in [
+        "(subtract (box 6 6 4) (hole-cutter 1.5 5))",
+        "(max (box 6 6 4) (neg (- (- (len2 x y) 2) -0.5)))",
+        "(* (max (box 6 6 4) (- 1.5 (len2 x y))) (+ 1 (* 0.001 (+ (* x x) (* z z)))))",
+    ] {
+        let push = |at: String| format!("(study s (shape {shape}) (elastic (E 200000MPa) (nu 0.3)) (fix root (+ z 1.5)) (load bore (pressure 1MPa) (region {at})) (res 0.25))");
+        let cool = |at: String| {
+            format!("(study s (shape {shape}) (heat (k 167W/m/K)) (temperature held (+ z 1.5) 100degC) (convection air {at} (coefficient 25W/m2/K) (ambient 0)) (res 0.25))")
+        };
+        let f = solve(&push(within(1.500001, 1.92)), "s", 0.25).report.applied[0].1;
+        assert!((f[0] / 0.12 - 1.0).abs() < 0.02 && (f[1] / 0.12 - 1.0).abs() < 0.02 && f[2].abs() < 0.002, "{f:?}");
+        let removed = -solve(&cool(within(1.500001, 1.92)), "s", 0.25).report.reactions[1].1[0];
+        let want = 25e-6 * 100.0 * 0.25 * std::f64::consts::TAU * 1.5 * 0.08;
+        assert!((removed / want - 1.0).abs() < 0.02, "{removed} vs {want} W");
+        // Past the rim, or clear of the wall by a hair, there is only air.
+        for (r, floor) in [(1.500001, 2.000001), (1.499999, 1.92)] {
+            for study in [push(within(r, floor)), cool(within(r, floor))] {
+                assert!(study_error(&study).contains("touches none"));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_patch_starting_where_a_flat_face_rounds_over_takes_its_whole_load() {
+    // The first 0.02 mm down a radius of 0.8 mm along an 8 mm edge. Pressure integrates
+    // to the projected areas. A film sees the arc itself, from the tangent point.
+    let turn = |f: &str| format!("(move (rotate-y {f} 55) 0.137 -0.211 0.093)");
+    let bar = turn("(max (- (abs x) 5) (- (abs y) 5) (- (abs z) 4) (- (len2 (max 0 (- x 4.2)) (max 0 (- z 3.2))) 0.8))");
+    let patch = turn("(max (- 3.98 z) (- 4.2000001 x) (- (abs y) 4))");
+    let push = format!("(study s (shape {bar}) (elastic (E 200000MPa) (nu 0.3)) (fix root {}) (load q (pressure 1MPa) (region {patch})))", turn("(+ z 3)"));
+    let f = solve(&push, "s", 1.5).report.applied[0].1;
+    let (s, c) = 55f64.to_radians().sin_cos();
+    let x = 8.0 * 0.02;
+    let z = 8.0 * (0.8f64.powi(2) - 0.78f64.powi(2)).sqrt();
+    assert!((f[0] + c * x + s * z).hypot(f[2] - s * x + c * z) < 0.01 * x.hypot(z), "{f:?}");
+    let cool = format!("(study s (shape {bar}) (heat (k 167W/m/K)) (temperature held -1 100degC) (convection q {patch} (coefficient 25W/m2/K) (ambient 0)))");
+    let area = -solve(&cool, "s", 1.5).report.reactions[1].1[0] / (25e-6 * 100.0);
+    let want = 8.0 * 0.8 * (0.78f64 / 0.8).acos();
+    assert!((area / want - 1.0).abs() < 0.01, "{area} of {want} mm²");
+}
+
+#[test]
+fn a_mask_that_joins_or_clamps_takes_all_it_names() {
+    let tau = std::f64::consts::TAU;
+    let (wall, skin) = ("(- (len2 x y) 2.000001)", "(- (abs (- (len2 x y) 2)) 0.000001)");
+    let two = |wall: &str| format!("(min (max {wall} (- (abs (- z 1.1)) 0.05)) (max {wall} (- (abs (- z 2)) 0.05)))");
+    let spot = |far: &str| format!("(max (- 2.5 z) (- (max (abs x) (abs y)) 4) (min {far} (- (len2 (- x 0.37) (- y 0.21)) 0.05)))");
+    // Two bands of a bore in one load, by its wall and by a skin of it; one under a clamp; and a spot between a
+    // facet's samples, which read only the clamp or the level beside it.
+    for (shape, mask, area) in [
+        ("(max (box 12 12 6) (- 2 (len2 x y)))", two(wall), 2.0 * tau * 2.0 * 0.1),
+        ("(max (box 12 12 6) (- 2 (len2 x y)))", two(skin), 2.0 * tau * 2.0 * 0.1),
+        ("(max (box 12 12 6) (- 2 (len2 x y)))", format!("(min 0.05 (max {wall} (- (abs (- z 1.1)) 0.05)))"), tau * 2.0 * 0.1),
+        ("(box 10 10 6)", spot("0.01"), 0.5 * tau * 0.05 * 0.05),
+        ("(box 10 10 6)", spot("(- z 2.97)"), 0.5 * tau * 0.05 * 0.05),
+    ] {
+        let study =
+            format!("(study s (shape {shape}) (heat (k 167W/m/K)) (temperature held (+ z 2.9) 100degC) (convection air {mask} (coefficient 25W/m2/K) (ambient 0)) (res 1))");
+        let report = solve(&study, "s", 1.0).report;
+        let cooled = -report.reactions[1].1[0] / (25e-6 * 100.0);
+        for found in [report.fix_footprints[1].as_ref().unwrap().area, cooled] {
+            assert!((found / area - 1.0).abs() < 0.01, "{found} of {area} mm² in {mask}");
+        }
+    }
+}
+
+#[test]
+fn a_face_written_with_a_fold_takes_its_load_up_to_its_crease() {
+    // One slope of each: a groove and a gable by |x|, a post by |x| + |y|, and a max under a function of it.
+    for (shape, region, want) in [
+        ("(max (box 12 10 8) (- z (abs x)))", "(max (- (abs x) z 0.000001) (- (abs x) 2) (neg x))", [20.0, 0.0, -20.0]),
+        ("(max (box 12 10 8) (- (+ z (* 0.5 (abs x))) 3))", "(max (- 2.999999 (+ z (* 0.5 (abs x)))) (neg x))", [-30.0, 0.0, -60.0]),
+        ("(max (- (+ (abs x) (abs y)) 4) (- (abs z) 4))", "(max (- 3.999999 (+ (abs x) (abs y))) (neg x) (neg y))", [-32.0, -32.0, 0.0]),
+        ("(- (exp (max (- (abs x) 5) (- (abs y) 4) (- (abs z) 4))) 1)", "(- 3.999999 z)", [0.0, 0.0, -80.0]),
+    ] {
+        for res in [1.0, 1.6] {
+            let study = format!("(study s (shape {shape}) (elastic (E 200000MPa) (nu 0.3)) (fix root (+ z 3)) (load q (pressure 1MPa) (region {region})) (res {res}))");
+            let f = solve(&study, "s", res).report.applied[0].1;
+            let off = (0..3).map(|k| (f[k] - want[k]).powi(2)).sum::<f64>().sqrt();
+            assert!(off < 1e-3 * want.iter().map(|w| w * w).sum::<f64>().sqrt(), "{f:?} for {want:?} on {res} mm cells of {shape}");
+        }
+    }
+}
+
+#[test]
+fn a_face_that_steps_takes_its_whole_load_up_to_the_step() {
+    let pi = std::f64::consts::PI;
+    let top = "(- 2.999999 z)";
+    // Heights that jump, by a select each way, a floor, a repeat and a mirror; and a low step no select writes, whose
+    // top and foot are as near as an edge is long. On cells that hold the material under all of each.
+    for (height, region, want, res) in [
+        ("(- z (select (- x 0.13) 3 1))", top, [0.0, 0.0, -61.3], 1.6),
+        ("(- z (select (- x 0.13) 1 3))", top, [0.0, 0.0, -58.7], 1.6),
+        ("(- z (select (- x 0.13) 3 2.8))", top, [0.0, 0.0, -61.3], 1.6),
+        ("(min (- z 2.8) (max (- x 0.13) (- z 3)))", top, [0.0, 0.0, -61.3], 1.6),
+        ("(- z (select (- x 0.13) 3 1))", "(max (- (abs (- x 0.13)) 0.000001) (- 1.000001 z))", [-20.0, 0.0, 0.0], 1.6),
+        ("(- z (* 1.2 (floor (/ (+ x 0.13) 2.3))))", "(max (- (abs (- z 1.2)) 0.000001) (- 2.17 x))", [0.0, 0.0, -23.0], 1.6),
+        ("(- z (select (- (len2 x y) 3.1) 3 1))", top, [0.0, 0.0, -pi * 3.1 * 3.1], 1.6),
+        ("(- z (select (- (len2 (- (mod (+ x 6) 4) 2) (- (mod (+ y 6) 4) 2)) 1.3) 3 1))", "(max (- 2.999999 z) (- (abs y) 2))", [0.0, 0.0, -pi * 3.0 * 1.69], 1.6),
+        ("(- z (select (- (len2 (- (abs x) 3) y) 1.7) 3 1))", top, [0.0, 0.0, -pi * 2.0 * 1.7 * 1.7], 1.4),
+    ] {
+        let size = want.iter().map(|w| w * w).sum::<f64>().sqrt();
+        let study = |turn: f64, physics: &str| {
+            let put = |e: &str| format!("(move (rotate-y {e} {turn}) 0.13 -0.21 0.37)");
+            let part = put(&format!("(max (- (abs x) 6) (- (abs y) 5) (- (abs (- z 3)) 7) {height})"));
+            format!("(study s (shape {part}) {} (res {res}))", physics.replace("{root}", &put("(+ z 3)")).replace("{region}", &put(region)))
+        };
+        let film = study(0.0, "(heat (k 167W/m/K)) (temperature held {root} 100degC) (convection air {region} (coefficient 25W/m2/K) (ambient 0))");
+        let area = solve(&film, "s", res).report.fix_footprints[1].as_ref().unwrap().area;
+        assert!((area / size - 1.0).abs() < 5e-3, "{area} of {size} mm² on {height}");
+        let push = study(31.0, "(elastic (E 200000MPa) (nu 0.3)) (fix root {root}) (load q (pressure 1MPa) (region {region}))");
+        let f = solve(&push, "s", res).report.applied[0].1;
+        let (sin, cos) = 31f64.to_radians().sin_cos();
+        let want = [cos * want[0] + sin * want[2], want[1], cos * want[2] - sin * want[0]];
+        let off = (0..3).map(|k| (f[k] - want[k]).powi(2)).sum::<f64>().sqrt();
+        assert!(off < 5e-3 * size, "{f:?} for {want:?} on {height}");
+    }
+}
+
+#[test]
+fn a_ledge_narrower_than_a_cell_takes_its_load_once() {
+    // Between two steps, by selects and by min and max. The points along its two edges ran back over themselves, and the
+    // triangles between lay over each other: a film counted both, and a pressure's area did.
+    for (wide, picked, turn, tilt, at, res) in [
+        (0.3, true, -35.0, 36.0, "0.1 0.2 0.3", 1.4),
+        (0.3, false, -58.0, 0.0, "0.13 -0.21 0.37", 1.6),
+        (0.6, true, 12.0, -25.0, "-0.4 0.3 0.11", 1.4),
+        (0.6, false, 0.0, 0.0, "0.317 -0.21 0.37", 1.8),
+    ] {
+        let put = |e: &str| format!("(move (rotate-x (rotate-y {e} {turn}) {tilt}) {at})");
+        let far = 0.13 + wide;
+        let height = if picked {
+            format!("(- z (select (- x 0.13) 3 (select (- x {far}) 2.635 2.27)))")
+        } else {
+            format!("(min (- z 2.27) (max (- z 2.635) (- x {far})) (max (- z 3) (- x 0.13)))")
+        };
+        let (part, root) = (put(&format!("(max (- (abs x) 6) (- (abs y) 5) (- -4 z) {height})")), put("(+ z 3)"));
+        let ledge = put("(- (abs (- z 2.635)) 0.000001)");
+        let film =
+            format!("(study s (shape {part}) (heat (k 5000W/m/K)) (temperature held {root} 100degC) (convection air {ledge} (coefficient 1W/m2/K) (ambient 0)) (res {res}))");
+        let push = format!("(study s (shape {part}) (elastic (E 200000MPa) (nu 0.3)) (fix root {root}) (load q (pressure 1MPa) (region {ledge})) (res {res}))");
+        let (film, push) = (solve(&film, "s", res).report, solve(&push, "s", res).report);
+        let f = push.applied[0].1;
+        for (what, found) in [
+            ("film area", film.fix_footprints[1].as_ref().unwrap().area),
+            ("heat", -film.reactions[1].1[0] / 1e-4),
+            ("pressed area", push.load_footprints[0].as_ref().unwrap().area),
+            ("force", f.iter().map(|f| f * f).sum::<f64>().sqrt()),
+        ] {
+            assert!((found / (10.0 * wide) - 1.0).abs() < 2e-3, "{what} {found} of {} on {res} mm cells of {height}", 10.0 * wide);
+        }
+    }
+}
+
+#[test]
+fn a_band_named_by_a_repeat_or_a_mirror_takes_its_whole_load() {
+    // By a plain x each band runs along its wall. By a folded one it is as level wherever the fold does not cross it.
+    for (hole, holes) in [("(- (len2 (- (mod (+ x 6) 12) 6) (- (mod (+ y 6) 12) 6)) {r})", 9.0), ("(- (len2 (- (abs x) 7) (- (abs y) 7)) {r})", 4.0)] {
+        let hole = |r: &str| hole.replace("{r}", r);
+        let study = format!(
+            "(study s (shape (max (box 36 36 8) (neg {}))) (heat (k 167W/m/K)) (temperature held (+ z 3) 100degC) (convection air (max {} (- (abs (- z 1.13)) 0.04)) (coefficient 25W/m2/K) (ambient 0)) (res 1.7))",
+            hole("3"),
+            hole("3.000001")
+        );
+        let report = solve(&study, "s", 1.7).report;
+        let area = holes * std::f64::consts::TAU * 3.0 * 0.08;
+        let cooled = -report.reactions[1].1[0] / (25e-6 * 100.0);
+        for found in [report.fix_footprints[1].as_ref().unwrap().area, cooled] {
+            assert!((found / area - 1.0).abs() < 0.002, "{found} of {area} mm² by {}", hole("3"));
+        }
+    }
+}
+
+#[test]
+fn a_round_wall_takes_its_load_up_to_the_cuts_beside_it_and_no_rounding_unsettles_it() {
+    // Both cuts through the ring run square to its wall, where facets of a coarse mesh lean off it.
+    for (high, res) in [(4, 2.0), (8, 1.0)] {
+        let study = format!(
+            "(study s (shape (max (extrude-z (ring-2d 10 16) (/ {high} -2) (/ {high} 2)) (neg x) (neg y))) (elastic (E 200000MPa) (nu 0.3)) (fix root (+ z (- (/ {high} 2) 1))) (load q (pressure 1MPa) (region (max (- 15.999999 (len2 x y)) (neg x) (neg y)))) (res {res}))"
+        );
+        let report = solve(&study, "s", res).report;
+        let (pressed, wall) = (report.load_footprints[0].as_ref().unwrap().area, 16.0 * std::f64::consts::FRAC_PI_2 * f64::from(high));
+        assert!((pressed / wall - 1.0).abs() < 5e-4, "{pressed} of {wall} mm² on {res} mm cells");
+        let whys: Vec<String> = report.incomplete.iter().map(|e| e.reason(&report)).collect();
+        assert!(!whys.iter().any(|why| why.contains("missed")), "{whys:?}");
+    }
+}
+
+#[test]
+fn a_pressure_drawn_a_hair_past_its_face_leaves_the_mirrors_beside_it_alone() {
+    // The hair is on the cuts at y 0 and z 0 as well: a strip of each, a millionth of a mm wide.
+    let study = |depth: f64| {
+        format!(
+            "(study s (shape (max (box 10 4 4) (neg x) (neg y) (neg z))) (elastic (E 1000MPa) (nu 0.3)) (mirror sx x 0) (mirror sy y 0) (mirror sz z 0) (load end (pressure -1MPa) (region (- {depth} x))) (res 0.5))"
+        )
+    };
+    let pulled = solve(&study(4.999999), "s", 0.5).report.applied[0].1;
+    assert!((pulled[0] - 4.0).abs() < 1e-4 && pulled[1].abs() < 1e-4 && pulled[2].abs() < 1e-4, "{pulled:?}");
+    assert!(study_error(&study(4.99)).contains("loads a symmetry cut"));
+}
+
+#[test]
+fn an_end_face_on_a_cell_s_own_side_takes_its_whole_load() {
+    // 3 mm is five cells of 0.6 mm, less a rounding, and the narrow parts of both split those cells.
+    let end = "(- 2.999999 z)";
+    let film = format!(
+        "(study s (shape (max (- (abs x) 0.15) (- (abs y) 4) (- (abs z) 3))) (heat (k 167W/m/K)) (temperature held (+ z 2.9) 100degC) (convection air {end} (coefficient 25W/m2/K) (ambient 0)) (res 0.6))"
+    );
+    let cooled = -solve(&film, "s", 0.6).report.reactions[1].1[0] / (25e-6 * 100.0);
+    assert!((cooled / 2.4 - 1.0).abs() < 0.002, "{cooled} of 2.4 mm²");
+    let cross = "(max (- (abs z) 3) (min (- (len2 x y) 2) (max (- (abs y) 0.5) (- (abs x) 5))))";
+    let push = format!("(study s (shape {cross}) (elastic (E 200000MPa) (nu 0.3)) (fix root (+ z 2.9)) (load end (pressure 1MPa) (region {end})) (res 0.6))");
+    // A disc of radius 2 and a bar 10 by 1 across it, less what they share.
+    let area = 4.0 * std::f64::consts::PI + 10.0 - (8.0 * 0.25f64.asin() + 3.75f64.sqrt());
+    let pushed = -solve(&push, "s", 0.6).report.applied[0].1[2];
+    assert!((pushed / area - 1.0).abs() < 0.002, "{pushed} of {area} N");
+}
+
+#[test]
+fn a_film_on_a_strip_far_thinner_than_a_cell_cools_its_exact_area() {
+    // The strips of a grille on a flat face: one leaning across the cells, one along them.
+    for (u, v, width, res) in [("(- (* 0.8 x) (* 0.6 y))", "(+ (* 0.6 x) (* 0.8 y))", 0.08, 2.0), ("x", "y", 0.05, 1.5)] {
+        let strip = format!("(max (- 2.999999 z) (- (abs (- {u} 0.4)) {}) (- (abs {v}) 3))", 0.5 * width);
+        let study =
+            format!("(study s (shape (box 20 20 6)) (heat (k 167W/m/K)) (temperature held -1 100degC) (convection air {strip} (coefficient 25W/m2/K) (ambient 0)) (res {res}))");
+        let report = solve(&study, "s", res).report;
+        let area = report.fix_footprints[1].as_ref().unwrap().area;
+        let cooled = -report.reactions[1].1[0] / (25e-6 * 100.0);
+        for found in [area, cooled] {
+            assert!((found / (6.0 * width) - 1.0).abs() < 0.002, "{found} of {} mm²", 6.0 * width);
+        }
+    }
+}
+
+#[test]
 fn convection_takes_the_surface_s_area_wherever_the_grid_sits() {
     let (r, l, hc) = (1.5, 20.0, 25e-6);
     let area = 2.0 * std::f64::consts::PI * r * (l + r);

@@ -16,6 +16,7 @@ pub(super) struct LoweredParts {
     pub(super) grids: Arc<Vec<Grid>>,
     pub(super) cut_variants: Vec<u32>,
     pub(super) keys: cache::BodyKeys,
+    pub(super) paint_keys: Vec<Option<cache::Key>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -149,14 +150,15 @@ pub(super) fn lower_parts(
         b.paint.shrink_to_fit();
     }
     crate::load::release_freed();
-    let (painted, paint_keys) = crate::paint::paints_kept(paints, cx.cache.zip(cx.generation), paints_in);
+    let clear = |i: usize| crate::lit::looks::is_clear(&bodies[parts[i].body as usize].look);
+    let (painted, paint_keys) = crate::paint::paints_kept(paints, cx.cache.zip(cx.generation), paints_in, clear);
     for (p, q) in parts.iter_mut().zip(painted) {
         p.paint = q;
     }
     cx.phase.mark("paint");
     let cut_variants = limit_variants(&mut parts, cx.o.own);
     cx.phase.mark("variants");
-    let paint_key: HashMap<u32, Option<cache::Key>> = parts.iter().zip(paint_keys).filter(|(p, _)| p.paint.is_some()).map(|(p, k)| (p.body, k)).collect();
+    let paint_key: HashMap<u32, Option<cache::Key>> = parts.iter().zip(paint_keys.iter().copied()).filter(|(p, _)| p.paint.is_some()).map(|(p, k)| (p.body, k)).collect();
     for (k, &painted_body) in has_paint.iter().enumerate() {
         let (Some(Fitted { refused, .. }), Some(key)) = (fitted[k].as_deref(), fit_keys[k]) else {
             // (A paint cut only for now is not the model's.)
@@ -180,7 +182,7 @@ pub(super) fn lower_parts(
             h.bytes(p.name.as_bytes());
         }
     });
-    Ok(LoweredParts { parts, grids: grid_list, cut_variants, keys })
+    Ok(LoweredParts { parts, grids: grid_list, cut_variants, keys, paint_keys })
 }
 
 /// Cut each part to its `NATIVE_VARIANTS` most used variants where the model

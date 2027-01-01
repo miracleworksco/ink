@@ -1,0 +1,20 @@
+{
+  "name": "bom",
+  "summary": "Buyable bill of materials for an .ink assembly: COTS parts by vendor with real SKUs and prices, 3D-print and CNC parts, PCB fab, vendor cart CSVs.",
+  "spec_section": "BOM",
+  "spec_file": "GUIDE.md",
+  "executable": "ink-bom",
+  "commands": [
+    {
+      "name": "bom",
+      "help": "Buyable BOM of an .ink assembly: inspect (read it) or export (write bom.json/csv/md and vendor cart CSVs). Run `ink spec --section BOM` first.",
+      "read_help": "Buyable BOM of an .ink assembly: inspect FILE (options: units, report, json, target, param, pcb, auto-pcb, skip-volume). Run `ink spec --section BOM` first.",
+      "write_help": "Write a buyable BOM: export FILE with out and/or vendor-csv (options: units, format, report, json, target, param, pcb, auto-pcb, skip-volume).",
+      "writes": "by_action",
+      "reads_when_action": ["inspect", "help"],
+      "writes_when_action": ["export"],
+      "reads_words": true,
+      "image_fields": []
+    }
+  ]
+}

@@ -350,7 +350,9 @@ fn a_hold_edge_holds_at_any_tilt_offset_or_curve() {
 
 /// Every hold, or (everyday) each side with one of its ends (each end with some side), the holds of other forms all,
 /// and one hold on finer cells.
-fn regions_traced(every: bool) {
+#[test]
+fn a_regions_faces_are_traced_whole_where_they_meet() {
+    let every = cfg!(feature = "slow");
     let area = |wall: &str, res: f64| {
         let src = format!(
             "(def bar (move (box 4 4 4) 2 0 0))\n(study s (shape bar) (elastic (E 1000MPa) (nu 0)) (fix wall {wall}) (load tip (pressure -10MPa) (region (face bar (normal 1 0 0)))))"
@@ -385,17 +387,6 @@ fn regions_traced(every: bool) {
         let a = area(wall, 0.1);
         assert!((a / exact - 1.0).abs() < 1e-5, "{wall} on 0.1 mm cells: {a} mm^2 traced of {exact}");
     }
-}
-
-#[test]
-fn a_regions_faces_are_traced_whole_where_they_meet() {
-    regions_traced(false);
-}
-
-#[test]
-#[cfg_attr(not(feature = "slow"), ignore = "slow: ./cpu-test.sh --slow")]
-fn a_regions_faces_are_traced_whole_where_they_meet_at_every_side_and_end() {
-    regions_traced(true);
 }
 
 #[test]

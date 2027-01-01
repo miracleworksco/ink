@@ -123,25 +123,15 @@ pub fn run_asserts_starting(
     }
     not_checked.retain(|x| picked(only, &x.name));
     let imported_not_run = own.then(|| v.doc.asserts.iter().filter(|x| !asks(x)).count());
-    type Listed = (String, String, String, Claim, Option<u32>, (Option<f64>, Option<f64>, Option<crate::units::Quantity>), Vec<(String, u32)>, Vec<usize>, Option<(f64, f64)>);
-    let list: Vec<Listed> = v
-        .doc
-        .asserts
-        .iter()
-        .filter(|x| picked(only, &x.name) && (!own || asks(x)))
-        .map(|x| {
-            let source = format!("{}:{}", x.file, x.line);
-            (x.name.clone(), x.text.clone(), source, x.claim.clone(), x.bound, (x.res, x.accuracy, x.quantity), x.terms.clone(), x.fixed.clone(), span_of(x))
-        })
-        .collect();
+    let list: Vec<_> = v.doc.asserts.iter().enumerate().filter(|(_, x)| picked(only, &x.name) && (!own || asks(x))).map(|(k, x)| (k, x.clone(), span_of(x))).collect();
     let springs = v.doc.spring_motion();
-    let released = released_limits(&mut v.doc, springs.as_ref(), list.iter().filter_map(|x| joint_limit(&x.0, &x.6)));
+    let released = released_limits(&mut v.doc, springs.as_ref(), list.iter().filter_map(|(_, x, _)| joint_limit(&x.name, &x.terms)));
     let mut asserts: Vec<AssertResult> = Vec::new();
     let mut proofs = std::collections::HashMap::new();
     if case.is_none() {
         progress(serde_json::json!({"total": list.len() + not_checked.len(), "of": "requirements", "kept": true}));
         if ink_kernel::progress::reporting() {
-            let ks: Vec<usize> = (0..v.doc.asserts.len()).filter(|&k| list.iter().any(|l| l.0 == v.doc.asserts[k].name)).collect();
+            let ks: Vec<usize> = list.iter().map(|x| x.0).collect();
             let fields: Vec<u32> = ks.iter().flat_map(|&k| crate::cost::sketched(v, k)).collect();
             let sk = crate::cost::Sketches::surveyed(v, &fields);
             let mut each = serde_json::Map::new();
@@ -183,7 +173,9 @@ pub fn run_asserts_starting(
         begin();
     }
     let mut motion_stopped = false;
-    for (name, claim, source, c, bound, (own_res, tol, quantity), terms, fixed, span) in list {
+    for (k, x, span) in list {
+        let source = format!("{}:{}", x.file, x.line);
+        let crate::AssertDef { name, text: claim, claim: c, bound, res: own_res, accuracy: tol, quantity, terms, fixed, .. } = x;
         // Switching to an import's clock can time out checking contact zones.
         // Name every remaining claim without using a half-prepared view.
         let skipped = if motion_stopped {
@@ -258,6 +250,7 @@ pub fn run_asserts_starting(
         let (check, terms) = if let Some(a) = previous {
             (a.check.clone(), a.terms.clone())
         } else {
+            let opts = ClaimOptions { simulated_screw_rate: v.doc.simulated_screw_rates.get(&k).copied(), ..opts };
             let answer = asserted(v, c, bound, res.map(|r| r.0), (tol, quantity), &fixed, &terms, opts)
                 .map_err(|e| InkError { message: format!("requirement '{name}' ({source}): {}", e.message), ..e })?;
             // A spring caveat belongs to the joint, not the expression shared with another drive.
@@ -345,6 +338,15 @@ pub fn broken_constants(v: &mut ModelView) -> Vec<AssertResult> {
     answered.collect()
 }
 
+pub(crate) const NO_SCREW_MOTION: &str = "no relative screw motion distinguishable from rest in the simulation. Zero slip at rest checks neither pitch nor handedness";
+
+/// A nominal drift inside the solver's own error band is not evidence of travel.
+pub(crate) fn screw_moves(v: &ModelView, rate: u32) -> bool {
+    let over = over_band(v, &banded_reads(v, &[rate]));
+    let speed = eval_interval(&Tape::new(&v.doc.g, rate), &over, [I::point(0.); 3], None);
+    speed.is_finite() && !speed.contains(0.)
+}
+
 // Public entry shared by assert runner and optimizer; keeps claim metadata explicit.
 #[allow(clippy::too_many_arguments)]
 pub fn asserted(
@@ -430,6 +432,9 @@ pub fn asserted(
     };
     check.note = check.note.or(note);
     if check.motion.is_none() {
+        if check.status == Status::Holds && opts.simulated_screw_rate.is_some_and(|rate| !screw_moves(v, rate)) {
+            check = Check { status: Status::Unknown, evidence: Evidence::NotChecked(NO_SCREW_MOTION), held: None, ..check };
+        }
         check.one_moment = one_moment_of(v, &roots);
     }
     check.quantity = check.quantity.or(quantity);

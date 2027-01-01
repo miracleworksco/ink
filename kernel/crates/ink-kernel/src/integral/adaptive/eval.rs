@@ -250,14 +250,25 @@ impl Integrals<'_> {
                     }
                 },
             };
-            tight &= first.hi - first.lo <= 1e-12 * mag(first);
             let nterms = if i == 0 && self.moments { N_MOMENTS } else { 1 };
             for j in 0..nterms {
                 let plain = mul_o(mul_o(range, terms[j]), vol);
-                let exact = whole.as_ref().filter(|_| range.lo == range.hi || terms[j].lo >= 0.0 || terms[j].hi <= 0.0).map(|w| mul_o(range, w[j]));
-                let r = match (j, exact, complement.as_ref()) {
+                let weighted = |moment| {
+                    if range.lo == range.hi || terms[j].lo >= 0.0 || terms[j].hi <= 0.0 {
+                        mul_o(range, moment)
+                    } else {
+                        // A coordinate can straddle zero even after splitting along the
+                        // density gradient. Only the varying part loses cancellation.
+                        if !range.is_finite() {
+                            return plain;
+                        }
+                        let centre = I::point(range.mid());
+                        add_o(mul_o(centre, moment), mul_o(mul_o(sub_o(range, centre), terms[j]), vol))
+                    }
+                };
+                let r = match (j, whole.as_ref(), complement.as_ref()) {
                     (0, _, _) => first,
-                    (_, Some(e), _) => intersect(e, plain),
+                    (_, Some(w), _) => intersect(weighted(w[j]), plain),
                     (_, None, Some((whole, empty))) if g.is_none() => {
                         // Over the material = over the whole box less over its empty part.
                         narrow(plain, sub_o(whole[j], mul_o(terms[j], *empty)))
@@ -265,9 +276,15 @@ impl Integrals<'_> {
                     _ => plain,
                 };
                 let r = match &held {
-                    Some(h) if j > 0 && g.is_none() => narrow(r, h[j]),
+                    // The same density bound applies to the material clipped by the faces.
+                    Some(h) if j > 0 => narrow(r, if g.is_none() { h[j] } else { weighted(h[j]) }),
                     _ => r,
                 };
+                // A varying density can integrate exactly over a full box while its
+                // moments still span the whole density range. Keep those boxes open.
+                if j == 0 || range.lo != range.hi {
+                    tight &= r.hi - r.lo <= 1e-12 * mag(r);
+                }
                 let k = self.first_slot(i) + j;
                 s[k] = s[k].clamp(r.lo, r.hi);
                 (s[n + k], s[2 * n + k]) = (r.lo, r.hi);

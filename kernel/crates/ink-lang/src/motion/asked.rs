@@ -52,6 +52,7 @@ pub(crate) struct ProvenBox {
     pub(crate) region: (V3, V3),
 }
 
+#[derive(Clone)]
 pub struct Search {
     pub(super) tape: std::sync::Arc<Tape>,
     pub(super) except: Option<ink_kernel::query::Except>,
@@ -59,6 +60,8 @@ pub struct Search {
     pub(super) region: (V3, V3),
     pub(super) reach_pending: Option<(std::sync::Arc<Tape>, (V3, V3))>,
     pub(super) opts: ink_kernel::ranged::ProofOptions,
+    /// Whether it ends at a moment they may meet at (`Found::meets`), for that to be asked before the rest is searched.
+    pub(super) meets: bool,
 }
 
 /// What is left to ask of a claim answered for now.
@@ -69,6 +72,8 @@ pub struct Upgrade {
 pub struct Found {
     pub proof: Option<ink_kernel::ranged::Proof>,
     pub whole: Option<bool>,
+    /// A moment to ask at, and no proof of anything: nothing else was searched. Only where `Search::meets`.
+    pub meets: Option<f64>,
 }
 
 impl Found {
@@ -84,18 +89,28 @@ impl Search {
     }
 
     pub fn run(&self) -> Found {
-        if let Some((rt, window)) = &self.reach_pending {
+        use ink_kernel::ranged::{Swept, over_stretches};
+        let pending = self.reach_pending.as_ref();
+        if pending.is_some() || self.meets {
+            let window = pending.map_or(self.region, |p| p.1);
+            match over_stretches(&self.tape, self.except.as_ref(), &self.ctx, window, pending.is_some(), &self.opts) {
+                Swept::Clear(proof) => return Found { proof: Some(proof), whole: pending.map(|_| true), meets: None },
+                Swept::Meets(t) if self.meets => return Found { proof: None, whole: Some(false), meets: Some(t) },
+                _ => {}
+            }
+        }
+        if let Some((rt, window)) = pending {
             let r = crate::reach_of(rt, *window, &self.ctx);
             if r.stopped {
-                return Found { proof: None, whole: Some(false) };
+                return Found { proof: None, whole: Some(false), meets: None };
             }
             let tape = ink_kernel::query::focus(&self.tape, &self.ctx, r.lo, r.hi);
             let except = self.except.as_ref().map(|e| ink_kernel::query::Except { a: ink_kernel::query::focus(&e.a, &self.ctx, r.lo, r.hi), b: e.b.clone() });
             let proof = ink_kernel::ranged::prove_except(&tape, except.as_ref(), &self.ctx, r.lo, r.hi, &self.opts);
-            return Found { proof: Some(proof), whole: Some(r.whole) };
+            return Found { proof: Some(proof), whole: Some(r.whole), meets: None };
         }
         let proof = ink_kernel::ranged::prove_except(&self.tape, self.except.as_ref(), &self.ctx, self.region.0, self.region.1, &self.opts);
-        Found { proof: Some(proof), whole: None }
+        Found { proof: Some(proof), whole: None, meets: None }
     }
 
     #[cfg(test)]

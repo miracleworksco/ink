@@ -53,6 +53,10 @@ impl Finish {
     }
 }
 
+pub(crate) fn is_clear(look: &[f32; 6]) -> bool {
+    look[5] >= 0.3
+}
+
 pub fn of_bodies(d: &Dump, s: &Scene, body: &[[f32; 6]]) -> Tables {
     of_bodies_finished(d, s, body, &[])
 }
@@ -66,7 +70,7 @@ pub fn of_bodies_finished(d: &Dump, s: &Scene, body: &[[f32; 6]], finish: &[Fini
     let mut t = Tables { irec: Vec::new(), looks: body.iter().enumerate().map(look).collect(), trees: Vec::new(), roots: [0; 2], clear_instances: 0 };
     for i in &d.instances {
         let b = i.body as usize;
-        let clear = body[b][5] >= 0.3;
+        let clear = is_clear(&body[b]);
         t.irec.push([clear as u32, b as u32, u32::MAX, 0]);
         t.clear_instances += clear as usize;
     }

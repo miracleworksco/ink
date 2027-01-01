@@ -244,7 +244,10 @@ impl Tool for AtMoment<'_> {
                         if turn { "N*mm" } else { "N" }
                     ));
                     let (rf, rm) = ink_dynamics::reaction_rounding(run, path, m.t, Some(&local));
-                    fact.notes.extend(rounding_note(if turn { rm } else { rf }, if turn { "N*mm" } else { "N" }));
+                    fact.notes.extend(rounding_note(if turn { rm } else { rf }, if turn { "N*mm" } else { "N" }, || {
+                        let r = run.model.reactions.iter().position(|r| r.path == path)?;
+                        run.model.reaction_screw_note(r, turn)
+                    }));
                     let spun = if turn { bm - rm } else { bf - rf };
                     if round3(spun) > 0.0 {
                         fact.notes.push(format!(
@@ -292,7 +295,7 @@ impl Tool for AtMoment<'_> {
         if off > 0.0 || between + wires > 0.0 || least < most {
             fact.band = Some((least - off - less - if x < 0.0 { between } else { 0.0 }, most + off + more + if x >= 0.0 { between } else { 0.0 }));
             fact.notes.extend((between > 0.0).then(between_note).into_iter().chain((wires > 0.0).then(|| wires_note(wires))));
-            fact.notes.extend((most - least > off).then(|| BEARING_OPEN.into()));
+            fact.notes.extend(run.model.screw_note(k).or_else(|| (most - least > off).then(|| BEARING_OPEN.into())));
         }
         Some(fact)
     }

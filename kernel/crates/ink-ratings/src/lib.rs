@@ -61,6 +61,7 @@ pub fn for_proof(view: &mut ModelView, unreadable: &mut Vec<(About, String)>) ->
     let (mut facts, mut rules, mut formulas, mut worked, mut least) = (vec![], vec![], vec![], vec![], vec![]);
     let mut motors = vec![];
     let mut engagement = std::collections::HashMap::new();
+    let mut four_way = std::collections::HashSet::new();
     let mut tops: Vec<String> = vec![];
     for require in view.doc.requires.clone() {
         let Some(within) = &require.within else { continue };
@@ -70,10 +71,34 @@ pub fn for_proof(view: &mut ModelView, unreadable: &mut Vec<(About, String)>) ->
         let first = rules.len();
         ratings(&items, &mut rules, &mut formulas, &mut worked, &mut least, &mut motors, unreadable)?;
         gear::guard(view, &items, &mut rules[first..], &mut engagement);
+        for item in &items {
+            let Some((_, Value::Vec(derives))) = item.attrs.iter().find(|(name, _)| name == "derives") else { continue };
+            if derives.iter().filter_map(Doc::derived_reads).any(|(_, inputs)| inputs.iter().any(|input| input == "four-way-load")) {
+                four_way.insert(item.label.clone());
+            }
+        }
         let top = within.split('/').next().unwrap().to_string();
         if !tops.contains(&top) {
             stated(view, &top, &top, &mut facts);
             tops.push(top);
+        }
+    }
+    // A four-way guide takes a signed radial component by hand. Put it beside
+    // the sum of transverse components, never the smaller reaction magnitude.
+    // Keep its band and source so Claims weighs it like any other stated load.
+    for i in 0..facts.len() {
+        let said = &facts[i];
+        if !four_way.contains(&said.about.on) {
+            continue;
+        }
+        if said.about.what == "four-way-load" {
+            return Err(format!("{} ({}): the model measures this in the guide's load frame. State radial-load and lateral-load instead", said.about, said.from));
+        }
+        if said.about.what == "radial-load" {
+            let mut load = said.clone();
+            load.about.what = "four-way-load".into();
+            load.notes.push("the radial-load stated for this four-way guide, before adding lateral-load".into());
+            facts.push(load);
         }
     }
     if let Some(fact) = facts.iter().find(|f| worked.contains(&f.about)) {
@@ -163,7 +188,7 @@ fn reads(doc: &mut Doc, target: &str, unreadable: &mut Vec<(About, String)>) -> 
         let Some((_, Value::Vec(derives))) = item.attrs.iter().find(|(name, _)| name == "derives") else { continue };
         for (_, reads) in derives.iter().filter_map(Doc::derived_reads) {
             read.extend(reads.iter().filter_map(|name| duty::READS.iter().find(|(what, _)| what == name)).map(|(_, of)| about(of, &item.label)));
-            read.extend(reads.iter().map(|name| about(name, &item.label)));
+            read.extend(reads.iter().map(|name| about(if name == "four-way-load" { "radial-load" } else { name }, &item.label)));
         }
     }
     read.retain(|a| known.insert(a.clone()));

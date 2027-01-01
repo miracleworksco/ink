@@ -11,8 +11,10 @@ pub fn fact(params: &[String], a: &AssertResult) -> Fact {
     match &check.evidence {
         Evidence::Value(x) => fact.terms.push(("value".into(), *x)),
         Evidence::Metric { measured, undecided, estimate, grid_error, .. } => {
-            fact.terms.extend(measured.value.iter().map(|x| ("value".into(), *x)));
-            fact.terms.extend(grid_error.map(|e| ("grid error".into(), e.0)));
+            if measured.search_bounds().is_none() {
+                fact.terms.extend(measured.value.iter().map(|x| ("value".into(), *x)));
+                fact.terms.extend(grid_error.map(|e| ("grid error".into(), e.0)));
+            }
             fact.notes.extend(estimate.clone());
             fact.notes.extend(measured.value.as_ref().err().cloned());
             fact.notes.extend(undecided.iter().map(|(why, how)| format!("{why}. {how}")));

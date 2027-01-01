@@ -5,11 +5,12 @@
 # on Linux, runs the slow validation `cargo test` leaves out:
 # kernel/benchmarks/run.sh. One more checks the simulation packages (sim/, a
 # workspace of their own on the kernel): formatting, clippy and their tests
-# (sim/cpu-test.sh). The viewer job checks the 3D viewer (viewport/) and
-# the live engine with the `ink` that carries it (engine/), on Linux and
-# macOS, on stable and the rust-version; the web job tests and builds the
-# WebGPU player (viewport/web/) with Bun. No GPU, no network past crates.io,
-# Ubuntu's packages and Bun's installer and registry.
+# (sim/cpu-test.sh). The viewer job checks the 3D viewer (viewport/), the
+# standalone live engine workspace (app/), and the canonical full `ink`
+# runtime with STEP and its libraries (the runtime/ workspace), on Linux and macOS, on
+# stable and the rust-version; the web job tests and builds the WebGPU player
+# (viewport/web/) with Bun. No GPU, no network past crates.io, SolidCore's
+# pinned Git revision, Ubuntu's packages and Bun's installer and registry.
 name: ci
 
 on:
@@ -64,7 +65,7 @@ jobs:
       - run: cargo test
 
   windows:
-    name: Windows x64, CLI and engine
+    name: Windows x64, runtime and engine
     runs-on: windows-latest
     timeout-minutes: 90
     env:
@@ -78,22 +79,21 @@ jobs:
         with:
           workspaces: |
             kernel
-            engine
+            app
+            runtime
       - run: cargo +1.95 check --locked --workspace --all-targets
         working-directory: kernel
       - run: cargo +1.95 test --locked -p ink-cli --lib windows
         working-directory: kernel
       - run: cargo +1.95 test --locked -p ink-engine --lib is_inside
-        working-directory: engine
-      - run: cargo +1.95 run --locked --release -p ink-bin -- check ../kernel/examples/phone-stand.ink
-        working-directory: engine
-      - run: cargo +1.95 run --locked --release -p ink-bin -- engine --version
-        working-directory: engine
+        working-directory: app
+      - run: cargo +1.95 build --manifest-path runtime/Cargo.toml --locked --release --features step --bin ink
+      - run: ./.github/windows-cli.ps1
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'push'
         with:
           name: ink-windows-x86_64
-          path: engine/target/release/ink.exe
+          path: runtime/target/release/ink.exe
           if-no-files-found: error
 
   validation:
@@ -146,7 +146,7 @@ jobs:
       - run: ./cpu-test.sh --quick
 
   viewer:
-    name: viewer and engine, ${{ matrix.os }}, Rust ${{ matrix.rust }}
+    name: viewer, engine and runtime, ${{ matrix.os }}, Rust ${{ matrix.rust }}
     timeout-minutes: 90
     runs-on: >-
       ${{ github.repository_owner == 'miracleworksco' && github.event_name == 'push'
@@ -156,7 +156,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        # 1.95 is both workspaces' rust-version (viewport/Cargo.toml, engine/Cargo.toml).
+        # 1.95 is each workspace's rust-version (viewport/Cargo.toml, app/Cargo.toml, runtime/Cargo.toml).
         rust: ["1.95", stable]
     defaults:
       run:
@@ -164,6 +164,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: Toolchain
+        working-directory: .
         run: |
           rustup toolchain install ${{ matrix.rust }} --profile minimal --component rustfmt,clippy
           rustup override set ${{ matrix.rust }}
@@ -172,24 +173,59 @@ jobs:
         with:
           workspaces: |
             viewport
-            engine
+            app
+            runtime
           key: viewer-${{ matrix.rust }}
-      - run: cargo fmt --all --check
-      - run: cargo fmt --all --check
-        working-directory: engine
+      - run: cargo +${{ matrix.rust }} fmt --all --check
+      - run: cargo +${{ matrix.rust }} fmt -p ink-engine --check
+        working-directory: app
+      - run: cargo +${{ matrix.rust }} fmt -p ink-runtime --check
+        working-directory: runtime
       # The library alone, without the standalone window, as a host app builds it.
-      - run: cargo check --locked --no-default-features --lib
+      - run: cargo +${{ matrix.rust }} check --locked --no-default-features --lib
       # Warnings fail on 1.95. On stable a new lint only warns.
-      - run: cargo clippy --locked --workspace --all-targets ${{ matrix.rust == '1.95' && '-- -D warnings' || '' }}
-      - run: cargo clippy --locked --workspace --all-targets ${{ matrix.rust == '1.95' && '-- -D warnings' || '' }}
-        working-directory: engine
-      - run: cargo build --locked --release
-      - run: cargo build --locked --release
-        working-directory: engine
+      - run: cargo +${{ matrix.rust }} clippy --locked --workspace --all-targets ${{ matrix.rust == '1.95' && '-- -D warnings' || '' }}
+      - run: cargo +${{ matrix.rust }} clippy --locked --workspace --all-targets ${{ matrix.rust == '1.95' && '-- -D warnings' || '' }}
+        working-directory: app
+      - run: cargo +${{ matrix.rust }} clippy --locked --workspace --all-targets --features step ${{ matrix.rust == '1.95' && '-- -D warnings' || '' }}
+        working-directory: runtime
+      - run: cargo +${{ matrix.rust }} build --locked --release
+      - run: cargo +${{ matrix.rust }} build --manifest-path runtime/Cargo.toml --locked --release --features step --bin ink
+        working-directory: .
+      # Verify the canonical binary offline without an account or external plugins.
+      - name: Smoke-test runtime binary
+        working-directory: .
+        run: |
+          ink="${CARGO_TARGET_DIR:-$PWD/runtime/target}/release/ink"
+          version=$("$ink" --version)
+          echo "$version"
+          case "$version" in
+            "ink-runtime "*" share "*" +step (kernel ink "*")") ;;
+            *) echo "unexpected --version banner: $version" >&2; exit 1 ;;
+          esac
+          caps_file=$(mktemp)
+          trap 'rm -f "$caps_file"' EXIT
+          INK_NO_PLUGINS=1 INK_OFFLINE=1 INK_CLOUD_API_KEY= "$ink" capabilities --json > "$caps_file"
+          python3 - "$version" "$caps_file" <<'PY'
+          import json, sys
+          with open(sys.argv[2], encoding="utf-8") as f:
+              caps = json.load(f)
+          assert caps.get("ok") is True and caps.get("schema_version") == 1, caps
+          assert caps.get("binary_version") == sys.argv[1], (caps.get("binary_version"), sys.argv[1])
+          commands = set(caps.get("commands", []))
+          missing_cmds = {"bom", "buy", "capabilities", "check", "describe", "drawing", "engine", "mcp", "parts", "print", "share", "shop", "solve", "step", "verify"} - commands
+          assert not missing_cmds, f"missing commands: {sorted(missing_cmds)}"
+          ops = {op["id"] for op in caps.get("operations", []) if op.get("available") is True}
+          missing_ops = {"describe", "parts", "share.export", "verify.dfm", "bom.inspect", "buy.plan", "drawing", "print.fit", "step.export"} - ops
+          assert not missing_ops, f"missing operations: {sorted(missing_ops)}"
+          PY
+          INK_NO_PLUGINS=1 INK_OFFLINE=1 INK_CLOUD_API_KEY= "$ink" check kernel/examples/phone-stand.ink > /dev/null
       # Tests that need a GPU say they skipped where the runner has none.
-      - run: cargo test --locked
-      - run: cargo test --locked
-        working-directory: engine
+      - run: cargo +${{ matrix.rust }} test --locked
+      - run: cargo +${{ matrix.rust }} test --locked
+        working-directory: app
+      - run: cargo +${{ matrix.rust }} test --locked --workspace --features step
+        working-directory: runtime
 
   web:
     name: web (the WebGPU player)

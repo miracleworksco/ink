@@ -98,7 +98,9 @@ fn cmd_effort(s: &mut ModelView, a: &Args) -> Result<J, InkError> {
         out["friction_left_out"] = json!(why);
     }
     out["method"] = if span.is_some() {
-        json!(format!("{method} The rms estimate integrates between samples. A direct upper limit on effort-rms checks rms + rms_band when it holds."))
+        json!(format!(
+            "{method} The rms estimate integrates between samples. A direct upper limit on effort-rms uses the high end of the estimated range. For unequal allowances, see rms_bounds."
+        ))
     } else {
         json!(method)
     };
@@ -234,7 +236,7 @@ fn read_as(s: &mut ModelView, target: &str, span: Option<(f64, f64)>, kinematic:
             (None, vec![(0.0, m)], Vec::new())
         }
         Some(span) => {
-            let steps = if kinematic { model.kinematic_steps(span) } else { model.steps(span) };
+            let steps = model.steps(span);
             let gaps: Vec<Vec<(f64, f64)>> = (0..model.actuators.len()).map(|a| model.rating_gaps(a, span, &steps, 0.0)).collect();
             let skipped = |w: &[f64]| steps.unchecked.contains(&(w[0], w[1]));
             let middles = steps.ends.windows(2).filter(|w| !skipped(w)).map(|w| (w[1] - w[0], ink_core::eval::span_mid((w[0], w[1]))));
@@ -472,7 +474,9 @@ fn reaction(model: &Model, r: usize) -> J {
             j[key] = json!(list);
         }
     }
-    if model.bearing_open(r) {
+    if let Some(note) = model.reaction_screw_note(r, true) {
+        j["loss_open"] = json!(note);
+    } else if model.bearing_open(r) {
         j["loss_open"] = json!(crate::reactions::BEARING_OPEN);
     }
     j
@@ -500,9 +504,10 @@ fn coupling_loss(model: &Model, name: &str) -> &'static str {
 
 /// The least and most effort `k` may be over these moments, where that is past what it reads (`Model::effort_open`).
 fn loss_open<'a>(j: &mut J, model: &Model, k: usize, at: impl Iterator<Item = &'a Moment> + Clone) {
-    if at.clone().any(|m| model.effort_open(k, m).iter().any(|x| *x > m.noise(k))) {
+    let screw = model.screw_note(k);
+    if screw.is_some() || at.clone().any(|m| model.effort_open(k, m).iter().any(|x| *x > m.noise(k))) {
         let [least, most] = at.map(|m| model.effort_ends(k, m)).fold([f64::INFINITY, f64::NEG_INFINITY], |[l, h], [x, y]| [l.min(x), h.max(y)]);
-        j["loss_open"] = json!({"effort": [n(least), n(most)], "why": crate::reactions::BEARING_OPEN});
+        j["loss_open"] = json!({"effort": [n(least), n(most)], "why": screw.as_deref().unwrap_or(crate::reactions::BEARING_OPEN)});
     }
 }
 
@@ -623,9 +628,13 @@ fn over_span(model: &Model, span: (f64, f64), at: &[(f64, std::sync::Arc<Moment>
                 let key = if at.iter().all(|(_, m)| model.effort_whole(k, m)) { "peak" } else { "peak_incomplete" };
                 j[key] = json!({"effort": n(e), "t": n(m.t), "rate": n(m.rate[k]), "reflected_inertia": n(m.reflected[k])});
             }
-            if !refused && let Ok((rms, band)) = model.rms_read(k, span) {
+            if !refused && let Ok((rms, error)) = model.rms_interval(k, span) {
                 j["rms"] = n(rms);
-                j["rms_band"] = n(band);
+                j["rms_band"] = n(ink_core::interval::mag(error));
+                if -error.lo != error.hi {
+                    let range = ink_core::interval::add_o(ink_core::interval::I::point(rms), error);
+                    j["rms_bounds"] = json!([n(range.lo.max(0.0)), n(range.hi)]);
+                }
             } else {
                 j["rms"] = J::Null;
             }

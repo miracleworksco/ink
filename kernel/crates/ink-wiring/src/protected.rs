@@ -164,6 +164,8 @@ struct Guards<'a> {
     world: &'a World<'a>,
     flows: &'a Flows,
     net: Copper,
+    /// Which of those nets have any path between them, even through a resistor.
+    connected: Copper,
     devices: Vec<usize>,
     /// How warm it is around those that go by it.
     heat: BTreeMap<usize, Heat>,
@@ -238,7 +240,9 @@ impl<'a> Guards<'a> {
         let devices: Vec<usize> = (0..w.joins.len()).filter(|&j| guard(j)).collect();
         let by_heat = |j: usize| matches!(&w.joins[j].how, How::Opens { hold, trip, .. } if [hold, trip].iter().any(|a| matches!(a, Some(ByHeat::Points { .. }))));
         let heat = devices.iter().filter(|&&j| by_heat(j)).map(|&j| (j, Heat::at(world, &[w.joins[j].a, w.joins[j].b]))).collect();
-        Guards { world, flows, net, devices, heat }
+        let links = devices.iter().map(|&j| (Edge::Join(j), net.net(w.joins[j].a), net.net(w.joins[j].b))).collect();
+        let connected = Copper::of(w.pins.len(), links, vec![]);
+        Guards { world, flows, net, connected, devices, heat }
     }
 
     /// The draws that go through a contact.
@@ -641,17 +645,22 @@ impl<'a> Guards<'a> {
     /// devices on the way, what is not said of them, and the most that may flow for that.
     fn flood(&self, from: &[(f64, BTreeSet<usize>)], to: &BTreeSet<usize>, volts: f64, ac: bool) -> (f64, BTreeSet<String>, BTreeSet<NotSaid>, f64) {
         let w = self.world.w;
+        // A device may cut a path, but cannot make one. Disconnected nets share neither current nor a device on the way.
+        if !from.iter().flat_map(|(_, nets)| nets).any(|&a| to.iter().any(|&b| self.connected.same(a, b))) {
+            return (0.0, BTreeSet::new(), BTreeSet::new(), 0.0);
+        }
         // Beside the nets, one node for each source and one they all come from.
         let first = w.pins.len();
         let devices: Vec<(usize, usize, usize)> = self.devices.iter().map(|&d| (self.net.net(w.joins[d].a), self.net.net(w.joins[d].b), d)).filter(|e| e.0 != e.1).collect();
-        let mut edges: Vec<(usize, usize, f64)> = devices.iter().map(|&(a, b, d)| (a, b, self.device(d, volts, ac).amps)).collect();
+        let limits: Vec<_> = devices.iter().map(|&(_, _, d)| self.device(d, volts, ac)).collect();
+        let mut edges: Vec<_> = devices.iter().zip(&limits).map(|(&(a, b, _), limit)| (a, b, limit.amps)).collect();
         for (k, (gives, nets)) in from.iter().enumerate() {
             edges.push((first, first + 1 + k, *gives));
             edges.extend(nets.iter().map(|&net| (first + 1 + k, net, ALL)));
         }
         let amps = flood(&edges, first, to);
-        for (e, (_, _, d)) in edges.iter_mut().zip(&devices) {
-            e.2 = self.device(*d, volts, ac).most;
+        for (e, limit) in edges.iter_mut().zip(&limits) {
+            e.2 = limit.most;
         }
         let most = flood(&edges, first, to);
         // On the way is what both its ends lie between; what cannot break it is told of first.
@@ -674,8 +683,7 @@ impl<'a> Guards<'a> {
             let (near, far) = (reach(starts.clone(), i), reach(to.iter().copied().collect(), i));
             (near.contains(&a) && far.contains(&b)) || (near.contains(&b) && far.contains(&a))
         };
-        let on: Vec<usize> = if starts.iter().any(|s| to.contains(s)) { vec![] } else { (0..devices.len()).filter(|&i| on(i)).map(|i| devices[i].2).collect() };
-        let told: Vec<_> = on.iter().map(|&d| self.device(d, volts, ac)).collect();
+        let told: Vec<_> = if starts.iter().any(|s| to.contains(s)) { vec![] } else { limits.into_iter().enumerate().filter_map(|(i, d)| on(i).then_some(d)).collect() };
         (amps, told.iter().map(|t| t.says.clone()).collect(), told.into_iter().filter_map(|t| t.unsaid).collect(), most)
     }
 

@@ -1,6 +1,38 @@
 use super::*;
 
 #[test]
+fn a_single_number_can_cost_a_whole_motion_on_either_side_of_a_comparison() {
+    let w = Scratch::new("rms-cost");
+    let file = w.model(
+        "cost.ink",
+        r#"(import "std") (gravity 0 0 -10m/s2) (t-span 0 1s)
+        (param drag 6 (cases 4))
+        (body cart (shape (box 10 10 10)) (attr mass 10g))
+        (assembly (stage (d 0)) (instance cart cart (at) (slide x d) (effort-limits -7N 7N)))
+        (assembly root (instance j (stage (* t 10mm/s))))
+        (load pull root/j/cart (force (* -1N drag (/ t 1s)) 0 0))
+        (def demand (effort-rms root/j/cart))
+        (require reserve (value demand < 7N))
+        (require folded (value (* 0 demand (diff t t)) < 7N))
+        (require split (value (* 0 demand) < (real (+ 7N (* 0N (diff t t))))))
+        (require guarded (value (estimate-when 5 (> (* 0 (diff (+ (/ demand 1N) (/ t 1s)) t)) -1) "motor") > 0))
+        (require unused (value (* 0 demand) < 7N))
+        (require bound (value 7N > (+ 1N demand)))
+        (require through (value (estimate-when 5 (> demand 0N) "motor") > 0))
+        (require wall (min-thickness (shape-of cart) > (* 1mm (/ demand 1N))) (res 5))
+        (require plain (value (estimate-when drag 1 "by hand") < 10))"#,
+    );
+    let d = w.ink(["check", &file]).ok();
+    for name in ["reserve", "bound", "folded", "split", "guarded", "through", "wall"] {
+        let cost = &claim(&d, name)["cost_estimate"];
+        assert!(cost["class"].is_null() && s(&cost["basis"]).contains("effort-rms") && s(&cost["basis"]).contains("at most 2 times"), "{cost}");
+    }
+    for name in ["plain", "unused"] {
+        assert_eq!(claim(&d, name)["cost_estimate"]["class"], "under a second");
+    }
+}
+
+#[test]
 fn rms_of_a_linear_load_and_the_limit_it_clears() {
     let w = Scratch::new("rms-ramp");
     let file = w.model(

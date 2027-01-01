@@ -265,7 +265,7 @@ fn thermal_fast_op_runs_and_csr1_match_ebe_apply() {
         }
     }
     let mut sys = System::new(1, cells, vec![k_full], k_cut, nn, &[], &[], 1, true);
-    assert!(sys.has_fast_op());
+    assert!(matches!(sys.fast.as_ref(), Some(FastOp::Dof1 { stencil: Some(_), .. })), "expected a thermal stencil alongside the cut cell");
     let x: Vec<f64> = (0..nn).map(|i| (i as f64 * 0.37).sin() + 0.5 * (i as f64 * 0.13).cos()).collect();
     let mut y_fast = vec![99.0; nn];
     sys.apply(&x, &mut y_fast);

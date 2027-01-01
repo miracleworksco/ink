@@ -245,6 +245,36 @@ fn a_load_on_a_strip_narrower_than_the_lines_is_measured_and_unknown_only_where_
     }
 }
 
+/// What a sound load or film covered agrees with the lines wherever its rim falls among the patches they
+/// are compared in, and its facets' own bevels and chords are not what it pressed.
+#[test]
+fn a_sound_load_or_film_covers_what_the_lines_count() {
+    let sc = Scratch::new("st-covered");
+    let block = "(max (- (abs x) 14) (- (abs y) 14) (- (abs z) 6))";
+    let (c, s) = (16.0 / 257f64.sqrt(), 1.0 / 257f64.sqrt());
+    let strip = format!("(max (- 5.9 z) (- (abs (+ (* {c} x) (* {s} y))) 9) (- (abs (- (* {c} y) (* {s} x) 0.03)) 0.1))");
+    let bore = "(max (- (len2 x y) 5.200001) (- (abs z) 4))";
+    let ring = "(max (- 15.999999 (len2 x y)) (neg x) (neg y))";
+    let quarter = "(max (extrude-z (ring-2d 10 16) -2 2) (neg x) (neg y))";
+    let drilled = format!("(max {block} (- 5.2 (len2 x y)))");
+    for (name, shape, region, res, exact, right_to, film) in [
+        ("strip", block, &*strip, 1.0, 3.6, 0.002, true),
+        ("bore", &drilled, bore, 1.3, 332.8, 0.005, false),
+        ("bore-film", &drilled, bore, 1.3, 332.8, 0.005, true),
+        ("ring", quarter, ring, 2.0, 128.0, 0.002, false),
+    ] {
+        let study = if film {
+            format!("(heat (k 50W/m/K)) (source c (power 1W) (region (+ z 5))) (convection q {region} (coefficient 25W/m2/K) (ambient 25degC))")
+        } else {
+            format!("(elastic (E 200000MPa) (nu 0.3)) (fix root (+ z {})) (load q (pressure 1MPa) (region {region}))", if name == "ring" { 1 } else { 5 })
+        };
+        let m = sc.model(&format!("{name}.ink"), &format!("(import \"std\")\n(study s (shape {shape}) {study} (res {res}))\n"));
+        let sm = &sc.ink(["solve", &m]).ok()["surface_measures"][0];
+        let [covered, lines, short, over] = ["covered_mm2", "lines_mm2", "shortfall_mm2", "excess_mm2"].map(|k| n(&sm[k]));
+        assert!(short == 0.0 && over == 0.0 && (covered / exact - 1.0).abs() < right_to && (lines / exact - 1.0).abs() < 0.001, "{name}: {exact} mm2, {}", pretty(sm));
+    }
+}
+
 #[test]
 fn a_line_down_a_strip_s_middle_counts_the_strip_not_the_line() {
     let sc = Scratch::new("st-strip-middle");

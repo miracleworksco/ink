@@ -12,6 +12,7 @@ mod node;
 mod rewrite;
 mod save;
 mod scalar;
+mod shapes;
 mod steps;
 mod traverse;
 
@@ -91,7 +92,7 @@ pub struct Graph {
     domains: motion::Domains,
     /// A hash of each node's expression (not its place, nor its names), ordering
     /// commutative operands: one form however the graph was built.
-    shapes: Vec<u128>,
+    shapes: shapes::Shapes,
     markers: HashSet<u32>,
     /// A zero-length segment's 0 / 0 times its length is discarded: a shape's rule,
     /// kept only while strict.
@@ -142,7 +143,7 @@ impl Clone for Graph {
             exact_index: self.exact_index.clone(),
             inexact_index: self.inexact_index.clone(),
             domains: self.domains.clone(),
-            shapes: Vec::new(),
+            shapes: self.shapes.clone(),
             markers: self.markers.clone(),
             strict: self.strict,
             constructions: self.constructions.clone(),
@@ -167,19 +168,23 @@ impl Clone for Graph {
             substs: self.substs.clone(),
         };
         if self.nodes.len() < 100_000 {
-            return Graph { nodes: self.nodes.clone(), index: self.index.clone(), shapes: self.shapes.clone(), ..copy() };
+            return Graph { nodes: self.nodes.clone(), index: self.index.clone(), ..copy() };
         }
-        // These three flat arrays dominate large imported graphs. A copy can
+        // Copy the two halves of the flat node array beside the index. A copy can
         // hold a warm document lock, so don't borrow a reentrant rayon worker.
-        std::thread::scope(|scope| {
-            let nodes = scope.spawn(|| self.nodes.clone());
+        let mut nodes = Box::<[Node]>::new_uninit_slice(self.nodes.len());
+        let mut graph = std::thread::scope(|scope| {
+            let (a, b) = self.nodes.split_at(self.nodes.len() / 2);
+            let (left, right) = nodes.split_at_mut(a.len());
+            scope.spawn(move || left.write_copy_of_slice(a));
+            scope.spawn(move || right.write_copy_of_slice(b));
             let index = scope.spawn(|| self.index.clone());
-            let shapes = scope.spawn(|| self.shapes.clone());
             let mut graph = copy();
-            graph.nodes = nodes.join().unwrap();
             graph.index = index.join().unwrap();
-            graph.shapes = shapes.join().unwrap();
             graph
-        })
+        });
+        // SAFETY: both halves were written in full before the scope returned.
+        graph.nodes = unsafe { nodes.assume_init() }.into_vec();
+        graph
     }
 }

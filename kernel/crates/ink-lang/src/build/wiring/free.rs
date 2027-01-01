@@ -194,6 +194,11 @@ impl Doc {
     // Apply a still shape only at the exact slider values it was laid
     // at. Any other pose, or a box containing one, leaves it unanswered.
     pub(crate) fn rest_guard(&mut self, c: &Sexp, ctx: &Ctx, params: &[usize], time: bool, why: String) -> R<NodeId> {
+        self.rest_guard_round(c, ctx, params, time, why, Vec::new())
+    }
+
+    /// `rest_guard` of what is laid round things built within the allowances `round`.
+    fn rest_guard_round(&mut self, c: &Sexp, ctx: &Ctx, params: &[usize], time: bool, why: String, round: Vec<usize>) -> R<NodeId> {
         let zero = self.g.constant(0.);
         let mut ok = self.g.constant(1.);
         for (v, x) in params.iter().map(|&k| (Var::Param(k as u32), ctx.params[k])).chain(time.then_some((Var::T, ctx.t))) {
@@ -207,7 +212,7 @@ impl Doc {
         if self.g.constant_value(ok) == Some(1.) {
             return Ok(zero);
         }
-        crate::estimate::marker(self, c, ok, why)
+        crate::estimate::marker_round(self, c, ok, why, round)
     }
 
     /// A definite shortage still carries any estimates in the clamp positions.
@@ -447,15 +452,18 @@ impl Doc {
             self.guessed_wires(wires.len());
         }
         let drive = span.filter(|_| !dependent && !defer).map(|(a, b)| moving::Drive { var: Var::T, lo: a.min(0.), hi: b.max(0.), at: 0., tol: (0., 0.) });
-        let unlaid = |none| {
-            wires.iter().enumerate().map(|(i, w)| (here[i].0, Lain { shape: none, on: None, length: w.length, how: Ok(Laid::moving(none, w)), says: vec![], when: None })).collect()
+        // Keep the refusals already in made. Only the other stretches need placeholders.
+        let mut unlaid = |none| {
+            for (&(f, _), w) in here.iter().zip(&wires) {
+                made.insert(f, Lain { shape: none, on: None, length: w.length, how: Ok(Laid::moving(none, w)), says: vec![], when: None });
+            }
         };
         if self.finding() {
             // Even before it is laid, a moving group needs the motion of what goes by (seen_near).
             let none = self.g.constant(crate::services::route::unlaid());
-            let found = unlaid(none);
+            unlaid(none);
             self.building.as_mut().unwrap().asm.free_wires.push(FreeGroup { wires, parts, gap, guard: none });
-            return Ok(found);
+            return Ok(made);
         }
         // Only this walk holds the other drives fixed. Travel and the live
         // viewer below still need the original ends and obstacles.
@@ -463,6 +471,10 @@ impl Doc {
         let mut obstacles = parts.clone();
         let frames = fixed.iter_mut().flat_map(|w| &mut w.ends).flat_map(|(x, _)| x.t.iter_mut().chain(x.r.iter_mut().flatten()));
         self.hold_route(&ctx, frames.chain(&mut obstacles));
+        let order = self.moving_order(&obstacles, &labels, &ctx);
+        let parts: Vec<_> = order.iter().map(|&i| parts[i]).collect();
+        let obstacles: Vec<_> = order.iter().map(|&i| obstacles[i]).collect();
+        let labels: Vec<_> = order.iter().map(|&i| std::mem::take(&mut labels[i])).collect();
         let roots: Vec<_> = fixed.iter().flat_map(|w| nodes(w.ends.map(|p| p.0))).chain(obstacles.iter().copied()).collect();
         let fields = self.route_fields(&obstacles);
         let ends: Vec<_> = fixed.iter().map(|w| w.ports(self)).collect();
@@ -487,15 +499,16 @@ impl Doc {
                     let clamps: Vec<_> = on.iter().flat_map(|&i| nodes(fixed[i].ends.map(|p| p.0))).collect();
                     let joins = crate::motion::playback_knots(&self.g, &clamps, &ctx.params, (d.lo, d.hi));
                     let key = self.route_key("moving wire groups", &(&on, &cuts, d, gap, down, tilt.as_ref().map(|t| t.key), &joins), &roots, &ctx);
-                    crate::services::route::kept_route(ink_route::code(), key, || {
-                        let answer = moving::follow_groups(&runs, d, fields.clone(), &ctx, gravity, gap, &joins, &stop);
+                    crate::services::route::kept_walk(key, |ready| {
+                        let answer = moving::follow_groups(&runs, d, fields.clone(), &ctx, gravity, gap, &joins, &|| stop() || ready());
                         // Keep an inconclusive proof as such, never interrupted work.
                         if stop() || matches!(&answer, Err((_,failures)) if failures.iter().any(|e|matches!(e.why, Unsettled::Rest(_, loose::Trouble::Stopped)))) {
-                            Err(self.unwaited(c))
+                            Err(())
                         } else {
                             Ok(answer)
                         }
-                    })?
+                    })
+                    .map_err(|()| self.unwaited(c))?
                     .map(Some)
                 }
             };
@@ -515,7 +528,8 @@ impl Doc {
                         self.guessed_wires(on.len());
                     }
                     let none = self.g.constant(crate::services::route::unlaid());
-                    return Ok(unlaid(none));
+                    unlaid(none);
+                    return Ok(made);
                 }
                 Err(_) if stop() => return Err(self.unwaited(c)),
                 Err(no) => match Self::wire_at_fault(&no.trouble) {
@@ -625,7 +639,16 @@ impl Doc {
                 let zero = self.g.constant(0.);
                 crate::estimate::marker(self, c, zero, why.clone())?
             }
-            Ok(_) => self.rest_guard(c, &ctx, &params, time && path.is_none(), why.clone())?,
+            Ok(_) => {
+                let ends = here.iter().flat_map(|(_, f)| &f.ends).flat_map(|(x, lead)| x.entries().into_iter().chain([*lead]));
+                let clamps = local.iter().flat_map(|c| nodes(c.local).into_iter().chain(c.carrier.into_iter().flat_map(|x| x.entries())));
+                let mut held = self.params_read(&ends.chain(clamps).collect::<Vec<_>>());
+                for s in self.solves_under(&held) {
+                    held.extend(&self.solves[s].reads);
+                }
+                let round = self.allowances.iter().map(|a| a.0).filter(|k| params.contains(k) && !held.contains(k)).collect();
+                self.rest_guard_round(c, &ctx, &params, time && path.is_none(), why.clone(), round)?
+            }
         };
         let asm = self.building.as_ref().unwrap().asm.name.clone();
         let (mut lie, mut moved) = (vec![true; wires.len()], Vec::new());
@@ -648,11 +671,7 @@ impl Doc {
             let shape = if let (Some(answers), Some(d)) = (path, &drive) {
                 let ans = &answers[&i];
                 let drawn = as_run(i).drawn(&mut self.g, d, ans);
-                let said = self.route_moved(ans, &drawn);
-                let up = Value::list(ends[i][0].nodes[2].map(|n| Value::Field(n, None)).to_vec());
-                let path = self.std_call("moving-path", vec![said, up], c)?;
-                let radius = Value::Field(self.g.constant(w.kind.radius), None);
-                let shape = self.std_field("moving-wire", vec![path, radius], c)?;
+                let shape = self.moving_wire(drawn, ans.fit(), w.kind.radius, c)?;
                 // What it is drawn from follows its two ends, by the fit shown of it: they are all that is given.
                 if let Some(d) = self.drawn.get_mut(&shape) {
                     d.given = ends[i].iter().flat_map(|e| e.nodes.into_iter().flatten()).collect();

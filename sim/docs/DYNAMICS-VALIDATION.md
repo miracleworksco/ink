@@ -18,6 +18,10 @@ couplings, to their calculation by hand.
 | Crank-rocker four-bar at 10 rad/s | closed form | `p3_four_bar` |
 | Belt carriage on a motor's line: belt force | closed form | `p4_belt_force` |
 | Lead screw lifting 3 kg on a cycloid | closed form | `p5_lead_screw` |
+| Self-locking screw holding 30 kg at 10 m/s², 8 mm lead, E = 0.4 and EB = −0.5 | 300 N thrust, zero torque from the nut is feasible, separate shaft torque retained | `a_self_locking_screw_holds_the_nut_but_keeps_the_thrust_and_shaft_load`, `a_load_a_still_screws_friction_may_hold_is_not_called_too_much` |
+| The same 30 kg on a 10 N mm motor | E alone at 0.4, 0.45 or 0.5 leaves holding undecided. At E = 0.45 with EB = +0.05 the motor needs at least 19.1 N mm and fails | `holding_depends_on_the_modeled_reverse_efficiency` |
+| Static screw torque under the modeled reverse efficiency | −191 to +955 N mm at 300 N and E = 0.4. A 100 N mm guide cap is undecided. With +300 N mm extra shaft load a 50 N mm RMS cap fails | `static_friction_leaves_the_motor_rms_and_guide_torque_open` |
+| Stationary screw through a shaft coupling or belt | 300 N thrust, 400 N mm motor and guide caps undecided. The guide stays under 956 N mm with a torque-only shaft. With a 10 N tensioner and 10 mm pulley a 65 N radial cap is also undecided | `a_parked_screws_static_torque_reaches_the_train` |
 | 50:1 geared arm, rotor and payload reflected | closed form | `p6_geared_arm` |
 | Wheel spinning while it steers | gyroscopic I ω_s Ω | `p8_steered_wheel` |
 | Plate turning about its diagonal: bearing couple | closed form | `p9_plate_on_its_diagonal` |

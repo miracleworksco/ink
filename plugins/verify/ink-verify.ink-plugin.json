@@ -1,0 +1,19 @@
+{
+  "name": "verify",
+  "summary": "Exact-SDF assembly verification: floating/unattached parts & build order, swept motion, wall thickness, tool/service access, and manufacturability (DFM).",
+  "spec_section": "Verify",
+  "spec_file": "verify/GUIDE.md",
+  "executable": "verify/bin/ink-verify",
+  "commands": [
+    {
+      "name": "verify",
+      "help": "One check to a question (whether parts clash is `ink interfere`): will the screws hold (fastener-fit), floating/unattached parts & build order (draft-sequence, sequence, free-directions, swept), tool/service access (tool-access, service-access), can it be made (dfm), thin walls (wall), what comes off when lifted (retention), joint evidence (attachments), a manifest of checks (verify), plus info and doctor; report and init-sequence write files.",
+      "read_help": "One check to a question (whether parts clash is `ink interfere`): will the screws hold (fastener-fit), floating/unattached parts & build order (draft-sequence, sequence, free-directions, swept), tool/service access (tool-access, service-access), can it be made (dfm), thin walls (wall), what comes off when lifted (retention), joint evidence (attachments), a manifest of checks (verify), plus info and doctor. The action is the first word of query. `ink spec --section Verify` for options.",
+      "write_help": "Checks that write a file: `report <file.ink>` draws what `ink interfere` answers as a page, `report wall|verify <file>` that check, with options {\"report\": \"out.html\"} (or .svg), and `init-sequence <file.ink> <manifest.json>` (a build-order scaffold).",
+      "writes": "by_action",
+      "reads_when_action": ["doctor", "info", "cables", "attachments", "fastener-fit", "retention", "pair", "swept", "sequence", "wall", "verify", "dfm", "free-directions", "draft-sequence", "tool-access", "service-access", "help"],
+      "writes_when_action": ["report", "init-sequence"],
+      "reads_words": true
+    }
+  ]
+}

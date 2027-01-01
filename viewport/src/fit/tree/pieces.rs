@@ -66,13 +66,13 @@ impl TreeBuilder<'_> {
                 p.coef = b.coef;
                 p.fac_off = b.fac_off;
                 p.fac_len = b.fac_len;
-                if b.own
-                    && p.f.jet
-                    && let Some((coef, fac, nf)) = self.factors_buf(b, br)
-                {
-                    p.coef = coef;
-                    (p.fac_off, p.fac_len) = self.l.push_facs(&fac[..nf]);
-                    p.own = false;
+                if b.own && p.f.jet {
+                    let mut fac = [0];
+                    if let Some((coef, nf)) = self.factors_into(b, br, &mut fac) {
+                        p.coef = coef;
+                        (p.fac_off, p.fac_len) = self.l.push_facs(&fac[..nf]);
+                        p.own = false;
+                    }
                 }
             } else if p.f.jet {
                 self.factor(pp, &x, k, a, ar, b, br, p);
@@ -233,32 +233,47 @@ impl TreeBuilder<'_> {
         }
         let x = self.s[i];
         let is_min = x.op == 19;
-        let mut made: [Vec<Piece>; 2] = [std::mem::take(&mut self.l.made0), std::mem::take(&mut self.l.made1)];
-        made[0].clear();
-        made[1].clear();
-        let mut lost_n = [0usize; 2];
-        for side in 0..2 {
-            let (sn, on) = if side != 0 { (x.b, x.a) } else { (x.a, x.b) };
-            let (s_off, s_len) = pp.span(sn as usize);
-            let (o_off, o_len) = pp.span(on as usize);
-            for n in 0..s_len {
-                let me = s_off + n;
-                let piece = pp.get(me);
-                let (mut met, mut lost) = (false, true);
-                for m in 0..o_len {
-                    let them = o_off + m;
-                    let o = pp.get(them);
-                    if piece.d_len > 0 && o.d_len > 0 && Self::apart(self.l.decs_of(piece), self.l.decs_of(o), false) {
-                        continue;
-                    }
-                    met = true;
-                    let u = if lost { if side != 0 { self.order(pp, me, them) } else { self.order(pp, them, me) } } else { -1 };
-                    lost = lost && u >= 0 && ((side == 0) == if is_min { u == 1 } else { u == 0 });
-                }
-                if !met {
+        // Compare a pair only once. Each side keeps whether it lost every comparison,
+        // or None if it met no compatible piece on the other side.
+        let (ao, an) = pp.span(x.a as usize);
+        let (bo, bn) = pp.span(x.b as usize);
+        let mut lost = std::mem::take(&mut self.l.lost);
+        lost.clear();
+        lost.resize(an as usize + bn as usize, None);
+        let (aa, bb) = lost.split_at_mut(an as usize);
+        for (ai, a) in aa.iter_mut().enumerate() {
+            let ar = ao + ai as u32;
+            let p = pp.get(ar);
+            for (bi, b) in bb.iter_mut().enumerate() {
+                if *a == Some(false) && *b == Some(false) {
                     continue;
                 }
+                let br = bo + bi as u32;
+                let q = pp.get(br);
+                if p.d_len > 0 && q.d_len > 0 && Self::apart(self.l.decs_of(p), self.l.decs_of(q), false) {
+                    continue;
+                }
+                let u = self.order(pp, br, ar);
+                *a.get_or_insert(true) &= u == i32::from(is_min);
+                *b.get_or_insert(true) &= u == i32::from(!is_min);
+            }
+        }
+        let sides = [(ao, aa), (bo, bb)];
+        let all_lost = |s: &[Option<bool>]| s.contains(&Some(true)) && !s.contains(&Some(false));
+        let alone = (0..2).find(|&side| all_lost(sides[1 - side].1) && !sides[side].1.contains(&Some(true)));
+        for (side, (off, flags)) in sides.into_iter().enumerate() {
+            if alone.is_some_and(|winner| winner != side) {
+                continue;
+            }
+            for (n, &flag) in flags.iter().enumerate() {
+                let Some(lost) = flag else { continue };
+                let me = off + n as u32;
+                let piece = pp.get(me);
                 let mut q = piece.clone();
+                if alone.is_some() {
+                    cur.push(q);
+                    continue;
+                }
                 let mut e = Dec::new(i as i32, side as i32, 1);
                 e.free = true;
                 e.any = is_min;
@@ -266,16 +281,12 @@ impl TreeBuilder<'_> {
                 e.nb = x.b as i32;
                 e.own_idx = me;
                 e.lost = lost;
-                lost_n[side] += lost as usize;
                 let (po, pl) = (piece.d_off as usize, piece.d_len as usize);
-                // Insert `e` in sorted kink order into `self.l.decs` without mutating `piece`'s slice.
                 let mut pos = 0;
                 while pos < pl && self.l.decs[po + pos].kink < e.kink {
                     pos += 1;
                 }
-                if pos < pl && self.l.decs[po + pos].kink == e.kink {
-                    // Already present (same branch check not needed in minmax, kink is current step `i`).
-                } else {
+                if pos == pl || self.l.decs[po + pos].kink != e.kink {
                     let off = self.l.decs.len() as u32;
                     self.l.decs.reserve(pl + 1);
                     self.l.decs.extend_from_within(po..po + pos);
@@ -283,39 +294,13 @@ impl TreeBuilder<'_> {
                     self.l.decs.extend_from_within(po + pos..po + pl);
                     (q.d_off, q.d_len) = (off, pl as u32 + 1);
                 }
-                made[side].push(q);
+                cur.push(q);
             }
         }
-        for side in 0..2 {
-            let alone = !made[1 - side].is_empty() && lost_n[1 - side] == made[1 - side].len() && lost_n[side] == 0;
-            if alone {
-                for mut q in std::mem::take(&mut made[side]) {
-                    let (qo, ql) = (q.d_off as usize, q.d_len as usize);
-                    if let Some(pos) = (0..ql).find(|&k| self.l.decs[qo + k].kink == i as i32) {
-                        if ql == 1 {
-                            (q.d_off, q.d_len) = (0, 0);
-                        } else {
-                            let off = self.l.decs.len() as u32;
-                            self.l.decs.reserve(ql - 1);
-                            self.l.decs.extend_from_within(qo..qo + pos);
-                            self.l.decs.extend_from_within(qo + pos + 1..qo + ql);
-                            (q.d_off, q.d_len) = (off, ql as u32 - 1);
-                        }
-                    }
-                    cur.push(q);
-                }
-                let [m0, m1] = made;
-                self.l.made0 = m0;
-                self.l.made1 = m1;
-                return;
-            }
+        self.l.lost = lost;
+        if alone.is_some() {
+            return;
         }
-        for side in &mut made {
-            cur.append(side);
-        }
-        let [m0, m1] = made;
-        self.l.made0 = m0;
-        self.l.made1 = m1;
         if cur.len() > 48 {
             self.fail(3);
         }
@@ -343,7 +328,20 @@ impl TreeBuilder<'_> {
                     d.clear();
                 } else {
                     let (ma, mb) = self.mono(pp, &x, a, b);
-                    if self.failed || !self.carry(pp, a.d_off, a.d_len, ma, &mut da) || !self.carry(pp, b.d_off, b.d_len, mb, &mut db) || !self.join(pp, &da, &db, &mut d) {
+                    // If only one side made decisions, carry them straight to the result.
+                    let ok = if self.failed {
+                        false
+                    } else if b.d_len == 0 {
+                        self.carry(pp, a.d_off, a.d_len, ma, &mut d)
+                    } else if a.d_len == 0 {
+                        self.carry(pp, b.d_off, b.d_len, mb, &mut d)
+                    } else if ma != 0 && mb != 0 && Self::apart(self.l.decs_of(a), self.l.decs_of(b), true) {
+                        // Neither side needs resolving. A shared kink on opposite branches cannot join.
+                        false
+                    } else {
+                        self.carry(pp, a.d_off, a.d_len, ma, &mut da) && self.carry(pp, b.d_off, b.d_len, mb, &mut db) && self.join(pp, &da, &db, &mut d)
+                    };
+                    if !ok {
                         continue;
                     }
                 }

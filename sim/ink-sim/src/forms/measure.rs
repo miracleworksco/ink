@@ -80,12 +80,16 @@ impl SolvedStudy {
         Err("no linear buckling: it is run on a static elastic study's solve, and this one is not that, or did not converge".into())
     }
 
-    /// From the Rayleigh quotient down by what the eigensolve's residual allows.
+    pub(crate) fn buckling_limits(&self, low: f64, high: f64) -> String {
+        format!("The linear buckling factor on this {} mm grid is at least {low} and at most {high}. The search stopped before resolving the first mode.", self.sol.h)
+    }
+
     pub(super) fn buckling_band(&self, metric: &str) -> Option<crate::lang::Band> {
         if metric != "min-buckling-factor" {
             return None;
         }
-        let (low, high) = self.buckling().ok()?.report.buckle.as_ref()?.answer()?;
+        let b = self.buckling().ok()?.report.buckle.as_ref()?;
+        let (low, high) = b.answer()?;
         // No mode found: what the search checked, and up (nothing compressed: infinite alone).
         if high.is_infinite() {
             return low.is_finite().then(|| crate::lang::Band {
@@ -98,6 +102,10 @@ impl SolvedStudy {
                 ),
                 narrows: Vec::new(),
             });
+        }
+        if b.stalled {
+            let basis = format!("{} A stability check gives the lower limit and a trial displacement gives the upper limit.", self.buckling_limits(low, high));
+            return Some(crate::lang::Band::search_limit(low, high, basis));
         }
         Some(crate::lang::Band {
             low,

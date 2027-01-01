@@ -15,6 +15,7 @@ pub(crate) struct Frame {
     d: f64,
     accuracy: f64,
     scope: Ctx,
+    bands: Vec<(usize, f64)>,
     charge: f64,
 }
 
@@ -40,7 +41,8 @@ impl Frame {
             _ => accuracy,
         };
         let scope = if v.ctx.p_spans.get(k).is_some() { v.ctx.clone() } else { v.ctx.with_band(k, span) };
-        Some(Frame { world, k, span, empty, subset: matches!(claim, Claim::Subset(..)), overlap, a, b, d, accuracy, scope, charge })
+        let bands = claims::banded_reads(v, &[empty]);
+        Some(Frame { world, k, span, empty, subset: matches!(claim, Claim::Subset(..)), overlap, a, b, d, accuracy, scope, bands, charge })
     }
 
     // Keep ranged params as point-spans rather than pinned floats to preserve outward real bounds.
@@ -80,8 +82,9 @@ impl Frame {
         (0..8).all(|m: usize| Frame::inside(tape, c, interval::octant(b, m), splits - 1))
     }
 
-    fn proof(&self, v: &ModelView, f: u32, mut p: ink_kernel::ranged::Proof) -> Option<ink_kernel::ranged::Proof> {
+    fn proof(&self, v: &ModelView, empty: bool, mut p: ink_kernel::ranged::Proof) -> Option<ink_kernel::ranged::Proof> {
         use ink_kernel::{query::Verdict, ranged::Proof};
+        let f = if empty { self.empty } else { self.overlap };
         let verdict = match p.verdict {
             Verdict::Disproven { witness, params, .. } => {
                 let params = self.with_t(&params);
@@ -100,14 +103,18 @@ impl Frame {
                 if !shown {
                     return None;
                 }
-                let value = ink_core::eval::eval_point(&tape, &c, w);
-                // The walk from the witness was in the same moving frame. Keep its
-                // result only if the world field confirms a deeper point at this pose.
-                p.deepest = p.deepest.and_then(|(point, _)| {
-                    let at = self.point(v, &c, point);
-                    let upper = ink_core::eval::eval_interval(&tape, &c, at.map(interval::I::point), None).hi;
-                    (upper < value).then_some((at, upper))
-                });
+                let deeper = p.deepest.map(|(point, _)| self.point(v, &c, point));
+                let value;
+                if empty {
+                    (value, p.deepest) = claims::bound_depth(&tape, &claims::over_band_in(&c, &self.bands), w, deeper);
+                } else {
+                    // A positive overlaps claim reports only the field at its witness.
+                    value = ink_core::eval::eval_point(&tape, &c, w);
+                    p.deepest = deeper.and_then(|at| {
+                        let upper = ink_core::eval::eval_interval(&tape, &c, at.map(interval::I::point), None).hi;
+                        (upper < value).then_some((at, upper))
+                    });
+                }
                 Verdict::Disproven { witness: w, t: self.t_of(&params), value, params }
             }
             Verdict::Unknown { cells, volume, ended, cell, attained, hunt } => {
@@ -135,7 +142,8 @@ impl Frame {
         let c = self.ctx(&params);
         let w = self.point(v, &c, p);
         let at = ink_kernel::scope::At { t: self.t_of(&params), params };
-        match claims::Held::confirmed_at(false, [(w, at)], &Tape::new(&v.doc.g, self.empty), &c) {
+        let over = claims::over_band_in(&c, &self.bands);
+        match claims::Held::confirmed_at(false, [(w, at)], &Tape::new(&v.doc.g, self.empty), &over) {
             claims::Held::ToAccuracy { near: Some((_, None)) } => claims::Held::ToAccuracy { near: None },
             h => h,
         }
@@ -144,8 +152,8 @@ impl Frame {
     pub(super) fn confirmed(&self, v: &ModelView, e: Evidence) -> Option<Evidence> {
         use ink_kernel::query::Verdict;
         Some(match e {
-            Evidence::Empty(p) => Evidence::Empty(self.proof(v, self.empty, p)?),
-            Evidence::Overlaps(p, x) => Evidence::Overlaps(self.proof(v, self.overlap, p)?, x),
+            Evidence::Empty(p) => Evidence::Empty(self.proof(v, true, p)?),
+            Evidence::Overlaps(p, x) => Evidence::Overlaps(self.proof(v, false, p)?, x),
             Evidence::ClearanceSearch { verdict, pair, res } => {
                 let (verdict, pair) = match verdict {
                     Verdict::Disproven { params, .. } => {

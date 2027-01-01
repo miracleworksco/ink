@@ -194,6 +194,50 @@ fn a_thin_plate_is_drawn_though_the_rest_of_the_view_spent_its_budget() {
     assert!(!roof.mesh.tris.is_empty() && roof.quality.res < 1.55, "res {} drew {} triangles", roof.quality.res, roof.mesh.tris.len());
 }
 
+/// A picture alone seeks what its meshes missed only until that can change none of them: with less budget, some
+/// are left unsought and a sheet too thin for its res is still drawn; with more, a tube's thin walls are too.
+#[test]
+fn a_picture_alone_draws_the_triangles_of_a_view_that_seeks_all_it_missed() {
+    // Re-runs itself without the cache: what one view kept there, the other would not make.
+    if std::env::var_os("INK_NO_CACHE").is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "cli::queries::tests::a_picture_alone_draws_the_triangles_of_a_view_that_seeks_all_it_missed"])
+            .env("INK_NO_CACHE", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(result.status.success() && stdout.contains("1 passed"), "{stdout}{}", String::from_utf8_lossy(&result.stderr));
+        return;
+    }
+    let pins: String = (0..4).map(|k| format!("(body pin{k} (shape (cylinder-z {} 9)))\n", 2 + k)).collect();
+    let placed: String = (0..4).map(|k| format!("(instance p{k} pin{k} (at (move {} 60 0)))", 20 * k)).collect();
+    let src = format!(
+        "(import \"std\")
+(body plate (shape (extrude-z (rect-2d 120 118) 0 .5)))
+(body tube (shape (subtract (box 20 10 60) (box 19.6 9.6 70))))
+{pins}(assembly root (instance roof plate (at (move 0 0 150))) (instance t tube) {placed})"
+    );
+    let a = Args::parse(&["render", "thin.ink"].map(str::to_string));
+    let drawn = |budget: f64, picture: bool| {
+        let doc = ink::load_str(&src, "thin", Path::new(".")).unwrap();
+        let ctx = doc.ctx(&[], 0.0).unwrap();
+        let mut s = ModelView::new(doc, ctx);
+        let items = s.items(&a).unwrap();
+        mesh_items(&mut s, &a, &items, MeshHow { budget, by_area: false, finest: 0.0, picture, ..SEEN }).unwrap().0
+    };
+    let [less, more] = [3.9e5, 9e5].map(|budget| {
+        let (all, alone) = (drawn(budget, false), drawn(budget, true));
+        for (x, y) in all.iter().zip(&alone) {
+            let same = x.quality.res == y.quality.res && x.mesh.verts == y.mesh.verts && x.mesh.tris == y.mesh.tris && x.normals == y.normals;
+            assert!(same && !y.mesh.tris.is_empty(), "{} at budget {budget}: res {} and {}", x.label, x.quality.res, y.quality.res);
+        }
+        alone
+    });
+    let unsought = |m: &[Meshed]| m.iter().filter(|m| m.quality.unresolved.unsought).count();
+    assert!((1..4).contains(&unsought(&less)), "{} left unsought", unsought(&less));
+    assert!(more[1].quality.res < less[1].quality.res, "the tube's res {} and {}", less[1].quality.res, more[1].quality.res);
+}
+
 #[test]
 fn a_blank_mesh_says_how_thin_and_a_res_the_cli_takes_that_draws_it() {
     let blank_at = |thinnest: f64, res: f64, more: usize| {

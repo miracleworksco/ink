@@ -49,6 +49,11 @@ fn cmd_topology(s: &mut ModelView, a: &Args) -> Result<J, InkError> {
     });
     let p = &l.part;
     match (p.buckle.as_ref().and_then(|b| b.answer()), &p.failure) {
+        (Some((low, high)), _) if high.is_finite() && p.buckle.as_ref().is_some_and(|b| b.stalled) => {
+            out["results"]["part_buckling_factor"] = J::Null;
+            out["results"]["part_buckling_bounds"] = json!({"low": n(low), "high": n(high)});
+            warnings.push(format!("The part's buckling search stopped before resolving the first mode. On the {} mm grid the factor is at least {low} and at most {high}.", p.h));
+        }
         (Some((low, factor)), _) => {
             out["results"]["part_buckling_factor"] = json!([n(low), n(factor)]);
             if low <= 1.0 {

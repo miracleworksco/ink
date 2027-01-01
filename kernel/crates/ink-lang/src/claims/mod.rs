@@ -31,7 +31,7 @@ mod types;
 
 pub use asking::*;
 pub use asserts::*;
-pub(crate) use ball::{contains_ball, try_ball};
+pub(crate) use ball::{bound_depth, contains_ball, try_ball};
 pub use cables::*;
 pub use convergence::*;
 pub use deciding::pair_claim;

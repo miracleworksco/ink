@@ -302,12 +302,15 @@ fn a_part_with_no_compressed_cell_has_no_buckle_and_needs_no_search() {
 #[test]
 fn a_small_compressed_region_is_answered_though_its_search_ends_short() {
     let src = soft_pull(5.0, 0.3);
-    let b = solve(&src, "pull", 0.5).report.buckle.expect("a buckling analysis");
+    let s = solve(&src, "pull", 0.5);
+    let b = s.report.buckle.as_ref().expect("a buckling analysis");
     assert!(b.iterations >= 100 && b.failure.is_none() && b.low == 100.0 && b.factor > 100.0, "{b:?}");
+    assert!(b.stalled && b.factor.is_finite() && s.mode(1).is_none(), "{b:?}");
+    assert!(s.mode_extent(1).is_none());
     let c = checks(&src);
     assert_eq!(c[0].1.status, ink::claims::Status::Fails, "{:?}", c[0].1);
     assert!(measured(&c[0].1).is_ok_and(|v| (6.7..6.875).contains(&v)), "{:?}", c[0].1);
-    // The factor itself it did not find: only that it is over a hundred.
+    // The bounds on this grid do not settle the factor across grids.
     assert_eq!(c[1].1.status, ink::claims::Status::Unknown, "{:?}", c[1].1);
 }
 

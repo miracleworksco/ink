@@ -7,11 +7,8 @@ use crate::eval::{Ctx, eval_interval};
 use crate::hold;
 use crate::occupancy::{Classified, surface_normals, unit_normal, unit_plane};
 use crate::octree::Grid;
-use crate::report::{Gather, NamedMessage, Subject, SurfaceMeasure, Warning};
-use crate::surface::{
-    CUT_DEPTH, Facet, ON_SURFACE, RIM, SHARE_READ, facet_cut_tape, facet_in_cells, facet_samples, lattice_surface, polyhedral_surface, region_facets, six_points, split_cells,
-    surface_measure,
-};
+use crate::report::{Coverage, Gather, NamedMessage, Subject, SurfaceMeasure, Warning};
+use crate::surface::{Facet, ON_SURFACE, RIM, facet_in_cells, facet_samples, lattice_surface, polyhedral_surface, region_cut, six_points, split_cells, surface_measure};
 use crate::tape::Tape;
 use crate::{Boundary, RegionSel};
 use ink_core::interval::I;
@@ -101,7 +98,8 @@ pub(super) struct CellHolds {
     pub(super) shares: Vec<(FixMask, f64, f64)>,
 }
 
-/// The part's surface, meshed once on demand, for surface integrals and stress reads.
+/// The part's surface, meshed on demand: as the mesher draws it for holds and stress reads, and conforming
+/// to the part's faces and rims for the pressure and convection integrated over it.
 pub(super) struct Surfaces {
     pub(super) split: Vec<([i64; 3], u8)>,
     /// The pressure loads' exact surface (lattice or polyhedral) and its points.
@@ -110,6 +108,8 @@ pub(super) struct Surfaces {
     pub(super) samples: Option<Vec<V3>>,
     /// Samples projected only on facets in blocks that some fix region may touch (with the mask).
     pub(super) fix_samples: Option<(Vec<V3>, Vec<bool>)>,
+    /// The conforming facets, and their samples.
+    pub(super) conforming: (Option<Vec<Facet>>, Option<Vec<V3>>),
     pub(super) measures: Vec<SurfaceMeasure>,
 }
 
@@ -120,11 +120,16 @@ impl Surfaces {
             let points = facet_samples(&facets);
             (facets, points)
         });
-        Surfaces { split: split_cells(&cells.classified, dims), pressure, facets: None, samples: None, fix_samples: None, measures: Vec::new() }
+        Surfaces { split: split_cells(&cells.classified, dims), pressure, facets: None, samples: None, fix_samples: None, conforming: (None, None), measures: Vec::new() }
     }
 
-    pub(super) fn facets(&mut self, st: &Study) -> &[Facet] {
-        self.facets.get_or_insert_with(|| st.whole_surface(&self.split))
+    pub(super) fn conforming(&mut self, st: &Study) -> &[Facet] {
+        self.conforming.0.get_or_insert_with(|| st.conforming_surface(&self.split))
+    }
+
+    pub(super) fn conforming_sampled(&mut self, st: &Study) -> (&[Facet], &[V3]) {
+        let facets = self.conforming.0.get_or_insert_with(|| st.conforming_surface(&self.split));
+        (facets, self.conforming.1.get_or_insert_with(|| st.sample_faces(facets)))
     }
 
     pub(super) fn sampled(&mut self, st: &Study, exact_pressure: bool) -> (&[Facet], &[V3]) {
@@ -177,18 +182,9 @@ impl Surfaces {
         true
     }
 
-    pub(super) fn measure<T: Placed>(
-        &mut self,
-        st: &Study,
-        cells: &[T],
-        name: &str,
-        kind: &str,
-        subject: Subject,
-        covered: &[(Facet, f64)],
-        region: &RegionSel,
-    ) -> &mut SurfaceMeasure {
+    pub(super) fn measure<T: Placed>(&mut self, st: &Study, cells: &[T], name: &str, kind: &str, subject: Subject, covered: &Coverage, region: &RegionSel) -> &mut SurfaceMeasure {
         let Study { s, ctx, dims, ref grid, .. } = *st;
-        let m = SurfaceMeasure::of(name, kind, Some(subject), covered, surface_measure(&s.shape, Some(&st.local), ctx, grid, dims, cells, &self.split, region, s.lo), grid);
+        let m = SurfaceMeasure::of(name, kind, Some(subject), covered, surface_measure(&s.shape, Some(&st.local), ctx, grid, dims, cells, &self.split, region));
         self.measures.push(m);
         self.measures.last_mut().expect("just pushed")
     }
@@ -362,28 +358,20 @@ impl<T: Placed> Landed<'_, T> {
     }
 }
 
-/// Facet `fc` within its cells, cut along a field region's zero when partly in it (refined by
-/// `region_facets` where the coarse cut misses a strip). `None` if the cut disagrees with `reg`.
-fn region_pieces(st: &Study, land: &Landing<Classified>, fc: &Facet, reg: f64, region: &RegionSel, carried: &dyn Fn(V3) -> V3) -> Option<Vec<Facet>> {
+/// Facet `fc` within its cells, cut along a field region's zero when partly in it, and what brings the pieces
+/// to its share `reg`. `None` if the cut disagrees with it.
+fn region_pieces(st: &Study, land: &Landing<Classified>, fc: &Facet, reg: f64, region: &RegionSel, carried: &dyn Fn(V3) -> V3) -> Option<(Vec<Facet>, f64)> {
     if reg >= 1.0 {
-        return Some(land.in_cells(fc, fc.normal));
+        return Some((land.in_cells(fc, fc.normal), 1.0));
     }
     let RegionSel::Field(rt) = region else { return None };
-    let agrees = |ps: &[Facet]| !ps.is_empty() && (ps.iter().map(|p| p.area).sum::<f64>() - fc.area * reg).abs() <= SHARE_READ * fc.area;
-    let (mut within, mut without) = (Vec::new(), Vec::new());
-    facet_cut_tape(fc, rt, st.ctx, carried, CUT_DEPTH, &mut within, &mut without);
-    if !agrees(&within) {
-        within = region_facets(rt, st.ctx, fc, carried, 1e-9 * st.h);
-        if !agrees(&within) {
-            return None;
-        }
-    }
-    Some(within.iter().flat_map(|p| land.in_cells(p, fc.normal)).collect())
+    let (within, by) = region_cut(rt, st.ctx, fc, fc.area * reg, carried, 1e-9 * st.h)?;
+    Some((within.iter().flat_map(|p| land.in_cells(p, fc.normal)).collect(), by))
 }
 
-fn quadrature(pieces: Option<&[Facet]>, fc: &Facet, reg: f64, q: V3) -> Vec<(V3, f64)> {
+fn quadrature(pieces: Option<&(Vec<Facet>, f64)>, fc: &Facet, reg: f64, q: V3) -> Vec<(V3, f64)> {
     match pieces {
-        Some(ps) => ps.iter().flat_map(six_points).collect(),
+        Some((ps, by)) => ps.iter().flat_map(six_points).map(|(p, w)| (p, w * by)).collect(),
         None => vec![(q, fc.area * reg)],
     }
 }

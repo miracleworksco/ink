@@ -10,7 +10,7 @@ pub use measures::{
     Buckle, Footprint, SurfaceMeasure, cells_of, claim_res, interface_shared_what, interface_stepped_what, material_left_warning, material_left_what, parting_cell, settling_res,
     sig_down, spread_of, thin_left_warning, thin_left_what, told_gap,
 };
-pub(crate) use measures::{Gather, PRESSURE_COVERAGE_LIMIT, glued_warning_with, rounded_width};
+pub(crate) use measures::{Coverage, Gather, PRESSURE_COVERAGE_LIMIT, glued_warning_with, rounded_width};
 pub(crate) use messages::Warning;
 pub use messages::{Actor, HeldIssue, Incomplete, NamedMessage, Subject};
 

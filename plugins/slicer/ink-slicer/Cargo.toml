@@ -1,0 +1,36 @@
+[package]
+name = "ink-slicer"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+description = "Direct-SDF modern 3D printer slicer for ink implicit geometry"
+autotests = false
+workspace = "../../../runtime"
+publish = false
+
+[features]
+h3c-optical-trial = []
+print-server = ["dep:libc", "dep:ring", "dep:rusqlite", "dep:rustls", "dep:rustls-native-certs"]
+
+[dependencies]
+ink-catalog = { path = "../../../catalog/ink-catalog" }
+ink-core = { path = "../../../kernel/crates/ink-core" }
+ink-kernel = { path = "../../../kernel/crates/ink-kernel" }
+ink-lang = { path = "../../../kernel/crates/ink-lang" }
+ink-io = { path = "../../../kernel/crates/ink-io" }
+rayon = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+miniz_oxide = "0.8"
+crc32fast = "1"
+serde = { version = "1", features = ["derive"] }
+schemars = "1"
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+libc = { version = "0.2", optional = true }
+ring = { version = "0.17", optional = true }
+rusqlite = { version = "0.44", features = ["bundled"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+rustls-native-certs = { version = "0.8", optional = true }
+
+[lints]
+clippy = { neg_cmp_op_on_partial_ord = "allow", needless_range_loop = "allow", too_many_arguments = "allow", type_complexity = "allow", large_enum_variant = "allow", result_large_err = "allow" }

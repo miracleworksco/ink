@@ -242,6 +242,31 @@ fn render_meshes_a_thin_walled_tube_at_the_res_under_its_walls() {
     assert!(b["triangles"].as_u64().unwrap() > 0 && b["unresolved"]["material"] == 0 && 0.79 < res && res < 1.59, "{}", pretty(b));
 }
 
+/// What a mesh missed makes the tube's finer, so leaving that unsought would draw another picture. And what
+/// is kept for the picture is completed, not taken as it is, by a render that reports what is missed.
+#[test]
+fn render_picture_only_draws_the_same_picture_and_leaves_the_report_to_an_ordinary_render() {
+    let s = Scratch::new("render-picture-only");
+    let m = s.model(
+        "tube.ink",
+        "(import \"std\")\n(body tube (shape (subtract (box 50.8 25.4 635) (box 47.625 22.225 640))))\n(body foot (shape (box 60 40 10)))\n\
+        (assembly root (instance tube tube) (instance foot foot (at (move 0 0 -330))))\n",
+    );
+    let render = |cache: &str, name: &str, flags: &[&str]| {
+        let out = s.path(name);
+        let args = ["render", &m, "--view", "iso", "--out", &out].into_iter().chain(flags.iter().copied());
+        let mut d = s.ink(args).env("INK_CACHE_DIR", s.path(cache)).env_remove("INK_NO_CACHE").ok();
+        ["out", "ms"].iter().for_each(|k| _ = d.as_object_mut().unwrap().remove(*k));
+        (std::fs::read(out).unwrap(), d)
+    };
+    let plain = render("a", "plain.png", &[]);
+    let picture = render("b", "picture.png", &["--picture-only"]);
+    assert!(plain.0 == picture.0, "{}", pretty(&picture.1));
+    assert!(picture.1["not_checked"].is_array() && picture.1["legend"][0].get("unresolved").is_none(), "{}", pretty(&picture.1));
+    assert!(plain == render("b", "after.png", &[]), "an ordinary render after the picture");
+    assert!(s.ink(["render", &m, "--picture-only", "--diagnostics"]).run().json()["error"]["message"].as_str().unwrap().contains("--picture-only"));
+}
+
 #[test]
 fn render_does_not_mesh_again_for_a_speck_left_out() {
     let s = Scratch::new("render-crest");

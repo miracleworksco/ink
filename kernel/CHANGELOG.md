@@ -1,5 +1,42 @@
 # Changes
 
+## 0.3.13
+
+**One Ink runtime.** The CLI, local MCP server, desktop app, private workspaces and hosted service now use the same engineering code. The full open-source build includes the viewer engine, verification, simulation, drawings, STEP, slicing, bills of materials and purchase planning. Electronics and hardware contracts are optional local plugins.
+
+### Using Ink
+
+- **Plan offline and choose what to share.** `ink buy plan assembly.ink` works without an account. So do parts search and downloads. Ink caches downloaded parts with their separate license. Set `INK_OFFLINE=1` to use local and cached parts only. Live supplier checks run on Ink’s servers and require your approval and an Ink account. A fabrication quote can send CAD to the selected shop. Ink never places a paid order or submits payment.
+- **Measure a model in one call.** `ink describe model.ink` reports placed bodies, box and volume bounds, feature hints, sampled topology and the file’s requirement results, including warnings. Add `--contacts` for pairwise gaps. Local MCP offers the same operation through `ink_run`.
+- **Windows x64.** Download `ink-windows-x86_64.zip` and its SHA-256 checksum from the release. The same executable runs the CLI, viewer engine and local MCP server, including drawing and STEP export.
+- **Quick edits to imported files.** Ink now picks up changes to JSON and catalog files even when the size and timestamps stay the same. This matters on drives that record changes only once a second.
+
+### Making parts
+
+- **Cable chains export to STEP.** Ink can now export a design containing `(drive NAME (cable-chain ...))`. Each link appears at its position at the selected time, and the file stores each distinct link shape once.
+- **STEP exports are faster, and more lofts build.** The first export of a controller enclosure with its board fell from about four minutes to two. The CoreXY printer export fell from 90 seconds to 78. Large exports use about a fifth more memory. Of 96 random lofts between rounded rectangles, 72 build where 67 did.
+- **Shop drawings.** Ink dimensions edge notches and hidden bosses or marks the sheet HOLD and lists missing dimensions under `undimensioned`. You can include a revision history, issue date and simplified metric threads.
+- **Panels and printing.** Cuts go through the verified panel thickness. Mirrored panels keep their orientation on export. Moving a part within an assembly leaves its print rotation unchanged.
+- **`ink render --picture-only` skips mesh diagnostics when you only need the image.** This can speed up previews of complex assemblies. Some simple models take longer because Ink samples parts twice. The report lists the skipped checks under `not_checked`.
+
+### Wiring and motion
+
+- **Check a pinout.** `(require NAME (pin-map (PIN PIN) ...))` catches swapped or missing connections and shorts between listed pairs in the drawing, even when the electrical ratings match.
+- **Ink follows a moving wire from the part that carries it.** The wired gimbal's proof finished in just over three minutes on a 16-core machine where it used to time out after 110 minutes. Wire clearances are still estimates. If the search spots a possible clash between samples, Ink checks the original parts again at that instant before reporting it. A wire that cannot pass through its grips now names them instead of stopping the parts list.
+- **Wire routes.** Ink rejects wires that are too short to make the required bends before searching for a path around other parts. It also avoids routing the same wire twice near a prewired subassembly.
+- **Lead screws.** Ink compares screw rotation with nut travel and flags drives it cannot verify.
+
+### Rechecking earlier results
+
+- **Recheck JST GH plugs against the board.** The 4, 5 and 12 circuit housings had their wire axes on the centreline. The corrected `mate`, `wire` and `cavity-N` frames sit 0.815 mm closer to the back. Ink warns when a design uses a corrected frame, including `feedback` and `spi` on the ODrive Micro.
+- **A screw grips only where its thread reaches the hole wall.** `ink verify fastener-fit` used to count the pointed tip in the length of thread holding a part. In a 4.5 mm jack boss, for example, only 2.88 mm of a tapered screw grips the wall. Check any screws that now come up short before assembly.
+- **Thin threads on screws for plastic.** `ink verify fastener-fit` can now read the narrow threads on DELTA PT and PT screws at lengths where it previously missed every turn. Ink no longer assumes that a plain hole gives a self-tapping screw the strength of a machine thread. State the pilot diameter for the material with `(relate SCREW PART (self-tapped D HOLE-D))`. Pull-out strength still needs separate evidence.
+- **Ink shows overlaps within the requested accuracy.** Two parts can overlap by less than the tolerance and still pass `disjoint` or `touches`. When Ink finds such a point, `ink require --plain`, the JSON field `near_note` and the proof report now show the location, depth and tolerance. The verdict and default tolerance of 0.05 mm are unchanged.
+- **A clearance can stay open where it used to pass.** Ink checks that a wire's route stays valid throughout the stated allowances, even for a stationary wire. It also follows the parts that make a moving fillet or chamfer when checking the gap beside it.
+- **A missing dimension leaves fewer clearance questions open.** For example, if the width of a retaining ring groove is unknown, `ink interfere` and `ink require` can still prove that a bearing at the other end of the shaft stays clear throughout its motion. The ring's own fit in the groove remains an estimate.
+- **Clearance summaries.** A known overlap now prevents a passing minimum clearance result. Collision depth bounds account for the placed shapes and their allowances.
+- **Simulation.** Pressure and convection loads follow rims, steps and tangent faces. Ink reads slide reactions at the guide’s load frame, distinguishes directional loads and bounds stationary screw loads at passive guides without assuming motor torque. Unfinished buckling searches report bounds instead of a single factor.
+
 ## 0.3.12
 
 **Check a fit through a full turn.** Ink can now follow two parts rotating about the same axis and factor out motion they share. For example, it can distinguish a keyed shaft that turns freely in a hole from one that catches a flat once per turn. When several pairs collide, Ink can tell you why it could not locate the first contact and which pair to check with `--target`.

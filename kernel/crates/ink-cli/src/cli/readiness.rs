@@ -117,8 +117,8 @@ fn fastener_rows(screws: &J) -> impl Iterator<Item = &J> {
     std::iter::once(screws).chain(screws["other_assemblies"].as_object().into_iter().flat_map(|others| others.values()))
 }
 
-fn assumed_stock(screws: &J) -> bool {
-    screws["by_estimate"].as_array().into_iter().flatten().any(|f| f["code"] == "fastener_stock_estimate")
+fn on_estimate(screws: &J, code: &str) -> bool {
+    screws["by_estimate"].as_array().into_iter().flatten().any(|f| f["code"] == code)
 }
 
 /// Whether an answer rests on one of these quantities, at any depth.
@@ -372,6 +372,12 @@ fn motors_left(checks: &J) -> Vec<((String, String), Vec<String>)> {
     left
 }
 
+/// The requirements that pass though a point was found that breaks them, by less than their accuracy, each with its note.
+fn passed_near(checks: &J) -> Vec<(&str, &str)> {
+    let rows = checks["requirements"]["requirements"].as_array().into_iter().flatten();
+    rows.filter_map(|r| Some((r["name"].as_str()?, r["near_note"].as_str()?))).collect()
+}
+
 /// The first four of them, and how many more.
 fn few(parts: &[&str]) -> String {
     let more = if parts.len() > 4 { format!(" and {} more", parts.len() - 4) } else { String::new() };
@@ -412,7 +418,7 @@ fn unrated(checks: &J) -> Vec<(usize, String, String)> {
 }
 
 /// The verdict in a line of its own, with what the proof did not look at: who reads no further still sees it.
-fn headline(summary: &J, checks: &J) -> String {
+fn set_headline(summary: &mut J, checks: &J) {
     let few = |of: Vec<String>| {
         let more = of.len().saturating_sub(3);
         of[..of.len() - more].join(", ") + &if more > 0 { format!(" +{more} more") } else { String::new() }
@@ -434,8 +440,31 @@ fn headline(summary: &J, checks: &J) -> String {
         "passed" if !left.is_empty() || !held.is_empty() => "passed what was asked".to_string(),
         verdict => verdict.replace('_', " "),
     };
+    // The wiring search runs alongside clearance. A stopped stage can already have a counterexample.
+    if summary["execution_status"] == "stopped" && summary["verdict"] == "failed" {
+        let mut faults = checks["requirements"]["requirements"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|r| r["searched_for_faults"] == true && r["verdict"] == "no" && r["strength"] == "proven");
+        if let Some(first) = faults.next() {
+            let count = 1 + faults.count();
+            let name = first["name"].as_str().unwrap_or_default();
+            said += &format!(" on {count} wiring check{} before the proof stopped ({name})", if count == 1 { "" } else { "s" });
+            if let Some(note) = first["notes"][0].as_str().filter(|s| s.len() <= 120) {
+                said += &format!(" — {note}");
+            }
+            summary["next_action"] = json!("fix the reported wiring failures before retrying");
+        }
+    }
     if said.starts_with("passed") && !held.is_empty() {
         said += &format!(", motors held on an estimate ({})", few(held));
+    }
+    for (head, what) in [("OVERLAP", "overlap"), ("MISS", "a miss")] {
+        let near: Vec<String> = passed_near(checks).into_iter().filter(|(_, note)| note.starts_with(head)).map(|(name, _)| name.to_string()).collect();
+        if !near.is_empty() {
+            said += &format!(", {what} found within the accuracy asked ({})", few(near));
+        }
     }
     let substantial: Vec<_> = checks["load"]["motors"]
         .as_array()
@@ -452,7 +481,7 @@ fn headline(summary: &J, checks: &J) -> String {
     if !substantial.is_empty() {
         said += &format!(", attachments use over a quarter of the shaft load rating by estimate ({})", few(substantial));
     }
-    if left.is_empty() { said } else { format!("{said}; not looked at: {}", left.join(", ")) }
+    summary["headline"] = json!(if left.is_empty() { said } else { format!("{said}; not looked at: {}", left.join(", ")) });
 }
 
 /// Whether a motor, its heat or its shaft is among what the proof did not look at or settle.
@@ -468,7 +497,7 @@ fn drives(checks: &J, of: &str) -> usize {
 
 /// The screw leads the proof compared with nothing, and the shaft couplings whose fit it did not judge.
 pub(super) fn drives_open(checks: &J) -> Vec<String> {
-    let kinds = [("leads", "the lead", "screw drive"), ("couplings", "the fit", "shaft coupling")];
+    let kinds = [("screw_motion", "the motion", "screw drive"), ("leads", "the lead", "screw drive"), ("couplings", "the fit", "shaft coupling")];
     let counted = kinds.map(|(of, what, part)| (drives(checks, of), what, part));
     counted.into_iter().filter(|(n, ..)| *n > 0).map(|(n, what, part)| format!("{what} of {n} {part}{}", if n == 1 { "" } else { "s" })).collect()
 }
@@ -522,6 +551,12 @@ fn not_checked(a: &Args, checks: &J, target: Option<&str>) -> J {
             open.push(json!({"ask":"Do the carriages stay on their rails throughout the motion?", "why_not":format!("{name}: travel was not settled{sizes}")}));
         }
     }
+    let near = passed_near(checks);
+    if let Some((name, note)) = near.first() {
+        let more: Vec<&str> = near[1..].iter().map(|(name, _)| *name).collect();
+        let more = if more.is_empty() { String::new() } else { format!(". Also {}: each says where in near_note", few(&more)) };
+        open.push(json!({"ask":"Do its parts still fit where a requirement passed only by its accuracy?", "why_not":format!("{name}: {note}{more}")}));
+    }
     if let Some(nuts) = checks["load"]["nuts_unasked"].as_array() {
         let names = nuts.iter().filter_map(J::as_str).collect::<Vec<_>>().join(", ");
         open.push(json!({"ask":"Do the nuts stay on the thread throughout the motion?",
@@ -539,7 +574,13 @@ fn not_checked(a: &Args, checks: &J, target: Option<&str>) -> J {
     for screws in fastener_rows(screws) {
         if let Some([first, rest @ ..]) = screws["by_estimate"].as_array().map(Vec::as_slice) {
             let more = if rest.is_empty() { String::new() } else { format!(" (+{} more: {})", rest.len(), screws["all"].as_str().unwrap_or_default()) };
-            let ask = if assumed_stock(screws) { "Do its threads hold in the stock you buy?" } else { "Do its screws in plastic hold what they carry?" };
+            let ask = if on_estimate(screws, "fastener_stock_estimate") {
+                "Do its threads hold in the stock you buy?"
+            } else if first["code"] == "fastener_set_screw" {
+                "Do its set screws hold what they lock?"
+            } else {
+                "Do its screws in plastic hold what they carry?"
+            };
             open.push(json!({"ask":ask, "why_not":format!("{}{more}", first["detail"].as_str().unwrap_or_default())}));
         }
     }
@@ -748,7 +789,8 @@ pub(super) fn summarize(a: &Args, out: &J, summary: &mut J) {
         groups.push(format!("on estimates, NOT proven: requirements ({})", claims.join(", ")));
     }
     if claims.len() < guessed.len() {
-        let what = if fastener_rows(&checks["fasteners"]).any(assumed_stock) { "thread strength" } else { "threads in plastic" };
+        let known = |code| fastener_rows(&checks["fasteners"]).any(|screws| on_estimate(screws, code));
+        let what = if known("fastener_stock_estimate") || known("fastener_set_screw") { "thread strength" } else { "threads in plastic" };
         groups.push(format!("on estimates, NOT proven: {what} ({})", few(&threads)));
     }
     if checks["requirements"]["wiring_not_proven_safe"].is_string() {
@@ -765,6 +807,7 @@ pub(super) fn summarize(a: &Args, out: &J, summary: &mut J) {
             (motors, "motor"),
             (unstated("joints"), "joint"),
             (unstated("ratings"), "rated part"),
+            (drives(checks, "screw_motion"), "screw motion"),
             (drives(checks, "leads"), "screw lead"),
             (drives(checks, "couplings"), "coupling link"),
         ];
@@ -789,9 +832,34 @@ pub(super) fn summarize(a: &Args, out: &J, summary: &mut J) {
     summary["coverage"] = coverage;
     summary["coverage_line"] = json!(groups.join(" | "));
     if a.get("stage") == Some("proof") {
-        summary["headline"] = json!(headline(summary, checks));
+        set_headline(summary, checks);
         summary["not_checked"] = not_checked(a, checks, out["applied_scope"]["target"].as_str().or_else(|| a.get("target")));
     }
+}
+
+#[test]
+fn a_stopped_proof_leads_with_only_the_wiring_failures_already_found() {
+    let args = Args::parse(&["check", "jig.ink", "--stage", "proof"].map(str::to_owned));
+    let request = super::Request::new(&args);
+    let pending = json!({"verdict":"stopped","requirements":[
+        {"name":"loose","verdict":"no"},
+        {"name":"signal","searched_for_faults":true,"verdict":"not settled"},
+        {"name":"drop","searched_for_faults":true,"verdict":"yes","strength":"estimated"}
+    ]});
+    let mut out = json!({"ok":true,"stopped":true,"next_action":"retry","checks":{"clearance":{"verdict":"stopped"},"requirements":pending}});
+    request.reconcile(&args, &mut out);
+    assert_eq!(out["headline"], "failed");
+    assert_eq!(out["next_action"], "retry");
+    for name in ["root/feed", "root/return"] {
+        out["checks"]["requirements"]["requirements"].as_array_mut().unwrap().push(json!({
+            "name":name,"searched_for_faults":true,"verdict":"no","strength":"proven","notes":["over the limit"]
+        }));
+    }
+    request.reconcile(&args, &mut out);
+    assert_eq!(out["headline"], "failed on 2 wiring checks before the proof stopped (root/feed) — over the limit");
+    assert!(out["next_action"].as_str().unwrap().contains("wiring"));
+    assert_eq!(out["execution_status"], "stopped");
+    assert_eq!(out["checks"]["requirements"]["verdict"], "stopped");
 }
 
 #[test]

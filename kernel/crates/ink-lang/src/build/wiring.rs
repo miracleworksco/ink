@@ -733,11 +733,47 @@ impl Doc {
         path.split('/').try_fold(child.to_string(), |c, seg| Some(self.assembly(&c)?.instances.iter().find(|i| i.name == seg)?.child.clone()))
     }
 
-    /// `(unpowered PATH (state PART STATE) ...)` or `(earthed PATH)`: PART from the machine's root, or by its name under it.
+    /// A pin by the very part it is of, as the wiring names it: a port passed on by an assembly is the port inside.
+    fn asked_pin(&mut self, e: &Sexp) -> R<String> {
+        // (In quotes too, as a wire's end may be: a pin's name can have a space.)
+        let path = self.resolve(&self.path_in(e)?).map_err(|m| self.err(e, m))?;
+        let placed = path.rmatch_indices('/').take(2).find_map(|(i, _)| Some((&path[..i], self.target(&path[..i])?.def, &path[i + 1..])));
+        let Some((part, def, there)) = placed else { return Err(self.err(e, format!("'{path}' names no pin. Give the full path PART/PORT/PIN"))) };
+        let (name, pin) = there.split_once('/').map_or((there, None), |(port, pin)| (port, Some(pin)));
+        let ports = self.part_places(&def).map_or(crate::ports::NONE, |(_, ports)| ports);
+        let Some(port) = ports.port(name) else {
+            let near = choices(name, "Its ports", ports.ports.iter().map(|p| p.name.as_str()));
+            return Err(self.err(e, format!("'{part}' has no port '{name}'. {near}")));
+        };
+        let pin = match (pin, &port.pins[..]) {
+            (Some(pin), pins) if pins.iter().any(|p| p.name == pin) => pin,
+            (None, [only]) => &only.name,
+            _ => {
+                let why = pin.map_or_else(|| "needs one pin".into(), |pin| format!("has no pin '{pin}'"));
+                let near = choices(pin.unwrap_or_default(), "Its pins", port.pins.iter().map(|p| p.name.as_str()));
+                return Err(self.err(e, format!("'{part}/{name}' {why}. {near}")));
+            }
+        };
+        let end = self.end_of(&def, &format!("{name}/{pin}"));
+        Ok([part, &end.part, end.pin_name()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/"))
+    }
+
+    /// A wiring requirement on a placed machine. Pin paths start at the root.
     pub(crate) fn asked_wired(&mut self, e: &Sexp) -> R<Asked> {
-        let usage =
-            "(unpowered PATH (state PART STATE) ...) asks that nothing live reaches PATH in that state, (earthed PATH) that it is bonded to earth; `ink spec --section Wiring`";
+        let usage = "(unpowered PATH (state PART STATE) ...) asks that nothing live reaches PATH in that state, (earthed PATH) that it is bonded to earth, (pin-map (PIN PIN) ...) which pins must connect; `ink spec --section Wiring`";
         let bad = |me: &Self, at: &Sexp, what: String| Err(me.err_hint(at, what, Some(usage.into())));
+        if let Some(("pin-map", args)) = e.head_args() {
+            // With no machine, even a well-spelled pair would never be checked.
+            if self.default_target_name().is_none() {
+                return bad(self, e, "pin-map needs a machine. Place the parts in an assembly or name the body root".into());
+            }
+            let mut pairs = vec![];
+            for pair in args {
+                let Some([a, b]) = pair.list() else { return bad(self, pair, "give a pair of pins, (PIN PIN), each by its full path".into()) };
+                pairs.push((self.asked_pin(a)?, self.asked_pin(b)?));
+            }
+            return if pairs.is_empty() { bad(self, e, "pin-map needs at least one pair of pins".into()) } else { Ok(Asked::PinMap(pairs)) };
+        }
         let (Some((head, [path, states @ ..])), whole) = (e.head_args(), e) else { return bad(self, e, format!("'{e}' names no part")) };
         let placed = |me: &mut Self, e: &Sexp| -> R<(String, String)> {
             let path = me.path_of(e)?;

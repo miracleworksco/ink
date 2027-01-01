@@ -15,8 +15,7 @@ use ink_route::{Cable, Piece, Port, folds, loose, moving};
 pub(crate) use said::exact;
 use said::{given, mm};
 
-static KEPT: std::sync::Mutex<Vec<(u128, Arc<dyn std::any::Any + Send + Sync>)>> = std::sync::Mutex::new(Vec::new());
-const KEPT_MAX: usize = 64;
+type Kept = std::sync::Mutex<Vec<(u128, Arc<dyn std::any::Any + Send + Sync>)>>;
 
 #[cfg(test)]
 thread_local! {
@@ -30,32 +29,111 @@ pub(crate) fn kept_route<T: Clone + Send + Sync + serde::Serialize + serde::de::
     key: Option<u128>,
     find: impl FnOnce() -> Result<T, E>,
 ) -> Result<T, E> {
-    let find = || {
+    // The coordinate load asks again in much the same order. A queue shorter
+    // than one pass can miss every time (463 ordinary answers on the desktop CNC).
+    static PIECES: Kept = Kept::new(Vec::new());
+    kept_while(&PIECES, 512, code, key, |_| find())
+}
+
+/// A history of a moving wire or cable can take tens of megabytes. Keep the
+/// smaller limit for these, and let no number of holds or ties displace them.
+pub(crate) fn kept_walk<T: Clone + Send + Sync + serde::Serialize + serde::de::DeserializeOwned + 'static, E>(
+    key: Option<u128>,
+    find: impl FnOnce(&(dyn Fn() -> bool + Sync)) -> Result<T, E>,
+) -> Result<T, E> {
+    static WALKS: Kept = Kept::new(Vec::new());
+    kept_while(&WALKS, 64, ink_route::code(), key, find)
+}
+
+/// Parts, mass and checks can all start the same long walk on a cold open. Keep working,
+/// but let the solver stop early if another process has since published a complete answer.
+/// No process waits for one that might be slower or cancelled.
+fn kept_while<T: Clone + Send + Sync + serde::Serialize + serde::de::DeserializeOwned + 'static, E>(
+    answers: &Kept,
+    limit: usize,
+    code: u128,
+    key: Option<u128>,
+    find: impl FnOnce(&(dyn Fn() -> bool + Sync)) -> Result<T, E>,
+) -> Result<T, E> {
+    let find = |ready: &(dyn Fn() -> bool + Sync)| {
         #[cfg(test)]
         FOUND.with(|n| n.set(n.get() + 1));
-        find()
+        find(ready)
     };
-    let Some(key) = key.map(|k| ink_kernel::cache::key(code, k)) else { return find() };
-    let kept = || KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(key) = key.map(|k| ink_kernel::cache::key(code, k)) else { return find(&|| false) };
+    let kept = || answers.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(hit) = kept().iter().find(|k| k.0 == key).and_then(|k| k.1.downcast_ref::<T>()) {
         return Ok(hit.clone());
     }
-    let laid = match ink_kernel::cache::load("route-pieces", key) {
-        Some(laid) => laid,
-        None => {
-            let laid = find()?;
-            ink_kernel::cache::store("route-pieces", key, &laid);
-            laid
-        }
+    let load = || ink_kernel::cache::load("route-pieces", key);
+    let laid = if let Some(laid) = load() {
+        laid
+    } else {
+        let start = std::time::Instant::now();
+        until_ready(|| start.elapsed().as_secs(), load, find, |laid| ink_kernel::cache::store("route-pieces", key, laid))?
     };
     let mut kept = kept();
     if !kept.iter().any(|k| k.0 == key) {
-        if kept.len() >= KEPT_MAX {
+        if kept.len() >= limit {
             kept.remove(0);
         }
         kept.push((key, Arc::new(laid.clone())));
     }
     Ok(laid)
+}
+
+/// At most one worker looks on disk in a given second. Once one finds the answer,
+/// all workers may stop. The interrupted local result must never go into the cache.
+fn until_ready<T: Send + Sync, E>(
+    seconds: impl Fn() -> u64 + Sync,
+    load: impl Fn() -> Option<T> + Sync,
+    find: impl FnOnce(&(dyn Fn() -> bool + Sync)) -> Result<T, E>,
+    store: impl FnOnce(&T),
+) -> Result<T, E> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let peer = std::sync::OnceLock::new();
+    let next = AtomicU64::new(1);
+    let local = find(&|| {
+        if peer.get().is_some() {
+            return true;
+        }
+        let now = seconds();
+        if now >= next.load(Ordering::Relaxed)
+            && next.fetch_max(now + 1, Ordering::Relaxed) <= now
+            && let Some(laid) = load()
+        {
+            let _ = peer.set(laid);
+            return true;
+        }
+        false
+    });
+    if let Some(laid) = peer.into_inner() {
+        return Ok(laid);
+    }
+    let laid = local?;
+    store(&laid);
+    Ok(laid)
+}
+
+#[test]
+fn a_parallel_walk_can_stop_only_after_a_complete_answer_arrives() {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    let (time, reads) = (AtomicU64::new(0), AtomicU64::new(0));
+    let load = || (reads.fetch_add(1, Relaxed) == 1).then_some(42);
+    let find = |ready: &(dyn Fn() -> bool + Sync)| {
+        assert!(!ready());
+        time.store(1, Relaxed);
+        assert!(!ready());
+        assert!(!ready());
+        time.store(2, Relaxed);
+        assert!(ready());
+        assert!(ready());
+        Err("stopped")
+    };
+    let no_write = |_: &i32| panic!("must not publish an interrupted walk");
+    assert_eq!(until_ready(|| time.load(Relaxed), load, find, no_write), Ok(42));
+    assert_eq!(reads.load(Relaxed), 2);
+    assert_eq!(until_ready(|| 1, || None, |_| Err("cancelled"), no_write), Err("cancelled"));
 }
 
 /// Whether two boxes have a place in common.
@@ -357,7 +435,7 @@ impl Doc {
         };
         let ends = [&ends[0], &ends[1]];
         let quick = self.quick();
-        let found = kept_route(ink_route::code(), Some(key), || if quick { Err(None) } else { cable.follow(&drive, ends, self.route_fields(nodes), &around).map_err(Some) });
+        let found = kept_walk(Some(key), |_| if quick { Err(None) } else { cable.follow(&drive, ends, self.route_fields(nodes), &around).map_err(Some) });
         if let Err(None) = found {
             return Ok(None);
         }
@@ -367,7 +445,7 @@ impl Doc {
         }
         self.route_kept_length(&followed, &drive);
         let drawn = followed.drawn(&mut self.g, &drive, ends, cable);
-        Ok(Some(Value::list(drawn.iter().map(|c| self.route_moved(&followed, c)).collect())))
+        Ok(Some(Value::list(drawn.iter().map(|c| self.route_moved(followed.fit(), c)).collect())))
     }
 
     /// A cable nobody has laid yet, for a picture that leaves it out: from end to end.
@@ -1351,7 +1429,7 @@ impl Doc {
     /// its key, after recording what the originals read for guards and ranges.
     /// Leave time, solved values and the state of a moving joint alone.
     pub(crate) fn hold_route<'a>(&mut self, ctx: &Ctx, nodes: impl Iterator<Item = &'a mut NodeId>) {
-        if ctx.t_span.is_some() || !ctx.p_spans.is_empty() {
+        if !ctx.p_spans.is_empty() {
             return;
         }
         let mut fixed: Vec<_> = (0..ctx.params.len()).filter(|&k| self.is_slider(k)).collect();
@@ -1415,6 +1493,15 @@ impl Doc {
                 self.route_fps.1.insert(n, fp_val);
             }
         }
+    }
+
+    /// Contact order can affect the rest of a loop. Order the solver's obstacles by
+    /// their fields, using names only to break ties in which blocker to report.
+    pub(crate) fn moving_order(&mut self, fields: &[NodeId], labels: &[String], ctx: &Ctx) -> Vec<usize> {
+        self.route_known(fields, ctx);
+        let mut order: Vec<_> = (0..fields.len()).collect();
+        order.sort_by_key(|&i| (self.route_fps.1[&fields[i]], &labels[i]));
+        order
     }
 
     /// The obstacles' tapes.

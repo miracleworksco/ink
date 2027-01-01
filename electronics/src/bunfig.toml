@@ -1,0 +1,2 @@
+# Empty on purpose. Every Bun this tool starts is given this file (--config), as Bun would
+# otherwise read the bunfig.toml of the project it runs in, whose `preload` runs code.

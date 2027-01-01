@@ -185,7 +185,8 @@ impl Model {
         let mut t_clean: HashSet<NodeId> = HashSet::new();
         let link_of = links_of(&items);
         let mut coupling = Sets((0..used.len()).collect());
-        let mut read = Inputs { separate: purpose == Purpose::Partial && used.len() > 1, ..Inputs::default() };
+        let separate = used.len() > 1 && (purpose == Purpose::Partial || used.iter().any(|(_, moving)| !moving));
+        let mut read = Inputs { separate, ..Inputs::default() };
         for (k, (c, _)) in used.iter().enumerate() {
             read.add(&[k], [c.value]);
         }
@@ -240,6 +241,7 @@ impl Model {
                 hi,
                 gap,
                 coupled: moved,
+                holding_screw: None,
                 leaves_out: Vec::new(),
                 source,
                 command,
@@ -327,6 +329,9 @@ impl Model {
             reactions: Vec::new(),
             couplings: Vec::new(),
             balances: Vec::new(),
+            // Only kinematic models have a persistent step key. An RMS claim can
+            // classify shared drives before the file's span is set (check_loads).
+            cache_steps: purpose == Purpose::Partial && (!claimed || drives.is_empty()),
             drives,
             joints: Vec::new(),
             unseparated: Vec::new(),
@@ -385,6 +390,7 @@ impl Model {
             let frame = path_frame(v, &items, target, p).ok_or_else(|| InkError::msg(format!("a reaction of {p}: no instance of that path is placed under {target}")))?;
             let frame = nums(&v.doc.g, &frame);
             model.reactions.push(Reaction {
+                guide_thread: None,
                 unverified_load: None,
                 path: p.clone(),
                 frame,
@@ -578,6 +584,33 @@ impl Model {
         model.params.extend(v.doc.params[model.params.len()..].iter().map(|p| p.default));
         let eps_read = |i: usize| v.doc.solves_under(&v.doc.solves[i].owns).iter().any(|&j| v.doc.solves[j].reads.iter().any(|k| env.eps.contains(&(*k as u32))));
         model.solves = (0..v.doc.solves.len()).filter(|&i| (v.doc.solves[i].on_t || eps_read(i)) && !v.doc.solves[i].on_demand).collect();
+        // A zero speed at a sample says nothing about holding. Require a prescribed pose and
+        // constant inputs, including loads, efficiencies and any solves that supply them.
+        if !model.couplings.is_empty() && !sprung && model.states.is_none() && model.simulated.is_empty() {
+            // A parked drive can be independent of another axis's motion.
+            // Loads or efficiencies reading that axis still vary with it.
+            let moving: Vec<_> = env.eps.iter().zip(&model.coords).filter_map(|(&k, c)| c.moves().then_some(k)).collect();
+            let changes = |&n: &NodeId| v.doc.g.depends_on_t(n) || !moving.is_empty() && env.deps.reads_any(&v.doc.g, n, |k| moving.contains(&k));
+            let fixed = model.solves.is_empty() && !model.reads_moment && !read_carried.iter().any(changes);
+            // compile_couplings keeps relation order. The two numbers alone cannot
+            // tell us whether std estimated EB or the author supplied it.
+            let explicit_reverse = |k: usize| {
+                relations[k].kind.as_ref().is_some_and(|kind| {
+                    kind.name == "lead-screw"
+                        && kind.data.iter().any(|(name, value)| name == "explicit-reverse" && matches!(value, Value::Field(n, _) if v.doc.g.constant_value(*n) == Some(1.0)))
+                })
+            };
+            for a in 0..model.actuators.len() {
+                let motor = &model.actuators[a];
+                let fixed = fixed && !motor.coupled.iter().any(|&k| model.coords[k].moves()) && !read.for_drive(motor).iter().any(changes);
+                model.actuators[a].holding_screw = model.static_screw(a, &v.ctx, fixed, explicit_reverse);
+            }
+            if fixed && moving.is_empty() && !read.nodes.iter().any(changes) {
+                for b in model.balances.iter().filter(|b| !b.turn) {
+                    model.reactions[b.reaction].guide_thread = model.guide_thread(b.reaction, &v.ctx, explicit_reverse);
+                }
+            }
+        }
         model.follow = Some(v.doc.follow());
         // A solve made again at each moment is read at moments alone: what it solves from is followed between them.
         for &i in &model.solves {

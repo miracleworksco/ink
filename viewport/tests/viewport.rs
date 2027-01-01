@@ -222,17 +222,31 @@ fn failed_resize_keeps_the_model_and_allows_a_smaller_frame() {
         .create_view(&Default::default());
     vp.render_to(&target).unwrap();
     let old = middle(&mut vp).unwrap();
-    let before = vp.memory().held;
+    let before = vp.memory();
 
     vp.input(Input::Resize { width: u32::MAX, height: H });
     let e = vp.render_to(&target).unwrap_err();
     assert!(e.contains("max_buffer_size") || e.contains("max_storage_buffer_binding_size"), "{e}");
     assert_eq!(vp.model(), Some(&info));
-    assert_eq!(vp.memory().held, before);
+    assert_eq!(vp.memory().held, before.held);
     assert!(vp.wants_frame());
     vp.input(Input::Resize { width: W, height: H });
     assert!(vp.render_to(&target).unwrap().unwrap().complete);
-    assert_eq!(middle(&mut vp), Some(old));
+    assert_eq!(middle(&mut vp), Some(old.clone()));
+
+    // Drag an edge, then restore a small window. The next pixel fits without
+    // replacing the buffers, and a large reduction gives the extra room back.
+    let mut resize = |width, height| {
+        vp.input(Input::Resize { width, height });
+        let (_, f) = vp.snapshot(1).unwrap();
+        assert!(f.unwrap().complete);
+        assert_eq!(vp.pick(f64::from(width) / 2.0, f64::from(height) / 2.0).unwrap().part, old);
+        vp.memory().picture
+    };
+    let grown = resize(W + 1, H);
+    assert_eq!(resize(W + 2, H), grown);
+    assert!(resize(W / 2, H / 2) < grown / 2);
+    assert_eq!(resize(W, H), before.picture);
 }
 
 #[test]
@@ -818,7 +832,8 @@ fn losing_a_shared_device_reports_errors_and_the_model_can_be_unloaded() {
     assert!(vp.take_warnings().iter().any(|w| w.contains("picking a surface failed")));
     assert!(vp.render_to(&target).unwrap_err().contains("GPU"));
     assert!(!vp.wants_frame(), "a lost device does not request another frame");
-    gpu.device.poll(wgpu::PollType::Poll).unwrap();
+    // wgpu delivers the destruction callback once the device queue is empty.
+    gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(Duration::from_secs(30)) }).unwrap();
     assert_eq!(host_notified.try_recv().unwrap(), wgpu::DeviceLostReason::Destroyed);
     assert!(vp.take_warnings().iter().any(|w| w.contains("drawing the frame failed")));
     let e = vp.snapshot(1).unwrap_err();

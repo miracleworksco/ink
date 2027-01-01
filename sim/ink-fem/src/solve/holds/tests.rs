@@ -2,6 +2,7 @@ use super::*;
 use crate::element::shape_n;
 use crate::occupancy::at_xi;
 use crate::solve::tests::half_space;
+use crate::surface::{CUT_DEPTH, facet_cut_tape};
 use crate::{Fix, Held, Load, Physics, Setup};
 use ink_core::eval;
 use ink_core::graph::{BinOp, Graph, UnOp, Var};

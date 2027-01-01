@@ -1,0 +1,186 @@
+{
+  "schema_version": "1.0.0",
+  "kits": {
+    "metric-140": {
+      "id": "metric-140",
+      "name": "140-pc Metric Solid-Core U-Jumper Kit",
+      "kind": "discrete",
+      "description": "Standard 140-piece pre-formed metric solid-core breadboard jumper kit (2..125 mm, no lengths between 25 and 50 mm).",
+      "wire_diameter_mm": 1.3,
+      "conductor_diameter_mm": 0.5,
+      "leg_length_mm": 6.0,
+      "min_bend_radius_mm": 2.5,
+      "length_tolerance_mm": 0.6,
+      "lengths": [
+        { "length_mm": 2,   "color": "red",    "hex": "#d63031", "rgb": [0.84, 0.19, 0.19] },
+        { "length_mm": 5,   "color": "orange", "hex": "#e67e22", "rgb": [0.90, 0.49, 0.13] },
+        { "length_mm": 7,   "color": "white",  "hex": "#f1f2f6", "rgb": [0.93, 0.94, 0.96] },
+        { "length_mm": 10,  "color": "grey",   "hex": "#95a5a6", "rgb": [0.58, 0.65, 0.65] },
+        { "length_mm": 12,  "color": "orange", "hex": "#e67e22", "rgb": [0.90, 0.49, 0.13] },
+        { "length_mm": 15,  "color": "yellow", "hex": "#f1c40f", "rgb": [0.95, 0.77, 0.06] },
+        { "length_mm": 17,  "color": "green",  "hex": "#27ae60", "rgb": [0.15, 0.68, 0.38] },
+        { "length_mm": 20,  "color": "yellow", "hex": "#f1c40f", "rgb": [0.95, 0.77, 0.06] },
+        { "length_mm": 22,  "color": "blue",   "hex": "#2980b9", "rgb": [0.16, 0.50, 0.73] },
+        { "length_mm": 25,  "color": "brown",  "hex": "#8d5524", "rgb": [0.55, 0.33, 0.14] },
+        { "length_mm": 50,  "color": "grey",   "hex": "#95a5a6", "rgb": [0.58, 0.65, 0.65] },
+        { "length_mm": 75,  "color": "orange", "hex": "#e67e22", "rgb": [0.90, 0.49, 0.13] },
+        { "length_mm": 100, "color": "blue",   "hex": "#2980b9", "rgb": [0.16, 0.50, 0.73] },
+        { "length_mm": 125, "color": "red",    "hex": "#d63031", "rgb": [0.84, 0.19, 0.19] }
+      ]
+    },
+    "imperial-140": {
+      "id": "imperial-140",
+      "name": "140-pc 0.1\" Imperial Solid-Core U-Jumper Kit",
+      "kind": "discrete",
+      "description": "Classic 0.1-inch pitch pre-cut U-jumper kit (0.1\" to 5.0\" in exact 2.54 mm grid increments).",
+      "wire_diameter_mm": 1.4,
+      "conductor_diameter_mm": 0.55,
+      "leg_length_mm": 6.5,
+      "min_bend_radius_mm": 2.5,
+      "length_tolerance_mm": 0.6,
+      "lengths": [
+        { "length_mm": 2.54,   "color": "black",  "hex": "#2d3436", "rgb": [0.18, 0.20, 0.21] },
+        { "length_mm": 5.08,   "color": "red",    "hex": "#d63031", "rgb": [0.84, 0.19, 0.19] },
+        { "length_mm": 7.62,   "color": "orange", "hex": "#e67e22", "rgb": [0.90, 0.49, 0.13] },
+        { "length_mm": 10.16,  "color": "yellow", "hex": "#f1c40f", "rgb": [0.95, 0.77, 0.06] },
+        { "length_mm": 12.70,  "color": "green",  "hex": "#27ae60", "rgb": [0.15, 0.68, 0.38] },
+        { "length_mm": 15.24,  "color": "blue",   "hex": "#2980b9", "rgb": [0.16, 0.50, 0.73] },
+        { "length_mm": 17.78,  "color": "purple", "hex": "#8e44ad", "rgb": [0.56, 0.27, 0.68] },
+        { "length_mm": 20.32,  "color": "grey",   "hex": "#95a5a6", "rgb": [0.58, 0.65, 0.65] },
+        { "length_mm": 22.86,  "color": "white",  "hex": "#f1f2f6", "rgb": [0.93, 0.94, 0.96] },
+        { "length_mm": 25.40,  "color": "brown",  "hex": "#8d5524", "rgb": [0.55, 0.33, 0.14] },
+        { "length_mm": 50.80,  "color": "red",    "hex": "#d63031", "rgb": [0.84, 0.19, 0.19] },
+        { "length_mm": 76.20,  "color": "orange", "hex": "#e67e22", "rgb": [0.90, 0.49, 0.13] },
+        { "length_mm": 101.60, "color": "yellow", "hex": "#f1c40f", "rgb": [0.95, 0.77, 0.06] },
+        { "length_mm": 127.00, "color": "green",  "hex": "#27ae60", "rgb": [0.15, 0.68, 0.38] }
+      ]
+    },
+    "spool-22awg": {
+      "id": "spool-22awg",
+      "name": "Cut-to-Length 22 AWG Solid-Core Spool Assortment",
+      "kind": "continuous",
+      "description": "Cut-to-length 22 AWG solid-core hookup wire spools colored by electrical role (red=+V, black=GND, yellow/blue/green/orange=signals).",
+      "wire_diameter_mm": 1.5,
+      "conductor_diameter_mm": 0.64,
+      "leg_length_mm": 7.0,
+      "min_bend_radius_mm": 2.5,
+      "min_length_mm": 4.0,
+      "max_length_mm": 200.0,
+      "role_colors": {
+        "gnd":    { "color": "black",  "hex": "#2d3436", "rgb": [0.18, 0.20, 0.21] },
+        "power":  { "color": "red",    "hex": "#d63031", "rgb": [0.84, 0.19, 0.19] },
+        "v3v3":   { "color": "orange", "hex": "#e67e22", "rgb": [0.90, 0.49, 0.13] },
+        "signal": { "color": "yellow", "hex": "#f1c40f", "rgb": [0.95, 0.77, 0.06] },
+        "uart":   { "color": "blue",   "hex": "#2980b9", "rgb": [0.16, 0.50, 0.73] },
+        "clock":  { "color": "green",  "hex": "#27ae60", "rgb": [0.15, 0.68, 0.38] }
+      }
+    }
+  },
+  "breadboards": {
+    "half-400-dfrobot": {
+      "id": "half-400-dfrobot",
+      "name": "Half-Size 400-pt Breadboard (DFRobot / BB-801 style, 82.4x54.1 mm)",
+      "vendor": "DFRobot",
+      "mpn": "BB-801",
+      "columns": 30,
+      "length_mm": 82.4,
+      "width_mm": 54.1,
+      "height_mm": 9.3,
+      "pitch_mm": 2.54,
+      "trench_width_mm": 2.2,
+      "trench_depth_mm": 2.0,
+      "rail_groups": 5,
+      "rail_group_size": 5,
+      "rail_gap_mm": 7.0,
+      "rail_pitch_mm": 2.54,
+      "rail_x_offset_mm": 1.0,
+      "rail_x_slop_mm": 1.1,
+      "rail_polarity": {
+        "top_outer": "-",
+        "top_inner": "+",
+        "bot_inner": "-",
+        "bot_outer": "+"
+      },
+      "snap_tabs": [
+        { "side": "bottom", "pos_mm": -20.5, "width_mm": 4.2, "depth_mm": 1.8 },
+        { "side": "bottom", "pos_mm": 20.5, "width_mm": 4.2, "depth_mm": 1.8 },
+        { "side": "right", "pos_mm": 0.0, "width_mm": 4.2, "depth_mm": 1.8 }
+      ]
+    },
+    "half-400-adafruit": {
+      "id": "half-400-adafruit",
+      "name": "Half-Size 400-pt Breadboard (Adafruit #64, 82.3x54.9 mm)",
+      "vendor": "Adafruit",
+      "sku": "64",
+      "url": "https://www.adafruit.com/product/64",
+      "columns": 30,
+      "length_mm": 82.3,
+      "width_mm": 54.9,
+      "height_mm": 9.3,
+      "pitch_mm": 2.54,
+      "trench_width_mm": 2.2,
+      "trench_depth_mm": 2.0,
+      "rail_groups": 5,
+      "rail_group_size": 5,
+      "rail_gap_mm": 6.35,
+      "rail_pitch_mm": 2.54,
+      "rail_x_offset_mm": 0.0,
+      "rail_x_slop_mm": 0.6,
+      "rail_polarity": {
+        "top_outer": "-",
+        "top_inner": "+",
+        "bot_inner": "+",
+        "bot_outer": "-"
+      },
+      "snap_tabs": []
+    },
+    "full-830": {
+      "id": "full-830",
+      "name": "Full-Size 830-pt Breadboard (165.2x54.6 mm)",
+      "columns": 63,
+      "length_mm": 165.2,
+      "width_mm": 54.6,
+      "height_mm": 9.0,
+      "pitch_mm": 2.54,
+      "trench_width_mm": 2.2,
+      "trench_depth_mm": 2.0,
+      "rail_groups": 10,
+      "rail_group_size": 5,
+      "rail_gap_mm": 6.35,
+      "rail_pitch_mm": 2.54,
+      "rail_x_offset_mm": 0.0,
+      "rail_x_slop_mm": 0.8,
+      "rail_polarity": {
+        "top_outer": "-",
+        "top_inner": "+",
+        "bot_inner": "+",
+        "bot_outer": "-"
+      },
+      "snap_tabs": []
+    },
+    "mini-170": {
+      "id": "mini-170",
+      "name": "Mini 170-pt Breadboard (45.5x34.5 mm, no power rails)",
+      "columns": 17,
+      "length_mm": 45.5,
+      "width_mm": 34.5,
+      "height_mm": 9.0,
+      "pitch_mm": 2.54,
+      "trench_width_mm": 2.2,
+      "trench_depth_mm": 2.0,
+      "rail_groups": 0,
+      "rail_group_size": 5,
+      "rail_gap_mm": 0.0,
+      "rail_pitch_mm": 2.54,
+      "rail_x_offset_mm": 0.0,
+      "rail_x_slop_mm": 0.0,
+      "rail_polarity": {
+        "top_outer": "-",
+        "top_inner": "+",
+        "bot_inner": "+",
+        "bot_outer": "-"
+      },
+      "snap_tabs": []
+    }
+  }
+}

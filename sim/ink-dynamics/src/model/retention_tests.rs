@@ -407,6 +407,11 @@ fn motors_on_one_argument_keep_no_steps_without_a_file_span() {
 (assembly root (instance sys (sys (* 20 (/ t 1s) (/ t 1s)))))"#;
     let mut m = build_model(src, "shared.ink", &["root/sys/cart", "root/sys/arm"]);
     assert!(!m.drives.is_empty(), "two motors read one argument");
+    let (reload, target, _) = m.twin.as_ref().unwrap();
+    let paths = ["root/sys/cart".into(), "root/sys/arm".into()];
+    let kinematic = |claimed| crate::mechanism::build_as(reload, target, m.gravity, 0.0, &paths, claimed, true, &[]).unwrap();
+    assert!(kinematic(false).cache_steps);
+    assert!(!kinematic(true).cache_steps);
     let span = (0.0, 1.0);
     assert!(m.step_key(span).is_some());
     m.span = None;
@@ -419,18 +424,24 @@ fn kinematic_steps_keep_the_same_bounds_and_readings() {
         return;
     }
     let span = (0.0, 1.0);
-    let model = || riding(2, "(* 20 (/ t 1s) (/ t 1s))");
-    let fresh = model();
+    let fresh = riding(2, "(* 20 (/ t 1s) (/ t 1s))");
     let steps = fresh.steps(span);
+    let (reload, target, _) = fresh.twin.as_ref().unwrap();
+    let paths = ["root/sys/cart".into(), "root/sys/arm".into()];
+    let model = || crate::mechanism::build_as(reload, target, fresh.gravity, 0.0, &paths, true, true, &[]).unwrap();
     let first = model();
-    assert_steps_bit_identical(&steps, &first.kinematic_steps(span));
+    assert_steps_bit_identical(&steps, &first.steps(span));
     let mut again = model();
     let choices = super::CHOSEN.get();
-    assert_steps_bit_identical(&steps, &again.kinematic_steps(span));
+    // A claim may ask for one pose before asking for the step endpoints.
+    assert_moment_bit_identical(&fresh.read(0.5), &again.read(0.5), fresh.reactions.len());
+    assert_steps_bit_identical(&steps, &again.steps(span));
     assert_eq!(super::CHOSEN.get(), choices, "a fresh model should reuse the choice");
     for t in read_times(span, &steps) {
         assert_moment_bit_identical(&fresh.over(span, t), &again.over(span, t), fresh.reactions.len());
     }
+    let _ = again.steps_eased(span, 0, 1.0);
+    assert_eq!(super::CHOSEN.get(), choices + 1, "the default choice cannot serve an eased limit");
     let key = again.step_key(span).expect("cacheable model");
     again.actuators[0].source = "moved.ink:42".into();
     assert_eq!(Some(key), again.step_key(span));

@@ -188,7 +188,8 @@ impl ModelView {
             {
                 let (value, band) = over.map_err(|r| InkError { hint: hint.clone(), open: r.open, ..InkError::msg(format!("{what}: {}", r.why)) })?;
                 ctx.params[*own] = value;
-                let derive = OverRanged { provider: p.clone(), owns: [*own as u32], reads: ranged.iter().map(|&k| k as u32).collect() };
+                // Projection must keep the provider's fixed inputs too. Only the ranged ones get subdivided.
+                let derive = OverRanged { provider: p.clone(), owns: [*own as u32], reads: s.reads.iter().map(|&k| k as u32).collect() };
                 ctx.p_spans = ctx.p_spans.derived(std::sync::Arc::new(derive), &[(*own as u32, band)]);
                 continue;
             }

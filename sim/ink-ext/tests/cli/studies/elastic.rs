@@ -65,6 +65,40 @@ fn a_failed_case_shows_its_own_load() {
 }
 
 #[test]
+fn a_stalled_search_reports_both_limits_on_its_grid_without_a_first_mode() {
+    let sc = Scratch::new("st-buckling-limits");
+    let f = sc.model(
+        "pull.ink",
+        r#"(import "std")
+(def bar (box 12 4 4))
+(study pull (shape bar) (elastic (E 1MPa) (nu 0.3)) (fix wall (+ x 5))
+  (load tip (pressure -0.625MPa) (region (face bar (normal 1 0 0)))) (res 0.5))
+(require stable (min-buckling-factor pull > 1e6))
+(topology full (study pull) (volume-fraction 0.5) (iterations 3) (keep (- z 3)))"#,
+    );
+    let solve = sc.ink(["solve", &f]).ok();
+    let b = &solve["results"]["buckling"];
+    assert!(b.get("factor") == Some(&Value::Null) && n(&b["low"]) == 100.0 && n(&b["high"]) > 100.0, "{b}");
+    assert!(b.get("at").is_none() && b.get("mode").is_none(), "{b}");
+    let note = b["note"].as_str().unwrap();
+    let limits = format!("at least 100 and at most {}", n(&b["high"]));
+    assert!(note.contains(&limits) && sc.ink(["solve", &f, "--plain"]).text().contains(note), "{note}");
+    let claim = first(&sc.ink(["require", &f]).any());
+    assert_eq!(claim["status"], "unknown", "{claim}");
+    assert!(claim.get("value") == Some(&Value::Null) && claim.get("at").is_none(), "{claim}");
+    assert_eq!(claim["grid_bounds"], json!({"low": b["low"], "high": b["high"]}));
+    assert!(has(&claim["band"]["basis"], note) && claim["grid_error"].is_null() && claim["band"]["high"].is_null(), "{claim}");
+    let said = sc.ink(["require", &f, "--plain"]).run().stdout;
+    assert!(said.contains(note) && !said.contains("with: value "), "{said}");
+    let layout = sc.ink(["topology", &f]).ok();
+    let part = &layout["results"];
+    assert_eq!(part.get("part_buckling_factor"), Some(&Value::Null));
+    assert_eq!(part["part_buckling_bounds"]["low"], b["low"]);
+    assert!(n(&part["part_buckling_bounds"]["high"]) > 100.0, "{part}");
+    assert!(any_has(&layout["warnings"], "before resolving the first mode"), "{layout}");
+}
+
+#[test]
 fn whole_part_two_reversed_mirrors_win_on_a_two_span_beam() {
     let sc = Scratch::new("st-two-spans");
     let f = sc.model(

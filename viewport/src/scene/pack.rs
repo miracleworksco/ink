@@ -522,6 +522,53 @@ fn encode_unit_coeffs(src: &[f64], inv: f64, tmp: &mut [u32; 16]) -> usize {
     n
 }
 
+/// Each source surface starts at least four numbers after the previous one (a plane).
+/// Look it up directly within its body, sharing equal encodings across bodies too.
+#[derive(Default)]
+pub(super) struct Surfaces {
+    pub words: Vec<u32>,
+    at: HashMap<u64, (u32, u32), MixHash>,
+}
+
+impl Surfaces {
+    pub fn of<'a>(&'a mut self, b: &'a Built) -> impl FnMut(u32) -> u32 + 'a {
+        let mut local = vec![u32::MAX; b.surf_f64.len() / 4];
+        move |r| {
+            let slot = &mut local[(r & 0x3fff_ffff) as usize / 4];
+            if *slot == u32::MAX {
+                let (kind, words, len) = encode_surf(&b.surf_f64, r);
+                *slot = self.intern(kind, &words[..len]);
+            }
+            *slot
+        }
+    }
+
+    // Keep one copy of the coefficients, in the output. Resolve even a hash
+    // collision by the full encoding, including its kind.
+    fn intern(&mut self, kind: u32, words: &[u32]) -> u32 {
+        use std::collections::hash_map::Entry;
+        let mut key = hash_words(kind, words);
+        loop {
+            match self.at.entry(key) {
+                Entry::Occupied(entry) => {
+                    let &(saved, len) = entry.get();
+                    let off = (saved & 0x3fff_ffff) as usize;
+                    if saved >> 30 == kind && len as usize == words.len() && &self.words[off..off + words.len()] == words {
+                        return saved;
+                    }
+                    key = key.wrapping_add(1);
+                }
+                Entry::Vacant(entry) => {
+                    let saved = kind << 30 | self.words.len() as u32;
+                    self.words.extend_from_slice(words);
+                    entry.insert((saved, words.len() as u32));
+                    return saved;
+                }
+            }
+        }
+    }
+}
+
 /// A surface's numbers as the shader reads them (shader.wgsl `along_unit_plane`, ...): a plane's or
 /// quadric's over its largest, with a mask of which are nonzero and which are +-1 (those not
 /// written), a root's and a fold's as they are.

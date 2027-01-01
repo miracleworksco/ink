@@ -130,12 +130,20 @@ pub struct ParseError {
 pub const MAX_NESTING: usize = 512;
 
 pub fn parse(src: &str) -> Result<Vec<Sexp>, ParseError> {
+    forms(src).collect()
+}
+
+/// A project snapshot may end in an unfinished edit. Keep the complete forms before it.
+pub(crate) fn forms(src: &str) -> impl Iterator<Item = Result<Sexp, ParseError>> + '_ {
     let mut p = Reader { src, i: 0, line: 1, col: 1, depth: 0 };
-    let mut out = Vec::new();
-    while let Some(first) = p.skip_ws() {
-        out.push(p.expr(first)?);
-    }
-    Ok(out)
+    std::iter::from_fn(move || {
+        let first = p.skip_ws()?;
+        let form = p.expr(first);
+        if form.is_err() {
+            p.i = src.len();
+        }
+        Some(form)
+    })
 }
 
 struct Reader<'a> {

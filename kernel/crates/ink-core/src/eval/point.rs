@@ -285,7 +285,7 @@ fn run_lanes<const N: usize, const VARYING_T: bool>(
                     }
                     UnOp::Rad => lanes1(s, o, a, |x| un_f64(UnOp::Rad, x)),
                     UnOp::Deg => lanes1(s, o, a, |x| un_f64(UnOp::Deg, x)),
-                    _ => called(s, o, n, [a; 3], |x| un_f64(op, x[0])),
+                    _ => called(s, o, n, [a, a], |x, _| un_f64(op, x)),
                 }
             }
             Op::Bin(op) => {
@@ -297,8 +297,8 @@ fn run_lanes<const N: usize, const VARYING_T: bool>(
                     BinOp::Div => lanes2(s, o, a, b, div_f64),
                     BinOp::Min => lanes2(s, o, a, b, f64::min),
                     BinOp::Max => lanes2(s, o, a, b, f64::max),
-                    BinOp::Emax => called(s, o, n, [a, b, b], |x| bin_f64(BinOp::Emax, x[0], x[1])),
-                    _ => called(s, o, n, [a, b, b], |x| bin_f64(op, x[0], x[1])),
+                    BinOp::Emax => called(s, o, n, [a, b], |x, y| bin_f64(BinOp::Emax, x, y)),
+                    _ => called(s, o, n, [a, b], |x, y| bin_f64(op, x, y)),
                 }
             }
             Op::Select => {
@@ -360,11 +360,19 @@ fn corner_lanes<const N: usize>(ta: &Tape, tb: &Tape, ctx: &Ctx, n: usize, r: &[
 /// `lanes` for a library call, at the `n` lanes that hold points alone. A lane is
 /// read before it is written, so an output may reuse an operand's slot.
 #[inline(always)]
-fn called<const N: usize>(s: &mut [[f64; N]], o: usize, n: usize, args: [usize; 3], f: impl Fn([f64; 3]) -> f64) {
+fn called<const N: usize>(s: &mut [[f64; N]], o: usize, n: usize, [a, b]: [usize; 2], f: impl Fn(f64, f64) -> f64) {
+    // A part's pose often calls the same trig function at every point. Share
+    // only identical finite inputs, including the sign of zero (sin(-0) is -0).
+    let uniform = |x: &[f64; N]| x[0].is_finite() && x[1..n].iter().all(|v| v.to_bits() == x[0].to_bits());
+    let shared = n > 1 && uniform(&s[a]) && (a == b || uniform(&s[b]));
     #[cfg(test)]
-    CALLED.with(|c| c.set(c.get() + n));
+    CALLED.with(|c| c.set(c.get() + if shared { 1 } else { n }));
+    if shared {
+        s[o] = [f(s[a][0], s[b][0]); N];
+        return;
+    }
     for k in 0..n {
-        s[o][k] = f([s[args[0]][k], s[args[1]][k], s[args[2]][k]]);
+        s[o][k] = f(s[a][k], s[b][k]);
     }
 }
 

@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 mod files;
 mod paths;
+mod project;
 mod remote;
 pub use files::read_file;
 pub(crate) use files::{Stamp, allowed, read_source, stamp};
@@ -11,6 +12,7 @@ pub use paths::{
     catalog_above, clean_path, count_ink_files_bounded, default_catalog_dirs, import_dirs, import_dirs_for, import_path, imports_rest_on, installed_import_dirs, shown,
     strip_verbatim_str,
 };
+pub use project::project_import_problem;
 pub(crate) use remote::why as why_not_sent;
 pub use remote::{CATALOG as SERVED_CATALOG, asked_for as catalog_server_asked_for, asks_again_of, catalog_server, is_kept as is_kept_catalog, search_catalog_server};
 
@@ -160,6 +162,7 @@ impl Origin {
             cancel: None,
             guessing: None,
             weighing: None,
+            until: None,
             ahead: None,
             downs: Default::default(),
             tilts: Default::default(),
@@ -718,6 +721,7 @@ impl Doc {
             cancel: None,
             guessing: None,
             weighing: None,
+            until: None,
             ahead: None,
             downs: Default::default(),
             tilts: Default::default(),
@@ -793,15 +797,23 @@ impl Doc {
     }
 
     /// This load's file loaded with `overrides` instead of its own, to weigh what is published for them (`materials::Configuration`).
-    pub(crate) fn load_for_weighing(&mut self, overrides: &[(String, Given)]) -> Option<R<Doc>> {
+    pub(crate) fn load_for_weighing(&mut self, overrides: &[(String, Given)], until: Option<&str>) -> Option<R<Doc>> {
         let failed = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let origin = Origin { read_as: As::Model, sweep: None, guessing: None, ahead: None, weighing: Some(failed.clone()), ..self.source.clone()? };
+        let origin =
+            Origin { read_as: As::Model, sweep: None, guessing: None, ahead: None, weighing: Some(failed.clone()), until: until.map(str::to_string), ..self.source.clone()? };
         let loaded = Self::load_for(self.registry, origin, overrides, None).map_err(|(e, _)| e);
         match &loaded {
             Ok(d) => self.weighing_sources.extend(d.source_inputs()),
             Err(_) => self.weighing_sources.extend(failed.lock().unwrap().drain(..)),
         }
         Some(loaded)
+    }
+
+    /// Whether what this load made of a part is what any longer load of the file makes: wires lie by what is round them, and a number
+    /// that may be another is the whole file's to refuse.
+    pub(crate) fn settled_so_far(&self) -> bool {
+        let wired = self.assemblies.iter().any(|a| a.unlaid || !a.wirings.is_empty() || !a.free_wires.is_empty());
+        !wired && self.unfounded.is_none() && self.either.is_none() && self.refused.is_empty() && self.measured.borrow().is_empty()
     }
 
     /// Whether this is such a load.
@@ -1100,15 +1112,24 @@ impl Doc {
         r.map(|_| id as usize)
     }
 
+    /// A load just to weigh a part stops at the form that made it, even inside
+    /// imports and generated forms. The ordinary load still runs the whole file.
+    pub(super) fn made_for_weighing(&self) -> bool {
+        self.source.as_ref().and_then(|o| o.until.as_deref()).is_some_and(|part| self.assembly(part).is_some() || self.body(part).is_some())
+    }
+
     pub(super) fn run_forms(&mut self, forms: &[Sexp], base: &Path) -> R<()> {
         for f in forms {
-            if !self.refused.is_empty() {
+            if !self.refused.is_empty() || self.made_for_weighing() {
                 return Ok(());
             }
             let since = self.lists.expanded();
             if let Some((outer, var, list, body)) = author::for_parts(f) {
                 let (var, values, count) = self.at_form(f, |d| d.for_values_in(var, list, &mut d.arg_env()))?;
                 for value in values {
+                    if !self.refused.is_empty() || self.made_for_weighing() {
+                        break;
+                    }
                     let since = self.lists.expanded();
                     let made = self.at_form(f, |d| d.for_made(f, body, outer, &var, value, &count))?;
                     self.run_forms(&made, base)?;

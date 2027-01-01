@@ -1,0 +1,70 @@
+# Build from the published public tag. Keep compilation and the smoke test
+# read-only. Only the job that attaches those bytes may edit the release.
+name: Windows CLI download
+on:
+  release:
+    types: [published]
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository_owner == 'miracleworksco'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.95 --profile minimal
+      - run: cargo +1.95 build --manifest-path runtime/Cargo.toml --locked --release --features step --bin ink
+      - run: ./.github/windows-cli.ps1 -Tag $env:GITHUB_REF_NAME
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-cli
+          path: ink-windows-x86_64.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  attach:
+    if: github.event_name == 'release' && github.repository_owner == 'miracleworksco'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: windows-cli
+      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          script: |
+            const { createHash } = require('node:crypto')
+            const sha256 = bytes => createHash('sha256').update(bytes).digest('hex')
+            const filename = 'ink-windows-x86_64.zip'
+            const zip = require('node:fs').readFileSync(filename)
+            const checksum = Buffer.from(sha256(zip) + '  ' + filename + '\n')
+            const release = { ...context.repo, release_id: context.payload.release.id }
+            const assets = await github.paginate(github.rest.repos.listReleaseAssets, release)
+            const missing = new Map([[filename, zip], [filename + '.sha256', checksum]])
+            const verify = (asset, name, data) => {
+              if (asset.name !== name || asset.state !== 'uploaded' || asset.digest !== 'sha256:' + sha256(data)) {
+                throw new Error('Release asset does not match the tested file: ' + name)
+              }
+            }
+            // Check both files before writing either one. A retry can finish
+            // an interrupted pair, never mix files from different builds.
+            for (const asset of assets) {
+              if (!missing.has(asset.name)) continue
+              verify(asset, asset.name, missing.get(asset.name))
+              missing.delete(asset.name)
+            }
+            for (const [name, data] of missing) {
+              const asset = await github.rest.repos.uploadReleaseAsset({ ...release, name, data })
+              verify(asset.data, name, data)
+            }

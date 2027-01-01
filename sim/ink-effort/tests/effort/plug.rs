@@ -882,3 +882,46 @@ fn the_weight_of_a_wire_left_out_takes_a_thin_yes_and_no_more() {
     let peak = Claims::new(&Design::default(), &[&arm]).answer(&about("peak-torque", "root/r/shelf"));
     assert!(peak.band.is_some_and(|(lo, hi)| lo < 0.9 && hi > 1.1), "{peak:?}");
 }
+
+/// A 300 N nut load can leave the stationary shaft and guide anywhere from
+/// −191 to 955 N mm. A feasible zero torque doesn't establish a 100 N mm rating.
+#[test]
+fn a_screws_static_torque_range_reaches_the_motor_and_guide_ratings() {
+    let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join("static-screw.ink");
+    let src = r#"(import "std") (gravity 0 0 -10m/s2) (t-span 0 1s)
+        (body rotor (shape (cylinder-z 12 30)) (attr mass 100g) (frame off (at (move 2 0 0))))
+        (body bed (shape (box 200 200 100)) (attr mass 30kg))
+        (assembly (lift (a 0))
+          (instance m rotor (at) (turn z a) (effort-limits -10N*mm 10N*mm))
+          (instance n bed (at (move 0 0 80)) (slide z (* 8 (/ a 360))))
+          (relate m n (lead-screw 8 0.4 -0.5)))
+        (assembly root (instance l (lift 90)))"#;
+    std::fs::write(&file, src).unwrap();
+    let effort = load(&file);
+    let moment = effort.at(0).unwrap();
+    let tools: &[&dyn Tool] = &[&moment, &effort];
+    for (what, on) in [("moment-z", "root/l/n"), ("moment-z", "root/l/m"), ("torque", "root/l/m off"), ("torque", "root/l/m"), ("peak-torque", "root/l/m")] {
+        let design = at_most(what, on, 100.0, "N*mm");
+        let mut claims = Claims::new(&design, tools);
+        let fact = claims.answer(&about(what, on));
+        assert!(matches!(claims.answer(&about("ok", "")).held, Some(Verdict::NotSettled(_))), "{fact:?}");
+        assert!(fact.band.is_some_and(|(lo, hi)| lo <= 0.0 && hi > 954.0), "{fact:?}");
+        assert!(fact.notes.iter().any(|n| n.contains("static friction")), "{fact:?}");
+        assert!(!fact.notes.iter().any(|n| n.contains("its rounding") || n.contains("wheel")), "{fact:?}");
+    }
+    let design = at_most("axial-load", "root/l/m", 302.0, "N");
+    let mut claims = Claims::new(&design, tools);
+    assert_eq!(claims.answer(&about("ok", "")).held, Some(Verdict::Yes));
+    near(claims.answer(&about("axial-load", "root/l/m")).value, 301.0);
+
+    // The frictionless 382 N mm alone used to pass the motor's 400 N mm cap.
+    let coupled = src.replace("(relate m n", "(instance s rotor (at) (turn z a)) (relate m s (shaft-coupling)) (relate s n");
+    for lift in [src.replace("8 0.4 -0.5", "8"), coupled] {
+        std::fs::write(&file, lift).unwrap();
+        let effort = load(&file);
+        let design = at_most("peak-torque", "root/l/m", 400.0, "N*mm");
+        let tools: &[&dyn Tool] = &[&effort];
+        let mut claims = Claims::new(&design, tools);
+        assert!(matches!(claims.answer(&about("ok", "")).held, Some(Verdict::NotSettled(_))));
+    }
+}

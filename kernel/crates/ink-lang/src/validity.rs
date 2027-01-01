@@ -282,13 +282,17 @@ fn guarded_divisor(tape: &Tape, at: usize) -> Tape {
 /// Whether the number `at` is below 0 whatever its rounding: by the numbers it was written
 /// from, exactly where fractions carry it, else bounded outward.
 fn negative(doc: &Doc, tape: &Tape, nodes: &[u32], ctx: &Ctx, at: usize) -> bool {
-    use ink_core::interval::{bin, select, un};
-    use ink_core::tape::Op;
     if let Some(r) = doc.exact_value(nodes[at], &ctx.params) {
         return r.n < 0;
     }
-    let mut v: Vec<I> = Vec::with_capacity(at + 1);
-    for (i, ins) in tape.ssa[..=at].iter().enumerate() {
+    written_bands(doc, tape, nodes, ctx, at + 1)[at].hi < 0.0
+}
+
+fn written_bands(doc: &Doc, tape: &Tape, nodes: &[u32], ctx: &Ctx, n: usize) -> Vec<I> {
+    use ink_core::interval::{bin, select, un};
+    use ink_core::tape::Op;
+    let mut v: Vec<I> = Vec::with_capacity(n);
+    for (i, ins) in tape.ssa[..n].iter().enumerate() {
         let arg = |k: u32| v[k as usize];
         v.push(match ins.op {
             Op::Const(x) => doc.g.real_value(nodes[i]).map_or(I::point(x), |e| e.band),
@@ -302,11 +306,11 @@ fn negative(doc: &Doc, tape: &Tape, nodes: &[u32], ctx: &Ctx, at: usize) -> bool
             _ => I::ENTIRE,
         });
     }
-    v[at].hi < 0.0
+    v
 }
 
 /// Why one of the numbers `fields` that a solve works by has no result at the moment of `ctx`, or whenever it is asked over
-/// a span: the solve would read it as 0. One too small for a float is 0 to it.
+/// a span: the solve would read it as 0. A decay can end in 0, unless later scaling brings it back into range.
 pub(crate) fn no_result(doc: &Doc, ctx: &Ctx, fields: &[u32]) -> Option<String> {
     alike(doc, fields).iter().find_map(|of| lost_in(doc, &Lines::of(doc, of), ctx, Look::Undefined))
 }
@@ -325,61 +329,123 @@ fn alike(doc: &Doc, fields: &[u32]) -> Vec<Vec<u32>> {
 }
 
 fn while_of(doc: &Doc, ctx: &Ctx, span: (f64, f64), fields: &[u32]) -> Result<Vec<u32>, String> {
-    use ink_core::graph::{UnOp, undefined_bin_over, undefined_un_over};
-    use ink_core::tape::{FIRST, Op, SECOND};
+    use ink_core::graph::{BinOp, UnOp, undefined_bin_over, undefined_un_over};
+    use ink_core::tape::{BOTH, FIRST, Op, SECOND};
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Risk {
+        Clear,
+        Range,
+        Domain,
+    }
+    let number = !doc.g.depends_on_spatial(fields[0]);
     let every = Lines::of(doc, fields);
+    let exponential = number && every.tape.ssa.iter().any(|i| matches!(i.op, Op::Un(UnOp::Exp)));
     if let Some(why) = lost_in(doc, &every, &Ctx { t_span: Some(span), ..ctx.clone() }, Look::Undefined) {
         return Err(why);
     }
-    // The fields whose bounds over a piece of the span cannot say that each has a result all over it.
-    let unsure = |lines: &Lines, (a, b): (f64, f64)| -> Vec<u32> {
+    // What the bounds over this piece leave open at each step.
+    let unsure = |lines: &Lines, (a, b): (f64, f64)| {
         let tape = &lines.tape;
         let over = ink_core::eval::eval_interval_by_rates(tape, &Ctx { t_span: Some((a, b)), ..Ctx::new(a, ctx.params.clone()) }, [I::ENTIRE; 3]);
-        let ends = |i: u32| [over[i as usize].lo, over[i as usize].hi];
+        let ends = |i: u32| {
+            let I { lo, hi } = over[i as usize];
+            // Keep a rounded exp near zero in the range queue. Its lower
+            // bound alone could give sqrt a spurious domain failure.
+            let lo = if exponential && matches!(tape.ssa[i as usize].op, Op::Un(UnOp::Exp)) { lo.max(0.0) } else { lo };
+            [lo, hi]
+        };
+        // Fixed subexpressions are bounded at their float (even zero). Follow their
+        // vanished factors through a switch. For varying ones, look where a scale
+        // can lift a subnormal bound back into range. Following every decay would
+        // exhaust the budget on a harmless one beside a real gap.
+        let mut tiny = std::collections::HashMap::new();
+        let mut scaled = |ins: &ink_core::tape::Ins, choice: &mut u8| {
+            let value = over[ins.out as usize];
+            // An unresolved switch can pass either vanished factor on.
+            // Wait for a point before propagating a particular magnitude.
+            let before = *choice;
+            if matches!(ins.op, Op::Select) && before == BOTH && (tiny.contains_key(&ins.b) || tiny.contains_key(&ins.c)) {
+                return true;
+            }
+            if value.lo == value.hi && rescaled(ins, value.lo, choice, |k| over[k as usize].hi, |k| over[k as usize], &mut tiny) {
+                return true;
+            }
+            let small = |i| ends(i).into_iter().any(|x| x.is_subnormal() || x.is_infinite());
+            match ins.op {
+                Op::Select => before != *choice || small(ins.a),
+                Op::Un(UnOp::Sqrt | UnOp::Ln | UnOp::Floor) => small(ins.a),
+                Op::Bin(BinOp::Atan2 | BinOp::Pow) => small(ins.a) || small(ins.b),
+                Op::Bin(BinOp::Mul | BinOp::Div) => (small(ins.a) || small(ins.b)) && ink_core::interval::mag(value) >= f64::MIN_POSITIVE,
+                _ => false,
+            }
+        };
         let open = |ins: &ink_core::tape::Ins| match ins.op {
             Op::Un(UnOp::Sqrt) => ends(ins.a)[0].is_nan() || ends(ins.a)[0] < 0.0,
             Op::Un(op) => undefined_un_over(op, ends(ins.a)).is_some(),
             Op::Bin(op) => undefined_bin_over(op, ends(ins.a), ends(ins.b)).is_some(),
             _ => false,
         };
-        let mut reads_open: Vec<bool> = Vec::with_capacity(tape.ssa.len());
+        let mut risks: Vec<Risk> = Vec::with_capacity(tape.ssa.len());
         for ins in &tape.ssa[..lines.nodes.len()] {
             let (args, n) = ins.args();
-            let read = |k: u32| reads_open[k as usize];
-            let below = match ins.op {
-                Op::Select => match picked(over[ins.a as usize]) {
-                    FIRST => read(ins.a) || read(ins.b),
-                    SECOND => read(ins.a) || read(ins.c),
-                    _ => args[..n].iter().any(|&k| read(k)),
-                },
-                _ => args[..n].iter().any(|&k| read(k)),
+            let read = |k: u32| risks[k as usize];
+            let mut choice = if matches!(ins.op, Op::Select) { picked(over[ins.a as usize]) } else { BOTH };
+            let range = exponential && scaled(ins, &mut choice);
+            let below = match choice {
+                FIRST => read(ins.a).max(read(ins.b)),
+                SECOND => read(ins.a).max(read(ins.c)),
+                _ => args[..n].iter().copied().map(read).max().unwrap_or(Risk::Clear),
             };
-            reads_open.push(below || open(ins));
+            risks.push(if below == Risk::Domain || open(ins) {
+                Risk::Domain
+            } else if range {
+                Risk::Range
+            } else {
+                below
+            });
         }
-        lines.roots.iter().filter(|&&r| reads_open[r as usize]).map(|&r| lines.nodes[r as usize]).collect()
+        (risks, over)
     };
-    let mut left = unsure(&every, span);
-    left.retain(|&f| doc.g.depends_on_t(f));
+    let (risks, _) = unsure(&every, span);
+    let left: Vec<u32> = every.roots.iter().filter(|&&r| risks[r as usize] != Risk::Clear).map(|&r| every.nodes[r as usize]).filter(|&f| doc.g.depends_on_t(f)).collect();
     if left.is_empty() {
         return Ok(left);
     }
-    // Halved where they cannot, and looked at once in each piece, at no moment a model would name: a piece without a
-    // result for a while is met, and a moment is not.
+    // Bounds guide the search, never diagnose a failure. Keep bisecting an uncertain scalar piece
+    // while it has an interior float and there's work left. Two distinct interior readings avoid
+    // turning a single instant (e.g. 0 / 0 at a crossing) into a refusal of the entire motion.
     const LOOKS: usize = 256;
-    const FINEST: f64 = 1.0 / 4096.0;
     let lines = Lines::of(doc, &left);
+    let always_open = !number && lines.always_open();
     let mut pieces = std::collections::VecDeque::from([span]);
+    // A harmless decay can stay subnormal on every piece. Explore those
+    // pieces after any that could contain a short gap in the domain.
+    let mut range_only = std::collections::VecDeque::new();
     for _ in 0..LOOKS {
-        let Some((a, b)) = pieces.pop_front() else { break };
-        if unsure(&lines, (a, b)).is_empty() {
+        let Some((a, b)) = pieces.pop_front().or_else(|| range_only.pop_front()) else { break };
+        let middle = a.midpoint(b);
+        if !(a < middle && middle < b) {
             continue;
         }
-        if let Some(why) = lost_in(doc, &lines, &Ctx::new(a + 0.618_033_988_749_894_9 * (b - a), ctx.params.clone()), Look::Undefined) {
+        let (risk, over) = if always_open {
+            (Risk::Domain, Vec::new())
+        } else {
+            let (risks, over) = unsure(&lines, (a, b));
+            (lines.roots.iter().map(|&r| risks[r as usize]).max().unwrap_or(Risk::Clear), over)
+        };
+        if risk == Risk::Clear {
+            continue;
+        }
+        let at = |t| lost_in(doc, &lines, &Ctx::new(t, ctx.params.clone()), if number { Look::Interior(&over) } else { Look::Undefined });
+        let t = if number { middle } else { a + 0.618_033_988_749_894_9 * (b - a) };
+        if let Some(why) = at(t)
+            && (!number || [t.next_up(), t.next_down()].into_iter().any(|s| a < s && s < b && at(s).is_some()))
+        {
             return Err(why);
         }
-        if b - a > FINEST * (span.1 - span.0) {
-            let middle = a + 0.5 * (b - a);
-            pieces.extend([(a, middle), (middle, b)]);
+        if number || b - a > (span.1 - span.0) / 4096.0 {
+            let next = if risk == Risk::Range { &mut range_only } else { &mut pieces };
+            next.extend([(a, middle), (middle, b)]);
         }
     }
     Ok(left)
@@ -400,6 +466,40 @@ impl Lines {
         let roots = (0..nodes.len() as u32).filter(|&i| asked.contains(&nodes[i as usize])).collect();
         Lines { tape, nodes, roots }
     }
+
+    /// Does at least one field stay open on every time piece? A shifted or
+    /// scaled coordinate still spans all space. The domain check sees the
+    /// operands (e.g. ∞ − ∞), even when the result has a tighter bound.
+    fn always_open(&self) -> bool {
+        use ink_core::graph::BinOp;
+        use ink_core::tape::Op;
+        #[derive(Clone, Copy, PartialEq)]
+        enum State {
+            Other,
+            Axis,
+            Open,
+        }
+        let code = &self.tape.ssa[..self.nodes.len()];
+        let constant = |i: u32| matches!(code[i as usize].op, Op::Const(x) if x.is_finite() && x != 0.);
+        let mut states = Vec::with_capacity(code.len());
+        for ins in code {
+            let (args, n) = ins.args();
+            // A switch always reads its condition and one of its arms.
+            let n = if matches!(ins.op, Op::Select) { 1 } else { n };
+            let state = |i: u32| states[i as usize];
+            let axis = |i| state(i) == State::Axis;
+            states.push(match ins.op {
+                Op::Var(Var::X | Var::Y | Var::Z) => State::Axis,
+                // Leave identities such as a square to the ordinary evaluator.
+                Op::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) if ins.a != ins.b && axis(ins.a) && axis(ins.b) => State::Open,
+                Op::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul) if axis(ins.a) && constant(ins.b) || axis(ins.b) && constant(ins.a) => State::Axis,
+                Op::Select if state(ins.b) == State::Open && state(ins.c) == State::Open => State::Open,
+                _ if args[..n].iter().any(|&a| state(a) == State::Open) => State::Open,
+                _ => State::Other,
+            });
+        }
+        self.roots.iter().any(|&r| states[r as usize] == State::Open)
+    }
 }
 
 /// The branch a select takes wherever its condition is in `cond`.
@@ -415,15 +515,18 @@ fn picked(cond: I) -> u8 {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Look {
+enum Look<'a> {
     All,
     /// The roots of negatives alone.
     Roots,
-    /// All but a value floats round away.
+    /// A solve's inputs, allowing a decay to round to zero.
     Undefined,
+    /// A point used as evidence of an interval. Rounding may flatten
+    /// an isolated crossing to zero at several adjacent floats.
+    Interior(&'a [I]),
 }
 
-fn lost_in(doc: &Doc, lines: &Lines, ctx: &Ctx, look: Look) -> Option<String> {
+fn lost_in(doc: &Doc, lines: &Lines, ctx: &Ctx, look: Look<'_>) -> Option<String> {
     use ink_core::tape::Op;
     // Check what the point evaluator reads, then what a proof reads after folding
     // fixed fractions. Rounding can change a choice or turn a zero into a nonzero.
@@ -436,19 +539,127 @@ fn lost_in(doc: &Doc, lines: &Lines, ctx: &Ctx, look: Look) -> Option<String> {
     check_arithmetic(doc, lines, ctx, look, Some(&exact))
 }
 
-fn check_arithmetic(doc: &Doc, lines: &Lines, ctx: &Ctx, look: Look, exact: Option<&std::collections::HashMap<u32, ink_core::exact::Ratio>>) -> Option<String> {
+/// Only for scalar inputs that ran out of exponent range. Keep their sign
+/// and log magnitude until they die away or change a number the solve reads.
+/// Bound the log outward: a difference such as (2e + e) − 3e must not
+/// acquire a sign from rounding the logs. Never use this as the input.
+#[derive(Clone, Copy)]
+struct Magnitude {
+    log: I,
+    negative: bool,
+}
+
+fn rescaled(
+    ins: &ink_core::tape::Ins,
+    x: f64,
+    choice: &mut u8,
+    value: impl Fn(u32) -> f64,
+    written: impl Fn(u32) -> I,
+    lost: &mut std::collections::HashMap<u32, Magnitude>,
+) -> bool {
+    use ink_core::graph::{BinOp, UnOp};
+    use ink_core::interval::{add_o, bin, mul_o, sub_o, un};
+    use ink_core::tape::{BOTH, FIRST, Op};
+    let (args, n) = ins.args();
+    let affected = !lost.is_empty() && args[..n].iter().any(|k| lost.contains_key(k));
+    let scales = matches!(ins.op, Op::Un(UnOp::Exp | UnOp::Square) | Op::Bin(BinOp::Mul | BinOp::Div | BinOp::Pow));
+    if !affected && (x.is_normal() || !scales || args[..n].iter().any(|&k| value(k) == 0.0)) {
+        return false;
+    }
+    let number = |v: I| Magnitude { log: if v.lo < 0.0 && v.hi >= 0.0 { I::ENTIRE } else { un(UnOp::Ln, un(UnOp::Abs, v)) }, negative: v.hi < 0.0 };
+    let get = |j| lost.get(&j).copied().unwrap_or_else(|| number(written(j)));
+    let y = match ins.op {
+        Op::Un(UnOp::Exp) => Magnitude { log: written(ins.a), negative: false },
+        Op::Un(op) => {
+            let a = get(ins.a);
+            match op {
+                UnOp::Square => Magnitude { log: mul_o(I::point(2.0), a.log), negative: false },
+                UnOp::Sqrt | UnOp::Ln if a.negative => return true,
+                UnOp::Sqrt => Magnitude { log: mul_o(I::point(0.5), a.log), negative: false },
+                UnOp::Ln => number(a.log),
+                UnOp::Floor => return a.negative && x == 0.0,
+                UnOp::Abs => Magnitude { negative: false, ..a },
+                UnOp::Neg => Magnitude { negative: !a.negative, ..a },
+                _ => return false,
+            }
+        }
+        Op::Tag(_) | Op::Real => get(ins.a),
+        Op::Select => {
+            let first = lost.get(&ins.a).map_or(*choice == FIRST, |c| c.negative);
+            let arm = if first { ins.b } else { ins.c };
+            if first != (*choice == FIRST) {
+                // A changed choice reads both arms for validation. Even if both
+                // read as zero, one might be undefined or later scaled back up.
+                *choice = BOTH;
+                if !value(arm).is_nan() && value(arm) != x && !sub_o(written(ins.b), written(ins.c)).contains(0.0) {
+                    return true;
+                }
+            }
+            let Some(&m) = lost.get(&arm) else { return false };
+            m
+        }
+        Op::Bin(op) => {
+            let (a, b) = (get(ins.a), get(ins.b));
+            let negative = a.negative != b.negative;
+            match op {
+                BinOp::Mul => Magnitude { log: add_o(a.log, b.log), negative },
+                BinOp::Div => Magnitude { log: sub_o(a.log, b.log), negative },
+                BinOp::Pow if a.negative && value(ins.b).fract() != 0.0 => return true,
+                // A nonzero fractional exponent rounded to zero makes even
+                // zero and negative bases appear to give one.
+                BinOp::Pow if value(ins.b) == 0.0 && b.log.is_finite() && b.log.hi < 0.0 && (a.negative || written(ins.a) == I::point(0.0)) => return true,
+                BinOp::Pow => Magnitude { log: mul_o(a.log, I::point(value(ins.b))), negative: a.negative && value(ins.b) % 2.0 != 0.0 },
+                // Below the negative x-axis the angle must be negative.
+                // Even at a common scale, y can round to zero and select +π.
+                BinOp::Atan2 if a.negative && b.negative && x >= 0.0 => return true,
+                // At a common scale the same operations work in ordinary
+                // floats. Only the angle is independent of that scale.
+                _ => {
+                    let scale = I::point(a.log.hi.max(b.log.hi));
+                    let unit = |v: Magnitude| {
+                        // Outward rounding around zero must not change the
+                        // sign of y at atan2's cut on the negative x-axis.
+                        let mut m = un(UnOp::Exp, sub_o(v.log, scale));
+                        m.lo = m.lo.max(0.0);
+                        if v.negative { -m } else { m }
+                    };
+                    let z = number(bin(op, unit(a), unit(b)).0);
+                    Magnitude { log: if op == BinOp::Atan2 { z.log } else { add_o(z.log, scale) }, ..z }
+                }
+            }
+        }
+        _ => return false,
+    };
+    if !y.log.is_finite() {
+        return false;
+    }
+    let recovered = un(UnOp::Exp, y.log);
+    if recovered.lo <= 0.0 || wild(recovered.lo) || wild(recovered.hi) || !recovered.is_finite() {
+        lost.insert(ins.out, y);
+        return false;
+    }
+    y.negative != (x < 0.0) || x.abs() < recovered.lo * (1.0 - RELATIVE) || x.abs() > recovered.hi * (1.0 + RELATIVE)
+}
+
+fn check_arithmetic(doc: &Doc, lines: &Lines, ctx: &Ctx, look: Look<'_>, exact: Option<&std::collections::HashMap<u32, ink_core::exact::Ratio>>) -> Option<String> {
     let (tape, nodes) = (&lines.tape, &lines.nodes[..]);
     use ink_core::graph::{BinOp, UnOp, bin_f64, lost, un_f64};
     use ink_core::tape::{BOTH, FIRST, Op, SECOND};
     #[derive(Clone, Copy)]
     enum Problem {
         Lost,
+        Rescaled,
         Undefined(&'static str),
     }
     let spans = ctx.t_span.is_some() || !ctx.p_spans.is_empty();
     let over = std::cell::LazyCell::new(|| ink_core::eval::eval_interval_by_rates(tape, ctx, [I::ENTIRE; 3]));
     let n = nodes.len();
     let number = !doc.g.depends_on_spatial(nodes[n - 1]);
+    let solving = matches!(look, Look::Undefined | Look::Interior(_));
+    let solve_number = number && solving;
+    let bands = std::cell::LazyCell::new(|| written_bands(doc, tape, nodes, ctx, n));
+    let band = |k: u32| bands[k as usize];
+    let mut tiny = std::collections::HashMap::new();
     let is_number = |i: usize| number || doc.g.is_number(nodes[i]);
     let mut changing = false;
     let (mut v, mut known, mut choices, mut bad) = (vec![f64::NAN; n], vec![false; n], vec![BOTH; n], vec![None; n]);
@@ -520,18 +731,47 @@ fn check_arithmetic(doc: &Doc, lines: &Lines, ctx: &Ctx, look: Look, exact: Opti
             // Bounds over the span cover the rest.
         } else if let Some(why) = undefined {
             bad[i] = Some(Problem::Undefined(why));
-        } else if look != Look::Undefined && !matches!(ins.op, Op::Const(_) | Op::Var(_)) && lost(x, &args, scales) {
+        } else if !solving && !matches!(ins.op, Op::Const(_) | Op::Var(_)) && lost(x, &args, scales) {
             bad[i] = Some(Problem::Lost);
+        } else if solve_number && rescaled(ins, x, &mut choices[i], |k| v[k as usize], band, &mut tiny) {
+            bad[i] = Some(Problem::Rescaled);
         }
         v[i] = x;
     }
-    let Some(problem) = first_live(tape, &choices, &bad, &lines.roots) else {
+    let moving = |k: u32| doc.g.depends_on_t(nodes[k as usize]);
+    // A zero at one float may just be a rounded crossing. But a whole
+    // piece can be exactly flat even if the written decimals used twice
+    // in max(t, k) - k have independently widened bounds at the point.
+    if let Look::Interior(over) = look
+        && bad.iter().any(Option::is_some)
+    {
+        let at = |k: u32| {
+            let i = k as usize;
+            if let Some(r) = exact.and_then(|e| e.get(&nodes[i])) {
+                r.band()
+            } else if over[i] == I::point(0.0) {
+                over[i]
+            } else {
+                band(k)
+            }
+        };
+        for (i, ins) in tape.ssa[..n].iter().enumerate() {
+            match ins.op {
+                Op::Select if moving(ins.a) && picked(at(ins.a)) != choices[i] => choices[i] = BOTH,
+                Op::Bin(BinOp::Div) if bad[i].is_some() && moving(ins.b) && v[ins.b as usize] == 0.0 && at(ins.b) != I::point(0.0) => bad[i] = None,
+                _ => {}
+            }
+        }
+    }
+    let defer = |cond: u32| solve_number && (ctx.t_span.is_some() || matches!(look, Look::Interior(_))) && moving(cond) && !tiny.contains_key(&cond);
+    let Some(problem) = first_live(tape, &choices, &bad, &lines.roots, defer) else {
         if number && spans && look == Look::All && exact.is_none() && changing {
             return switched_division(tape, ctx, Some((&choices, &over)));
         }
         return None;
     };
     match problem {
+        (_, Problem::Rescaled) => Some("an underflow or overflow changes a number the solve uses. Rescale its inputs before combining them".into()),
         (i, Problem::Lost) => Some(wild_msg(v[i])),
         (i, Problem::Undefined(why)) => {
             let ins = &tape.ssa[i];
@@ -562,29 +802,30 @@ fn check_arithmetic(doc: &Doc, lines: &Lines, ctx: &Ctx, look: Look, exact: Opti
 
 /// The first step the values at `roots` read whose problem is `bad`'s, skipping the dead branch
 /// of each decided select: an untaken branch never rejects or explains a claim.
-fn first_live<T: Clone>(tape: &Tape, choices: &[u8], bad: &[Option<T>], roots: &[u32]) -> Option<(usize, T)> {
+fn first_live<T: Clone>(tape: &Tape, choices: &[u8], bad: &[Option<T>], roots: &[u32], defer: impl Fn(u32) -> bool) -> Option<(usize, T)> {
     if bad.iter().all(Option::is_none) {
         return None;
     }
-    // Tape::live simplifies a decided select to its chosen branch. Validation
-    // must also check the condition: underflow can change which branch wins.
-    let mut live = vec![false; tape.ssa.len()];
-    roots.iter().for_each(|&r| live[r as usize] = true);
-    for (i, ins) in tape.ssa.iter().enumerate().rev() {
-        if !live[i] {
-            continue;
-        }
-        if let Some(branch) = tape.pick(choices, i) {
-            live[ins.a as usize] = true;
-            live[branch as usize] = true;
+    // Keep the earliest failing instruction each result must read. Even
+    // when a moving switch is undecided, its condition is read, and if
+    // both arms fail, it cannot choose a valid result.
+    let clear = bad.len();
+    let mut first: Vec<usize> = Vec::with_capacity(clear);
+    for (i, ins) in tape.ssa[..clear].iter().enumerate() {
+        let read = |j: u32| first[j as usize];
+        let below = if let Some(branch) = tape.pick(choices, i) {
+            read(ins.a).min(read(branch))
+        } else if matches!(ins.op, ink_core::tape::Op::Select) && defer(ins.a) {
+            let (l, r) = (read(ins.b), read(ins.c));
+            if l == clear || r == clear { read(ins.a) } else { read(ins.a).min(l).min(r) }
         } else {
             let (args, n) = ins.args();
-            for &a in &args[..n] {
-                live[a as usize] = true;
-            }
-        }
+            args[..n].iter().copied().map(read).min().unwrap_or(clear)
+        };
+        first.push(if bad[i].is_some() { below.min(i) } else { below });
     }
-    bad.iter().zip(live).enumerate().find_map(|(i, (b, l))| b.clone().filter(|_| l).map(|b| (i, b)))
+    let i = roots.iter().map(|&r| first[r as usize]).min()?;
+    bad.get(i)?.clone().map(|p| (i, p))
 }
 
 /// Why floats left a value claim undecided, when they did: a step of it, over the
@@ -652,7 +893,7 @@ pub(crate) fn undecided_value(doc: &Doc, ctx: &Ctx, f: u32, bound: f64) -> Optio
             ends.into_iter().find(|&e| wild(e)).map(|e| format!("a step of this value reaches {e:e}, {RANGE}"))
         };
     }
-    first_live(&tape, &choices, &bad, &[tape.ssa.len() as u32 - 1]).map(|(_, why)| why)
+    first_live(&tape, &choices, &bad, &[tape.ssa.len() as u32 - 1], |_| false).map(|(_, why)| why)
 }
 
 fn scaled(far: f64, finest: f64) -> Option<String> {

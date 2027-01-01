@@ -29,7 +29,8 @@ const TASKS: &[(&str, &str)] = &[
         "body-root",
         r#"Start with (import "std") and (body plate (shape (box 40 20 3))). Use mm or explicit units. Place it with (assembly root (instance base plate)). Compare local bodies with placed paths.
 ink spec --section Tour
-ink inspect model.ink --targets plate,root --bounds"#,
+ink inspect model.ink --targets plate,root --bounds
+ink describe model.ink"#,
     ),
     (
         "tap-seat",

@@ -103,7 +103,8 @@ pub use self::follow::Follow;
 pub use self::inexact::*;
 pub use self::load::{
     FilesRead, SERVED_CATALOG, asks_again_of, catalog_above, catalog_server, catalog_server_asked_for, clean_path, count_ink_files_bounded, default_catalog_dirs, import_dirs,
-    import_dirs_for, import_path, imports_rest_on, installed_import_dirs, is_as_read, is_kept_catalog, read_file, search_catalog_server, shown, strip_verbatim_str,
+    import_dirs_for, import_path, imports_rest_on, installed_import_dirs, is_as_read, is_kept_catalog, project_import_problem, read_file, search_catalog_server, shown,
+    strip_verbatim_str,
 };
 use self::load::{canonical, index_read, not_read, sibling};
 pub use self::model::{
@@ -118,8 +119,8 @@ pub use self::results::sampled_result;
 use self::value::{Binding, BoundName, ImportValue, SourceFile, TolEnd, rests_both, said, turn_sin_cos, value_carries_depth};
 pub use self::value::{BridgeRegion, Callable, Closure, Data, FnDef, Param, PrintRegion, Refusal, RelationValue, Rest, Scope, TextParam, Value, unnamed_range};
 use self::words::{
-    BUILTINS, BY_NAME, Builtin, CAD_WORDS, COMPARISONS, CONSTANTS, FORM_FUNCTIONS, SPECIAL, builtin, comment_hint, fn_written_as_def, has_point, in_std, is_comparison,
-    is_constant, is_reserved, is_special, misread_hint, near, reserved_hint, std_forms, unknown_function_hint,
+    BUILTINS, BY_NAME, Builtin, CAD_WORDS, CONSTANTS, FORM_FUNCTIONS, SPECIAL, builtin, comment_hint, fn_written_as_def, has_point, in_std, is_comparison, is_constant,
+    is_reserved, is_special, misread_hint, near, reserved_hint, std_forms, unknown_function_hint,
 };
 
 pub use self::words::{builtin_words, choices, closest, matches, nearest};
@@ -278,11 +279,13 @@ define_doc! {
     args: Env,
     load_reads: load_reads::LoadReads,
     /// What each published mass this load cannot weigh is, by its form (`materials::configuration`), and the files
-    /// loaded for that, by what was overridden there.
+    /// loaded for that, by what was overridden there and the part each was loaded as far as.
     found: HashMap<usize, materials::Found>,
-    configurations: HashMap<String, Result<Arc<materials::Configuration>, String>>,
+    configurations: HashMap<(String, Option<String>), Result<Arc<materials::Configuration>, String>>,
     pub asserts: Vec<AssertDef>,
     pub requires: Vec<Require>,
+    // Indexed by assertion, since a slip that cancels can share its field with other claims.
+    simulated_screw_rates: FxMap<usize, NodeId>,
     claim_placements: HashMap<String, (Vec<String>, bool)>,
     claim_declarations: HashMap<String, String>,
     pub solves: Vec<Solve>,
@@ -370,6 +373,8 @@ define_doc! {
     belt_origins: HashMap<NodeId, Option<NodeId>>,
     /// What each free wire was proven clear of as it was followed.
     followed: HashMap<NodeId, followed::Followed>,
+    /// How each moving wire is strung, by its field: it is drawn again from what it rides (`Doc::wire_seen`).
+    strung: HashMap<NodeId, followed::Strung>,
     xyz_read: FxMap<NodeId, [bool; 3]>,
     /// The placement's description, its body and attributes, and the target being integrated.
     integrand_of: Option<(String, Result<(String, Attrs), &'static str>, String)>,
@@ -555,6 +560,8 @@ struct Origin {
     /// Loaded to weigh what another load of the file cannot (`Doc::load_for_weighing`).
     /// On failure there is no document to take the inputs from, so leave them here.
     weighing: Option<Arc<std::sync::Mutex<Vec<u128>>>>,
+    /// The part it is loaded to weigh: no form after the one that makes it can change it, and none is run.
+    until: Option<String>,
     /// Set once nobody waits for this load any more: it stops (`Doc::spend`).
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Told as soon as wires are guessed (`Doc::load_guess`).

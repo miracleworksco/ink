@@ -113,8 +113,11 @@ impl Doc {
                     if !self.refused.is_empty() {
                         return Ok(());
                     }
-                    for (v, at) in &given {
-                        self.import_sets(i, v, at, p, first.as_deref())?;
+                    // A partial import may not yet have declared every parameter it was given.
+                    if !self.made_for_weighing() {
+                        for (v, at) in &given {
+                            self.import_sets(i, v, at, p, first.as_deref())?;
+                        }
                     }
                     self.import_names(i, as_.as_deref());
                 }
@@ -415,7 +418,7 @@ impl Doc {
             }
             "require" => {
                 let usage = "usage: (require NAME (within-ratings PATH [(excluding P ...)])): asks whether every rating of every part at or under PATH (an assembly or an \
-                             instance path) holds, less the parts P under it left out on purpose; (require NAME CLAIM [(accuracy x)] [(res r)]): asks whether CLAIM holds (Claims). Of what is wired (Wiring): (unpowered PATH (state PART STATE) ...) and (earthed PATH)";
+                             instance path) holds, less the parts P under it left out on purpose; (require NAME CLAIM [(accuracy x)] [(res r)]): asks whether CLAIM holds (Claims). Of what is wired (Wiring): (unpowered PATH (state PART STATE) ...), (earthed PATH), (pin-map (PIN PIN) ...)";
                 let [name, asked, options @ ..] = args else {
                     let msg = match args {
                         [asked] if asked.list().is_some() => format!("a requirement needs a name before what it asks: (require NAME {asked})"),
@@ -432,7 +435,7 @@ impl Doc {
                 }
                 let (mut excluding, mut wired) = (Vec::new(), None);
                 let within = match asked.list() {
-                    Some([head, ..]) if matches!(head.sym(), Some("unpowered" | "earthed")) => {
+                    Some([head, ..]) if matches!(head.sym(), Some("unpowered" | "earthed" | "pin-map")) => {
                         if let Some(o) = options.first() {
                             return Err(self.err_hint(o, format!("what is asked of wiring takes no other clause than its own, not {o}"), Some(usage.into())));
                         }

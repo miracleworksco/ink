@@ -299,10 +299,9 @@ fn a_family_index_beside_json_an_import_reads_is_read_as_a_cold_load_reads_it() 
     write(&dir, "m.ink", "(import \"std\")\n(import \"r.ink\" as r)\n(def out r.e)\n");
     let m = dir.join("m.ink");
     let index = dir.join("j").join(family::INDEX);
-    // Of another length: the index's own reading goes by its length and time.
     let naming = |name: &str, extra: u32| format!(r#"{{"fam": {{"members": {{"{name}": {{"extra": {extra}}}}}}}}}"#);
-    // Absent, then come; there naming another, then edited.
-    for before in [None, Some(naming("bar", 9))] {
+    // The index can appear, grow or change just the three letters of the member's name.
+    for before in [None, Some(naming("bar", 9)), Some(naming("bar", 10))] {
         _ = std::fs::remove_file(&index);
         if let Some(text) = &before {
             write(&dir.join("j"), family::INDEX, text);
@@ -821,8 +820,10 @@ fn a_file_changed_as_it_was_loaded_is_not_taken_for_what_it_was() {
     let dir = Scratch::new("warm-changed-midway");
     let m = model(&dir);
     let c = dir.join("c.ink");
-    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    let began = std::time::SystemTime::now();
+    let old = began - std::time::Duration::from_secs(60);
     std::fs::File::options().write(true).open(&c).unwrap().set_modified(old).unwrap();
+    assert!(crate::load::stamp(&c, began).unwrap().is_none());
     load(&m, &[], &[]).unwrap();
     let k = crate::warm::kept().iter().rev().find(|k| k.path() == m).cloned().unwrap();
     // Changed (its ctime) as the load began, whatever its times say it was modified.
@@ -917,6 +918,39 @@ fn a_mass_published_for_another_size_is_found_again_from_a_kept_copy() {
     assert!((value(&on_disk(|| elsewhere(&m)).unwrap(), "rho") - 0.001).abs() < 1e-9);
 }
 
+/// The machine accepts at most two sections. It must still get the rail's density from
+/// the four-section rail its maker weighed. Actually asking for four still fails.
+#[test]
+fn weighing_a_nested_part_stops_inside_the_import() {
+    let dir = Scratch::new("published-inside");
+    write(&dir, "part.ink", r#"(import "std") (param n 2) (body rail (shape (box (* 10 (len (range n))) 10 10)) (attr mass 8g) (attr mass-params (data n 4))) (param finish 0)"#);
+    write(&dir, "machine.ink", r#"(let ((coat 1)) (import "part.ink" as p (finish coat)) (def stop (nth (vec 0 1 2) (len (range p.n)))))"#);
+    write(&dir, "print.ink", r#"(import "std") (import "machine.ink" as m) (def rho (attr-of m.p.rail density)) (def seen (by-body m.p.rail density))"#);
+    let file = dir.join("print.ink");
+    let d = cold(&file, &[], &[]).unwrap();
+    assert!((value(&d, "rho") - 0.002).abs() < 1e-9);
+    fails_with(&cold(&file, &[("m.p.n".into(), Given::from(4.))], &[]), "index 4 out of range");
+}
+
+/// Parts published for one other size are weighed in one short load of the file, not one each: forty took 9 s where they took 0.4.
+/// A load that was cancelled is no answer, and is made again.
+#[test]
+fn parts_published_for_one_size_share_a_load_and_a_cancelled_one_is_made_again() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = Scratch::new("published-shared");
+    let part = |name: &str| format!("(body {name} (shape (box (* 10 (len (range n))) 10 10)) (attr mass 8g) (attr mass-params (data n 4)))\n");
+    write(&dir, "m.ink", &format!("(import \"std\")\n(param n 2)\n{}{}{}(assembly root (instance a a))\n", part("a"), part("b"), part("c")));
+    let mut d = cold(&dir.join("m.ink"), &[], &[]).unwrap();
+    let cancel = Arc::new(AtomicBool::new(true));
+    d.source.as_mut().unwrap().cancel = Some(cancel.clone());
+    let all: Vec<usize> = (0..d.solves.len()).collect();
+    d.settle_masses(&all);
+    assert_eq!((d.found.len(), d.configurations.len()), (0, 0));
+    cancel.store(false, Ordering::Relaxed);
+    d.settle_masses(&all);
+    assert_eq!((d.found.len(), d.configurations.len()), (3, 1));
+}
+
 /// A part gone from the first catalog is still in an older one behind it. The table that says so may change while the process lives, and a load
 /// already made does not outlast it. A project's own part of that name is its own.
 #[test]
@@ -932,10 +966,12 @@ fn a_part_gone_from_the_catalog_is_refused_from_an_older_one_as_soon_as_its_tabl
     let design = "(import \"parts/m/part.ink\" as p) (assembly root (instance cell p.part))";
     write(&dir, "main.ink", design);
     let main = dir.join("main.ink");
+    // Imports resolve the catalog root even when the table itself does not exist yet.
+    let watched = dirs[0].canonicalize().unwrap().join("parts").join("old-names.json");
     let (says, none) = (r#"{"paths":{"m/part.ink":{"gone":"nobody makes it"}},"frames":[]}"#, r#"{"paths":{},"frames":[]}"#);
     for table in [None, Some(says), Some(none), Some(says)] {
         if let Some(t) = table {
-            write(&dirs[0].join("parts"), "old-names.json", t);
+            std::fs::write(&watched, t).unwrap();
         }
         for _ in 0..2 {
             let d = load(&main, &[], &dirs);
@@ -943,7 +979,7 @@ fn a_part_gone_from_the_catalog_is_refused_from_an_older_one_as_soon_as_its_tabl
                 assert!(d.err().expect("the old copy is refused").message.ends_with("m/part.ink no more. nobody makes it"));
             } else {
                 let d = d.unwrap_or_else(|e| panic!("{e:?}"));
-                assert!(d.files_to_watch().any(|(f, _)| *f == dirs[0].join("parts").join("old-names.json")), "the load rests on the table");
+                assert!(d.files_to_watch().any(|(f, key)| *f == watched && key.is_some() == table.is_some()), "the load rests on the table");
             }
         }
     }

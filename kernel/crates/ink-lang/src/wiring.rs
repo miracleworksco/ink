@@ -96,6 +96,13 @@ pub struct End {
 }
 }
 
+impl End {
+    /// The name used in the circuit. A port and its one pin can bear the same name.
+    pub fn pin_name(&self) -> &str {
+        self.at.split_once('/').filter(|(port, pin)| port == pin).map_or(self.at.as_str(), |(port, _)| port)
+    }
+}
+
 impl std::fmt::Display for End {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}/{}", self.part, self.at)
@@ -387,6 +394,8 @@ pub enum Asked {
     Unpowered { path: String, states: Vec<(String, String)> },
     /// `(earthed PATH)`: it has a bond to where the building's earth comes in.
     Earthed { path: String },
+    /// Each pair shares a fixed connection. Different pairs must stay on separate nets.
+    PinMap(Vec<(String, String)>),
 }
 }
 
@@ -394,6 +403,11 @@ impl std::fmt::Display for Asked {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Asked::Earthed { path } => write!(f, "(earthed {path})"),
+            Asked::PinMap(pairs) => {
+                write!(f, "(pin-map")?;
+                pairs.iter().try_for_each(|(a, b)| write!(f, " ({a:?} {b:?})"))?;
+                write!(f, ")")
+            }
             Asked::Unpowered { path, states } => {
                 write!(f, "(unpowered {path}")?;
                 states.iter().try_for_each(|(part, state)| write!(f, " (state {part} {state})"))?;

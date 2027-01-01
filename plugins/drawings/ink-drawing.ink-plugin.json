@@ -1,0 +1,16 @@
+{
+  "name": "drawings",
+  "summary": "Dimensioned engineering drawings traced from a model's exact field: views, section, detail, hole callouts, GD&T and parts list, in first or third angle, as PDF, PNG, SVG and DXF.",
+  "spec_section": "Drawings",
+  "spec_file": "GUIDE.md",
+  "executable": "ink-draw",
+  "commands": [
+    {
+      "name": "drawing",
+      "help": "Engineering drawing of an .ink part or assembly: writes MODEL.pdf, .svg and .dxf (and .png with --dpi N), a multi-sheet shop-floor package with --package DIR / --all-parts, an ASME Y14.5 hole table with --hole-table, or a 1:1 DXF cut profile with --profile-z MM (options: out, dpi, projection first|third, package, all-parts, hole-table, param, sheet, scale, section, thread, simplify-threads, note, tolerance, revision, fit, gdt, datum, json). Run `ink spec --section Drawings` first.",
+      "writes": "yes",
+      "reads_words": false,
+      "image_fields": []
+    }
+  ]
+}

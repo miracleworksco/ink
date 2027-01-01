@@ -486,6 +486,73 @@ pub(super) struct Rounding {
     pub(super) per: Vec<(NodeId, f64)>,
 }
 
+/// The sum of absolute coefficients is at most 2^whole. They share a denominator
+/// 2^fraction times an odd number at most 2^odd. This also bounds partial sums
+/// while collecting a product. Once a fraction can pass RAT_BITS, the expansion
+/// can widen it to a band containing zero. Retain the original probe in that case.
+#[derive(Clone, Copy, Default)]
+struct Bits {
+    whole: u16,
+    fraction: u16,
+    odd: u16,
+}
+
+impl Bits {
+    fn float(x: f64) -> Self {
+        let exp = (x.to_bits() >> 52) & 2047;
+        let digits = (x.to_bits() & ((1 << 52) - 1)) | (u64::from(exp > 0) << 52);
+        let fraction = if x == 0.0 { 0 } else { 1075u64.saturating_sub(exp.max(1) + u64::from(digits.trailing_zeros())) };
+        Self { whole: exp.saturating_sub(1022) as u16, fraction: fraction as u16, odd: 0 }
+    }
+
+    fn coefficient(c: &Coeff) -> Option<Self> {
+        match c {
+            Coeff::F64(x) => Some(Self::float(*x)),
+            Coeff::Rat(q) => {
+                let fraction = q.denom().trailing_zeros()?;
+                let odd = q.denom().bits() - fraction;
+                let whole = (q.numer().bits() + 1).saturating_sub(q.denom().bits());
+                Some(Self { whole: whole as u16, fraction: fraction as u16, odd: odd as u16 })
+            }
+            Coeff::Band(_) => None,
+        }
+    }
+
+    // Each input is limited by binary64 (1074 places) or RAT_BITS (1024).
+    fn combine(self, op: BinOp, b: Self) -> Option<Self> {
+        let (whole, fraction) = match op {
+            BinOp::Mul => (self.whole + b.whole, self.fraction + b.fraction),
+            _ => (self.whole.max(b.whole) + 1, self.fraction.max(b.fraction)),
+        };
+        let odd = self.odd + b.odd;
+        (u64::from(whole + fraction + odd) < RAT_BITS).then_some(Self { whole, fraction, odd })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Probe {
+    points: [I; 4],
+    exact: Option<Bits>,
+}
+
+impl Probe {
+    fn constant(x: f64) -> Self {
+        Self { points: [I::point(x); 4], exact: x.is_finite().then(|| Bits::float(x)) }
+    }
+
+    fn bin(self, op: BinOp, b: Self) -> Self {
+        let points = std::array::from_fn(|i| interval::bin(op, self.points[i], b.points[i]).0);
+        let exact = self.exact.zip(b.exact).and_then(|(a, b)| a.combine(op, b));
+        Self { points, exact }
+    }
+
+    pub(super) fn varies(self) -> bool {
+        let [a, b, c, d] = self.points;
+        let apart = |x: I, y: I| x.hi < y.lo || y.hi < x.lo;
+        apart(a, b) || self.exact.is_some() && apart(c, d)
+    }
+}
+
 pub(super) struct Reading<'a> {
     g: &'a Graph,
     ctx: &'a Ctx,
@@ -840,27 +907,45 @@ impl<'a> Reading<'a> {
         self.fixed[&root]
     }
 
-    /// A cheap rejection test before expanding every moving sum in a field. Evaluate
-    /// the formal polynomial twice, setting moving atoms to zero then one, and other
-    /// atoms to one both times. A sum independent of the moving atoms must agree.
-    /// Agreement proves nothing (e.g. t² - t): only the full expansion, finiteness
-    /// and rounding checks may rewrite a sum. A missing construction stays open.
-    pub(super) fn probe(&mut self, n: NodeId, moves: bool, values: &HashMap<NodeId, [I; 2]>) -> [I; 2] {
+    /// A cheap rejection test before expanding every moving sum in a field. Try
+    /// moving atoms at zero and one, then give each atom its own value so different
+    /// motions (x cos t - y sin t) need not agree. A disagreement rules out
+    /// cancellation. Agreement can never authorize a rewrite.
+    pub(super) fn probe(&mut self, n: NodeId, moves: bool, values: &HashMap<NodeId, Probe>) -> Probe {
         if let Some(c) = self.fixed(n) {
-            return [I::point(c); 2];
+            return Probe::constant(c);
         }
-        let get = |x| values.get(&x).copied().unwrap_or([I::ENTIRE; 2]);
+        let get = |x| values.get(&x).copied().unwrap_or(Probe { points: [I::ENTIRE; 4], exact: None });
         match self.g.construction(n) {
             Node::Tag(_, a) | Node::Real(a) => get(a),
-            Node::Un(UnOp::Neg, a) => get(a).map(|x| -x),
-            Node::Un(UnOp::Square, a) => get(a).map(|x| mul_o(x, x)),
-            Node::Bin(op @ (BinOp::Add | BinOp::Sub | BinOp::Mul), a, b) => {
-                let (a, b) = (get(a), get(b));
-                std::array::from_fn(|i| interval::bin(op, a[i], b[i]).0)
+            Node::Un(UnOp::Neg, a) => {
+                let a = get(a);
+                Probe { points: a.points.map(|x| -x), ..a }
             }
-            Node::Bin(BinOp::Div, a, b) if let Some(inv) = self.const_reciprocal(b) => get(a).map(|x| mul_o(x, inv.to_interval())),
-            _ if moves => [I::point(0.), I::point(1.)],
-            _ => [I::point(1.); 2],
+            Node::Un(UnOp::Square, a) => {
+                let a = get(a);
+                a.bin(BinOp::Mul, a)
+            }
+            Node::Bin(op @ (BinOp::Add | BinOp::Sub | BinOp::Mul), a, b) => get(a).bin(op, get(b)),
+            Node::Bin(BinOp::Div, a, b) if let Some(inv) = self.const_reciprocal(b) => {
+                get(a).bin(BinOp::Mul, Probe { points: [inv.to_interval(); 4], exact: Bits::coefficient(&inv) })
+            }
+            node => {
+                // Sin and cos atoms are identified by the argument, including when
+                // two graph nodes stand for the same atom.
+                let key = match node {
+                    Node::Un(UnOp::Sin, a) => (1 << 32) | u64::from(a),
+                    Node::Un(UnOp::Cos, a) => (2 << 32) | u64::from(a),
+                    _ => u64::from(n),
+                };
+                let value = I::point(0.5 + (ink_core::graph::mix64(key) >> 32) as f64 * 2f64.powi(-32));
+                let (zero, one) = (I::point(0.), I::point(1.));
+                let points = if moves { [zero, one, zero, value] } else { [one, one, value, value] };
+                // A hidden construction need not read the same variables as the
+                // stored node used to determine motion. Leave the extra test off.
+                let exact = (node == self.g.nodes[n as usize]).then_some(Bits::default());
+                Probe { points, exact }
+            }
         }
     }
 

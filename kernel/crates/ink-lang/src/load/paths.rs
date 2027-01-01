@@ -24,6 +24,8 @@ impl Doc {
 
 struct Loading {
     dirs: std::rc::Rc<[PathBuf]>,
+    /// A checkout supplies catalog paths only, never an implicit search root for arbitrary files.
+    checkout: bool,
     /// Where catalog parts asked of a server are kept (`remote::kept_dir`).
     kept: Option<PathBuf>,
     /// The directory of the model loaded.
@@ -199,7 +201,7 @@ fn kept_import_dirs() -> Vec<PathBuf> {
 pub fn catalog_above(dir: &Path) -> Option<PathBuf> {
     let dir = dir.canonicalize().ok()?;
     let all = dir.ancestors().flat_map(|a| [a.to_path_buf(), a.join("catalog")]);
-    all.filter(|d| !remote::is_kept(d)).find(|d| d.join("parts").join("LICENSE.txt").is_file())
+    all.filter(|d| !remote::is_kept(d)).find(|d| d.join("parts").join(crate::old_names::NOTICE).is_file())
 }
 
 /// Whether this `parts` is the catalog's, a whole one with its notice or one kept from a server, and not a project's own.
@@ -247,9 +249,14 @@ impl ImportDirs {
     pub(crate) fn set(dirs: &[PathBuf], project: Option<&Arc<Path>>, model: &Path) -> Self {
         let kept = if LOCAL_ONLY.get() { None } else { remote::kept_dir() };
         let of_kept = |d: &Path| remote::is_kept(d) || kept.as_ref().is_some_and(|k| remote::generation(k, d).is_some());
-        let dirs =
+        let mut dirs: Vec<_> =
             dirs.iter().filter(|d| !d.as_os_str().is_empty()).map(|d| d.canonicalize().unwrap_or_else(|_| d.clone())).filter(|d| !of_kept(d)).chain(read_import_dirs()).collect();
-        let loading = Loading { dirs, kept, model: files::here(model).to_path_buf(), canonical: HashMap::new(), real: HashMap::new(), project: project.cloned() };
+        let model = files::here(model).to_path_buf();
+        let checkout = dirs.is_empty() && project.is_none() && !LOCAL_ONLY.get();
+        if checkout {
+            dirs.extend(catalog_above(&model));
+        }
+        let loading = Loading { dirs: dirs.into(), checkout, kept, model, canonical: HashMap::new(), real: HashMap::new(), project: project.cloned() };
         Self(LOADING.replace(Some(loading)))
     }
 }
@@ -289,6 +296,10 @@ pub(crate) fn real_dir(dir: &Path) -> Option<PathBuf> {
 /// directory holding it, a part of a family or its record too, else as the catalog's server has it
 /// (`remote::find`); and each place tried before.
 pub fn import_path(base: &Path, p: &str) -> (PathBuf, Vec<PathBuf>) {
+    resolve(base, p, !LOCAL_ONLY.get())
+}
+
+pub(super) fn resolve(base: &Path, p: &str, fetch: bool) -> (PathBuf, Vec<PathBuf>) {
     let member = |f: &Path| if f.extension().is_some_and(|x| x == "json") { family::has_member(&f.with_extension("ink")) } else { family::has_member(f) };
     let there = |f: &Path| f.exists() || !matches!(member(f), Ok(false));
     let beside = base.join(p);
@@ -309,9 +320,7 @@ pub fn import_path(base: &Path, p: &str) -> (PathBuf, Vec<PathBuf>) {
         tried.push(f);
     }
     let elsewhere = |q: &str| there(&base.join(q)) || in_import_dirs(q).iter().any(|f| there(f));
-    if !LOCAL_ONLY.get()
-        && let Some(f) = remote::find(p, catalog_installed, elsewhere)
-    {
+    if fetch && let Some(f) = remote::find(p, catalog_installed, elsewhere) {
         return (f, tried);
     }
     if p.starts_with("parts/") {
@@ -323,6 +332,9 @@ pub fn import_path(base: &Path, p: &str) -> (PathBuf, Vec<PathBuf>) {
 
 /// `p` in each import directory the load may read it from.
 pub(crate) fn in_import_dirs(p: &str) -> Vec<PathBuf> {
+    if LOADING.with_borrow(|l| l.as_ref().is_some_and(|l| l.checkout)) && remote::name(p).is_none() {
+        return Vec::new();
+    }
     with_import_dirs(|d| d.iter().filter(|d| files::reachable(d, Path::new(p)).is_ok()).map(|d| d.join(p)).collect())
 }
 

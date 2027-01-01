@@ -845,16 +845,24 @@ impl<'a> Walk<'a> {
     }
 
     fn agrees(&self, start: &Step, last: &Step, path: &[Stretch]) -> Result<(), Unsettled> {
-        if last.rest.touched {
-            self.replay(start, last.u, path, 0.)?;
-            if self.kinds.len() > 1 && !last.rest.copies {
-                // A vertical stack can balance on edge throughout both walks.
-                for by in [-0.01, 0.01] {
-                    self.replay(start, last.u, path, by)?;
-                }
-            }
+        if !last.rest.touched {
+            return Ok(());
         }
-        Ok(())
+        if self.kinds.len() == 1 || last.rest.copies {
+            return self.replay(start, last.u, path, 0., self.stop);
+        }
+        // A vertical stack can balance on edge throughout both walks. Each
+        // perturbation has its own friction history, but all start at the load.
+        // Report the first disagreement in order and stop later trials.
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let first = AtomicUsize::new(3);
+        let check = |(i, by)| {
+            let stop = || first.load(Relaxed) < i || (self.stop)();
+            let why = self.replay(start, last.u, path, by, &stop).err()?;
+            first.fetch_min(i, Relaxed);
+            Some(why)
+        };
+        [0., -0.01, 0.01].into_par_iter().enumerate().find_map_first(check).map_or(Ok(()), Err)
     }
 
     fn gap(&self, wire: usize, mut from: f64, to: f64, portions: &mut Vec<Portion>) {
@@ -905,7 +913,7 @@ impl<'a> Walk<'a> {
     // Run a second history from the same load, on a different grid.
     // Agreement is a numerical check on the estimated rest, never part
     // of the interval proof of the drawing.
-    fn replay(&self, start: &Step, end: f64, stretches: &[Stretch], by: f64) -> Result<(), Unsettled> {
+    fn replay(&self, start: &Step, end: f64, stretches: &[Stretch], by: f64, stop: StopAsked) -> Result<(), Unsettled> {
         let mut last = start.rest.clone();
         last.copies &= by == 0.;
         let mut path = stretches.iter();
@@ -950,7 +958,7 @@ impl<'a> Walk<'a> {
                     }
                 }
             }
-            if let Some(wire) = loose::replay(&router, &wires, down, &mut last, &joints, self.stop).map_err(|why| Unsettled::Rest(u, why))? {
+            if let Some(wire) = loose::replay(&router, &wires, down, &mut last, &joints, stop).map_err(|why| Unsettled::Rest(u, why))? {
                 return Err(Unsettled::Unknown { at: u, what: Unproven::Rest(wire) });
             }
         }
@@ -1032,6 +1040,11 @@ impl<'a> Walk<'a> {
                 if k == 0 { start.numbers.as_slice() } else { steps[k - 1].numbers.as_slice() }
             });
             let stretch = Stretch::fit(a, b, samples);
+            // On a coarse fit any miss means subdivide. On a fine fit
+            // the first miss determines the retry and the diagnosis.
+            if !narrow && let Some(miss) = self.proof.missed_end(&stretch) {
+                return Err(Unsettled::Unknown { at: miss.at, what: miss.what });
+            }
             let bound = self.proof.prove(&stretch).map_err(|miss| Unsettled::Unknown { at: miss.at, what: miss.what })?;
             Ok((steps.pop().expect("the end pose"), stretch, bound))
         };

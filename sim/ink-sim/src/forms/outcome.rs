@@ -136,7 +136,9 @@ impl SolvedStudy {
             "min-buckling-factor" => sol.valid().and_then(|_| self.buckling()).and_then(|b| {
                 b.valid()?;
                 let bk = b.report.buckle.as_ref().ok_or("the solve ran no buckling analysis")?;
-                bk.answer().map(|(_, f)| (f, f.is_finite().then_some(bk.at))).ok_or_else(|| bk.failure.clone().unwrap_or_else(|| "the buckling analysis found no factor".into()))
+                bk.answer()
+                    .map(|(_, f)| (f, (f.is_finite() && !bk.stalled).then_some(bk.at)))
+                    .ok_or_else(|| bk.failure.clone().unwrap_or_else(|| "the buckling analysis found no factor".into()))
             }),
             _ => return None,
         };
@@ -236,8 +238,13 @@ impl SolvedStudy {
                 }
                 let what = match b.answer() {
                     Some((lo, hi)) => {
-                        let band =
-                            if hi.is_finite() { format!("{} to {}", claims::sig(lo), claims::sig(hi)) } else { format!("at least {} with no upper estimate", claims::sig(lo)) };
+                        let band = if hi.is_infinite() {
+                            format!("at least {} with no upper estimate", claims::sig(lo))
+                        } else if b.stalled {
+                            format!("at least {lo} and at most {hi}")
+                        } else {
+                            format!("{} to {}", claims::sig(lo), claims::sig(hi))
+                        };
                         format!("a buckle: the estimated linear buckling factor is {band} on cells of {} mm; the linear study cannot predict the response past buckling", sol.h)
                     }
                     None => format!("a buckle the eigensolve could not rule out ({})", b.failure.as_deref().unwrap_or("no factor resolved")),
@@ -517,6 +524,9 @@ impl Outcome for SolvedStudy {
             let bk = b.report.buckle.as_ref().ok_or("the solve ran no buckling analysis")?;
             if let Some(f) = &bk.failure {
                 return Err(b.report.incomplete.first().map_or_else(|| f.clone(), |e| e.reason(&b.report)));
+            }
+            if bk.stalled && bk.factor.is_finite() {
+                return Err(self.buckling_limits(bk.low, bk.factor));
             }
             let sol = b.mode(k).ok_or("its buckling analysis gives its first buckling mode only, (mode 1)")?;
             (sol, format!("buckling mode 1: factor {}, 1 mm peak", sig(bk.factor)))

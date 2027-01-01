@@ -194,8 +194,14 @@ fn contact_partial_corner_and_curved_subsumed_facets_keep_free_pieces() {
     let corners = [[a.cos(), -a.sin(), -0.2], [a.cos(), a.sin(), -0.2], [1.0, 0.0, 0.2]];
     let n_tri = v3::cross(v3::sub(corners[1], corners[0]), v3::sub(corners[2], corners[0]));
     let n_len = v3::norm(n_tri);
-    let sym_facet =
-        Facet { at: std::array::from_fn(|k| (corners[0][k] + corners[1][k] + corners[2][k]) / 3.0), normal: n_tri.map(|v| v / n_len), area: 0.5 * n_len, corners, step: 0.5 };
+    let sym_facet = Facet {
+        at: std::array::from_fn(|k| (corners[0][k] + corners[1][k] + corners[2][k]) / 3.0),
+        normal: n_tri.map(|v| v / n_len),
+        area: 0.5 * n_len,
+        corners,
+        rise: [0.0; 6],
+        step: 0.5,
+    };
     assert!(sym_facet.at[1].abs() < 1e-15, "symmetric facet centroid must lie on y = 0");
     csurf.facets = Some(vec![sym_facet]);
     let cholds = hold_fixes(&cst, &ccells, &mut csurf).unwrap();
@@ -264,6 +270,7 @@ fn contact_60_deg_wedge_keeps_selected_face_normal_across_quadrature_points() {
         normal: tilted_n,
         area: 0.05,
         corners: [[edge_x - 0.25, 1.0, -0.1], [edge_x + 0.02, 0.99, 0.0], [edge_x - 0.25, 1.0, 0.1]],
+        rise: [0.0; 6],
         step: 0.25,
     };
     let p_in_b = [edge_x + 0.01, 0.999, 0.0];
@@ -299,7 +306,8 @@ fn contact_60_deg_wedge_keeps_selected_face_normal_across_quadrature_points() {
         let f = g.bin(BinOp::Sub, one, r);
         Arc::new(Tape::new(&g, f))
     };
-    let fc_bore = Facet { at: [0.8, -0.2, 1.0 / 3.0], normal: [-1.0, 0.0, 0.0], area: 0.6, corners: [[0.8, -0.6, 0.0], [0.8, 0.6, 0.0], [0.8, -0.6, 1.0]], step: 0.5 };
+    let fc_bore =
+        Facet { at: [0.8, -0.2, 1.0 / 3.0], normal: [-1.0, 0.0, 0.0], area: 0.6, corners: [[0.8, -0.6, 0.0], [0.8, 0.6, 0.0], [0.8, -0.6, 1.0]], rise: [0.0; 6], step: 0.5 };
     let n_q_bore = surface_normals(&bore_shape, &ctx, &[fc_bore.at])[0].unwrap();
     let p_bore = six_points(&fc_bore).map(|(p, _)| p).max_by(|a, b| a[1].total_cmp(&b[1])).unwrap();
     let n_pt_bore = surface_normals(&bore_shape, &ctx, &[p_bore])[0].unwrap();
@@ -307,7 +315,7 @@ fn contact_60_deg_wedge_keeps_selected_face_normal_across_quadrature_points() {
     let got_bore = contact_normal_at(&bore_shape, &ctx, p_bore, fc_bore.at, Some(n_pt_bore), Some(n_q_bore), &fc_bore, None);
     assert!(v3::dot(got_bore, n_pt_bore) > 0.999999, "coarse bore must preserve exact radial n_pt={n_pt_bore:?}, got {got_bore:?}");
 
-    // A strip CUT_DEPTH misses, cut by x < 0.20: refined `region_facets` keeps the free area.
+    // A strip CUT_DEPTH misses, cut by x < 0.20: the finer `region_cut` keeps the free area.
     let (strip_tape, fix_tape) = {
         let mut g = Graph::new();
         let x = g.var(Var::X);
@@ -324,11 +332,12 @@ fn contact_60_deg_wedge_keeps_selected_face_normal_across_quadrature_points() {
         let t_fix = Tape::new(&g2, hold);
         (t_strip, t_fix)
     };
-    let tri = Facet { at: [1.0 / 3.0, 1.0 / 3.0, 0.0], normal: [0.0, 0.0, 1.0], area: 0.5, corners: [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], step: 0.5 };
+    let tri =
+        Facet { at: [1.0 / 3.0, 1.0 / 3.0, 0.0], normal: [0.0, 0.0, 1.0], area: 0.5, corners: [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], rise: [0.0; 6], step: 0.5 };
     let (mut coarse_in, mut coarse_out) = (Vec::new(), Vec::new());
     facet_cut_tape(&tri, &strip_tape, &ctx, &|p| p, CUT_DEPTH, &mut coarse_in, &mut coarse_out);
     assert!(coarse_in.is_empty(), "premise: CUT_DEPTH=3 misses 0.15..0.22 strip");
-    let refined = region_facets(&strip_tape, &ctx, &tri, &|p| p, 1e-9);
+    let refined = region_cut(&strip_tape, &ctx, &tri, 0.07 * (1.0 - 0.185), &|p| p, 1e-9).unwrap().0;
     let mut free_area = 0.0;
     for piece in &refined {
         let (mut within, mut without) = (Vec::new(), Vec::new());

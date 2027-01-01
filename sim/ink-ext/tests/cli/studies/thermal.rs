@@ -265,7 +265,15 @@ fn a_transient_peak_is_placed_where_and_when_it_is() {
     let (mt, peak) = (&r["max_temperature"], &r["transient"]["peak"]);
     assert!(n(&mt["at"][0]) < -2.0 && n(&mt["time_s"]) <= 1.0 && mt["at"] == peak["at"] && n(&mt["value"]) > 90.0, "{}", pretty(&r));
     let a = sc.ink(["require", &m]).any()["requirements"][0].clone();
-    assert!(a["status"] == "fails" && a["accuracy"].is_null() && has(&a["estimate"], "three grids close, not in order") && n(&a["at"][0]) < -2.0, "{}", pretty(&a));
+    assert!(
+        a["status"] == "fails"
+            && a["accuracy"].is_null()
+            && has(&a["estimate"], "three grids, one difference within what the solves resolve")
+            && n(&a["grid_error"]) < 0.05
+            && n(&a["at"][0]) < -2.0,
+        "{}",
+        pretty(&a)
+    );
     let lump = 20.0 + 2.0 / 0.024 * (1.0 - (-3f64).exp());
     assert!(n(&a["band"]["low"]) > 90.0 && n(&a["band"]["low"]) < lump && lump < n(&a["band"]["high"]) && a["band"]["dominant"] == "time steps", "{}", pretty(&a));
 }
@@ -642,16 +650,17 @@ fn single_grid_film_area() {
         assert!(any_has(w, "convection 'air': single grid") && any_has(w, &format!("{area:.2} mm2")) && any_has(w, &format!("{change:.4} K")), "{w}");
         (area, peak)
     };
-    let (a, cool) = solve("0.3333333333333333");
-    let (b, hot) = solve("0.3125");
-    let (fine, peak) = solve("0.1");
     // Top and four walls above z=0.01, less two strips replaced by bevels
     // and four triangular corners cut from the ends.
     let exact = 2.8 * 2.0 + 2.0 * (2.8 + 2.0) * 0.99 - 2.0 * 2.0 * 0.1 * (2.0 - 2.0_f64.sqrt()) - 4.0 * 0.1 * 0.1 / 2.0;
-    assert!(a > exact && b < exact && (fine - exact).abs() < (b - exact).abs(), "{a}, {b}, {fine} vs {exact}");
-    assert!(cool < 65.0 && hot > 65.0 && peak > 65.0, "{cool}, {hot}, {peak}");
+    // The bevel is narrower than a mesh cell on the first four. All of the power leaves by this area: 65.07 C.
+    for pitch in ["0.5", "0.3333333333333333", "0.3125", "0.25", "0.1"] {
+        let (area, peak) = solve(pitch);
+        assert!((area / exact - 1.0).abs() < 5e-4 && (peak - 65.07).abs() < 0.02, "{pitch} mm: {area} vs {exact}, {peak} C");
+    }
     let claim = &sc.ink(["require", &file]).any()["requirements"][0];
-    assert!(claim["status"] == "unknown" && has(&claim["estimate"], "three grids oscillating"), "{claim}");
+    assert!(claim["status"] == "unknown" && has(&claim["estimate"], "three grids converging faster than their elements can"), "{claim}");
+    assert!((n(&claim["value"]) - 65.07).abs() < 0.02 && n(&claim["grid_error"]) > 0.07, "{claim}");
 }
 
 /// A diode's carrier, bored, under a film of `coefficient` W/m2/K.

@@ -40,8 +40,13 @@ pub struct Loose {
 
 impl Loose {
     fn of(b: [I; 3], ctx: &Ctx) -> Loose {
+        Loose { cell: [b.map(|x| x.lo), b.map(|x| x.hi)], ..Loose::over(ctx) }
+    }
+
+    /// A cell yet to be said, over all `ctx` ranges.
+    pub(crate) fn over(ctx: &Ctx) -> Loose {
         let params = ctx.p_spans.iter().filter(|s| !s.derived).map(|s| (s.k, s.span)).collect();
-        Loose { cell: [b.map(|x| x.lo), b.map(|x| x.hi)], params, t: ctx.t_span }
+        Loose { cell: [[0.0; 3]; 2], params, t: ctx.t_span }
     }
 
     pub fn scope(&self, ctx: &Ctx) -> Ctx {

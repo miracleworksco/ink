@@ -282,6 +282,11 @@ fn ratios(grids: &[&Measured]) -> (f64, Option<f64>) {
 
 pub fn grids_error(grids: &[&Measured], order: f64) -> Result<(f64, &'static str), String> {
     comparable(grids)?;
+    // Trial upper limits can approach one another even as the underlying
+    // eigenvalues move apart. They give no rate of convergence.
+    if grids.iter().any(|g| g.search_bounds().is_some()) {
+        return Ok((f64::INFINITY, "a grid's search stopped before resolving its value"));
+    }
     let x: Vec<f64> = grids.iter().map(|g| g.value.clone().expect("a grid's value")).collect();
     let mut worst = series_error(grids, &x, order);
     // The nominal load may vanish on every grid while either endpoint of

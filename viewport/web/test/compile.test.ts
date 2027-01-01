@@ -1014,6 +1014,7 @@ describe('compiling a load', () => {
 
   test('a resting picture drawn in bands is left where the user begins to move it, but not a capture', async () => {
     const { p, dispatches, release } = mockPlayer(() => false);
+    p.canvas.height = 128;
     await p.loadBundle(await moving());
     await release();
     await p.compileReady;
@@ -1037,9 +1038,19 @@ describe('compiling a load', () => {
       expect((await draw(hold, move))?.moving).toBe(false);
       expect(bands()).toBeGreaterThan(1);
     }
+    // The old image still occupies the same buffer, with a different stride. Selection
+    // must not show it mixed with the interrupted picture's first band.
+    p.canvas.width = 65;
+    await draw(false, () => {});
+    const image = q.imageBuf;
+    p.canvas.width = 66;
     expect(await draw(false, turn)).toBeNull();
+    expect(q.imageBuf).toBe(image);
     expect(bands()).toBe(1);
     expect(q.gbufState).toBeNull();
+    dispatches.length = 0;
+    p.selectInstance(0);
+    expect(dispatches).toHaveLength(0);
     // (The background passes may be waiting for it to end, to be put to use.)
     let next = null;
     for (let i = 0; i < 10 && !next; i++) next = await p.step(0.016);
@@ -2564,6 +2575,78 @@ describe('compiling a load', () => {
     expect(withBins.layout.bytes - hd.layout.bytes).toBe(hd.boxes * 4);
   });
 
+  test('a window drag reuses storage without changing the formula budget, guesses or pick stride', async () => {
+    const { p, release } = mockPlayer(() => false);
+    Object.assign(p.device.limits, { maxStorageBufferBindingSize: 128 << 20 });
+    Object.assign(p.canvas, { width: 1280, height: 800 });
+    await p.loadBundle(await moving());
+    await release();
+    await p.compileReady;
+    const writes = recordWrites(p);
+    const grow = (width: number, height: number) => {
+      const pixels = width * height;
+      p.ensureFrameBuffers(pixels);
+      expect(p.roomPixels).toBe(pixels);
+      const layout = writes.u32(p.flayBuf).at(-1)!;
+      expect(layout.slice(0, 8)).toEqual(formulaScratch(pixels, 128 << 20, null).flay.slice(0, 8));
+    };
+    grow(1281, 800);
+    const buffers = [p.gbuf, p.fmemBuf];
+    Object.assign(p, { gbufState: p.state, seedFrom: {}, histValid: true });
+    grow(1282, 800);
+    expect(p.gbuf).toBe(buffers[0]);
+    expect(p.fmemBuf).toBe(buffers[1]);
+    expect([p.gbufState, p.seedFrom, p.histValid]).toEqual([null, null, false]);
+    // Near the binding limit spare pixels would leave fewer boxes for each ray.
+    grow(1920, 1080);
+    grow(1921, 1080);
+    expect(p.gbuf.size).toBe(1921 * 1080 * 32);
+  });
+
+  test('a smaller pane releases pixel storage after seeding from the previous hits, keeping formula and ghost room', async () => {
+    const { p, dispatches, release } = mockPlayer(() => false);
+    Object.assign(p.device.limits, { maxStorageBufferBindingSize: 128 << 20 });
+    Object.assign(p.canvas, { width: 3840, height: 2160 });
+    await p.loadBundle(await moving());
+    await release();
+    await p.compileReady;
+    p.setQuality('standard');
+    const draw = async (width: number, height: number) => {
+      Object.assign(p.canvas, { width, height });
+      p.markDirty(true);
+      p.movingScale = 1;
+      dispatches.length = 0;
+      await p.step(0.016);
+      await p.flushPendingWork();
+    };
+    await draw(3840, 2160);
+    await draw(3840, 2160);
+    const { roomPixels, fmemBuf, fatomBuf, fcap } = p;
+    for (const [w, h] of [[800, 500], [3840, 2160]]) {
+      const { gbuf, imageBuf } = p;
+      await draw(w, h);
+      const bound = (pass: string, binding: number) =>
+        (dispatches.find((d) => d.pipeline === pass)!.bindGroup!.entries.get(binding) as GPUBufferBinding).buffer;
+      expect(bound('reproj-seed', 2)).toBe(gbuf);
+      expect(bound('reproj-seed', 4)).toBe(imageBuf);
+      expect(bound('eye-fast', 21)).toBe(p.gbuf);
+      expect(bound('display-composite', 1)).toBe(p.imageBuf);
+      expect(bound('display-composite', 2)).toBe(p.gbuf);
+      expect(p.gbuf.size).toBe(Math.min(roomPixels, w * h) * 32);
+      expect(p.fmemBuf).toBe(fmemBuf);
+      expect(p.fatomBuf).toBe(fatomBuf);
+      expect([p.roomPixels, p.fcap]).toEqual([roomPixels, fcap]);
+    }
+    // The moving resolution floor holds the width at 37, so the ghost blocks spill past 37 × 200.
+    p.setPartOverrides({ '*': { ghost: true } });
+    await release();
+    (p as any).grain.log = 1;
+    p.moved = { rest: 1e-6, ghosts: 1e-6 };
+    await draw(37, 200);
+    expect(dispatches.some((d) => d.pipeline === 'veil-fill')).toBe(true);
+    expect(p.veilBuf.size).toBeGreaterThanOrEqual((37 * 170 + 19 * 86) * 32);
+  });
+
   test('loading a small canvas sizes fmem and fatom to reachable boxes and skips fbin for one shader group', async () => {
     const { p, release } = mockPlayer(() => false);
     await p.loadBundle(await moving());
@@ -3234,6 +3317,16 @@ describe('compiling a load', () => {
     await stepAndCountSeeds(); // renders native hi-res tile 0, overwriting gbuf
     expect(p.hiResTileIdx).toBe(1);
     expect(p.seedFrom).toBeNull();
+    // Resize directly between steps. Releasing the tiled picture must also restart
+    // the full-sized hit buffer and the tile cursor when the canvas grows back.
+    Object.assign(p.canvas, { width: 800, height: 500 });
+    await stepAndCountSeeds();
+    expect(p.display.hiResTex).toBeNull();
+    Object.assign(p.canvas, { width: 5120, height: 2880 });
+    await stepAndCountSeeds();
+    expect(p.gbufState).toBe(p.state);
+    await stepAndCountSeeds();
+    expect(p.hiResTileIdx).toBe(1);
     p.setNativeHiRes(false);
     p.lastMoveAt = -Infinity;
     p.markDirty(false);

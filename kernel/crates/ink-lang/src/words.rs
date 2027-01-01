@@ -7,67 +7,66 @@ pub(super) enum Builtin {
     Variadic(BinOp),
     Minus,
     Select,
+    Compare,
 }
 
-pub(super) const BUILTINS: &[(&str, Builtin)] = {
-    use Builtin::*;
-    &[
-        ("+", Variadic(BinOp::Add)),
-        ("*", Variadic(BinOp::Mul)),
-        ("min", Variadic(BinOp::Min)),
-        ("max", Variadic(BinOp::Max)),
-        ("emax", Variadic(BinOp::Emax)),
-        ("-", Minus),
-        ("/", Bin(BinOp::Div)),
-        ("atan2", Bin(BinOp::Atan2)),
-        ("pow", Bin(BinOp::Pow)),
-        ("neg", Un(UnOp::Neg)),
-        ("abs", Un(UnOp::Abs)),
-        ("sqrt", Un(UnOp::Sqrt)),
-        ("square", Un(UnOp::Square)),
-        ("exp", Un(UnOp::Exp)),
-        ("ln", Un(UnOp::Ln)),
-        ("sin", Un(UnOp::Sin)),
-        ("cos", Un(UnOp::Cos)),
-        ("tan", Un(UnOp::Tan)),
-        ("floor", Un(UnOp::Floor)),
-        ("deg->rad", Un(UnOp::Rad)),
-        ("rad->deg", Un(UnOp::Deg)),
-        ("select", Select),
-    ]
-};
+// The evaluator matches names directly on every call. Generate the spelling lists
+// for diagnostics from those same names, keeping comparison symbols out of suggestions.
+macro_rules! builtins {
+    ($($name:literal => $kind:expr,)*) => {
+        pub(super) const BUILTINS: &[&str] = &[$($name),*];
 
-#[inline]
-pub(super) fn builtin(name: &str) -> Option<Builtin> {
-    use Builtin::*;
-    Some(match name {
-        "+" => Variadic(BinOp::Add),
-        "*" => Variadic(BinOp::Mul),
-        "min" => Variadic(BinOp::Min),
-        "max" => Variadic(BinOp::Max),
-        "emax" => Variadic(BinOp::Emax),
-        "-" => Minus,
-        "/" => Bin(BinOp::Div),
-        "atan2" => Bin(BinOp::Atan2),
-        "pow" => Bin(BinOp::Pow),
-        "neg" => Un(UnOp::Neg),
-        "abs" => Un(UnOp::Abs),
-        "sqrt" => Un(UnOp::Sqrt),
-        "square" => Un(UnOp::Square),
-        "exp" => Un(UnOp::Exp),
-        "ln" => Un(UnOp::Ln),
-        "sin" => Un(UnOp::Sin),
-        "cos" => Un(UnOp::Cos),
-        "tan" => Un(UnOp::Tan),
-        "floor" => Un(UnOp::Floor),
-        "deg->rad" => Un(UnOp::Rad),
-        "rad->deg" => Un(UnOp::Deg),
-        "select" => Select,
-        _ => return None,
-    })
+        #[inline]
+        pub(super) fn builtin(name: &str) -> Option<Builtin> {
+            use Builtin::*;
+            Some(match name {
+                $($name => $kind,)*
+                _ if is_comparison(name) => Compare,
+                _ => return None,
+            })
+        }
+    };
 }
 
-pub(super) const SPECIAL: &[&str] = &[
+builtins! {
+    "+" => Variadic(BinOp::Add),
+    "*" => Variadic(BinOp::Mul),
+    "min" => Variadic(BinOp::Min),
+    "max" => Variadic(BinOp::Max),
+    "emax" => Variadic(BinOp::Emax),
+    "-" => Minus,
+    "/" => Bin(BinOp::Div),
+    "atan2" => Bin(BinOp::Atan2),
+    "pow" => Bin(BinOp::Pow),
+    "neg" => Un(UnOp::Neg),
+    "abs" => Un(UnOp::Abs),
+    "sqrt" => Un(UnOp::Sqrt),
+    "square" => Un(UnOp::Square),
+    "exp" => Un(UnOp::Exp),
+    "ln" => Un(UnOp::Ln),
+    "sin" => Un(UnOp::Sin),
+    "cos" => Un(UnOp::Cos),
+    "tan" => Un(UnOp::Tan),
+    "floor" => Un(UnOp::Floor),
+    "deg->rad" => Un(UnOp::Rad),
+    "rad->deg" => Un(UnOp::Deg),
+    "select" => Select,
+}
+
+macro_rules! words {
+    ($list:ident, $check:ident, $($name:literal),+ $(,)?) => {
+        pub(super) const $list: &[&str] = &[$($name),+];
+
+        #[inline]
+        pub(super) fn $check(name: &str) -> bool {
+            matches!(name, $($name)|+)
+        }
+    };
+}
+
+words!(
+    SPECIAL,
+    is_special,
     "let",
     "vec",
     "unit",
@@ -125,7 +124,8 @@ pub(super) const SPECIAL: &[&str] = &[
     "glyph-metrics",
     "glyph-run",
     "glyph-reach",
-];
+);
+
 pub(super) const FORM_FUNCTIONS: &[&str] = &[
     "vec",
     "unit",
@@ -156,8 +156,8 @@ pub(super) const FORM_FUNCTIONS: &[&str] = &[
     "glyph-run",
     "glyph-reach",
 ];
-pub(super) const COMPARISONS: &[&str] = &["<", "<=", ">", ">=", "=="];
-pub(super) const CONSTANTS: &[&str] = &["x", "y", "z", "t", "pi", "inf", "true", "false"];
+
+words!(CONSTANTS, is_constant, "x", "y", "z", "t", "pi", "inf", "true", "false");
 
 pub(super) fn has_point(v: &Value) -> bool {
     match v {
@@ -168,86 +168,17 @@ pub(super) fn has_point(v: &Value) -> bool {
 }
 
 #[inline]
-pub(super) fn is_special(name: &str) -> bool {
-    matches!(
-        name,
-        "let"
-            | "vec"
-            | "unit"
-            | "sin-cos-deg"
-            | "nth"
-            | "data"
-            | "warp"
-            | "estimate-when"
-            | "shape-of"
-            | "lambda"
-            | "map"
-            | "reduce"
-            | "apply"
-            | "range"
-            | "len"
-            | "concat"
-            | "char-codes"
-            | "slice"
-            | "if"
-            | "read-json"
-            | "get"
-            | "at"
-            | "axes"
-            | "frame-of"
-            | "member-frames"
-            | "place"
-            | "fold"
-            | "flatten"
-            | "bounds"
-            | "tag"
-            | "real"
-            | "lipschitz"
-            | "corner-reach"
-            | "grid-bake"
-            | "import-stl"
-            | "redistance"
-            | "study-field"
-            | "diff"
-            | "material"
-            | "by-body"
-            | "attr"
-            | "attr-of"
-            | "met-by"
-            | "check"
-            | "offset-shape"
-            | "error"
-            | "profile-reach"
-            | "polygon"
-            | "revolve-z"
-            | "probe"
-            | "relation"
-            | "ranged"
-            | "font"
-            | "glyph-2d"
-            | "glyph-metrics"
-            | "glyph-run"
-            | "glyph-reach"
-    )
-}
-
-#[inline]
-pub(super) fn is_constant(name: &str) -> bool {
-    matches!(name, "x" | "y" | "z" | "t" | "pi" | "inf" | "true" | "false")
-}
-
-#[inline]
 pub(super) fn is_comparison(name: &str) -> bool {
     matches!(name, "<" | "<=" | ">" | ">=" | "==")
 }
 
 #[inline]
 pub(super) fn is_reserved(name: &str) -> bool {
-    builtin(name).is_some() || is_special(name) || is_constant(name) || is_comparison(name)
+    builtin(name).is_some() || is_special(name) || is_constant(name)
 }
 
 pub fn builtin_words() -> Vec<&'static str> {
-    let mut words: Vec<&str> = BUILTINS.iter().map(|(n, _)| *n).chain(SPECIAL.iter().copied()).filter(|n| n.starts_with(char::is_alphabetic)).collect();
+    let mut words: Vec<&str> = BUILTINS.iter().chain(SPECIAL).copied().filter(|n| n.starts_with(char::is_alphabetic)).collect();
     words.sort();
     words.dedup();
     words

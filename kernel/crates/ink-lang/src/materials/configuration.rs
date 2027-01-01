@@ -261,7 +261,8 @@ impl Doc {
         if asked.is_empty() {
             return;
         }
-        for (ext, published) in asked {
+        // The last first: a load as far as it has made those before it too (`configuration`).
+        for (ext, published) in asked.into_iter().rev() {
             if let Some(found) = self.as_published(&published) {
                 self.found.insert(ext, found);
             }
@@ -288,7 +289,13 @@ impl Doc {
 
     /// `None` where the time limit or a cancel stopped it: not known yet.
     fn as_published(&mut self, p: &Published) -> Option<Found> {
-        let (there, fix_params) = match self.stated_at(p)? {
+        // A form reads only what stands before it, so the file as far as the part says what the whole of it would.
+        if !p.of.contains('/')
+            && let Ok(found @ Found::There(_)) = self.stated_at(p, Some(&p.of))?
+        {
+            return Some(found);
+        }
+        let (there, fix_params) = match self.stated_at(p, None)? {
             Ok(found) => return Some(found),
             Err(Other::NotLoaded) => ("the file does not load".to_string(), false),
             Err(Other::NotMade) => ("no such part is made".into(), false),
@@ -309,9 +316,9 @@ impl Doc {
     }
 
     /// The density of `p` in the file loaded as it is published for, where that states the mass it has here.
-    fn stated_at(&mut self, p: &Published) -> Option<Result<Found, Other>> {
+    fn stated_at(&mut self, p: &Published, until: Option<&str>) -> Option<Result<Found, Other>> {
         let unknown = |why: &str| Some(Ok(Found::Unknown(format!("the mass of '{}' is not known here: {why}", p.of).into())));
-        let Ok(file) = self.configuration(&p.overrides)? else { return Some(Err(Other::NotLoaded)) };
+        let Ok(file) = self.configuration(&p.overrides, until)? else { return Some(Err(Other::NotLoaded)) };
         // Another definition's part in its place is not it, whatever that weighs.
         let density = match file.part(&p.of).map(|part| &file.parts[part]).filter(|(def, _)| *def == p.def).map(|(_, stated)| *stated) {
             Some(Some((Some(density), mass))) if mass == p.mass => density,
@@ -327,6 +334,10 @@ impl Doc {
         };
         let Some(under) = file.under(density) else { return unknown("no density is found for it as published") };
         let own = *under.last().expect("its own solve");
+        // What a package works out may come of all in the design.
+        if until.is_some() && under.iter().any(|&i| !file.links[i].0.bounded) {
+            return unknown("the whole design may decide it");
+        }
         let mut solves = Vec::new();
         for i in under {
             let (link, inner) = &file.links[i];
@@ -345,14 +356,16 @@ impl Doc {
         Some(Ok(Found::There(Arc::new(There { params: file.params.clone(), solves, reads, rest }))))
     }
 
-    /// This file loaded with `overrides` instead, once.
-    fn configuration(&mut self, overrides: &[(String, Given)]) -> Option<Result<Arc<Configuration>, String>> {
-        let key = format!("{overrides:?}");
-        if let Some(made) = self.configurations.get(&key) {
+    /// This file loaded with `overrides` instead, once: as far as the part `until`, or any longer load of it that has that.
+    fn configuration(&mut self, overrides: &[(String, Given)], until: Option<&str>) -> Option<Result<Arc<Configuration>, String>> {
+        let key = (format!("{overrides:?}"), until.map(str::to_string));
+        let has = |part: &str| self.configurations.iter().find(|((given, _), made)| *given == key.0 && made.as_ref().is_ok_and(|file| file.parts.contains_key(part)));
+        if let Some(made) = self.configurations.get(&key).or_else(|| Some(has(until?)?.1)) {
             return Some(made.clone());
         }
-        let made = match self.load_for_weighing(overrides) {
+        let made = match self.load_for_weighing(overrides, until) {
             Some(Ok(Doc { unfounded: Some(why), .. })) => Err(why),
+            Some(Ok(doc)) if until.is_some() && !doc.settled_so_far() => Err("the whole design may decide it".into()),
             Some(Ok(doc)) => Ok(Arc::new(Configuration::of(&doc))),
             Some(Err(_)) if self.nobody_waits()() => return None,
             Some(Err(e)) => Err(e.message),

@@ -9,9 +9,9 @@ Nothing in `research/` is part of ink's stable surface:
   the hosted Ink MCP server.
 - **Not bundled in the default `ink` binary:** load an experiment explicitly
   from its folder (for example via `INK_PLUGINS`).
-- **Experimental surface:** commands, file formats and results may change or
-  be removed between releases, and nothing in `kernel/`, `sim/`, `viewport/`
-  or `engine/` depends on them.
+- **Experimental interfaces** may change or disappear between releases.
+  The [Ink runtime](../runtime/) and its libraries have no dependencies on
+  these experiments.
 
 | Experiment | Stage | What it does |
 | --- | --- | --- |

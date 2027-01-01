@@ -200,6 +200,8 @@ pub struct Opened {
     pub dump: Dump,
     fitted: Vec<Option<Arc<Fitted>>>,
     fit_keys: Vec<Option<cache::Key>>,
+    /// Each part's paint in the same cache as the fits.
+    paint_keys: Vec<Option<cache::Key>>,
     gpu_cache: Option<(std::path::PathBuf, Vec<Option<cache::Key>>)>,
     /// Its bodies packed as a scene before had them, for one kept (`kept`), whose fits are then not read (`fitted`).
     ready: Option<crate::scene::Ready>,
@@ -855,7 +857,8 @@ fn open_loaded(
         } else {
             Detail::Full
         };
-        let parts::LoweredParts { parts, grids: grid_list, cut_variants, keys } = parts::lower_parts(bodies, &fitted, &fit_keys, &made_of, body_keys, lowered_still, paints, &cx)?;
+        let parts::LoweredParts { parts, grids: grid_list, cut_variants, keys, paint_keys } =
+            parts::lower_parts(bodies, &fitted, &fit_keys, &made_of, body_keys, lowered_still, paints, &cx)?;
         let boxes_s = began.elapsed().as_secs_f64();
 
         let mut notes: Vec<String> = unsolved.note("the shapes and paints that read a solve on t").into_iter().collect();
@@ -917,6 +920,7 @@ fn open_loaded(
             dump,
             fitted,
             fit_keys,
+            paint_keys,
             shapes,
             cut_variants,
             looks: bodies.iter().map(|b| b.look).collect(),
@@ -1131,7 +1135,8 @@ fn open_loaded(
             let d = &preview.dump;
             let layout = Dump { lo: d.lo, hi: d.hi, cell: d.cell, bodies: d.bodies.clone(), instances: d.instances.clone(), ..Dump::default() };
             // (Nor is one that lacks a part filled in by patches: what is on screen stays till the last.)
-            let shown = !o.over_whole || preview.fit.lacking.is_empty();
+            let missing = preview.fit.lacking.clone();
+            let shown = !o.over_whole || missing.is_empty();
             if shown {
                 let mut app = app.lock().unwrap();
                 app.offer(PreviewFrame::First(Box::new(preview)), &cx)?;
@@ -1149,7 +1154,10 @@ fn open_loaded(
             let mut patched = |frame: PreviewFrame| app.lock().unwrap().offer(frame, &cx);
             pass = match done {
                 Some(pass) => pass,
-                None => fit_pass::fit_bodies(&mut bodies, &instances, at.size, FitNow::All, true, &cx, shown.then_some(fit_pass::Updates::Patches(&layout, &mut patched)))?,
+                None => {
+                    let updates = shown.then_some(fit_pass::Updates::Patches(&layout, &missing, &mut patched));
+                    fit_pass::fit_bodies(&mut bodies, &instances, at.size, FitNow::All, true, &cx, updates)?
+                }
             };
         }
         let is_preview = matches!(now, FitNow::PreviewFor(_));

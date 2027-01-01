@@ -9,7 +9,8 @@
 //! the solver's units, which are the language's. Each moment read is a tool
 //! of its own (`Effort::at`): signed `torque`/`force` and `speed` on P and on
 //! a frame of its part (`P shaft`), and on loaded parts `radial-load`,
-//! `axial-load`, `moment-x|y|z` (about the instance's own axes), a
+//! `axial-load`, a guide's `four-way-load`, `moment-x|y|z` (about the
+//! instance's own axes, a guide's at its load frame), a
 //! support's share, and `tension` on a coupling's part.
 //!
 //! A peak's band is the solver's own (`Model::effort_band`) plus, upward
@@ -40,7 +41,7 @@ use ink_claims::{About, Claims, Covers, Fact, Strength, Tool, Unavailable, Unset
 use ink_dynamics::{BEARING_OPEN, Moment, OFF_LINE, Read};
 use ink_lang::view::ModelView;
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub struct Effort<'a> {
     view: &'a RefCell<ModelView>,
@@ -51,6 +52,10 @@ pub struct Effort<'a> {
     joints: Vec<(String, Vec<String>, usize)>,
     /// An actuator part's frame in its joint's frame (R row major, then T), by (actuator, frame); constant placements only.
     placed: HashMap<(String, String), [f64; 12]>,
+    /// A guide's load frame in its slide's frame. None for a guide whose frame cannot be used.
+    guides: HashMap<String, Option<[f64; 12]>>,
+    /// Named guides with a fixed load frame. The statics split checks alignment with the slide.
+    guide_supports: HashSet<(usize, usize)>,
     /// Coupling ends: where a `tension` is offered.
     ends: Vec<String>,
     /// Per joint: its drive's rate as a field of t, and whether it turns.
@@ -107,6 +112,7 @@ impl<'a> Effort<'a> {
         let mut rates = vec![];
         let mut joints: Vec<(String, Vec<String>, usize)> = vec![];
         let mut placed = HashMap::new();
+        let mut guides = HashMap::new();
         let mut moved = vec![];
         let mut drives = vec![];
         let ctx = view.borrow().ctx.clone();
@@ -135,6 +141,16 @@ impl<'a> Effort<'a> {
                     }
                 }
             }
+            if !joint.turn
+                && let Some(b) = body.filter(|b| load::is_guide(doc, b))
+            {
+                let load = b.frames.iter().find(|(name, _)| name == "load").map(|(_, x)| *x);
+                let frame = load.and_then(|x| {
+                    let local = doc.compose(&x, &joint.below);
+                    load::fixed_frame(doc, &ctx, &local)
+                });
+                guides.insert(link.path.clone(), frame.filter(|f| (0..3).all(|i| (f[3 * i].abs() - if i == joint.axis { 1.0 } else { 0.0 }).abs() <= ink_lang::view::RIGID)));
+            }
             let rate = ink_dynamics::drive_rate(doc, joint);
             if is_actuator {
                 actuators.push((link.path.clone(), joint.turn, frames.clone()));
@@ -144,7 +160,18 @@ impl<'a> Effort<'a> {
             moved.push((rate, joint.turn));
             drives.push(joint.drive);
         }
-        let divided = ink_dynamics::divided(doc).into_iter().filter(|d| d.supports != [d.path.clone()]).collect();
+        let divided: Vec<_> = ink_dynamics::divided(doc).into_iter().filter(|d| d.supports != [d.path.clone()]).collect();
+        let mut guide_supports = HashSet::new();
+        for (d, division) in divided.iter().enumerate() {
+            if !joints.iter().zip(&moved).any(|((path, ..), (_, turn))| path == &division.path && !turn) {
+                continue;
+            }
+            for (k, path) in division.supports.iter().enumerate() {
+                if division.guides[k] && load::fixed_support(doc, &ctx, path) {
+                    guide_supports.insert((d, k));
+                }
+            }
+        }
         let ends = ink_dynamics::coupling::related(doc, target).iter().filter(|r| r.couple.is_some()).flat_map(|r| [r.a.clone(), r.b.clone()]).collect();
         Ok(Effort {
             view,
@@ -152,6 +179,8 @@ impl<'a> Effort<'a> {
             actuators,
             joints,
             placed,
+            guides,
+            guide_supports,
             bounds: drives.iter().map(|_| OnceCell::new()).collect(),
             moved,
             drives,
@@ -527,9 +556,9 @@ impl Tool for Effort<'_> {
                 open = open.max(-least).max(most);
                 wires = wires.max(less).max(more);
             }
-            fact.band = (off > 0.0 || between + wires > 0.0 || open > peak.abs()).then_some((lower, open + off + between + wires));
+            fact.band = (off > 0.0 || between + wires > 0.0 || lower < peak.abs() || open > peak.abs()).then_some((lower, open + off + between + wires));
             fact.notes.extend((between > 0.0).then(between_note).into_iter().chain((wires > 0.0).then(|| wires_note(wires))));
-            fact.notes.extend((open - peak.abs() > off).then(|| BEARING_OPEN.into()));
+            fact.notes.extend(run.model.screw_note(k).or_else(|| (open - peak.abs() > off).then(|| BEARING_OPEN.into())));
             if let Some(why) = unfollowed {
                 fact.band = Some((lower, f64::INFINITY));
                 fact.notes.push(format!("its band has no top: the peak may lie where the run does not read it, at any size: {why}"));

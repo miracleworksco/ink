@@ -345,6 +345,15 @@ pub fn plan_where(
             unsolved[k].is_none() && crate::followed::shows_apart(v, [as_loaded[i], as_loaded[j]])
         })
         .collect();
+    // A pair that stands still is searched at the numbers written, which asks nothing of the conditions it rests on: each is
+    // first shown at every value of the allowances it reads, as that of a pair that moves is (`motion::scope_over`).
+    let mut unshown: HashMap<usize, Option<String>> = HashMap::new();
+    for k in (0..candidates.len()).filter(|&k| !moving[k]) {
+        if unsolved[k].is_none() && !v.doc.solves.is_empty() {
+            let mut why = |i: usize| unshown.entry(i).or_insert_with(|| v.doc.guard_within_allowances(i, &v.ctx)?.err()).clone();
+            unsolved[k] = v.doc.solves_read(&pair_inputs[k]).into_iter().find_map(&mut why);
+        }
+    }
     let still: Vec<usize> = (0..candidates.len()).filter(|&k| (!moving[k] || riding[k]) && unsolved[k].is_none()).collect();
     let mut plan = Plan {
         accuracy,
@@ -412,12 +421,15 @@ pub fn plan_where(
         let (i, j) = plan.candidates[k];
         // Reuse the placed envelopes from the broad phase. A failed proof
         // goes back through world_question on the actual pair.
-        if plan.facts[k].inexact.only_features() && v.motion.is_none() && !banded && plan.zones[k].is_none() && exact[i] && exact[j] {
+        if plan.facts[k].inexact.only_features() && !banded && plan.zones[k].is_none() && exact[i] && exact[j] {
             let a = envelopes[i].unwrap_or_else(|| v.doc.placed_field(&plan.items[i]));
             let b = envelopes[j].unwrap_or_else(|| v.doc.placed_field(&plan.items[j]));
             let (node, _) = clipped(v, &Claim::Disjoint(a, b), world.region);
             plan.asks.push((k, plan.questions.len(), None));
-            plan.questions.push(Question { outer: true, node, ..world });
+            // Parts that seat face to face are clear only to an accuracy. A coarse one
+            // would hide an overlap the actual part may not have: ask to a micron.
+            let tol = world.tol.min(super::accuracy(v));
+            plan.questions.push(Question { outer: true, node, tol, ..world });
             continue;
         }
         let parts: Option<Vec<(u32, &str)>> =

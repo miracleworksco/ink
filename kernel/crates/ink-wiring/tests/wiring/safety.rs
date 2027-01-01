@@ -242,6 +242,12 @@ fn fuses_in_a_row_and_side_by_side() {
     let neutral = make(&[("f", "x/0", "x/2", 10.0), ("home", "x/3", "psu/out/-", 3.0)]).check();
     neutral.unless("protected", "+", "f/(a b) holds 10 A");
     neutral.fine("protected", "-");
+    // One source of the two on 24 V can reach the wire, and only through a resistor as well as a fuse.
+    let mut series = make(&[("f", "x/0", "x/1", 10.0), ("home", "x/3", "psu/out/-", 10.0)]);
+    dc(&mut series, "other", 24.0, 40.0, 50.0);
+    series.wire("common", "other/out/-", "psu/out/-", &awg(8, 100.0));
+    series.join("x/1", "x/2", How::Ohms(4.0), vec![]);
+    series.check().unless("protected", "+", "4 ohm, lets no more than 6 A through at 24 V");
 }
 
 #[test]

@@ -127,8 +127,9 @@ impl Code<'_> {
         // From the crate's folder, as a build script runs: the configuration Cargo reads is its.
         let out = std::process::Command::new(cargo)
             .current_dir(dir)
-            .args(["metadata", "--no-deps", "--offline", "--format-version", "1", "--manifest-path"])
-            .arg(&manifest)
+            // On Windows, Cargo cannot match a verbatim (canonicalized) path to
+            // a workspace member outside its root. The working directory is this crate.
+            .args(["metadata", "--no-deps", "--offline", "--format-version", "1", "--manifest-path", "Cargo.toml"])
             .output()
             .map_err(|e| format!("cargo metadata: {e}"))?;
         if !out.status.success() {

@@ -33,17 +33,17 @@ SH
   bothrun() { # Fail either cargo invocation and check that both still ran with the right selection.
     ! run "$1" && diff -u - "$T/ran" <<'EOF'
 INK_MODELS= test --profile fast --features slow --no-fail-fast --workspace --test *
-INK_MODELS=slow test --profile fast --features slow --no-fail-fast -p ink-cli --test cli -- models::
+INK_MODELS=slow test --profile fast --features slow --no-fail-fast --workspace --test cli -- models::
 EOF
   }
   expect pass "slow models: no cap runs uncapped" run none
-  expect pass "slow models: failing integration tests still let the models run, and fail the run" bothrun --workspace
+  expect pass "slow models: failing integration tests still let the models run, and fail the run" bothrun '*'
   expect pass "slow models: failing models fail the run" bothrun models::
   numbered() {
     touch "$B/benchmarks/06-example.ink"
     run none 06 && diff -u - "$T/ran" <<'EOF'
-INK_MODELS= test --profile fast --features slow --no-fail-fast -p ink-cli --test cli -- benchmarks::b06
-INK_MODELS=benchmarks/06-example.ink test --profile fast --features slow --no-fail-fast -p ink-cli --test cli -- models::
+INK_MODELS= test --profile fast --features slow --no-fail-fast --workspace --test cli -- benchmarks::b06
+INK_MODELS=benchmarks/06-example.ink test --profile fast --features slow --no-fail-fast --workspace --test cli -- models::
 EOF
   }
   expect pass "numbered benchmarks: run the selected tests and models with slow enabled" numbered

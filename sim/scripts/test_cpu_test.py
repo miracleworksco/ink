@@ -162,6 +162,18 @@ class Threads(unittest.TestCase):
                 tests, rayon = c.budget(n, False, {}).plan(target)
                 self.assertGreaterEqual(min(tests, rayon), 1)
 
+    def test_five_programs_only_for_the_full_everyday_suite_on_a_sixteen_core_box(self):
+        box = {"MW_IN_BOX": "1"}
+        b = c.budget(16, False, box, full_everyday=True)
+        self.assertEqual((b.jobs, b.plan("sim"), b.plan("cli")), (5, (3, 3), (3, 2)))
+        self.assertEqual(c.budget(16, False, box).jobs, 4)
+        self.assertEqual(c.budget(32, False, box, full_everyday=True).jobs, 4)
+        self.assertEqual(c.budget(16, False, {}, full_everyday=True).jobs, 4)
+        for name in ("TEST_THREADS", "RAYON_NUM_THREADS", "LP_NUM_THREADS"):
+            self.assertEqual(c.budget(16, False, {**box, name: "2"}, full_everyday=True).jobs, 4)
+        self.assertEqual(c.budget(16, False, {**box, "RAYON_NUM_THREADS": "0"}, full_everyday=True).jobs, 4)
+        self.assertEqual(c.budget(16, False, {**box, "SIM_JOBS": "2"}, full_everyday=True).jobs, 2)
+
     def test_four_cores_go_to_one_program(self):
         b = c.budget(4, False, {})
         self.assertEqual(b.jobs, 1)

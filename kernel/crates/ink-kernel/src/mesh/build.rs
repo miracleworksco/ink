@@ -123,7 +123,11 @@ fn sample<'a>(
     let pad = [lo[0] - h, lo[1] - h, lo[2] - h];
     let (grid, root) = root_for(pad, [hi[0] + h, hi[1] + h, hi[2] + h], h, B);
     let local = Local::new(tape, ctx, grid.origin, B as f64 * h).with_bounds([hi[0] + h, hi[1] + h, hi[2] + h]);
-    let (reached, most, ran) = (AtomicUsize::new(0), check.map_or(usize::MAX, |l| l.bricks.saturating_mul(N * N * N)), Ran::default());
+    let (reached, most, ran) = (
+        AtomicUsize::new(0),
+        check.map_or(usize::MAX, |l| l.bricks.saturating_mul(N * N * N)),
+        Ran { unsought: check.is_some_and(|l| l.search == Limit::UNSOUGHT), ..Default::default() },
+    );
     let go = || reached.load(Relaxed) <= most && !(timed && crate::stop::reached());
     let leaf = |t: &Arc<Tape>, c: Cell, _: Option<(Cell, usize)>| {
         if c.size == B {
@@ -296,6 +300,15 @@ fn sample<'a>(
     }
     ran.points.fetch_add(local.work() + local.blocks_work(), Relaxed);
     let unresolved = match check {
+        Some(_) if ran.unsought => Unresolved {
+            cost: reached.load(Relaxed) as f64 * BRICK_TRIANGLES / (N * N * N) as f64,
+            read: ran.boxes.load(Relaxed),
+            sampled: ran.points.load(Relaxed),
+            whole: whole_regions,
+            whole_within: stray,
+            unsought: true,
+            ..Default::default()
+        },
         Some(limit) => {
             let mut failing: CellSet = bricks.iter().flat_map(|b| b.open.iter().filter(|o| o.1 & CROSSED != 0).map(move |o| cell_of(b.i0, o.0))).collect();
             // A real sheet with an undecided drawing sample cannot vouch for

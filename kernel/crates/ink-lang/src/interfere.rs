@@ -172,12 +172,15 @@ impl Facts {
             (_, true, Answer::Still { check, .. } | Answer::Moving { check }) if check.status == Status::Holds => Answer::Unsolved(crate::SPRING_WARNING.into()),
             (_, _, answer) => answer,
         };
+        // A yes with an accuracy is a proof on the largest solids the features could be: it rests on no estimate.
+        let proven = matches!(&answer, Answer::Still { check, .. } | Answer::Moving { check } if check.holds_guaranteed());
+        let inexact = if proven && self.inexact.only_features() { Inexact::default() } else { self.inexact.clone() };
         Pair {
             items: self.items.clone(),
             zones: self.zones.clone(),
             set_aside: self.set_aside,
             relations: self.relations.clone(),
-            inexact: self.inexact.clone(),
+            inexact,
             whole: self.whole,
             accuracy_by: self.accuracy_by.clone(),
             answer,

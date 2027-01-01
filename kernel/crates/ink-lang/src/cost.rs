@@ -108,14 +108,13 @@ pub fn sketched(v: &ModelView, k: usize) -> Vec<u32> {
     }
 }
 
-fn cased(v: &ModelView, params: &[usize]) -> (usize, Vec<String>) {
+// require reloads the file and asks its claims at every case. A case can
+// change a load or even the assembly without appearing in the claim.
+fn cased(v: &ModelView) -> (usize, Vec<String>) {
     let (mut combos, mut names) = (1usize, Vec::new());
     for (name, given) in v.doc.cases.iter().filter(|(n, _)| !v.doc.overrides.iter().any(|(o, _)| o == n)) {
-        let text = v.doc.texts.iter().any(|p| &p.name == name);
-        if text || v.doc.params.iter().position(|p| &p.name == name).is_some_and(|k| params.contains(&k)) {
-            combos = combos.saturating_mul(given.len() + 1);
-            names.push(name.clone());
-        }
+        combos = combos.saturating_mul(given.len() + 1);
+        names.push(name.clone());
     }
     (combos.min(claims::MOST_CASES + 1), names)
 }
@@ -130,7 +129,7 @@ pub fn of_assert(v: &mut ModelView, sk: &Sketches, k: usize, run_res: Option<f64
     let params = v.doc.params_read(&roots);
     let ranged: Vec<String> = params.iter().filter(|&&k| v.doc.has_range(k)).map(|&k| v.doc.params[k].name.clone()).collect();
     let moving = v.doc.span_of(file).is_some() && claims::reads_t(v, &roots);
-    let (runs, cased) = cased(v, &params);
+    let (runs, cased) = cased(v);
     let over = {
         let mut o = Vec::new();
         if moving {
@@ -186,10 +185,18 @@ pub fn of_assert(v: &mut ModelView, sk: &Sketches, k: usize, run_res: Option<f64
         Claim::Mean { parts, .. } => integral(sk, parts.iter().map(|p| (p.0, p.2.len() + 1)), res),
         _ => return None,
     };
+    if let Some(solve) = solve_basis(v, &c, bound) {
+        cost.secs = f64::NAN;
+        cost.bound = Bound::Counted;
+        if over.is_empty() && matches!(c, Claim::Value(..) | Claim::Point { .. }) {
+            cost.basis = solve;
+        } else {
+            cost.basis += &format!(", also {solve}");
+        }
+    }
     if runs > 1 {
         cost.secs *= runs as f64;
-        let most = if runs > claims::MOST_CASES { " at most" } else { "" };
-        cost.basis += &format!(", asked{most} {runs} times for the cases of {}", cased.join(", "));
+        cost.basis += &format!(", asked at most {runs} times for the cases of {}", cased.join(", "));
     }
     if moving && cost.bound == Bound::About && matches!(c, Claim::Metric { .. }) {
         cost.secs *= claims::SAMPLES as f64;
@@ -201,6 +208,36 @@ pub fn of_assert(v: &mut ModelView, sk: &Sketches, k: usize, run_res: Option<f64
         cost.basis += &format!("; on {} threads", threads());
     }
     Some(cost)
+}
+
+// A time-independent output can still require a whole motion. Use the
+// declared dependencies only. Asking a provider for its live reads can
+// itself build the model or run a simulation.
+fn solve_basis(v: &ModelView, claim: &Claim, bound: Option<u32>) -> Option<String> {
+    if v.doc.solves.is_empty() {
+        return None;
+    }
+    let mut roots = claims::solve_inputs(&v.doc, claim, bound);
+    let drives = crate::motion::drive_inputs(&v.doc, &roots);
+    // A comparison can form a single difference. A speed on one side
+    // then requires the motion parameters of both sides.
+    if !drives.is_empty()
+        && matches!(claim, Claim::Value(..) | Claim::Mean { .. })
+        && bound.is_some_and(|b| !v.doc.g.fixed_scalar(b) || v.doc.params_read(&[b]).iter().any(|&k| v.doc.has_range(k)))
+    {
+        let parameters: Vec<_> = roots.iter().flat_map(|&f| crate::motion::speed_params(&v.doc, f)).collect();
+        roots.extend(parameters);
+    }
+    roots.extend(drives);
+    let mut heads = Vec::new();
+    for i in v.doc.solves_read(&roots).into_iter().rev() {
+        let s = &v.doc.solves[i];
+        let head = v.doc.ext[s.ext].head;
+        if !v.doc.is_conditional(i) && !heads.contains(&head) {
+            heads.push(head);
+        }
+    }
+    (!heads.is_empty()).then(|| format!("depends on {} (solve time unknown)", heads.join(", ")))
 }
 
 fn integral(sk: &Sketches, parts: impl Iterator<Item = (u32, usize)>, res: Option<f64>) -> Cost {

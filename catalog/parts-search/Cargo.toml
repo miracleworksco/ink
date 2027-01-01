@@ -1,0 +1,19 @@
+[package]
+name = "ink-parts-search"
+version = "0.3.13"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+description = "The parts catalog's search, the one there is: `ink parts` runs it (../ink-parts, with `par`), and ink.build's app runs it compiled to WebAssembly (`cargo rustc --release --lib --crate-type cdylib --target wasm32-unknown-unknown -p ink-parts-search`: src/wasm.rs)"
+workspace = "../../runtime"
+publish = false
+
+[features]
+par = ["dep:rayon"]
+
+[dependencies]
+rayon = { version = "1", optional = true }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+
+[lints]
+clippy = { neg_cmp_op_on_partial_ord = "allow", needless_range_loop = "allow", too_many_arguments = "allow", type_complexity = "allow", large_enum_variant = "allow", result_large_err = "allow" }

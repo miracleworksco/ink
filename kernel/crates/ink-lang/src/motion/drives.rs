@@ -507,14 +507,9 @@ pub(super) fn sweeps_far(v: &mut ModelView, roots: &[u32], span: (f64, f64)) -> 
 }
 
 pub(super) fn sweeps(v: &mut ModelView, roots: &[u32], span: (f64, f64), far: f64) -> Option<(f64, f64)> {
-    let within: Vec<u32> = v.doc.g.reachable(roots).into_iter().filter(|n| v.doc.placed.contains_key(n)).collect();
-    let placed: Vec<(u32, u32, Xf)> = within
-        .iter()
-        .filter(|&&n| !within.iter().any(|&o| o != n && v.doc.g.reachable(&[o]).contains(&n)))
-        .filter_map(|n| v.doc.placed.get(n).map(|p| (*n, p.shape, p.at)))
-        .collect();
+    let placed = v.doc.g.reachable(roots).into_iter().filter_map(|n| v.doc.placed.get(&n).map(|&p| (n, p))).collect();
     let size = |(lo, hi): (V3, V3)| (0..3).map(|k| hi[k] - lo[k]).fold(0.0, f64::max);
-    for (n, shape, at) in placed {
+    for (n, crate::Placed { shape, at }) in outer_placements(&v.doc.g, placed) {
         if !claims::reads_t(v, &at.r.iter().flatten().chain(&at.t).copied().collect::<Vec<u32>>()) {
             continue;
         }

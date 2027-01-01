@@ -416,6 +416,8 @@ fn interfere_says_when_an_overlap_passes_by_its_accuracy() {
     let strict = run(&s, &["interfere", &m]);
     assert_eq!((&strict["accuracy"], &strict["overlap_passed"]), (&json!(0.001), &json!(0.002)), "{}", pretty(&strict));
     assert!(strict["overlapping_pairs"] == 1 && strict["near_note"].is_null(), "{}", pretty(&strict));
+    let gap = run(&s, &["interfere", &m, "--min-clearance", "0.5"]);
+    assert!(gap["overlapping_pairs"] == 1 && gap["min_clearance"]["all_pairs_proven"] == false, "{}", pretty(&gap));
 }
 
 const STUCK: &str = r#"(import "std")

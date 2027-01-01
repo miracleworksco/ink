@@ -476,6 +476,38 @@ fn the_order_of_clauses_changes_no_answer() {
     assert_eq!(laid(turned(&parts, 3), turned(&wires, 2), true), written);
 }
 
+/// A post sweeps past the wire. Its starting point comes from a slider.
+#[test]
+fn slider_model_and_drawing_share_route_with_moving_obstacle() {
+    use crate::services::route::FOUND;
+    let _alone = crate::HoldAhead::new();
+    let dir = Scratch::new("slider-moving-obs");
+    let file = dir.join("model.ink");
+    let len = 90. + crate::tests::loose::new_mm();
+    let src = format!(
+        r#"(import "std")
+        (t-span 0 1s)
+        (param s 0 (limits -10 10))
+        (body plug (shape (box-bounds -2 2 -2 2 -4 0)) (port p (at) (pins pin) (lead 4)))
+        (body arm (shape (box-bounds -3 3 -3 3 -3 3)))
+        (assembly root
+          (instance a plug (at (rot-y 90)))
+          (instance b plug (at (rot-y -90) (move 80 0 0)))
+          (instance mover arm (at (move 40 (+ s (* 20 (- (/ t 1s) 0.5))) -18)))
+          (wiring loom (wire one a/p b/p (fep-wire 24) (length {len}))))"#
+    );
+    std::fs::write(&file, &src).unwrap();
+    let before = FOUND.get();
+    Doc::load_file_importing(&CORE, &file, &[], &[]).unwrap();
+    assert!(FOUND.get() > before);
+    let before = FOUND.get();
+    Doc::load_drawing(&CORE, &file, &[]).unwrap();
+    assert_eq!(FOUND.get(), before);
+    std::fs::write(&file, src.replace("param s 0", "param s 2")).unwrap();
+    Doc::load_drawing(&CORE, &file, &[]).unwrap();
+    assert!(FOUND.get() > before);
+}
+
 /// What a wire keeps clear of is asked of the whole machine as any clearance is: over tolerances and motion, however a part's
 /// field is written. Only what it goes into and what holds it are left out, and only there.
 #[test]

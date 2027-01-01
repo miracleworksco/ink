@@ -1,5 +1,6 @@
-//! Adversarial raymarch soundness tests on the GPU (`Cross::Quick` and `Cross::Proof`,
-//! eye and lamp rays):
+//! Adversarial raymarch tests on the GPU (sampling and proving, eye and lamp rays):
+//! - `a_loose_slope_bound_does_not_hide_a_wall`: a flat wall with a servo case's
+//!   slope bound, and a thin rib beside a nearly parallel ray.
 //! - `a_formula_that_cancels_in_singles_is_never_sure_and_wrong`: catastrophic cancellation
 //!   in f32 on the plane `z = 4`, plus completeness check on the plain plane `z - 4`.
 //! - `an_atan2_of_tiny_operands_is_never_sure_and_wrong`: `z - atan2(x*s, s)` for scales
@@ -15,6 +16,39 @@ use ink_viewport::shapes::Cross;
 fn march(device: &wgpu::Device, queue: &wgpu::Queue, code: &[Step], lip: f32, t: f64, march: Cross, rays: &[Ray]) -> Vec<Answer> {
     let f = Changing::new(code.to_vec());
     march_many(device, queue, &[f], &Default::default(), lip, t, march, rays)
+}
+
+#[test]
+fn a_loose_slope_bound_does_not_hide_a_wall() {
+    let _one = one_at_a_time();
+    let Some((device, queue, _)) = gpu() else {
+        eprintln!("SKIPPED: no GPU here");
+        return;
+    };
+    let step = |op, a, b, v| Step { op, a, b, c: 0, v };
+    // A flat wall in a box whose other features give it a very loose bound
+    // (a servo case on the robot arm). The eye and the lamp must both see it.
+    let plane = [step(3, 0, 0, 0.)];
+    let ray = Ray { p: [0., 0., 4.], md: [0., 0., -1.], span: 8., lamp: false, rec: 0, outside: true };
+    let rays = [ray, Ray { lamp: true, ..ray }, Ray { span: 3., ..ray }, Ray { p: [0., 0., -4.], md: [0., 0., 1.], outside: false, ..ray }];
+    for bound in [2400., 4.7e16] {
+        let answers = march(&device, &queue, &plane, bound, 0., Cross::Sampling, &rays);
+        let (right, _, _, bad) = judge(&rays, &answers, &|r| (r.span > 4.).then_some(4.), 0.01);
+        assert_eq!(right, rays.len(), "{bound}: {bad:?} {answers:?}");
+    }
+
+    // A ray just above a face can need many small steps to see a thin rib.
+    // Its field along the ray is min(gap, |x - center| - 0.025).
+    let skim = Ray { p: [0.; 3], md: [1., 0., 0.], span: 100., ..ray };
+    for (gap, center, bound) in [(0.001, 0.95, 1.), (0.0005, 0.15, 10.)] {
+        let rib =
+            [step(1, 0, 0, 0.), step(0, 0, 0, center), step(16, 0, 1, 0.), step(6, 2, 0, 0.), step(0, 0, 0, 0.025), step(16, 3, 4, 0.), step(0, 0, 0, gap), step(19, 5, 6, 0.)];
+        let parallel = Ray { md: [0., 1., 0.], ..skim };
+        let hits = march(&device, &queue, &rib, bound, 0., Cross::Sampling, &[skim, parallel]);
+        let hit = hits[0];
+        assert!(!hit.unsure && (hit.s * skim.span - (center as f32 - 0.025)).abs() < 0.01, "{gap}: {hit:?}");
+        assert!(hits[1].unsure, "exhausting the search must not claim a clear path: {:?}", hits[1]);
+    }
 }
 
 #[allow(clippy::approx_constant)]

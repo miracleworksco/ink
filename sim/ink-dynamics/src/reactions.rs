@@ -174,6 +174,7 @@ impl ParamProvider for Reacting {
             .chain(fixed)
             .chain(loose)
             .chain(hub)
+            .chain(model.reaction_screw_note(self.index, true))
             .chain(model.spin_centre_note(self.index))
             .chain(model.moved_by_t_note())
             .collect();
@@ -369,10 +370,14 @@ impl Divided {
 
 pub fn reaction_band(run: &command::Read, path: &str, t: f64, local: Option<&[f64; 12]>) -> (f64, f64) {
     use ink_core::interval::add_up;
-    let Some((r, o)) = about(run, path, t, local) else { return (0.0, 0.0) };
-    let (rf, rm) = reaction_rounding(run, path, t, local);
-    let (sf, sm) = shaken_at(run, r, t, o);
+    let [(sf, sm), (rf, rm)] = reaction_bounds(run, path, t, local);
     (add_up(rf, sf), add_up(rm, sm))
+}
+
+/// Force and moment allowances at the requested origin, from spinning bodies and from rounding.
+pub fn reaction_bounds(run: &command::Read, path: &str, t: f64, local: Option<&[f64; 12]>) -> [(f64, f64); 2] {
+    let Some((r, o)) = about(run, path, t, local) else { return [(0.0, 0.0); 2] };
+    [shaken_at(run, r, t, o), run.model.reaction_rounding(r, &run.model.at(t), o)]
 }
 
 pub fn reaction_rounding(run: &command::Read, path: &str, t: f64, local: Option<&[f64; 12]>) -> (f64, f64) {

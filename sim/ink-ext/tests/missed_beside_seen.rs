@@ -3,6 +3,9 @@
 //! however fine and however it turns. Each is told, or held by the cells: never settled as the
 //! part without it.
 //!
+//! Each full sweep includes every case and control in its everyday subset, so the slow
+//! build leaves out those subset tests.
+//!
 //! The layers here are real material (their fields below 0). A region where a field is 0, as
 //! `(sqrt (max 0 f))` leaves inside f, is air (`ink_core::sign`); the sliver walk still tells
 //! those it reads (ink-ext/tests/sim/).
@@ -116,6 +119,7 @@ fn narrow_bars(widths: &[f64], thick: &[f64], turns: &[(f64, f64)]) -> Vec<Case>
 
 /// The narrowest bar and the thinner layer, flat and turned about each axis; the slow set every width, thickness
 /// and turn.
+#[cfg(not(feature = "slow"))]
 #[test]
 fn a_layer_under_a_narrow_bar_is_told_flat_or_turned() {
     check(narrow_bars(&[0.125], &[0.002], &[(0.0, 0.0), (30.0, 0.0), (0.0, 30.0)]));
@@ -151,6 +155,7 @@ fn rounded_bars(widths: &[f64], thick: &[f64], turns: &[(f64, f64)]) -> Vec<Case
     out
 }
 
+#[cfg(not(feature = "slow"))]
 #[test]
 fn a_layer_under_a_bar_with_rounded_edges_is_told() {
     check(rounded_bars(&[0.25], &[0.002], &[(0.0, 0.0), (30.0, 0.0)]));
@@ -219,6 +224,7 @@ fn fillets(ridges: &[f64]) {
     check(cases);
 }
 
+#[cfg(not(feature = "slow"))]
 #[test]
 fn a_fillet_a_blend_alone_makes_is_told() {
     fillets(&[0.34375 + 0.0625 / 8.0]);
@@ -281,6 +287,7 @@ fn unions(thick: &[f64]) -> Vec<Case> {
     out
 }
 
+#[cfg(not(feature = "slow"))]
 #[test]
 fn a_layer_is_told_however_the_union_that_joins_it_is_written() {
     check(unions(&[0.0075]));
@@ -322,6 +329,7 @@ fn curved(thick: &[f64], radii: &[f64]) {
 }
 
 /// The thinnest layer, in the widest groove and the one half a sample in radius.
+#[cfg(not(feature = "slow"))]
 #[test]
 fn a_layer_on_a_curved_face_is_told() {
     curved(&[0.0005], &[0.5, 0.03125]);
@@ -383,6 +391,7 @@ fn centred(widths: &[f64], faces: &[f64], thick: &[f64], turns: &[(f64, f64)]) -
     out
 }
 
+#[cfg(not(feature = "slow"))]
 #[test]
 fn a_layer_the_sample_centres_lie_in_is_told() {
     check(centred(&[0.25], &[0.034, 0.097], &[0.004], &[(0.0, 0.0), (30.0, 0.0)]));
@@ -489,6 +498,7 @@ fn a_wire_no_probe_leads_on_from_is_not_settled() {
     ties(vec![("a wire along (1, 2, 3) through (9, 0, 0.3)".to_string(), wire(9.0, 0.3)), ("a wire along (1, 2, 3) through (8.87, 0, 0.0751)".to_string(), wire(8.87, 0.0751))]);
 }
 
+#[cfg(not(feature = "slow"))]
 #[test]
 fn a_rod_across_a_slot_is_told_however_it_turns() {
     rods(&[0.001], &[0.0, 20.0, 45.0], &[(9.0, 0.3)]);
@@ -521,6 +531,7 @@ fn finer(thick: &[f64], heights: &[f64], turns: &[f64]) -> Vec<(String, String)>
     cases
 }
 
+#[cfg(not(feature = "slow"))]
 #[test]
 fn a_tie_finer_than_the_walks_finest_readings_is_told() {
     ties(finer(&[0.0001], &[0.30017], &[20.0]));

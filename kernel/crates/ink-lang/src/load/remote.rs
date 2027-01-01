@@ -121,7 +121,7 @@ pub(super) fn generations(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// A catalog file's name, plain on every computer: parts/, then names of no surprise.
-fn name(p: &str) -> Option<&str> {
+pub(super) fn name(p: &str) -> Option<&str> {
     let plain =
         |s: &str| !s.is_empty() && !s.starts_with('.') && !s.ends_with(['.', ' ']) && !s.contains(['\\', ':', '*', '?', '"', '<', '>', '|']) && !s.chars().any(char::is_control);
     let kind = p.ends_with(".ink") || p.ends_with(".json") || (p.ends_with(".txt") && p.rsplit('/').next()?.contains("LICENSE"));

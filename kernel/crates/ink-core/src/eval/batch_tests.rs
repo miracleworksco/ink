@@ -252,6 +252,28 @@ fn every_operations_batched_value_is_each_points_own() {
     }
 }
 
+#[test]
+fn a_batch_shares_a_library_call_only_for_identical_operands() {
+    use super::point::CALLED;
+    let mut g = Graph::new();
+    let (x, y) = (g.var(Var::X), g.var(Var::Y));
+    let sine = g.un(UnOp::Sin, x);
+    let angle = g.bin(BinOp::Atan2, x, y);
+    let ctx = Ctx::new(0.0, vec![]);
+    let mut got = Vec::new();
+    for (root, x, last) in [(sine, 0.0, [-0.0, 1.0, 0.0]), (angle, 1.0, [1.0, -1.0, 0.0])] {
+        let tape = Tape::new(&g, root);
+        let mut pts = vec![[x, 1.0, 0.0]; L + 3];
+        for (p, calls) in [(pts[0], 2), (last, 4)] {
+            pts[L + 2] = p;
+            CALLED.set(0);
+            eval_points(&tape, &ctx, &pts, &mut got);
+            assert_eq!(CALLED.get(), calls);
+            assert_eq!(got[L + 2].to_bits(), eval_point(&tape, &ctx, p).to_bits());
+        }
+    }
+}
+
 /// A gyroid's term and a turn: sines and cosines of shared operands, in either
 /// order, one of them alone, and one whose operand's slot the first reuses.
 fn waves() -> Tape {

@@ -2,14 +2,14 @@
 
 use crate::cells::place;
 use crate::element::shape_n;
-use crate::eval::{eval_interval, eval_points};
-use crate::report::{Actor, Gather, HeldIssue, Incomplete, NamedMessage, PRESSURE_COVERAGE_LIMIT, Subject};
+use crate::eval::eval_interval;
+use crate::report::{Actor, Coverage, Gather, HeldIssue, Incomplete, NamedMessage, PRESSURE_COVERAGE_LIMIT, Subject};
 use crate::solve::SolveError;
 use crate::solve::assemble::{Mesh, Model};
 use crate::solve::holds::{Landing, Surfaces};
 use crate::solve::study::Study;
 use crate::surface::{
-    CUT_DEPTH, Facet, ON_SURFACE, RIM, SHARE_READ, Strip, carrier, clip_facets, face_strips, facet_cut_tape, half_spaces, integrate_pressure, rim_pieces, six_points, split_by_hold,
+    CUT_DEPTH, FaceMasks, Facet, ON_SURFACE, carrier, clip_facets, facet_cut_tape, half_spaces, integrate_pressure, is_hair, over_face, region_cut, six_points, split_by_hold,
 };
 use crate::system::System;
 use crate::tape::Tape;
@@ -48,7 +48,7 @@ pub(super) fn pressure_load(
     } = *out;
     // Every sample's load must land: load missing unevenly bends thin shells.
     let exact_surface = surf.pressure.is_some();
-    let (pts, samples) = surf.sampled(st, exact_surface);
+    let (pts, samples) = if exact_surface { surf.sampled(st, true) } else { surf.conforming_sampled(st) };
     let domain = std::array::from_fn(|a| interval::I::new(s.lo[a], s.hi[a]));
     let clipped = match &l.region {
         RegionSel::Field(t) if exact_surface => {
@@ -58,102 +58,23 @@ pub(super) fn pressure_load(
         }
         _ => None,
     };
-    let walls = if exact_surface { crate::surface::WallMasks::default() } else { crate::surface::WallMasks::new(s, &l.region, ctx, h) };
-    let masks = walls.select(&l.region, &s.shape, ctx, samples, h);
+    let masks = if exact_surface { FaceMasks::default() } else { FaceMasks::new(&l.region, &s.shape, ctx, samples, h) };
     let (pts, mut inside) = match clipped.as_deref() {
         Some(facets) => (facets, facets.iter().map(|f| (1.0, f.at)).collect()),
-        None if walls.empty => (&pts[..0], Vec::new()),
         None => (pts, l.region.surface_shares(ctx, pts, samples, h, &masks)),
     };
+    // A hair of a mirror's cut is not a load meant for it.
+    for (fc, (share, _)) in pts.iter().zip(&mut inside) {
+        if *share > 0.0 && is_hair(fc, *share * fc.area) && st.cut_face(fc).is_some() {
+            *share = 0.0;
+        }
+    }
     let reach_box = |fc: &Facet| -> [interval::I; 3] {
         let pad = fc.step.max(1e-9 * h);
         std::array::from_fn(|a| {
             let xs = fc.corners.map(|p| p[a]);
             interval::I::new(xs.into_iter().fold(f64::INFINITY, f64::min) - pad, xs.into_iter().fold(f64::NEG_INFINITY, f64::max) + pad)
         })
-    };
-    let region_may_hold = |b: [interval::I; 3]| -> bool {
-        match &l.region {
-            RegionSel::Field(t) => eval_interval(t, ctx, b, None).lo <= 1e-9 * h,
-            RegionSel::Face { shape, depth, .. } => {
-                let r = if Arc::ptr_eq(shape, &s.shape) { eval_interval(&st.local.tape_over(&b), ctx, b, None) } else { eval_interval(shape, ctx, b, None) };
-                r.lo <= *depth && r.hi >= -*depth
-            }
-        }
-    };
-    // A facet across a rim (samples' normals turned past RIM) is no surface plane: press its pieces projected onto
-    // the surface (`rim_pieces`); its own share and normal put the pressure half across the rim and short.
-    let (rims, strips) = if exact_surface {
-        (vec![None; pts.len()], vec![Vec::new(); pts.len()])
-    } else {
-        let block = (2.0 * h).max(1e-9);
-        let mut rim_order: Vec<([i64; 3], usize)> = (0..pts.len())
-            .into_par_iter()
-            .filter(|&i| inside[i].0 > 0.0 || region_may_hold(reach_box(&pts[i])))
-            .map(|i| (pts[i].at.map(|v| (v / block).floor() as i64), i))
-            .collect();
-        rim_order.par_sort_unstable();
-        let mut rim_chunks: Vec<&[([i64; 3], usize)]> = Vec::new();
-        for g in rim_order.chunk_by(|a, b| a.0 == b.0) {
-            for c in g.chunks(16) {
-                rim_chunks.push(c);
-            }
-        }
-        let rim_hits: Vec<(usize, Vec<(V3, f64)>)> = rim_chunks
-            .par_iter()
-            .flat_map_iter(|chunk| {
-                let mut blo = [f64::INFINITY; 3];
-                let mut bhi = [f64::NEG_INFINITY; 3];
-                let mut batch_pts = Vec::with_capacity(chunk.len() * 4);
-                for &(_, i) in *chunk {
-                    let rb = reach_box(&pts[i]);
-                    for a in 0..3 {
-                        blo[a] = blo[a].min(rb[a].lo);
-                        bhi[a] = bhi[a].max(rb[a].hi);
-                    }
-                    batch_pts.extend_from_slice(&samples[4 * i..4 * i + 4]);
-                }
-                let chunk_rb: [interval::I; 3] = std::array::from_fn(|a| interval::I::new(blo[a], bhi[a]));
-                let base = st.local.tape_over(&chunk_rb);
-                let t = if base.len() > 32 {
-                    let mut ch = vec![tape::BOTH; base.len()];
-                    eval_interval(&base, ctx, chunk_rb, Some(&mut ch));
-                    base.narrowed(&ch)
-                } else {
-                    base
-                };
-                let grads = crate::eval::eval_grads(&t, ctx, &batch_pts);
-                let mut local_hits = Vec::new();
-                for (k, &(_, i)) in chunk.iter().enumerate() {
-                    let g = &grads[4 * k..4 * k + 4];
-                    let n: [Option<V3>; 4] = std::array::from_fn(|j| v3::direction([g[j][1], g[j][2], g[j][3]]));
-                    let turned = n.iter().flatten().any(|a| n.iter().flatten().any(|b| v3::dot(*a, *b) < RIM));
-                    if turned {
-                        local_hits.push((i, rim_pieces(&pts[i], &t, ctx, &l.region, h)));
-                    }
-                }
-                local_hits
-            })
-            .collect();
-        let mut rims: Vec<Option<Vec<(V3, f64)>>> = vec![None; pts.len()];
-        for (i, pieces) in rim_hits {
-            rims[i] = Some(pieces);
-        }
-        for (k, pieces) in rims.iter().enumerate() {
-            if let Some(pieces) = pieces {
-                let held: f64 = pieces.iter().map(|p| p.1).sum();
-                inside[k] = if held > 0.0 { (held / pts[k].area, std::array::from_fn(|a| pieces.iter().map(|p| p.0[a] * p.1).sum::<f64>() / held)) } else { (0.0, pts[k].at) };
-            }
-        }
-        let whole: Vec<bool> = inside.iter().zip(&rims).map(|(x, r)| x.0 >= 1.0 && r.is_none()).collect();
-        let mut strips = face_strips(pts, &whole, &s.shape, Some(&st.local), ctx, Some(&l.region), h);
-        let part: Vec<bool> = inside.iter().zip(&rims).map(|(x, r)| x.0 > 0.0 && x.0 < 1.0 && r.is_none()).collect();
-        if matches!(l.region, RegionSel::Field(_)) && part.contains(&true) {
-            for (k, more) in face_strips(pts, &part, &s.shape, Some(&st.local), ctx, None, h).into_iter().enumerate().filter(|(k, _)| part[*k]) {
-                strips[k] = more;
-            }
-        }
-        (rims, strips)
     };
     if inside.iter().all(|x| x.0 <= 0.0) {
         return Err(SolveError::named(
@@ -211,7 +132,7 @@ pub(super) fn pressure_load(
         worst: f64,
         unresolved: Option<(f64, usize, Incomplete)>,
         dropped_lip_load: Option<(usize, (usize, V3, f64))>,
-        covered: Vec<(Facet, f64)>,
+        covered: Coverage,
         footprint: Gather,
     }
     let tol = s.tol.min(1e-8);
@@ -230,7 +151,6 @@ pub(super) fn pressure_load(
         facet_sampled_mask: bool,
         sampled: f64,
         error: f64,
-        own: usize,
         pieces_some: bool,
         sample_start: usize,
         sample_len: usize,
@@ -267,7 +187,6 @@ pub(super) fn pressure_load(
             let mut chunk_held_by: Vec<[Option<usize>; 3]> = Vec::with_capacity(est);
             let mut chunk_grad_pts: Vec<V3> = if exact_surface { Vec::new() } else { Vec::with_capacity(est) };
             let mut sample_facet: Vec<usize> = if exact_surface { Vec::new() } else { Vec::with_capacity(est) };
-            let mut pv_tmp: Vec<f64> = Vec::new();
             for &(_, i) in *chunk {
                 let fc = &pts[i];
                 let (reg, q) = inside[i];
@@ -314,53 +233,35 @@ pub(super) fn pressure_load(
                 }
                 let carry = carrier(fc, local_shape, ctx, h);
                 let carried = |x: V3| if exact_surface { x } else { carry(x) };
-                let (pieces, edge): (Option<Vec<Facet>>, Vec<Strip>) = match masks.get(i).copied().unwrap_or(&l.region) {
-                    _ if rims[i].is_some() => (None, Vec::new()),
-                    _ if reg >= 1.0 => (Some(land.in_cells(fc, fc.normal)), strips[i].clone()),
-                    RegionSel::Field(rt) => {
-                        let on = |x: V3| eval::eval_point(rt, ctx, carried(x));
-                        let (mut within, mut without) = (Vec::new(), Vec::new());
-                        facet_cut_tape(fc, rt, ctx, &carried, CUT_DEPTH, &mut within, &mut without);
-                        let cut: f64 = within.iter().map(|p| p.area).sum();
-                        // A narrow strip can miss every coarse point. Keep its measured share.
-                        if !within.is_empty() && (cut - w * reg).abs() <= SHARE_READ * w {
-                            let (mut edge, mut off) = (Vec::new(), Vec::new());
-                            strips[i].iter().for_each(|st| st.cut(&on, &mut edge, &mut off));
-                            (Some(within.iter().flat_map(|p| land.in_cells(p, fc.normal)).collect()), edge)
-                        } else {
-                            (None, Vec::new())
-                        }
-                    }
-                    RegionSel::Face { .. } => (None, Vec::new()),
+                let (mut cut, area) = (1.0, w * reg);
+                let pieces: Option<Vec<Facet>> = match masks.get(i).unwrap_or(&l.region) {
+                    _ if reg >= 1.0 => Some(land.in_cells(fc, fc.normal)),
+                    RegionSel::Field(rt) => region_cut(rt, ctx, fc, area, &carried, 1e-9 * h).map(|(within, by)| {
+                        cut = by;
+                        within.iter().flat_map(|p| land.in_cells(p, fc.normal)).collect()
+                    }),
+                    RegionSel::Face { .. } => None,
                 };
-                let mut edge_by: Vec<(Strip, [Option<usize>; 3])> = edge.into_iter().map(|p| (p, [None; 3])).collect();
                 let pieces: Option<Vec<(Facet, [Option<usize>; 3])>> = pieces.map(|pieces| {
                     let mut cur: Vec<(Facet, [Option<usize>; 3])> = pieces.into_iter().map(|p| (p, [None; 3])).collect();
                     for (fi, fx) in s.fixes.iter().enumerate().filter(|(_, fx)| holds_still(fx)) {
                         let RegionSel::Field(rt) = &fx.region else { continue };
                         let needs = |h: &[Option<usize>; 3]| (0..ndof.min(3)).any(|d| h[d].is_none() && fx.dofs[d]);
-                        if !cur.iter().any(|(_, h)| needs(h)) && !edge_by.iter().any(|(_, h)| needs(h)) {
+                        if !cur.iter().any(|(_, h)| needs(h)) {
                             continue;
                         }
                         if eval_interval(rt, ctx, fc.reach(), None).lo > 0.0 {
                             continue;
                         }
-                        let on = |x: V3| eval::eval_point(rt, ctx, carried(x));
                         let add = |h: [Option<usize>; 3]| std::array::from_fn(|d| h[d].or_else(|| (d < ndof && fx.dofs[d]).then_some(fi)));
                         cur = split_by_hold(cur, needs, |_, h| add(h), |piece, within, without| facet_cut_tape(piece, rt, ctx, &carried, CUT_DEPTH, within, without));
-                        edge_by = split_by_hold(std::mem::take(&mut edge_by), needs, |_, h| add(h), |strip, within, without| strip.cut(&on, within, without));
                     }
                     cur
                 });
-                let area = w * reg;
                 let sampled = pr.abs() * area;
                 let mut error = variation;
                 let sample_start = chunk_force_samples.len();
-                if let Some(pieces) = &rims[i] {
-                    let at: Vec<V3> = pieces.iter().map(|p| p.0).collect();
-                    eval_points(pt, ctx, &at, &mut pv_tmp);
-                    chunk_force_samples.extend(pieces.iter().zip(&pv_tmp).map(|(p, &v)| (p.0, v, p.1)));
-                } else if let Some(pieces) = &pieces {
+                if let Some(pieces) = &pieces {
                     let from = |piece: &(Facet, [Option<usize>; 3]), samples: &mut Vec<(V3, f64, f64)>, held_by: &mut Vec<[Option<usize>; 3]>, varying: bool| -> bool {
                         let ok = if varying {
                             integrate_pressure(pt, ctx, &piece.0, tol * pr.abs(), error <= PRESSURE_COVERAGE_LIMIT * sampled, samples)
@@ -385,15 +286,11 @@ pub(super) fn pressure_load(
                 } else {
                     chunk_force_samples.push((q, *pr, area));
                 }
+                if cut != 1.0 && pieces.is_some() && chunk_force_samples.len() > sample_start + 1 {
+                    chunk_force_samples[sample_start..].iter_mut().for_each(|x| x.2 *= cut);
+                }
                 let placed = chunk_held_by.len();
                 chunk_held_by.extend(chunk_force_samples[placed..].iter().map(|x| holder(x.0)));
-                let own = if rims[i].is_none() { chunk_force_samples.len() - sample_start } else { 0 };
-                if !edge_by.is_empty() {
-                    let at: Vec<V3> = edge_by.iter().map(|p| p.0.at()).collect();
-                    eval_points(pt, ctx, &at, &mut pv_tmp);
-                    chunk_force_samples.extend(edge_by.iter().zip(&at).zip(&pv_tmp).map(|((p, at), &v)| (*at, v, p.0.area())));
-                    chunk_held_by.extend(edge_by.iter().map(|p| p.1));
-                }
                 let sample_len = chunk_force_samples.len() - sample_start;
                 if !exact_surface {
                     for &(p, _, _) in &chunk_force_samples[sample_start..] {
@@ -401,10 +298,9 @@ pub(super) fn pressure_load(
                         sample_facet.push(i);
                     }
                 }
-                preps.push(PrepFacet { i, q, facet_sampled_mask, sampled, error, own, pieces_some: pieces.is_some(), sample_start, sample_len });
+                preps.push(PrepFacet { i, q, facet_sampled_mask, sampled, error, pieces_some: pieces.is_some(), sample_start, sample_len });
             }
-            // Press along the surface's normal on its own area, dA / (n_s . n_f); a facet chamfering a rim otherwise
-            // loaded short and sideways (LE1 ~2%). Where the surface turns too far, the facet's normal is kept.
+            // Press along the surface's normal. Where it turns too far from the facet's, the facet's is kept.
             let mut chunk_grads = if exact_surface || chunk_grad_pts.is_empty() { Vec::new() } else { crate::eval::eval_grads(local_shape, ctx, &chunk_grad_pts) };
             // Beside a sharp edge the field's normal is the other face's: re-read it a little out along the facet's.
             let turned_at = |g: &[f64; 4], fc_normal: V3| !v3::direction([g[1], g[2], g[3]]).is_some_and(|n| v3::dot(n, fc_normal) > ON_SURFACE);
@@ -442,28 +338,29 @@ pub(super) fn pressure_load(
             let mut c_worst = 0.0f64;
             let mut c_unresolved: Option<(f64, usize, Incomplete)> = None;
             let mut c_lip: Option<(usize, (usize, V3, f64))> = None;
-            let mut c_covered = Vec::with_capacity(preps.len());
+            let mut c_covered = Coverage::default();
             let mut c_footprint = Gather::new();
             let nd = ndof.min(3);
             for prep in preps {
                 let fc = &pts[prep.i];
                 let mut missed = 0.0;
-                let mut on_cells = land.facet(fc, prep.q);
+                // A hair is one point, where a cell may hold too little: it lands with the facet's middle.
+                let mut on_cells = land.facet(fc, if prep.pieces_some { prep.q } else { fc.at });
                 c_sampled_mask |= prep.facet_sampled_mask;
                 let fs_slice = &chunk_force_samples[prep.sample_start..prep.sample_start + prep.sample_len];
                 let hb_slice = &chunk_held_by[prep.sample_start..prep.sample_start + prep.sample_len];
                 let grads = if exact_surface { &[][..] } else { &chunk_grads[prep.sample_start..prep.sample_start + prep.sample_len] };
                 let carry = carrier(fc, local_shape, ctx, h);
                 let carried = |x: V3| if exact_surface { x } else { carry(x) };
+                let face = fc.face();
+                let wall = &over_face(face.as_ref(), carried);
                 for (k, &(p, pressure, patch)) in fs_slice.iter().enumerate() {
-                    let (nrm, patch) = match grads.get(k).and_then(|g| v3::direction([g[1], g[2], g[3]])) {
-                        Some(n) if v3::dot(n, fc.normal) > ON_SURFACE => (n, patch / v3::dot(n, fc.normal)),
-                        _ => (fc.normal, patch),
-                    };
+                    let nrm = grads.get(k).and_then(|g| v3::direction([g[1], g[2], g[3]])).filter(|n| v3::dot(*n, fc.normal) > ON_SURFACE).unwrap_or(fc.normal);
                     let force = pressure.abs() * patch;
                     c_meant += force;
                     if force == 0.0 {
                         on_cells.area += patch;
+                        c_covered.add(grid, p, nrm, patch, wall);
                         c_footprint.press(p, pressure, patch, force);
                         continue;
                     }
@@ -493,14 +390,16 @@ pub(super) fn pressure_load(
                     }
                     if (0..nd).all(|d| still[d].is_some()) {
                         on_cells.area += patch;
+                        c_covered.add(grid, p, nrm, patch, wall);
                         c_footprint.press(p, pressure, patch, force);
                         continue;
                     }
                     // At a corner the cells round, a point may land in none along the surface normal: `land` retries along the facet's.
-                    let Some((cell_i, xi)) = on_cells.land(p, nrm, patch, k < prep.own) else {
+                    let Some((cell_i, xi)) = on_cells.land(p, nrm, patch, true) else {
                         missed += force;
                         continue;
                     };
+                    c_covered.add(grid, p, nrm, patch, wall);
                     c_footprint.press(p, pressure, patch, force);
                     match cell_landed.iter_mut().find(|x| x.0 == cell_i) {
                         Some(e) => e.1 += force,
@@ -510,7 +409,7 @@ pub(super) fn pressure_load(
                         && c_lip.as_ref().is_none_or(|(old_i, _)| prep.i < *old_i)
                         && let Some(g) = held_geometry[cell_i].as_deref()
                     {
-                        let at = if k < prep.own && prep.pieces_some { carried(p) } else { p };
+                        let at = if prep.pieces_some { carried(p) } else { p };
                         for d in (0..nd).filter(|&d| still[d].is_none() && nrm[d].abs() > 1e-6 && g.2[d] && g.1[d][0] == 0.0) {
                             if let Some(fi) = holds.held_free_at(st, classified_of[cell_i], d, at) {
                                 c_lip = Some((prep.i, (fi, at, place(grid, &sys.cells[cell_i]).1)));
@@ -551,9 +450,6 @@ pub(super) fn pressure_load(
                     }
                 }
                 c_lost += missed;
-                if let Some(cov) = on_cells.covered() {
-                    c_covered.push(cov);
-                }
                 let fraction = if prep.error + missed == 0.0 {
                     0.0
                 } else if prep.sampled > 0.0 {
@@ -603,7 +499,7 @@ pub(super) fn pressure_load(
     if let Some((_, err)) = first_err {
         return Err(err);
     }
-    let (mut meant, mut lost, mut covered) = (0.0, 0.0, Vec::with_capacity(active_facets.len()));
+    let (mut meant, mut lost, mut covered) = (0.0, 0.0, Coverage::default());
     let mut footprint = Gather::new();
     let mut best_unresolved: Option<(f64, usize, Incomplete)> = None;
     let mut best_lip: Option<(usize, (usize, V3, f64))> = None;
@@ -635,7 +531,7 @@ pub(super) fn pressure_load(
             }
         }
         landed[li].extend(ch.cell_landed);
-        covered.extend(ch.covered);
+        covered.merge(ch.covered);
         footprint.merge(&ch.footprint);
         if let Some((frac, i, inc)) = ch.unresolved
             && best_unresolved.as_ref().is_none_or(|(old_f, old_i, _)| frac > *old_f || (frac == *old_f && i < *old_i))

@@ -1,0 +1,91 @@
+{
+  "units": {"length": "mm", "angle": "degrees"},
+  "sources": {
+    "basf-design": {"title": "BASF Design Solutions Guide, II-3/4 and V-11", "url": "https://ptacts.uspto.gov/ptacts/public-informations/petitions/1542025/download-documents?artifactId=FkI2-jOFKfrVOViUbIFxFoZmCK_GSDQK33ZfLl-WXcLJHBOMpM6eEMM", "mirror": "https://studylib.es/doc/9547846/basfdesignguide"},
+    "ribs": {"title": "Xometry Plastic Ribs for Injection-Molding Design", "url": "https://d27ze05algd7ka.cloudfront.net/resources/injection-molding/plastic-ribs-for-injection-molding-design/"},
+    "sheet": {"title": "SendCutSend published tooling-specific bending table (90 degrees)", "url": "https://sendcutsend.com/bending-calculator/"},
+    "sendcutsend-5052": {"title": "SendCutSend 5052-H32, laser cutting and bending service tables by gauge, read 2026-12-25", "url": "https://sendcutsend.com/materials/5052-aluminum/#187-cut-specs"},
+    "gauges": {"title": "Xometry Sheet Metals standard gauge table", "url": "https://community.xometry.com/kb/articles/784-sheet-metals"},
+    "flange": {"title": "Protolabs Sheet Metal Fabrication Design Guidelines", "url": "https://www.protolabs.com/services/sheet-metal-fabrication/design-guidelines/"}
+  },
+  "scope": {
+    "plastics": "BASF Design Solutions Guide (via the text mirror) and Xometry rib guidance for molded parts. Boss pilot and root radius ratios are estimates. Confirm screw torque on the actual resin. PLA, PETG and all FDM rows are provisional.",
+    "sheet-bends": "Each radius, K factor and minimum flange applies to the listed SendCutSend tooling, grade, angle and thickness only.",
+    "sendcutsend-5052": "SendCutSend laser limits for 5052-H32 aluminum. A recommended hole may be larger than the cutting limit.",
+    "gauge-rules": "Xometry thicknesses and the Protolabs four-thickness flange guideline. A bend radius of one thickness is a prototype estimate. Aluminum assumes bendable 5052-H32. Confirm temper, grain and tooling with the shop."
+  },
+  "plastics": {
+    "PC": {"draft-deg": 0.5, "rib/wall": 0.5, "root-radius/wall": 0.25, "boss-od/screw": 2.5, "boss-id/screw": 0.85},
+    "ABS": {"draft-deg": 0.5, "rib/wall": 0.5, "root-radius/wall": 0.25, "boss-od/screw": 2.5, "boss-id/screw": 0.8},
+    "PA6": {"draft-deg": 0.5, "rib/wall": 0.5, "root-radius/wall": 0.25, "boss-od/screw": 2.5, "boss-id/screw": 0.75},
+    "POM": {"draft-deg": 0.5, "rib/wall": 0.5, "root-radius/wall": 0.25, "boss-od/screw": 2.5, "boss-id/screw": 0.8},
+    "PLA": {"draft-deg": 0.5, "rib/wall": 0.5, "root-radius/wall": 0.25, "boss-od/screw": 2.5, "boss-id/screw": 0.85},
+    "PETG": {"draft-deg": 0.5, "rib/wall": 0.5, "root-radius/wall": 0.25, "boss-od/screw": 2.5, "boss-id/screw": 0.85},
+    "PC-FDM": {"draft-deg": 0.5, "rib/wall": 0.6, "root-radius/wall": 0.25, "boss-od/screw": 2.5, "boss-id/screw": 0.85},
+    "ABS-FDM": {"draft-deg": 0.5, "rib/wall": 0.6, "root-radius/wall": 0.25, "boss-od/screw": 2.5, "boss-id/screw": 0.8},
+    "PA6-FDM": {"draft-deg": 0.5, "rib/wall": 0.6, "root-radius/wall": 0.25, "boss-od/screw": 2.5, "boss-id/screw": 0.75},
+    "POM-FDM": {"draft-deg": 0.5, "rib/wall": 0.6, "root-radius/wall": 0.25, "boss-od/screw": 2.5, "boss-id/screw": 0.8},
+    "PLA-FDM": {"draft-deg": 0.5, "rib/wall": 0.6, "root-radius/wall": 0.25, "boss-od/screw": 2.5, "boss-id/screw": 0.85},
+    "PETG-FDM": {"draft-deg": 0.5, "rib/wall": 0.6, "root-radius/wall": 0.25, "boss-od/screw": 2.5, "boss-id/screw": 0.85}
+  },
+  "sheet-bends": {
+    "5052-H32-0.040in": {"material": "5052-H32", "thickness": 1.016, "angle": 90, "k": 0.45, "inside-radius": 0.6096, "min-flange": 7.2644, "sources": ["sheet"]},
+    "5052-H32-0.063in": {"material": "5052-H32", "thickness": 1.6002, "angle": 90, "k": 0.42, "inside-radius": 0.889, "min-flange": 7.6962, "sources": ["sheet"]},
+    "5052-H32-0.080in": {"material": "5052-H32", "thickness": 2.032, "angle": 90, "k": 0.48, "inside-radius": 0.9652, "min-flange": 7.9502, "sources": ["sendcutsend-5052"]},
+    "5052-H32-0.090in": {"material": "5052-H32", "thickness": 2.286, "angle": 90, "k": 0.37, "inside-radius": 0.8128, "min-flange": 8.2804, "sources": ["sendcutsend-5052"]},
+    "5052-H32-0.100in": {"material": "5052-H32", "thickness": 2.54, "angle": 90, "k": 0.4, "inside-radius": 3.175, "min-flange": 11.7602, "sources": ["sendcutsend-5052"]},
+    "5052-H32-0.125in": {"material": "5052-H32", "thickness": 3.175, "angle": 90, "k": 0.44, "inside-radius": 3.175, "min-flange": 12.0904, "sources": ["sendcutsend-5052"]},
+    "5052-H32-0.187in": {"material": "5052-H32", "thickness": 4.7498, "angle": 90, "k": 0.43, "inside-radius": 6.35, "min-flange": 20.2692, "sources": ["sendcutsend-5052"]},
+    "5052-H32-0.250in": {"material": "5052-H32", "thickness": 6.35, "angle": 90, "k": 0.42, "inside-radius": 6.35, "min-flange": 34.8234, "sources": ["sendcutsend-5052"]},
+    "mild-steel-0.030in": {"material": "mild-steel", "thickness": 0.762, "angle": 90, "k": 0.38, "inside-radius": 1.143, "min-flange": 7.2644, "sources": ["sheet"]},
+    "mild-steel-0.048in": {"material": "mild-steel", "thickness": 1.2192, "angle": 90, "k": 0.38, "inside-radius": 1.143, "min-flange": 7.5692, "sources": ["sheet"]},
+    "mild-steel-0.059in": {"material": "mild-steel", "thickness": 1.4986, "angle": 90, "k": 0.4, "inside-radius": 1.6002, "min-flange": 7.8486, "sources": ["sheet"]},
+    "316-stainless-0.060in": {"material": "316-stainless", "thickness": 1.524, "angle": 90, "k": 0.34, "inside-radius": 1.778, "min-flange": 7.9756, "sources": ["sheet"]},
+    "316-stainless-0.125in": {"material": "316-stainless", "thickness": 3.175, "angle": 90, "k": 0.38, "inside-radius": 3.81, "min-flange": 18.796, "sources": ["sheet"]}
+  },
+  "sendcutsend-5052": {
+    "ALU-040": {"thickness": 1.016, "relief-depth": 2.1336, "min-hole": 0.381, "min-edge": 0.508, "min-bridge": 0.508},
+    "ALU-063": {"thickness": 1.6002, "relief-depth": 2.9972, "min-hole": 0.3556, "recommended-hole": 0.5588, "min-edge": 0.508, "min-bridge": 0.6096},
+    "ALU-080": {"thickness": 2.032, "relief-depth": 3.81, "min-hole": 0.3556, "recommended-hole": 0.7112, "min-edge": 0.6096, "min-bridge": 0.762},
+    "ALU-090": {"thickness": 2.286, "relief-depth": 3.6068, "min-hole": 0.4572, "recommended-hole": 0.8128, "min-edge": 0.6858, "min-bridge": 0.8636},
+    "ALU-100": {"thickness": 2.54, "relief-depth": 6.223, "min-hole": 0.5842, "recommended-hole": 0.889, "min-edge": 0.762, "min-bridge": 0.9652},
+    "ALU-125": {"thickness": 3.175, "relief-depth": 6.858, "min-hole": 0.8128, "recommended-hole": 1.1176, "min-edge": 0.9652, "min-bridge": 1.2192},
+    "ALU-187": {"thickness": 4.7498, "relief-depth": 11.6078, "min-hole": 1.0668, "recommended-hole": 1.651, "min-edge": 1.4224, "min-bridge": 1.8034},
+    "ALU-250": {"thickness": 6.35, "relief-depth": 13.208, "min-hole": 1.4478, "recommended-hole": 2.2352, "min-edge": 1.905, "min-bridge": 2.413},
+    "ALU-313": {"thickness": 7.9502, "min-hole": 1.905, "recommended-hole": 2.286, "min-edge": 2.3876, "min-bridge": 3.175},
+    "ALU-375": {"thickness": 9.525, "min-hole": 2.159, "recommended-hole": 3.302, "min-edge": 2.8702, "min-bridge": 3.6322},
+    "ALU-500": {"thickness": 12.7, "min-hole": 3.175, "recommended-hole": 4.318, "min-edge": 3.81, "min-bridge": 4.826}
+  },
+  "gauge-rules": {
+    "steel": {
+      "10": {"thickness": 3.4163, "min-radius-estimate": 3.4163, "min-flange": 13.6652},
+      "12": {"thickness": 2.65684, "min-radius-estimate": 2.65684, "min-flange": 10.62736},
+      "14": {"thickness": 1.89738, "min-radius-estimate": 1.89738, "min-flange": 7.58952},
+      "16": {"thickness": 1.51892, "min-radius-estimate": 1.51892, "min-flange": 6.07568},
+      "18": {"thickness": 1.21412, "min-radius-estimate": 1.21412, "min-flange": 4.85648},
+      "20": {"thickness": 0.91186, "min-radius-estimate": 0.91186, "min-flange": 3.64744},
+      "22": {"thickness": 0.75946, "min-radius-estimate": 0.75946, "min-flange": 3.03784},
+      "24": {"thickness": 0.60706, "min-radius-estimate": 0.60706, "min-flange": 2.42824}
+    },
+    "stainless": {
+      "10": {"thickness": 3.57124, "min-radius-estimate": 3.57124, "min-flange": 14.28496},
+      "12": {"thickness": 2.77876, "min-radius-estimate": 2.77876, "min-flange": 11.11504},
+      "14": {"thickness": 1.98374, "min-radius-estimate": 1.98374, "min-flange": 7.93496},
+      "16": {"thickness": 1.5875, "min-radius-estimate": 1.5875, "min-flange": 6.35},
+      "18": {"thickness": 1.27, "min-radius-estimate": 1.27, "min-flange": 5.08},
+      "20": {"thickness": 0.9525, "min-radius-estimate": 0.9525, "min-flange": 3.81},
+      "22": {"thickness": 0.7874, "min-radius-estimate": 0.7874, "min-flange": 3.1496},
+      "24": {"thickness": 0.635, "min-radius-estimate": 0.635, "min-flange": 2.54}
+    },
+    "aluminum": {
+      "10": {"thickness": 2.58826, "min-radius-estimate": 2.58826, "min-flange": 10.35304},
+      "12": {"thickness": 2.05232, "min-radius-estimate": 2.05232, "min-flange": 8.20928},
+      "14": {"thickness": 1.62814, "min-radius-estimate": 1.62814, "min-flange": 6.51256},
+      "16": {"thickness": 1.29032, "min-radius-estimate": 1.29032, "min-flange": 5.16128},
+      "18": {"thickness": 1.02362, "min-radius-estimate": 1.02362, "min-flange": 4.09448},
+      "20": {"thickness": 0.8128, "min-radius-estimate": 0.8128, "min-flange": 3.2512},
+      "22": {"thickness": 0.635, "min-radius-estimate": 0.635, "min-flange": 2.54},
+      "24": {"thickness": 0.508, "min-radius-estimate": 0.508, "min-flange": 2.032}
+    }
+  }
+}

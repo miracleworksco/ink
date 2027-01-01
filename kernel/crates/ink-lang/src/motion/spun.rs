@@ -29,11 +29,9 @@ pub(super) fn as_spun(v: &mut ModelView, claim: &Claim, span: (f64, f64), opts: 
     if v.doc.solves_read(&[a, b]).iter().any(|&i| v.doc.solves[i].on_t) {
         return Ok(None);
     }
-    let reached: std::collections::HashSet<u32> = v.doc.g.reachable(&[a, b]).into_iter().filter(|&n| v.doc.g.depends_on_t(n)).collect();
-    let spinning: Vec<(u32, crate::Placed)> = v.doc.placements().into_iter().filter(|(w, p)| reached.contains(w) && spins(v, p, span)).collect();
-    // A name and what it names are both placed: the outer of two stands for both.
-    let inner: std::collections::HashSet<u32> = spinning.iter().flat_map(|&(w, _)| v.doc.g.reachable(&[w]).into_iter().filter(move |&n| n != w)).collect();
-    let spinning: Vec<(u32, crate::Placed)> = spinning.into_iter().filter(|(w, _)| !inner.contains(w)).collect();
+    let reached = v.doc.g.reachable(&[a, b]);
+    let spinning = v.doc.placements().into_iter().filter(|(w, p)| reached.binary_search(w).is_ok() && v.doc.g.depends_on_t(*w) && spins(v, p, span)).collect();
+    let spinning = outer_placements(&v.doc.g, spinning);
     if spinning.is_empty() || ![a, b].iter().all(|&f| moves_only_by(&v.doc.g, f, &spinning)) {
         return Ok(None);
     }

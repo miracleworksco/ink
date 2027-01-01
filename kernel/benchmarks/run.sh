@@ -18,10 +18,11 @@ if command -v flock >/dev/null && mkdir -p "$(dirname "$lock")" 2>/dev/null; the
   run=(flock "$lock" "${run[@]}")
 fi
 failed=0
-run_tests() { ${run[@]+"${run[@]}"} cargo test --profile fast --features slow --no-fail-fast "$@"; }
-cli() { run_tests -p ink-cli --test cli "$@"; }
+# Always the whole workspace: `-p ink-cli` alone turns `slow` off in the other crates, so cargo compiles them again.
+run_tests() { ${run[@]+"${run[@]}"} cargo test --profile fast --features slow --no-fail-fast --workspace "$@"; }
+cli() { run_tests --test cli "$@"; }
 if [ $# -eq 0 ]; then
-  run_tests --workspace --test '*' || failed=1
+  run_tests --test '*' || failed=1
   models=slow  # SLOW in crates/ink-cli/tests/cli/models.rs, as the test reads it
 else
   tests=(); files=()

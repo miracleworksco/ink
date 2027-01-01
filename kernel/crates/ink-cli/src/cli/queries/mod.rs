@@ -1,5 +1,6 @@
 mod budget;
 mod check;
+mod describe;
 mod mass;
 mod mesh;
 mod mesh_output;
@@ -13,6 +14,7 @@ mod tests;
 
 pub use self::budget::{Budget, SEEN};
 pub(crate) use self::check::cmd_check;
+pub(crate) use self::describe::cmd_describe;
 pub(crate) use self::mass::cmd_mass;
 pub use self::mesh::{MeshHow, Meshed, Plan, Playback, Quality, REPORTED, drawn, looks, make_meshes, paint_tapes, plan_meshes, reported, tape_of};
 pub(crate) use self::mesh_output::cmd_mesh;
